@@ -25,6 +25,15 @@ TERMINAL_DEFAULTS = {
     'admin_face_liveness': 'degraded',  # off | degraded | strict
     'window_width': '1280',
     'window_height': '800',
+    # 用途：门禁 / 考勤，运行期可在管理台切换
+    'purpose': 'access',         # access | attendance
+    'attendance_shift': 'fixed',  # fixed | flexible
+    'attendance_start': '09:00',
+    'attendance_end': '18:00',
+    'attendance_flex_hours': '9.0',
+    'attendance_grace_minutes': '10',
+    'attendance_early_minutes': '120',
+    'attendance_unlock': '0',
 }
 
 
@@ -45,6 +54,12 @@ class TerminalConfig(KioskConfig):
     def exposure(self) -> str:
         value = self.get('Terminal', 'exposure', 'hidden').strip().lower()
         return value if value in ('pure', 'hidden') else 'hidden'
+
+    @property
+    def purpose(self) -> str:
+        """终端用途：``access`` 门禁 / ``attendance`` 考勤。"""
+        value = self.get('Terminal', 'purpose', 'access').strip().lower()
+        return value if value in ('access', 'attendance') else 'access'
 
     @property
     def entry_mode(self) -> str:

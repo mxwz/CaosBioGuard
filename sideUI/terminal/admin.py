@@ -14,13 +14,13 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import numpy as np
-from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QTime, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
                                QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QPushButton, QScrollArea, QSizePolicy, QSlider,
                                QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem,
-                               QVBoxLayout, QWidget)
+                               QTimeEdit, QVBoxLayout, QWidget)
 
 from ui_kit import (THEMES, THEME_MANAGER, Card, MetricTile, SectionHeader, StatusPill,
                     theme_names)
@@ -100,15 +100,17 @@ class AdminConsole(QWidget):
     lockRequested = Signal()
     themeRequested = Signal(str)
     subjectsChanged = Signal()
+    purposeChanged = Signal(str)
     message = Signal(str, str)
 
     def __init__(self, config, repo, events, auth: AdminAuth,
-                 parent: Optional[QWidget] = None) -> None:
+                 parent: Optional[QWidget] = None, attendance=None) -> None:
         super().__init__(parent)
         self.config = config
         self.repo = repo
         self.events = events
         self.auth = auth
+        self.attendance = attendance
         self._session: Optional[AdminSession] = None
         self._frame: Optional[np.ndarray] = None
         self._engine = None
@@ -148,8 +150,8 @@ class AdminConsole(QWidget):
         rail_box.addSpacing(10)
 
         self.stack = QStackedWidget(self)
-        items = (('overview', '概览'), ('people', '人员'), ('params', '参数'),
-                 ('appearance', '外观'), ('system', '系统'))
+        items = (('overview', '概览'), ('people', '人员'), ('attendance', '考勤'),
+                 ('params', '参数'), ('appearance', '外观'), ('system', '系统'))
         for idx, (kind, label) in enumerate(items):
             btn = RailButton(kind, label)
             btn.clicked.connect(lambda _=False, i=idx: self._show_page(i))
@@ -201,6 +203,7 @@ class AdminConsole(QWidget):
         outer.addWidget(self.pages, 1)
         self.pages.addWidget(self._scroll(self._build_overview()))
         self.pages.addWidget(self._scroll(self._build_people()))
+        self.pages.addWidget(self._scroll(self._build_attendance()))
         self.pages.addWidget(self._scroll(self._build_params()))
         self.pages.addWidget(self._scroll(self._build_appearance()))
         self.pages.addWidget(self._scroll(self._build_system()))
@@ -348,6 +351,191 @@ class AdminConsole(QWidget):
         return page
 
     # ------------------------------------------------------------------
+    # 考勤
+    # ------------------------------------------------------------------
+    def _build_attendance(self) -> QWidget:
+        page = self._page()
+        box = page.layout()
+
+        mode_card = Card()
+        ml = QVBoxLayout(mode_card)
+        ml.setContentsMargins(22, 20, 22, 20)
+        ml.setSpacing(14)
+        top = QHBoxLayout()
+        top.addWidget(SectionHeader('运行用途', '切换立即生效，不需要重启；采集与识别链路共用'))
+        top.addStretch(1)
+        self.purpose_pill = StatusPill('门禁模式', 'idle')
+        top.addWidget(self.purpose_pill)
+        ml.addLayout(top)
+
+        modes = QHBoxLayout()
+        modes.setSpacing(12)
+        self.mode_buttons: Dict[str, QPushButton] = {}
+        for key, title in (('access', '门禁模式'), ('attendance', '考勤模式')):
+            btn = QPushButton(title)
+            btn.setProperty('class', 'swatch')
+            btn.setCheckable(True)
+            btn.setMinimumHeight(44)
+            btn.setMaximumWidth(220)
+            btn.clicked.connect(lambda _=False, k=key: self._switch_purpose(k))
+            self.mode_buttons[key] = btn
+            modes.addWidget(btn)
+        modes.addStretch(1)
+        ml.addLayout(modes)
+        cap = QLabel('门禁：识别通过即放行；考勤：按班次记录签到 / 签退 / 外出，可单独配置是否联动开闸。')
+        cap.setProperty('class', 'cap')
+        cap.setWordWrap(True)
+        ml.addWidget(cap)
+        box.addWidget(mode_card)
+
+        rule_card = Card()
+        rl = QVBoxLayout(rule_card)
+        rl.setContentsMargins(22, 20, 22, 20)
+        rl.setSpacing(16)
+        rl.addWidget(SectionHeader('班次规则', '固定班次按上下班时间判定；弹性班次按签到后累计时长判定'))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(28)
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(0, 0)
+        grid.setColumnStretch(1, 0)
+        grid.setColumnStretch(2, 0)
+        grid.setColumnStretch(3, 0)
+        grid.setColumnStretch(4, 1)
+
+        self.shift_combo = QComboBox()
+        self.shift_combo.addItem('固定班次', 'fixed')
+        self.shift_combo.addItem('弹性班次', 'flexible')
+        current_shift = self.config.get('Terminal', 'attendance_shift', 'fixed')
+        self.shift_combo.setCurrentIndex(1 if current_shift == 'flexible' else 0)
+
+        self.shift_start = QTimeEdit()
+        self.shift_start.setDisplayFormat('HH:mm')
+        self.shift_start.setTime(QTime.fromString(
+            self.config.get('Terminal', 'attendance_start', '09:00'), 'HH:mm'))
+
+        self.shift_end = QTimeEdit()
+        self.shift_end.setDisplayFormat('HH:mm')
+        self.shift_end.setTime(QTime.fromString(
+            self.config.get('Terminal', 'attendance_end', '18:00'), 'HH:mm'))
+
+        self.flex_hours = QDoubleSpinBox()
+        self.flex_hours.setRange(0.5, 24.0)
+        self.flex_hours.setSingleStep(0.5)
+        self.flex_hours.setDecimals(1)
+        self.flex_hours.setSuffix(' 小时')
+        self.flex_hours.setValue(
+            self.config.get_float('Terminal', 'attendance_flex_hours', 9.0))
+
+        self.grace_spin = QSpinBox()
+        self.grace_spin.setRange(0, 120)
+        self.grace_spin.setSuffix(' 分钟')
+        self.grace_spin.setValue(
+            self.config.get_int('Terminal', 'attendance_grace_minutes', 10))
+
+        self.early_spin = QSpinBox()
+        self.early_spin.setRange(0, 360)
+        self.early_spin.setSuffix(' 分钟')
+        self.early_spin.setValue(
+            self.config.get_int('Terminal', 'attendance_early_minutes', 120))
+
+        self.unlock_check = QCheckBox('考勤模式下识别通过也驱动开闸')
+        self.unlock_check.setChecked(
+            self.config.get_bool('Terminal', 'attendance_unlock', False))
+
+        grid.addWidget(QLabel('班次类型'), 0, 0)
+        grid.addWidget(self.shift_combo, 0, 1)
+        grid.addWidget(QLabel('上班时间'), 0, 2)
+        grid.addWidget(self.shift_start, 0, 3)
+
+        grid.addWidget(QLabel('下班时间'), 1, 0)
+        grid.addWidget(self.shift_end, 1, 1)
+        grid.addWidget(QLabel('弹性工时'), 1, 2)
+        grid.addWidget(self.flex_hours, 1, 3)
+
+        grid.addWidget(QLabel('迟到宽限'), 2, 0)
+        grid.addWidget(self.grace_spin, 2, 1)
+        grid.addWidget(QLabel('提前打卡窗口'), 2, 2)
+        grid.addWidget(self.early_spin, 2, 3)
+
+        grid.addWidget(QLabel('门禁联动'), 3, 0)
+        grid.addWidget(self.unlock_check, 3, 1, 1, 3)
+        for widget in (self.shift_combo, self.shift_start, self.shift_end,
+                       self.flex_hours, self.grace_spin, self.early_spin):
+            widget.setMaximumWidth(170)
+            widget.setMinimumHeight(30)
+        rl.addLayout(grid)
+
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        save = QPushButton('保存班次规则')
+        save.setProperty('class', 'primary')
+        save.setMinimumHeight(36)
+        save.setMaximumWidth(180)
+        save.clicked.connect(self._save_attendance)
+        row.addWidget(save)
+        self.att_pill = StatusPill('规则未修改', 'idle')
+        row.addWidget(self.att_pill)
+        row.addStretch(1)
+        rl.addLayout(row)
+        box.addWidget(rule_card)
+
+        today_card = Card()
+        tl = QVBoxLayout(today_card)
+        tl.setContentsMargins(18, 16, 18, 16)
+        tl.setSpacing(12)
+        bar = QHBoxLayout()
+        bar.addWidget(SectionHeader('今日考勤', '按本机 attendance.db 汇总'))
+        bar.addStretch(1)
+        refresh = QPushButton('刷新')
+        refresh.setMinimumHeight(34)
+        refresh.clicked.connect(self.refresh)
+        bar.addWidget(refresh)
+        tl.addLayout(bar)
+
+        self.att_table = QTableWidget(0, 6)
+        self.att_table.setHorizontalHeaderLabels(
+            ['人员', '上班', '下班', '工时', '迟到', '外出'])
+        self._style_table(self.att_table)
+        head = self.att_table.horizontalHeader()
+        head.setSectionResizeMode(0, QHeaderView.Stretch)
+        for i in range(1, 6):
+            head.setSectionResizeMode(i, QHeaderView.ResizeToContents)
+        tl.addWidget(self.att_table, 1)
+        self.att_empty = QLabel('今天还没有打卡记录。切换到考勤模式后，识别通过即按规则打卡。')
+        self.att_empty.setProperty('class', 'cap')
+        self.att_empty.setAlignment(Qt.AlignCenter)
+        tl.addWidget(self.att_empty)
+        box.addWidget(today_card, 1)
+        page.setMinimumHeight(560)
+        return page
+
+    def _switch_purpose(self, purpose: str) -> None:
+        purpose = 'attendance' if purpose == 'attendance' else 'access'
+        self.config.set('Terminal', 'purpose', purpose)
+        self.purposeChanged.emit(purpose)
+        self.refresh()
+
+    def _save_attendance(self) -> None:
+        self.config.set('Terminal', 'attendance_shift',
+                        self.shift_combo.currentData() or 'fixed')
+        self.config.set('Terminal', 'attendance_start',
+                        self.shift_start.time().toString('HH:mm'))
+        self.config.set('Terminal', 'attendance_end',
+                        self.shift_end.time().toString('HH:mm'))
+        self.config.set('Terminal', 'attendance_flex_hours',
+                        f'{self.flex_hours.value():.1f}')
+        self.config.set('Terminal', 'attendance_grace_minutes',
+                        str(self.grace_spin.value()))
+        self.config.set('Terminal', 'attendance_early_minutes',
+                        str(self.early_spin.value()))
+        self.config.set('Terminal', 'attendance_unlock',
+                        '1' if self.unlock_check.isChecked() else '0')
+        if self.attendance is not None:
+            self.attendance.reload(self.config)
+        self.att_pill.set_state('ok', '已保存')
+        self.message.emit('考勤规则已保存并生效', 'ok')
+
+    # ------------------------------------------------------------------
     # 参数
     # ------------------------------------------------------------------
     def _build_params(self) -> QWidget:
@@ -471,7 +659,8 @@ class AdminConsole(QWidget):
         grid2.setHorizontalSpacing(30)
         grid2.setVerticalSpacing(9)
         self.deploy_labels: Dict[str, QLabel] = {}
-        for row, key in enumerate(('界面布局', '暴露模式', '隐藏入口', '入口手势', '画面镜像')):
+        for row, key in enumerate(('运行用途', '界面布局', '暴露模式', '隐藏入口',
+                                   '入口手势', '画面镜像')):
             cap = QLabel(key)
             cap.setProperty('class', 'cap')
             value = QLabel('—')
@@ -629,7 +818,7 @@ class AdminConsole(QWidget):
         for i, btn in enumerate(self._nav_buttons):
             btn.setChecked(i == index)
         self.pages.setCurrentIndex(index)
-        titles = ('概览', '人员与模板', '识别参数', '外观主题', '系统与安全')
+        titles = ('概览', '人员与模板', '考勤规则', '识别参数', '外观主题', '系统与安全')
         self.title.setText(titles[index] if 0 <= index < len(titles) else '管理中心')
         if self._session is not None:
             self._session.touch()
@@ -719,6 +908,46 @@ class AdminConsole(QWidget):
         self.sys_labels['数据库'].setText('SQLite WAL · dd/kiosk_events.db')
         self.sys_labels['管理员人脸'].setText('已录入' if self.auth.has_face() else '未录入')
         self.face_state.setText(f'管理员人脸：{"已录入，可用于免口令进入" if self.auth.has_face() else "未录入"}')
+        purpose = self.config.get('Terminal', 'purpose', 'access')
+        if getattr(self, 'purpose_pill', None) is not None:
+            att = purpose == 'attendance'
+            self.purpose_pill.set_state('ok' if att else 'idle',
+                                        '考勤模式' if att else '门禁模式')
+            for key, btn in self.mode_buttons.items():
+                btn.setChecked((key == 'attendance') == att)
+        if getattr(self, 'att_table', None) is not None:
+            rows = []
+            if self.attendance is not None:
+                try:
+                    rows = self.attendance.today_rows()
+                except Exception:
+                    rows = []
+            self.att_table.setRowCount(len(rows))
+            for idx, row in enumerate(rows):
+                check_in = row.get('check_in') or 0
+                check_out = row.get('check_out') or 0
+                worked = max(0.0, check_out - check_in) if check_out else 0.0
+                minutes = int(worked // 60) if worked else 0
+                values = [
+                    str(row.get('subject') or '—'),
+                    datetime.fromtimestamp(check_in).strftime('%H:%M') if check_in else '—',
+                    datetime.fromtimestamp(check_out).strftime('%H:%M') if check_out else '—',
+                    f'{minutes // 60}h{minutes % 60:02d}m' if worked else '—',
+                    f'{int(row.get("late_minutes") or 0)} 分'
+                    if int(row.get("late_minutes") or 0) else '—',
+                    str(int(row.get('outs') or 0)),
+                ]
+                for col, text in enumerate(values):
+                    item = QTableWidgetItem(text)
+                    item.setTextAlignment(Qt.AlignVCenter |
+                                          (Qt.AlignLeft if col == 0 else Qt.AlignCenter))
+                    if col == 4 and row.get('late_minutes'):
+                        item.setForeground(QColor(THEME_MANAGER.current.warning))
+                    self.att_table.setItem(idx, col, item)
+            self.att_empty.setVisible(not rows)
+        if getattr(self, 'deploy_labels', None):
+            self.deploy_labels['运行用途'].setText(
+                '考勤模式' if purpose == 'attendance' else '门禁模式')
         if getattr(self, 'deploy_labels', None):
             entry_visible = self.config.get_bool('Terminal', 'entry_visible', True)
             self.deploy_labels['界面布局'].setText(

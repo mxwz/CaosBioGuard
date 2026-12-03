@@ -113,7 +113,7 @@ class TerminalUiTests(unittest.TestCase):
         self.assertFalse(window.sheet.isVisible())
         self.assertTrue(window.config.get('Terminal', 'admin_pin').startswith('pbkdf2$'))
         self.assertIs(window.stack.currentWidget(), window.console)
-        self.assertEqual(window.console.pages.count(), 5)
+        self.assertEqual(window.console.pages.count(), 6)
 
         window.leave_admin()
         self.assertIs(window.stack.currentWidget(), window.view)
@@ -175,8 +175,8 @@ class TerminalUiTests(unittest.TestCase):
     def test_admin_console_pages_and_refresh(self):
         window = self._window('portrait', 'hidden')
         console = window.console
-        self.assertEqual(console.pages.count(), 5)
-        for index in range(5):
+        self.assertEqual(console.pages.count(), 6)
+        for index in range(6):
             console._show_page(index)
             self.app.processEvents()
             self.assertEqual(console.pages.currentIndex(), index)
@@ -194,6 +194,15 @@ class TerminalUiTests(unittest.TestCase):
             self.assertGreaterEqual(anchor.y(), 0)
             self.assertLessEqual(anchor.right(), window.view.width() + 1)
             self.assertLessEqual(anchor.bottom(), window.view.height() + 1)
+
+
+    def test_purpose_switch_updates_config_and_view(self):
+        window = self._window('stage', 'hidden')
+        window.set_purpose('attendance')
+        self.assertEqual(window.config.get('Terminal', 'purpose'), 'attendance')
+        self.assertEqual(window.view._purpose, 'attendance')
+        window.set_purpose('access')
+        self.assertEqual(window.view._purpose, 'access')
 
 
 if __name__ == '__main__':

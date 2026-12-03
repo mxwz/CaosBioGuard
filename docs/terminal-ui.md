@@ -32,7 +32,49 @@
 `hidden` 才创建入口与认证弹层，认证通过后 `QStackedWidget` 切到管理台；
 锁定后回到识别界面，识别界面本身不保留任何管理状态。
 
-## 2. 四种识别布局
+### 1.1 门禁 / 考勤两种用途
+
+`purpose` 决定识别结果怎么解释，采集、推理、人员库完全共用：
+
+| `purpose` | 识别通过后的行为 | 结果文案 |
+| --- | --- | --- |
+| `access` | 直接放行，按需驱动继电器 | 通行已开启 / 拒绝 |
+| `attendance` | 按班次规则计算签到、签退、外出 | 签到成功 / 签退成功 / 外出登记 |
+
+切换入口在「管理台 → 考勤 → 运行用途」，点一下立即生效并写回
+`[Terminal] purpose`，不需要重启；识别界面会同步换成考勤文案与统计口径。
+也可以直接改配置后启动。
+
+## 2. 考勤规则
+
+### 2.1 固定班次
+
+- 上班时间前 `early_minutes` 分钟内首次刷脸 = **签到**；
+- 晚于「上班时间 + 迟到宽限」记 **迟到 N 分钟**；
+- 签到后到下班时间前的刷脸 = **外出**，累计外出次数；
+- 到下班时间后首次刷脸 = **签退**，记录工时；
+- 签退之后再刷脸，会把签退时间**重置**为当前时间（同时记一次外出），
+  用于加班到更晚或下班后又出门。
+
+### 2.2 弹性班次
+
+- 当天首次刷脸 = **签到**，不判迟到；
+- 签到满 `flex_hours` 小时后刷脸 = **签退**；
+- 之后再刷脸同样**重置**签退时间并记一次外出。
+
+### 2.3 是否开闸
+
+`attendance_unlock=0` 时考勤只记录、不开门；设为 1 后，考勤模式下识别通过
+也会调用 `HardwareManager.unlock()`，兼容「考勤门禁一体机」。
+
+考勤数据存在独立的 `dd/attendance.db`：
+
+- `attendance_days`：按「日期 + 人员」保存上下班时间、迟到分钟、外出次数；
+- `attendance_logs`：每次刷脸的流水，含签到 / 签退 / 外出 / 重置。
+
+门禁事件仍写原来的 `dd/kiosk_events.db`，两套记录互不影响。
+
+## 3. 四种识别布局
 
 | `layout` | 典型设备 | 构图 |
 | --- | --- | --- |
@@ -51,7 +93,7 @@
 所有字号、圆角、留白都由 `tokens.metrics_for(w, h, layout, ui_scale)` 从短边推导，
 缩放窗口会实时重排；`ui_scale` 用于在同一块屏上整体放大/缩小（1.0 为基准）。
 
-## 3. 隐藏入口
+## 4. 隐藏入口
 
 `hidden` 档下入口由 `[Terminal]` 三个键控制：
 
@@ -70,7 +112,7 @@
 入口触发后弹出认证层：全屏压暗 + 居中卡片，8 位口令点阵 + 3×4 数字键盘，
 支持物理键盘数字、退格、回车、Esc；录入过管理员人脸时多一个「人脸验证」按钮。
 
-## 4. 管理员认证
+## 5. 管理员认证
 
 口令：
 
@@ -89,12 +131,14 @@
 自动锁定：`admin_idle_timeout` 默认 120 秒（可 30–900），管理台顶部有倒计时；
 任何鼠标、滚轮、键盘、触摸事件都会续期，超时自动回到识别界面。
 
-## 5. 管理台
+## 6. 管理台
 
 左侧 104px 自绘图标导航（窗口 < 1000px 时收窄到 84px），五个页面全部放在滚动区：
 
 - **概览**：今日通行/通过/拒绝/在册人员四个指标、最近事件、实时画面、引擎与相机状态
 - **人员**：搜索、录入人脸、删除、模板列表
+- **考勤**：门禁/考勤模式切换、班次规则（固定/弹性、上下班时间、弹性工时、
+  迟到宽限、打卡窗口、是否开闸）、今日考勤汇总
 - **参数**：比对阈值、活体模式与阈值、冷却时间、摄像头索引、画面镜像
 - **外观**：四套主题（深空青 / 极光紫 / 熔金橙 / 晨雾白）+ 当前部署形态
 - **系统**：版本、设备、布局、暴露模式、入口、引擎、数据库、管理员人脸；
@@ -102,10 +146,11 @@
 
 「锁定并返回识别」在右上角，左侧栏底部也有锁定按钮。
 
-## 6. 配置示例
+## 7. 配置示例
 
 ```ini
 [Terminal]
+purpose = access                 ; access 门禁 / attendance 考勤（管理台可即时切换）
 layout = auto
 exposure = hidden
 entry = corner
@@ -119,12 +164,21 @@ admin_face_threshold = 0.55
 admin_face_liveness = degraded
 window_width = 1280
 window_height = 800
+
+; 考勤规则（purpose=attendance 时生效）
+attendance_shift = fixed         ; fixed 固定班次 / flexible 弹性班次
+attendance_start = 09:00
+attendance_end = 18:00
+attendance_flex_hours = 9.0      ; 弹性班次：签到后满 N 小时可签退
+attendance_grace_minutes = 10    ; 迟到宽限
+attendance_early_minutes = 120   ; 上班前多久允许签到
+attendance_unlock = 0            ; 1 = 考勤识别通过也开闸
 ```
 
 `layout`、`exposure`、`entry`、`entry_gesture` 在启动时读取，改完需重启终端；
 主题、阈值、活体模式等运行期参数在管理台里改，立即生效并写回配置。
 
-## 7. 运行与打包
+## 8. 运行与打包
 
 源码运行：
 
@@ -145,7 +199,7 @@ python -m PyInstaller packaging/edge_terminal.spec --noconfirm --clean
 
 产物 `dist/CaosBioGuardTerminal/`，与旧的 `edge_kiosk.spec` 相互独立，可同时分发。
 
-## 8. 截图
+## 9. 截图
 
 `docs/screenshots/terminal/` 下为离屏渲染的走查图（示例姓名与数字均为演示数据）：
 
@@ -160,6 +214,9 @@ python -m PyInstaller packaging/edge_terminal.spec --noconfirm --clean
 | `07-admin-overview.png` | 管理台概览 |
 | `08-admin-people.png` | 管理台人员 |
 | `09-admin-appearance.png` | 管理台外观与部署信息 |
+| `10-attendance-stage-checkin.png` | 考勤模式 · 横屏签到（含迟到提示） |
+| `11-attendance-portrait-checkout.png` | 考勤模式 · 竖装机签退与工时 |
+| `12-admin-attendance.png` | 管理台考勤规则与今日考勤 |
 
 重新生成：
 
@@ -168,21 +225,24 @@ python scripts/render_terminal_previews.py
 ```
 
 脚本会复制一份真实 `config.ini` 到临时目录再渲染，不会改动现场配置；
-离屏模式下动画不会自动跑完，脚本会把结果横幅与竖屏面板的 reveal 直接置 1。
+离屏模式下动画不会自动跑完，脚本会停掉动画并把结果横幅与竖屏面板的 reveal 置 1。
 
-## 9. 测试
+## 10. 测试
 
 ```powershell
-python -m pytest tests/test_terminal_ui.py -q
+python -m pytest tests/test_terminal_ui.py tests/test_attendance_rules.py -q
 ```
 
 覆盖：布局选型、度量缩放、`pure` 不创建后台对象、`hidden` 创建入口与认证层、
-口令哈希与旧明文升级、失败锁定、管理员人脸 1:1 比对、自动锁定计时。
+口令哈希与旧明文升级、失败锁定、管理员人脸 1:1 比对、自动锁定计时；
+以及固定班次签到/迟到/外出/签退/重置、弹性班次满工时签退、考勤开闸开关。
+考勤判定是纯函数式服务，测试直接用固定时间戳驱动，不依赖真实时钟。
 
-## 10. 与旧 Kiosk 的关系
+## 11. 与旧 Kiosk 的关系
 
 - 复用：`sideUI.kiosk.data`（配置、事件库、主体库）、`sideUI.kiosk.workers`
   （采集/推理/任务池）、`ui_kit`（主题与通用组件）、`biometrics`、`hardware`
 - 不复用：`sideUI.kiosk.app` 的窗口与页面结构
 - 旧入口 `python -m sideUI.kiosk.app` 与 `packaging/edge_kiosk.spec` 保持不变，
   可在同一台机器上并存，按现场需要选择启动哪一个
+

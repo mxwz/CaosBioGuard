@@ -20,6 +20,7 @@ minimal       4–5 寸嵌入屏 / 低配主板         仅画面 + 单行结果
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Optional
 
 from PySide6.QtCore import QPoint, QRect, Qt, QTimer
@@ -117,18 +118,50 @@ class RecognitionView(QWidget):
         self.hud.banner.show_result(name, passed, reason, score, liveness, latency)
         self._result_timer.start(3200)
 
+    def show_attendance(self, subject: str, punch) -> None:
+        """考勤打卡结果：进门/出门/外出/重算由 ``punch.state`` 决定。"""
+        self._showing_result = True
+        state = getattr(punch, 'state', 'away')
+        self.camera.set_state(state)
+        try:
+            self.camera.flash(THEME_MANAGER.current.success
+                              if state in ('in', 'out')
+                              else THEME_MANAGER.current.warning, 0.7)
+        except Exception:
+            pass
+        self.hud.hide_guide()
+        stamp = datetime.fromtimestamp(punch.ts).strftime('%H:%M:%S')
+        name = subject or '未识别人员'
+        hint = f'{punch.title} · {punch.subtitle}'
+        self.hud.banner.show_result(
+            name, punch.kind != 'too_early', '', 0, 0, 0,
+            state=state, hint=hint,
+            detail=f'{stamp} · 考勤模式 · 今日外出 {punch.outs} 次',
+            caption=getattr(punch, 'caption', ''))
+        self._result_timer.start(3400)
+
+    def set_purpose(self, purpose: str) -> None:
+        self._purpose = 'attendance' if purpose == 'attendance' else 'access'
+        if not self._showing_result:
+            self.hud.set_guide(self._idle_guide())
+
+    def _idle_guide(self) -> str:
+        if getattr(self, '_purpose', 'access') == 'attendance':
+            return '请正对屏幕 · 刷脸打卡'
+        return '请正对屏幕 · 保持 0.5–1.2 米'
+
     def reset_result(self) -> None:
         self._showing_result = False
         self.camera.set_state('idle')
         self.camera.set_detection(None)
         self.hud.banner.clear()
         if self._camera_ok:
-            self.hud.set_guide('请正对屏幕 · 保持 0.5–1.2 米')
+            self.hud.set_guide(self._idle_guide())
         else:
             self.hud.set_guide('视频流未连接 · 请检查摄像头', 'warn')
 
-    def set_stats(self, stats: dict) -> None:
-        self.hud.stats.set_stats(stats)
+    def set_stats(self, stats: dict, labels: Optional[dict] = None) -> None:
+        self.hud.stats.set_stats(stats, labels)
 
     def tick_clock(self, now=None) -> None:
         self.hud.clock.tick(now)
@@ -271,18 +304,36 @@ class PortraitView(RecognitionView):
         self.panel.show_result(name, passed, reason, score, liveness, latency)
         self._result_timer.start(3600)
 
+    def show_attendance(self, subject: str, punch) -> None:
+        self._showing_result = True
+        state = getattr(punch, 'state', 'away')
+        self.camera.set_state(state)
+        try:
+            self.camera.flash(THEME_MANAGER.current.success
+                              if state in ('in', 'out')
+                              else THEME_MANAGER.current.warning, 0.7)
+        except Exception:
+            pass
+        self.hud.hide_guide()
+        self.panel.show_result(
+            subject or '未识别人员', punch.kind != 'too_early', '',
+            0, 0, 0, state=state,
+            hint=f'{punch.title} · {punch.subtitle}',
+            columns=punch.columns())
+        self._result_timer.start(3600)
+
     def reset_result(self) -> None:
         self._showing_result = False
         self.camera.set_state('idle')
         self.camera.set_detection(None)
         self.panel.set_idle()
         if self._camera_ok:
-            self.hud.set_guide('请正对屏幕 · 保持 0.5–1.2 米')
+            self.hud.set_guide(self._idle_guide())
         else:
             self.hud.set_guide('视频流未连接 · 请检查摄像头', 'warn')
 
-    def set_stats(self, stats: dict) -> None:
-        self.panel.set_stats(stats)
+    def set_stats(self, stats: dict, labels: Optional[dict] = None) -> None:
+        self.panel.set_stats(stats, labels)
 
 
 _VIEWS = {

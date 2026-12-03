@@ -55,6 +55,8 @@ def _state_color(state: str) -> str:
         'pass': theme.success, 'deny': theme.danger, 'track': theme.accent,
         'idle': theme.accent, 'ok': theme.success, 'warn': theme.warning,
         'danger': theme.danger, 'busy': theme.accent_2,
+        'in': theme.success, 'out': theme.accent, 'away': theme.warning,
+        'reset': theme.warning,
     }.get(state, theme.text_faint)
 
 
@@ -472,6 +474,8 @@ class ResultBanner(QWidget):
         self._score = 0.0
         self._liveness = 0.0
         self._latency = 0.0
+        self._detail: Optional[str] = None
+        self._caption = ''
         self._reveal = 0.0
         self._anim: Optional[QPropertyAnimation] = None
         self.setVisible(False)
@@ -496,11 +500,17 @@ class ResultBanner(QWidget):
 
     def show_result(self, name: str, passed: bool, reason: str,
                     score: float = 0.0, liveness: float = 0.0,
-                    latency: float = 0.0) -> None:
-        self._state = 'pass' if passed else 'deny'
+                    latency: float = 0.0, state: Optional[str] = None,
+                    hint: Optional[str] = None, detail: Optional[str] = None,
+                    caption: Optional[str] = None) -> None:
+        self._state = state or ('pass' if passed else 'deny')
         self._name = name if passed else (name or '未通过')
-        self._hint = '通行已开启 · 门禁已放行' if passed else (reason or '请调整姿态后重试')
+        default_hint = ('通行已开启 · 门禁已放行' if passed
+                        else (reason or '请调整姿态后重试'))
+        self._hint = hint if hint is not None else default_hint
         self._score, self._liveness, self._latency = score, liveness, latency
+        self._detail = detail
+        self._caption = caption or ('通过' if self._state == 'pass' else '拒绝')
         self.setVisible(True)
         self.raise_()
         self._animate(0.0, 1.0)
@@ -570,7 +580,8 @@ class ResultBanner(QWidget):
         p.setPen(_c(color, 240))
         p.drawText(QRectF(glyph_box.left() - 20, glyph_box.bottom() + 4,
                           glyph_box.width() + 40, m.tiny * 1.6),
-                   Qt.AlignHCenter | Qt.AlignTop, '通过' if self._state == 'pass' else '拒绝')
+                   Qt.AlignHCenter | Qt.AlignTop,
+                   self._caption or ('通过' if self._state in ('pass', 'in') else '拒绝'))
 
         text_x = avatar.right() + m.banner_h * 0.13
         text_w = glyph_box.left() - text_x - m.banner_h * 0.06
@@ -590,8 +601,9 @@ class ResultBanner(QWidget):
         if not compact:
             p.setFont(_font(m.tiny, QFont.Weight.Normal, 0.3))
             p.setPen(_c(theme.text_faint, 235))
-            detail = (f'相似度 {self._score:.2f} · 活体 {self._liveness:.2f}'
-                      f' · {self._latency:.0f} ms')
+            detail = self._detail if self._detail is not None else (
+                f'相似度 {self._score:.2f} · 活体 {self._liveness:.2f}'
+                f' · {self._latency:.0f} ms')
             p.drawText(QRectF(text_x, rect.bottom() - m.tiny * 2.4, text_w, m.tiny * 1.8),
                        Qt.AlignLeft | Qt.AlignBottom, detail)
         p.end()
@@ -616,6 +628,38 @@ def _draw_glyph(p: QPainter, box: QRectF, state: str, color: str, width: float) 
     elif state in ('deny', 'danger'):
         p.drawLine(c.x() - r * 0.34, c.y() - r * 0.34, c.x() + r * 0.34, c.y() + r * 0.34)
         p.drawLine(c.x() + r * 0.34, c.y() - r * 0.34, c.x() - r * 0.34, c.y() + r * 0.34)
+    elif state in ('in', 'out'):
+        # 门框 + 向右的入/出箭头：签到箭头朝门内，签退箭头从门内离开
+        entering = state == 'in'
+        door = QRectF(c.x() + (r * 0.16 if entering else -r * 0.58),
+                      c.y() - r * 0.52, r * 0.42, r * 1.04)
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(door, 2, 2)
+        start = c.x() - r * 0.52 if entering else c.x() - r * 0.08
+        tip = c.x() + r * 0.10 if entering else c.x() + r * 0.52
+        p.drawLine(start, c.y(), tip, c.y())
+        p.drawLine(tip, c.y(), tip - r * 0.22, c.y() - r * 0.20)
+        p.drawLine(tip, c.y(), tip - r * 0.22, c.y() + r * 0.20)
+    elif state == 'away':
+        # 双向箭头：临时外出
+        p.drawLine(c.x() - r * 0.52, c.y() - r * 0.22, c.x() + r * 0.52, c.y() - r * 0.22)
+        p.drawLine(c.x() + r * 0.52, c.y() - r * 0.22,
+                   c.x() + r * 0.28, c.y() - r * 0.44)
+        p.drawLine(c.x() + r * 0.52, c.y() - r * 0.22,
+                   c.x() + r * 0.28, c.y())
+        p.drawLine(c.x() + r * 0.52, c.y() + r * 0.24, c.x() - r * 0.52, c.y() + r * 0.24)
+        p.drawLine(c.x() - r * 0.52, c.y() + r * 0.24,
+                   c.x() - r * 0.28, c.y() + r * 0.02)
+        p.drawLine(c.x() - r * 0.52, c.y() + r * 0.24,
+                   c.x() - r * 0.28, c.y() + r * 0.46)
+    elif state == 'reset':
+        # 环形箭头：下班时间重算
+        p.drawArc(QRectF(c.x() - r * 0.46, c.y() - r * 0.46, r * 0.92, r * 0.92),
+                  40 * 16, 280 * 16)
+        p.drawLine(c.x() + r * 0.30, c.y() - r * 0.52,
+                   c.x() + r * 0.52, c.y() - r * 0.28)
+        p.drawLine(c.x() + r * 0.30, c.y() - r * 0.52,
+                   c.x() + r * 0.06, c.y() - r * 0.44)
     else:
         p.setBrush(_c(color, 210))
         p.setPen(Qt.NoPen)
@@ -639,9 +683,13 @@ class StatsLine(QLabel):
             f'background:{_rgba(theme.bg, 0.62)};'
             'border-radius:9px; padding:2px 10px;')
 
-    def set_stats(self, stats: dict) -> None:
-        self.setText(f'今日通行 {stats.get("total", 0)} · 通过 {stats.get("passed", 0)}'
-                     f' · 拒绝 {stats.get("denied", 0)}')
+    def set_stats(self, stats: dict, labels: Optional[dict] = None) -> None:
+        names = {'total': '今日通行', 'passed': '通过', 'denied': '拒绝'}
+        if labels:
+            names.update(labels)
+        self.setText(f'{names["total"]} {stats.get("total", 0)}'
+                     f' · {names["passed"]} {stats.get("passed", 0)}'
+                     f' · {names["denied"]} {stats.get("denied", 0)}')
 
 
 class RailButton(QPushButton):
@@ -690,6 +738,10 @@ class RailButton(QPushButton):
         elif kind == 'people':
             p.drawEllipse(QRectF(cx - 4, cy - 8, 8, 8))
             p.drawArc(QRectF(cx - 9, cy - 1, 18, 14), 200 * 16, 140 * 16)
+        elif kind == 'attendance':
+            p.drawEllipse(QRectF(cx - 8.5, cy - 8.5, 17, 17))
+            p.drawLine(cx, cy - 4.5, cx, cy + 0.5)
+            p.drawLine(cx, cy + 0.5, cx + 4, cy + 3)
         elif kind == 'params':
             for i, (y, knob) in enumerate(((-7, -4), (0, 4), (7, -1))):
                 p.drawLine(cx - 9, cy + y, cx + 9, cy + y)
@@ -791,7 +843,9 @@ class PortraitPanel(QWidget):
         self._score = 0.0
         self._liveness = 0.0
         self._latency = 0.0
+        self._columns: Optional[tuple] = None
         self._stats = {'total': 0, 'passed': 0, 'denied': 0}
+        self._stats_labels: dict = {}
         self._footer = ''
         self._reveal = 1.0
         self._anim: Optional[QPropertyAnimation] = None
@@ -809,8 +863,9 @@ class PortraitPanel(QWidget):
         self._metrics = metrics
         self.update()
 
-    def set_stats(self, stats: dict) -> None:
+    def set_stats(self, stats: dict, labels: Optional[dict] = None) -> None:
         self._stats = stats
+        self._stats_labels = labels or {}
         self.update()
 
     def set_idle(self, hint: str = '') -> None:
@@ -818,14 +873,19 @@ class PortraitPanel(QWidget):
         self._name = '请正对屏幕'
         self._hint = hint or '保持 0.5–1.2 米，正对摄像头'
         self._score = self._liveness = self._latency = 0.0
+        self._columns = None
         self._animate()
 
     def show_result(self, name: str, passed: bool, reason: str,
-                    score: float, liveness: float, latency: float) -> None:
-        self._state = 'pass' if passed else 'deny'
-        self._name = name if passed else '未通过'
-        self._hint = '通行已开启 · 门禁已放行' if passed else (reason or '请调整姿态后重试')
+                    score: float, liveness: float, latency: float,
+                    state: Optional[str] = None, hint: Optional[str] = None,
+                    columns: Optional[tuple] = None) -> None:
+        self._state = state or ('pass' if passed else 'deny')
+        self._name = name if passed else (name or '未通过')
+        self._hint = hint if hint is not None else (
+            '通行已开启 · 门禁已放行' if passed else (reason or '请调整姿态后重试'))
         self._score, self._liveness, self._latency = score, liveness, latency
+        self._columns = columns
         self._animate()
 
     def _animate(self) -> None:
@@ -878,9 +938,10 @@ class PortraitPanel(QWidget):
         band_top = h * 0.585
         p.setPen(QPen(_c(theme.border_soft), 1))
         p.drawLine(int(pad), int(band_top), int(w - pad), int(band_top))
-        cols = (('相似度', f'{self._score:.2f}' if self._score else '—'),
-                ('活体分', f'{self._liveness:.2f}' if self._liveness else '—'),
-                ('耗时', f'{self._latency:.0f} ms' if self._latency else '—'))
+        cols = self._columns or (
+            ('相似度', f'{self._score:.2f}' if self._score else '—'),
+            ('活体分', f'{self._liveness:.2f}' if self._liveness else '—'),
+            ('耗时', f'{self._latency:.0f} ms' if self._latency else '—'))
         col_w = (w - pad * 2) / 3
         for i, (label, value) in enumerate(cols):
             x = pad + i * col_w
@@ -895,8 +956,14 @@ class PortraitPanel(QWidget):
 
         # 结果补充说明：填充面板中段，同时交代「记录已落库」
         if self._state in ('pass', 'deny') and h > 360:
-            text = ('门禁已放行 · 本次记录已写入本机' if self._state == 'pass'
-                    else '未放行 · 已写入异常记录')
+            text = {
+                'pass': '门禁已放行 · 本次记录已写入本机',
+                'in': '签到已记录 · 本次打卡已写入本机',
+                'out': '工时已累计 · 下班时自动结算',
+                'away': '外出已登记 · 返回时再次刷脸',
+                'reset': '下班时间已更新 · 按最新刷脸重算',
+                'deny': '未放行 · 已写入异常记录',
+            }.get(self._state, '记录已写入本机')
             p.setFont(_font(max(10, m.tiny + 1), QFont.Weight.Normal, 0.3))
             p.setPen(_c(color, 180))
             p.drawText(QRectF(pad, h * 0.72, w - pad * 2, m.tiny * 2.0),
@@ -909,10 +976,13 @@ class PortraitPanel(QWidget):
         p.drawLine(int(pad), int(stats_y - 12), int(w - pad), int(stats_y - 12))
         p.setFont(_font(max(9, m.tiny), QFont.Weight.Normal, 0.3))
         p.setPen(_c(theme.text_muted, 235))
+        names = {'total': '今日通行', 'passed': '通过', 'denied': '拒绝'}
+        names.update(self._stats_labels or {})
         p.drawText(QRectF(pad, stats_y, w * 0.62, m.tiny * 2.0),
                    Qt.AlignLeft | Qt.AlignVCenter,
-                   f'今日通行 {stats.get("total", 0)} · 通过 {stats.get("passed", 0)}'
-                   f' · 拒绝 {stats.get("denied", 0)}')
+                   f'{names["total"]} {stats.get("total", 0)}'
+                   f' · {names["passed"]} {stats.get("passed", 0)}'
+                   f' · {names["denied"]} {stats.get("denied", 0)}')
         p.setPen(_c(theme.text_faint, 225))
         p.drawText(QRectF(w * 0.42, stats_y, w * 0.58 - pad, m.tiny * 2.0),
                    Qt.AlignRight | Qt.AlignVCenter, self._footer)

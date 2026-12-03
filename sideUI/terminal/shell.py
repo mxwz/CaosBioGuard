@@ -26,6 +26,7 @@ from sideUI.kiosk.workers import (CameraWorker, DemoStreamWorker, FaceResult,
                                   InferenceWorker, run_task)
 
 from .admin import AdminConsole
+from .attendance import AttendanceService
 from .auth import AdminAuth, check_liveness, face_template
 from .config import TerminalConfig
 from .tokens import LAYOUTS, TerminalTheme, admin_metrics, metrics_for, pick_layout
@@ -48,8 +49,10 @@ class TerminalWindow(QMainWindow):
         self.allow_escape = bool(allow_escape)
         self.exposure = exposure or self.config.exposure
         self.layout_key = self._resolve_layout(layout)
+        self.purpose = self.config.purpose
         self.repo = SubjectRepository(self.config)
         self.events = EventStore()
+        self.attendance = AttendanceService(self.config)
         self.auth = AdminAuth(self.config)
         self._pool = QThreadPool.globalInstance()
         self._theme = theme or TerminalTheme(QApplication.instance())
@@ -125,6 +128,7 @@ class TerminalWindow(QMainWindow):
 
         self.view = build_view(self.config, self.layout_key)
         self.view.camera.set_mirror(self.config.get_bool('Terminal', 'mirror', True))
+        self.view.set_purpose(self.purpose)
         self.stack.addWidget(self.view)
 
         self.toast = Toast(central)
@@ -134,9 +138,10 @@ class TerminalWindow(QMainWindow):
 
         if self.exposure == 'hidden':
             self.console = AdminConsole(self.config, self.repo, self.events,
-                                        self.auth, self)
+                                        self.auth, self, attendance=self.attendance)
             self.console.lockRequested.connect(self.leave_admin)
             self.console.themeRequested.connect(self._apply_theme)
+            self.console.purposeChanged.connect(self.set_purpose)
             self.console.subjectsChanged.connect(self._on_subjects_changed)
             self.console.message.connect(self.toast_message)
             self.console.pool = self._pool
@@ -333,6 +338,28 @@ class TerminalWindow(QMainWindow):
         shown = now - self._last_emit.get(key, 0.0) >= cooldown
         if shown:
             self._last_emit[key] = now
+
+        # 考勤模式：识别通过后先算打卡结论，再决定是否开闸
+        if self.purpose == 'attendance' and result.passed and result.name:
+            if not shown:
+                return
+            punch = self.attendance.punch(result.name, now)
+            self.view.show_attendance(result.name, punch)
+            if punch.kind != 'too_early':
+                from sideUI.kiosk.data import EdgeEvent
+                self.events.add(EdgeEvent(
+                    ts=now, subject=result.name, modality='face',
+                    score=result.score, liveness=result.liveness, passed=True,
+                    device_id=self.config.get('Kiosk', 'device_id', ''),
+                    detail=f'考勤 {punch.title}：{punch.subtitle}'))
+                self._refresh_stats()
+            if punch.unlock and self.hardware is not None:
+                try:
+                    self.hardware.unlock()
+                except Exception:
+                    pass
+            return
+
         self.view.set_result(result.name, result.passed, result.score,
                              result.liveness, result.latency_ms, result.reason)
         if shown and (result.passed or result.name or result.liveness < 0.55):
@@ -348,6 +375,27 @@ class TerminalWindow(QMainWindow):
                     self.hardware.unlock()
                 except Exception:
                     pass
+
+    # ------------------------------------------------------------------
+    # 用途切换：门禁 / 考勤
+    # ------------------------------------------------------------------
+    def set_purpose(self, purpose: str) -> None:
+        purpose = 'attendance' if purpose == 'attendance' else 'access'
+        if purpose == self.purpose:
+            if self.console is not None:
+                self.console.refresh()
+            return
+        self.purpose = purpose
+        self.config.set('Terminal', 'purpose', purpose)
+        if self.view is not None:
+            self.view.reset_result()
+            self.view.set_purpose(purpose)
+        self._refresh_stats()
+        self._tick_clock()
+        if self.console is not None:
+            self.console.refresh()
+        self.toast_message('已切换为考勤模式' if purpose == 'attendance'
+                           else '已切换为门禁模式', 'ok')
 
     # ------------------------------------------------------------------
     # 主题与状态
@@ -371,7 +419,8 @@ class TerminalWindow(QMainWindow):
         self.view.tick_clock()
         device = self.config.get('Kiosk', 'device_id', 'EDGE-KIOSK-01')
         company = self.config.get('Kiosk', 'company', 'Caos BioGuard')
-        self.view.set_footer(f'{company} · {device} · 本地模式',
+        mode = '考勤模式' if self.purpose == 'attendance' else '本地模式'
+        self.view.set_footer(f'{company} · {device} · {mode}',
                              f'v{CURRENT_VERSION} · FPS {self._fps:.0f}')
 
     def _tick_fps(self) -> None:
@@ -383,7 +432,19 @@ class TerminalWindow(QMainWindow):
             stats = self.events.stats_today()
         except Exception:
             stats = {}
-        self.view.set_stats(stats)
+        labels = None
+        if self.purpose == 'attendance':
+            try:
+                rows = self.attendance.today_rows()
+            except Exception:
+                rows = []
+            stats = {
+                'total': len(rows),
+                'passed': sum(1 for r in rows if r.get('check_in')),
+                'denied': sum(1 for r in rows if r.get('check_out')),
+            }
+            labels = {'total': '今日打卡', 'passed': '已签到', 'denied': '已签退'}
+        self.view.set_stats(stats, labels)
 
     def toast_message(self, text: str, state: str = 'ok') -> None:
         self.toast.show_message(text, state)
@@ -437,6 +498,10 @@ class TerminalWindow(QMainWindow):
             pass
         try:
             self.events.close()
+        except Exception:
+            pass
+        try:
+            self.attendance.close()
         except Exception:
             pass
         super().closeEvent(event)

@@ -24,6 +24,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from PySide6.QtWidgets import QApplication, QTableWidgetItem  # noqa: E402
 
+from sideUI.terminal.attendance import PunchResult  # noqa: E402
 from sideUI.terminal.config import TerminalConfig  # noqa: E402
 from sideUI.terminal.demo import synthetic_scene  # noqa: E402
 from sideUI.terminal.shell import TerminalWindow  # noqa: E402
@@ -63,8 +64,26 @@ def _fill_demo(console) -> None:
     console.people_empty.setVisible(False)
 
 
+def _attendance_punch(kind: str) -> PunchResult:
+    """演示用考勤结论，不落库。"""
+    day = datetime(2026, 12, 3)
+    check_in = day.replace(hour=9, minute=12).timestamp()
+    if kind == 'check_out':
+        checkout = day.replace(hour=18, minute=6).timestamp()
+        return PunchResult(
+            kind='check_out', subject='林知远', ts=checkout,
+            title='签退成功', subtitle='下班 18:06 · 工时 8h54m', tone='ok',
+            check_in=check_in, check_out=checkout,
+            worked=checkout - check_in, outs=1)
+    late = day.replace(hour=9, minute=26).timestamp()
+    return PunchResult(
+        kind='check_in', subject='林知远', ts=late,
+        title='签到成功', subtitle='上班 09:26 · 迟到 16 分钟', tone='warn',
+        check_in=late, late_minutes=16, outs=0)
+
+
 def _prepare_window(app, config, layout: str, exposure: str, width: int, height: int,
-                    result: str = 'none'):
+                    result: str = 'none', attendance: str = ''):
     window = TerminalWindow(config, layout=layout, exposure=exposure, preview=True)
     window.resize(width, height)
     window.show()
@@ -74,19 +93,34 @@ def _prepare_window(app, config, layout: str, exposure: str, width: int, height:
     window.view.set_frame(frame)
     window.view.set_stats({'total': 128, 'passed': 123, 'denied': 5})
     window.view.tick_clock(datetime(2026, 12, 3, 9, 41, 7))
-    window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 本地模式', 'v0.3.0-dev · FPS 30')
+    window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 本地模式', 'v0.4.0-dev · FPS 30')
     if window.console is not None:
         window.console.set_frame(frame)
     if result == 'pass':
         window.view.set_result('林知远', True, 0.87, 0.93, 46.0)
     elif result == 'deny':
         window.view.set_result('', False, 0.31, 0.24, 52.0, '未匹配到人员')
+    if attendance:
+        window.view.set_purpose('attendance')
+        window.view.tick_clock(datetime(2026, 12, 3, 18, 6, 4) if attendance == 'check_out'
+                               else datetime(2026, 12, 3, 9, 26, 0))
+        window.view.set_stats({'total': 12, 'passed': 12, 'denied': 9},
+                              {'total': '今日打卡', 'passed': '已签到', 'denied': '已签退'})
+        window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 考勤模式',
+                               'v0.4.0-dev · FPS 30')
+        window.view.show_attendance('林知远', _attendance_punch(attendance))
     app.processEvents()
-    # 截图不走动画，直接展开到 100%，避免抓到淡入中间帧
-    if hasattr(window.view.hud, 'banner'):
-        window.view.hud.banner._set_reveal(1.0)
-    if getattr(window.view, 'panel', None) is not None:
-        window.view.panel._set_reveal(1.0)
+    # 截图不走动画：先停掉动画，再展开到 100%，避免抓到淡入中间帧
+    banner = getattr(window.view.hud, 'banner', None)
+    if banner is not None:
+        if banner._anim is not None:
+            banner._anim.stop()
+        banner._set_reveal(1.0)
+    panel = getattr(window.view, 'panel', None)
+    if panel is not None:
+        if panel._anim is not None:
+            panel._anim.stop()
+        panel._set_reveal(1.0)
     app.processEvents()
     window.view.camera._timer.stop()
     return window
@@ -138,6 +172,7 @@ def main() -> int:
     # 管理台：概览
     window = _prepare_window(app, config, 'stage', 'hidden', 1440, 900, 'none')
     window.enter_admin()
+    window.toast.hide()
     app.processEvents()
     _fill_demo(window.console)
     window.console._show_page(0)
@@ -147,19 +182,57 @@ def main() -> int:
     # 管理台：人员
     window = _prepare_window(app, config, 'stage', 'hidden', 1440, 900, 'none')
     window.enter_admin()
+    window.toast.hide()
     app.processEvents()
     _fill_demo(window.console)
     window.console._show_page(1)
     app.processEvents()
     saved.append(_save(window, '08-admin-people'))
 
-    # 管理台：外观
+    # 管理台：外观（页面顺序：概览/人员/考勤/参数/外观/系统）
     window = _prepare_window(app, config, 'stage', 'hidden', 1440, 900, 'none')
     window.enter_admin()
+    window.toast.hide()
     app.processEvents()
-    window.console._show_page(3)
+    window.console._show_page(4)
     app.processEvents()
     saved.append(_save(window, '09-admin-appearance'))
+
+    # 考勤模式：沉浸横屏签到 / 竖装门禁机签退
+    saved.append(_save(_prepare_window(app, config, 'stage', 'hidden', 1440, 900,
+                                       'none', attendance='check_in'),
+                       '10-attendance-stage-checkin'))
+    saved.append(_save(_prepare_window(app, config, 'portrait', 'hidden', 720, 1280,
+                                       'none', attendance='check_out'),
+                       '11-attendance-portrait-checkout'))
+
+    # 管理台：考勤规则与今日考勤
+    window = _prepare_window(app, config, 'stage', 'hidden', 1440, 900, 'none')
+    window.enter_admin()
+    window.toast.hide()
+    app.processEvents()
+    _fill_demo(window.console)
+    console = window.console
+    console._switch_purpose('attendance')
+    app.processEvents()
+    window.toast.hide()
+    app.processEvents()
+    console.att_table.setRowCount(3)
+    rows = [
+        ('林知远', '09:12', '18:06', '8h54m', '—', '1'),
+        ('陈可依', '09:26', '—', '—', '16 分', '0'),
+        ('周叙白', '08:58', '17:40', '8h42m', '—', '2'),
+    ]
+    for r, values in enumerate(rows):
+        for c, text in enumerate(values):
+            console.att_table.setItem(r, c, QTableWidgetItem(text))
+    console.att_empty.setVisible(False)
+    console._show_page(2)
+    app.processEvents()
+    area = console.pages.currentWidget()
+    area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())
+    app.processEvents()
+    saved.append(_save(window, '12-admin-attendance'))
 
     tmp.cleanup()
     for path in saved:
@@ -169,3 +242,5 @@ def main() -> int:
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
+
