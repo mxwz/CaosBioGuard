@@ -27,12 +27,18 @@ TERMINAL_DEFAULTS = {
     'window_height': '800',
     # 用途：门禁 / 考勤，运行期可在管理台切换
     'purpose': 'access',         # access | attendance
-    'attendance_shift': 'fixed',  # fixed | flexible
-    'attendance_start': '09:00',
-    'attendance_end': '18:00',
-    'attendance_flex_hours': '9.0',
+    'attendance_shift': 'fixed',  # fixed | flexible | hybrid
+    'attendance_in_open': '07:00',
+    'attendance_in_deadline': '09:00',
+    'attendance_in_close': '12:00',
+    'attendance_out_open': '18:00',
+    'attendance_out_close': '23:59',
+    'attendance_required_hours': '0.0',
     'attendance_grace_minutes': '10',
-    'attendance_early_minutes': '120',
+    'attendance_early_grace_minutes': '0',
+    'attendance_day_cutoff': '05:00',
+    'attendance_precision': 'second',
+    'attendance_late_check': '1',
     'attendance_unlock': '0',
 }
 

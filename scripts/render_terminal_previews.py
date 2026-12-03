@@ -72,14 +72,17 @@ def _attendance_punch(kind: str) -> PunchResult:
         checkout = day.replace(hour=18, minute=6).timestamp()
         return PunchResult(
             kind='check_out', subject='林知远', ts=checkout,
-            title='签退成功', subtitle='下班 18:06 · 工时 8h54m', tone='ok',
-            check_in=check_in, check_out=checkout,
-            worked=checkout - check_in, outs=1)
+            title='签退成功', subtitle='下班 18:06 · 工时 8h54m',
+            tone='ok', check_in=check_in, check_out=checkout,
+            worked=checkout - check_in, outs=1, passes=1,
+            status_code='normal', status_label='正常')
     late = day.replace(hour=9, minute=26).timestamp()
     return PunchResult(
         kind='check_in', subject='林知远', ts=late,
         title='签到成功', subtitle='上班 09:26 · 迟到 16 分钟', tone='warn',
-        check_in=late, late_minutes=16, outs=0)
+        check_in=late, late_seconds=16 * 60, outs=0, passes=0,
+        status_code='late', status_label='迟到',
+        status_detail='晚于 09:00 签到 16 分钟')
 
 
 def _prepare_window(app, config, layout: str, exposure: str, width: int, height: int,
@@ -93,7 +96,7 @@ def _prepare_window(app, config, layout: str, exposure: str, width: int, height:
     window.view.set_frame(frame)
     window.view.set_stats({'total': 128, 'passed': 123, 'denied': 5})
     window.view.tick_clock(datetime(2026, 12, 3, 9, 41, 7))
-    window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 本地模式', 'v0.4.0-dev · FPS 30')
+    window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 本地模式', 'v0.4.1-dev · FPS 30')
     if window.console is not None:
         window.console.set_frame(frame)
     if result == 'pass':
@@ -107,7 +110,7 @@ def _prepare_window(app, config, layout: str, exposure: str, width: int, height:
         window.view.set_stats({'total': 12, 'passed': 12, 'denied': 9},
                               {'total': '今日打卡', 'passed': '已签到', 'denied': '已签退'})
         window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 考勤模式',
-                               'v0.4.0-dev · FPS 30')
+                               'v0.4.1-dev · FPS 30')
         window.view.show_attendance('林知远', _attendance_punch(attendance))
     app.processEvents()
     # 截图不走动画：先停掉动画，再展开到 100%，避免抓到淡入中间帧
@@ -147,6 +150,22 @@ def main() -> int:
     if source.exists():
         config_path.write_text(source.read_text(encoding='utf-8'), encoding='utf-8')
     config = TerminalConfig(config_path)
+    # 演示配置：固定班次，09:00 最晚签到、18:00 后可签退；只写临时文件。
+    for key, value in {
+        'attendance_shift': 'fixed',
+        'attendance_in_open': '07:00',
+        'attendance_in_deadline': '09:00',
+        'attendance_in_close': '12:00',
+        'attendance_out_open': '18:00',
+        'attendance_out_close': '23:59',
+        'attendance_required_hours': '0.0',
+        'attendance_grace_minutes': '10',
+        'attendance_early_grace_minutes': '0',
+        'attendance_day_cutoff': '05:00',
+        'attendance_precision': 'second',
+        'attendance_late_check': '1',
+    }.items():
+        config.set('Terminal', key, value)
     saved = []
 
     saved.append(_save(_prepare_window(app, config, 'stage', 'hidden', 1440, 900, 'pass'),
@@ -219,9 +238,9 @@ def main() -> int:
     app.processEvents()
     console.att_table.setRowCount(3)
     rows = [
-        ('林知远', '09:12', '18:06', '8h54m', '—', '1'),
-        ('陈可依', '09:26', '—', '—', '16 分', '0'),
-        ('周叙白', '08:58', '17:40', '8h42m', '—', '2'),
+        ('林知远', '09:12', '18:06', '8h54m', '正常', '1'),
+        ('陈可依', '09:26', '—', '—', '在岗', '0'),
+        ('周叙白', '08:58', '17:40', '8h42m', '早退', '2'),
     ]
     for r, values in enumerate(rows):
         for c, text in enumerate(values):

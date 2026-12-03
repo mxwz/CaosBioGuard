@@ -358,73 +358,80 @@ class AdminConsole(QWidget):
         box = page.layout()
 
         mode_card = Card()
+        mode_card.setMaximumWidth(330)
         ml = QVBoxLayout(mode_card)
-        ml.setContentsMargins(22, 20, 22, 20)
-        ml.setSpacing(14)
+        ml.setContentsMargins(18, 16, 18, 16)
+        ml.setSpacing(10)
         top = QHBoxLayout()
-        top.addWidget(SectionHeader('运行用途', '切换立即生效，不需要重启；采集与识别链路共用'))
+        top.addWidget(SectionHeader('运行用途', '切换立即生效，无需重启'))
         top.addStretch(1)
         self.purpose_pill = StatusPill('门禁模式', 'idle')
         top.addWidget(self.purpose_pill)
         ml.addLayout(top)
 
-        modes = QHBoxLayout()
-        modes.setSpacing(12)
+        modes = QVBoxLayout()
+        modes.setSpacing(8)
         self.mode_buttons: Dict[str, QPushButton] = {}
         for key, title in (('access', '门禁模式'), ('attendance', '考勤模式')):
             btn = QPushButton(title)
             btn.setProperty('class', 'swatch')
             btn.setCheckable(True)
-            btn.setMinimumHeight(44)
-            btn.setMaximumWidth(220)
+            btn.setMinimumHeight(40)
             btn.clicked.connect(lambda _=False, k=key: self._switch_purpose(k))
             self.mode_buttons[key] = btn
             modes.addWidget(btn)
-        modes.addStretch(1)
         ml.addLayout(modes)
-        cap = QLabel('门禁：识别通过即放行；考勤：按班次记录签到 / 签退 / 外出，可单独配置是否联动开闸。')
+        cap = QLabel('门禁：识别通过即放行；考勤：按班次记录签到/签退/外出，可配置是否联动开闸。')
         cap.setProperty('class', 'cap')
         cap.setWordWrap(True)
         ml.addWidget(cap)
-        box.addWidget(mode_card)
+        ml.addStretch(1)
 
         rule_card = Card()
         rl = QVBoxLayout(rule_card)
         rl.setContentsMargins(22, 20, 22, 20)
-        rl.setSpacing(16)
-        rl.addWidget(SectionHeader('班次规则', '固定班次按上下班时间判定；弹性班次按签到后累计时长判定'))
+        rl.setSpacing(14)
+        rl.addWidget(SectionHeader(
+            '班次制度',
+            '签到只看上班窗内首次刷脸；签退看下班窗，窗外的刷脸只记出入'))
         grid = QGridLayout()
-        grid.setHorizontalSpacing(28)
-        grid.setVerticalSpacing(10)
-        grid.setColumnStretch(0, 0)
-        grid.setColumnStretch(1, 0)
-        grid.setColumnStretch(2, 0)
-        grid.setColumnStretch(3, 0)
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(9)
+        for column in (0, 1, 2, 3):
+            grid.setColumnStretch(column, 0)
         grid.setColumnStretch(4, 1)
 
+        def qtime(text: str, fallback: QTime) -> QTime:
+            value = QTime.fromString(str(text), 'HH:mm:ss')
+            if not value.isValid():
+                value = QTime.fromString(str(text), 'HH:mm')
+            return value if value.isValid() else fallback
+
+        def time_edit(key: str, fallback: QTime) -> QTimeEdit:
+            widget = QTimeEdit()
+            widget.setDisplayFormat('HH:mm:ss')
+            widget.setTime(qtime(self.config.get('Terminal', key, ''), fallback))
+            return widget
+
         self.shift_combo = QComboBox()
-        self.shift_combo.addItem('固定班次', 'fixed')
-        self.shift_combo.addItem('弹性班次', 'flexible')
-        current_shift = self.config.get('Terminal', 'attendance_shift', 'fixed')
-        self.shift_combo.setCurrentIndex(1 if current_shift == 'flexible' else 0)
+        self.shift_combo.addItem('固定班次（按时点）', 'fixed')
+        self.shift_combo.addItem('弹性班次（按满时长）', 'flexible')
+        self.shift_combo.addItem('混合班次（时点+时长）', 'hybrid')
+        current = self.config.get('Terminal', 'attendance_shift', 'fixed')
+        index = {'fixed': 0, 'flexible': 1, 'hybrid': 2}.get(current, 0)
+        self.shift_combo.setCurrentIndex(index)
 
-        self.shift_start = QTimeEdit()
-        self.shift_start.setDisplayFormat('HH:mm')
-        self.shift_start.setTime(QTime.fromString(
-            self.config.get('Terminal', 'attendance_start', '09:00'), 'HH:mm'))
+        self.late_check = QCheckBox('超过最晚签到判迟到')
+        self.late_check.setChecked(
+            self.config.get_bool('Terminal', 'attendance_late_check',
+                                 current != 'flexible'))
 
-        self.shift_end = QTimeEdit()
-        self.shift_end.setDisplayFormat('HH:mm')
-        self.shift_end.setTime(QTime.fromString(
-            self.config.get('Terminal', 'attendance_end', '18:00'), 'HH:mm'))
-
-        self.flex_hours = QDoubleSpinBox()
-        self.flex_hours.setRange(0.5, 24.0)
-        self.flex_hours.setSingleStep(0.5)
-        self.flex_hours.setDecimals(1)
-        self.flex_hours.setSuffix(' 小时')
-        self.flex_hours.setValue(
-            self.config.get_float('Terminal', 'attendance_flex_hours', 9.0))
+        self.in_open_edit = time_edit('attendance_in_open', QTime(7, 0))
+        self.in_close_edit = time_edit('attendance_in_close', QTime(12, 0))
+        self.in_deadline_edit = time_edit('attendance_in_deadline', QTime(9, 0))
+        self.out_open_edit = time_edit('attendance_out_open', QTime(18, 0))
+        self.out_close_edit = time_edit('attendance_out_close', QTime(23, 59))
+        self.cutoff_edit = time_edit('attendance_day_cutoff', QTime(5, 0))
 
         self.grace_spin = QSpinBox()
         self.grace_spin.setRange(0, 120)
@@ -432,11 +439,25 @@ class AdminConsole(QWidget):
         self.grace_spin.setValue(
             self.config.get_int('Terminal', 'attendance_grace_minutes', 10))
 
-        self.early_spin = QSpinBox()
-        self.early_spin.setRange(0, 360)
-        self.early_spin.setSuffix(' 分钟')
-        self.early_spin.setValue(
-            self.config.get_int('Terminal', 'attendance_early_minutes', 120))
+        self.early_grace_spin = QSpinBox()
+        self.early_grace_spin.setRange(0, 120)
+        self.early_grace_spin.setSuffix(' 分钟')
+        self.early_grace_spin.setValue(
+            self.config.get_int('Terminal', 'attendance_early_grace_minutes', 0))
+
+        self.req_hours = QDoubleSpinBox()
+        self.req_hours.setRange(0.0, 24.0)
+        self.req_hours.setSingleStep(0.5)
+        self.req_hours.setDecimals(1)
+        self.req_hours.setSuffix(' 小时')
+        self.req_hours.setSpecialValueText('不计时长')
+        self.req_hours.setValue(
+            self.config.get_float('Terminal', 'attendance_required_hours',
+                                  9.0 if current == 'flexible' else 0.0))
+
+        self.second_check = QCheckBox('按秒判定（差 1 秒也算早退）')
+        self.second_check.setChecked(
+            self.config.get('Terminal', 'attendance_precision', 'second') != 'minute')
 
         self.unlock_check = QCheckBox('考勤模式下识别通过也驱动开闸')
         self.unlock_check.setChecked(
@@ -444,26 +465,49 @@ class AdminConsole(QWidget):
 
         grid.addWidget(QLabel('班次类型'), 0, 0)
         grid.addWidget(self.shift_combo, 0, 1)
-        grid.addWidget(QLabel('上班时间'), 0, 2)
-        grid.addWidget(self.shift_start, 0, 3)
+        grid.addWidget(QLabel('迟到判定'), 0, 2)
+        grid.addWidget(self.late_check, 0, 3)
 
-        grid.addWidget(QLabel('下班时间'), 1, 0)
-        grid.addWidget(self.shift_end, 1, 1)
-        grid.addWidget(QLabel('弹性工时'), 1, 2)
-        grid.addWidget(self.flex_hours, 1, 3)
+        grid.addWidget(QLabel('上班窗开启'), 1, 0)
+        grid.addWidget(self.in_open_edit, 1, 1)
+        grid.addWidget(QLabel('上班窗关闭'), 1, 2)
+        grid.addWidget(self.in_close_edit, 1, 3)
 
-        grid.addWidget(QLabel('迟到宽限'), 2, 0)
-        grid.addWidget(self.grace_spin, 2, 1)
-        grid.addWidget(QLabel('提前打卡窗口'), 2, 2)
-        grid.addWidget(self.early_spin, 2, 3)
+        grid.addWidget(QLabel('最晚签到'), 2, 0)
+        grid.addWidget(self.in_deadline_edit, 2, 1)
+        grid.addWidget(QLabel('迟到宽限'), 2, 2)
+        grid.addWidget(self.grace_spin, 2, 3)
 
-        grid.addWidget(QLabel('门禁联动'), 3, 0)
-        grid.addWidget(self.unlock_check, 3, 1, 1, 3)
-        for widget in (self.shift_combo, self.shift_start, self.shift_end,
-                       self.flex_hours, self.grace_spin, self.early_spin):
-            widget.setMaximumWidth(170)
+        grid.addWidget(QLabel('下班窗开启'), 3, 0)
+        grid.addWidget(self.out_open_edit, 3, 1)
+        grid.addWidget(QLabel('下班窗关闭'), 3, 2)
+        grid.addWidget(self.out_close_edit, 3, 3)
+
+        grid.addWidget(QLabel('应满足工时'), 4, 0)
+        grid.addWidget(self.req_hours, 4, 1)
+        grid.addWidget(QLabel('早退宽限'), 4, 2)
+        grid.addWidget(self.early_grace_spin, 4, 3)
+
+        grid.addWidget(QLabel('跨天切分'), 5, 0)
+        grid.addWidget(self.cutoff_edit, 5, 1)
+        grid.addWidget(QLabel('计时精度'), 5, 2)
+        grid.addWidget(self.second_check, 5, 3)
+
+        grid.addWidget(QLabel('门禁联动'), 6, 0)
+        grid.addWidget(self.unlock_check, 6, 1, 1, 3)
+
+        for widget in (self.shift_combo, self.in_open_edit, self.in_close_edit,
+                       self.in_deadline_edit, self.out_open_edit, self.out_close_edit,
+                       self.cutoff_edit, self.grace_spin, self.early_grace_spin,
+                       self.req_hours):
+            widget.setMaximumWidth(180)
             widget.setMinimumHeight(30)
         rl.addLayout(grid)
+
+        self.rule_hint = QLabel('')
+        self.rule_hint.setProperty('class', 'cap')
+        self.rule_hint.setWordWrap(True)
+        rl.addWidget(self.rule_hint)
 
         row = QHBoxLayout()
         row.setSpacing(12)
@@ -477,7 +521,11 @@ class AdminConsole(QWidget):
         row.addWidget(self.att_pill)
         row.addStretch(1)
         rl.addLayout(row)
-        box.addWidget(rule_card)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(16)
+        top_row.addWidget(mode_card, 0, Qt.AlignTop)
+        top_row.addWidget(rule_card, 1)
+        box.addLayout(top_row)
 
         today_card = Card()
         tl = QVBoxLayout(today_card)
@@ -494,7 +542,7 @@ class AdminConsole(QWidget):
 
         self.att_table = QTableWidget(0, 6)
         self.att_table.setHorizontalHeaderLabels(
-            ['人员', '上班', '下班', '工时', '迟到', '外出'])
+            ['人员', '上班', '下班', '工时', '状态', '出入'])
         self._style_table(self.att_table)
         head = self.att_table.horizontalHeader()
         head.setSectionResizeMode(0, QHeaderView.Stretch)
@@ -507,7 +555,39 @@ class AdminConsole(QWidget):
         tl.addWidget(self.att_empty)
         box.addWidget(today_card, 1)
         page.setMinimumHeight(560)
+        for widget in (self.in_open_edit, self.in_close_edit, self.in_deadline_edit,
+                       self.out_open_edit, self.out_close_edit, self.cutoff_edit):
+            widget.timeChanged.connect(self._refresh_rule_hint)
+        for widget in (self.grace_spin, self.early_grace_spin):
+            widget.valueChanged.connect(self._refresh_rule_hint)
+        self.req_hours.valueChanged.connect(self._refresh_rule_hint)
+        self.shift_combo.currentIndexChanged.connect(self._refresh_rule_hint)
+        self.late_check.toggled.connect(self._refresh_rule_hint)
+        self.second_check.toggled.connect(self._refresh_rule_hint)
+        self._refresh_rule_hint()
         return page
+
+    def _refresh_rule_hint(self, *_args) -> None:
+        if getattr(self, 'rule_hint', None) is None:
+            return
+        shift = self.shift_combo.currentData() or 'fixed'
+        window = (f'签到窗 {self.in_open_edit.time().toString("HH:mm")}–'
+                  f'{self.in_close_edit.time().toString("HH:mm")}')
+        if self.late_check.isChecked():
+            window += (f'（最晚 {self.in_deadline_edit.time().toString("HH:mm")}，'
+                       f'宽限 {self.grace_spin.value()} 分）')
+        out = (f'签退窗 {self.out_open_edit.time().toString("HH:mm")}–'
+               f'{self.out_close_edit.time().toString("HH:mm")}')
+        hours = self.req_hours.value()
+        if shift == 'fixed' or hours <= 0:
+            duration = '只看时点，不计时长'
+        else:
+            duration = f'应满 {hours:g} 小时'
+        early_grace = self.early_grace_spin.value()
+        self.rule_hint.setText(
+            f'{window} · {out} · {duration} · 早退宽限 {early_grace} 分 · '
+            f'跨天 {self.cutoff_edit.time().toString("HH:mm")} 切分 · '
+            f'{"按秒" if self.second_check.isChecked() else "按分"}判定')
 
     def _switch_purpose(self, purpose: str) -> None:
         purpose = 'attendance' if purpose == 'attendance' else 'access'
@@ -516,22 +596,27 @@ class AdminConsole(QWidget):
         self.refresh()
 
     def _save_attendance(self) -> None:
-        self.config.set('Terminal', 'attendance_shift',
-                        self.shift_combo.currentData() or 'fixed')
-        self.config.set('Terminal', 'attendance_start',
-                        self.shift_start.time().toString('HH:mm'))
-        self.config.set('Terminal', 'attendance_end',
-                        self.shift_end.time().toString('HH:mm'))
-        self.config.set('Terminal', 'attendance_flex_hours',
-                        f'{self.flex_hours.value():.1f}')
-        self.config.set('Terminal', 'attendance_grace_minutes',
-                        str(self.grace_spin.value()))
-        self.config.set('Terminal', 'attendance_early_minutes',
-                        str(self.early_spin.value()))
-        self.config.set('Terminal', 'attendance_unlock',
-                        '1' if self.unlock_check.isChecked() else '0')
+        settings = {
+            'attendance_shift': self.shift_combo.currentData() or 'fixed',
+            'attendance_in_open': self.in_open_edit.time().toString('HH:mm:ss'),
+            'attendance_in_close': self.in_close_edit.time().toString('HH:mm:ss'),
+            'attendance_in_deadline': self.in_deadline_edit.time().toString('HH:mm:ss'),
+            'attendance_out_open': self.out_open_edit.time().toString('HH:mm:ss'),
+            'attendance_out_close': self.out_close_edit.time().toString('HH:mm:ss'),
+            'attendance_day_cutoff': self.cutoff_edit.time().toString('HH:mm:ss'),
+            'attendance_required_hours': f'{self.req_hours.value():.1f}',
+            'attendance_grace_minutes': str(self.grace_spin.value()),
+            'attendance_early_grace_minutes': str(self.early_grace_spin.value()),
+            'attendance_precision': 'second' if self.second_check.isChecked() else 'minute',
+            'attendance_late_check': '1' if self.late_check.isChecked() else '0',
+            'attendance_unlock': '1' if self.unlock_check.isChecked() else '0',
+        }
+        for key, value in settings.items():
+            self.config.set('Terminal', key, value)
         if self.attendance is not None:
             self.attendance.reload(self.config)
+        self._refresh_rule_hint()
+        self.refresh()
         self.att_pill.set_state('ok', '已保存')
         self.message.emit('考勤规则已保存并生效', 'ok')
 
@@ -933,16 +1018,18 @@ class AdminConsole(QWidget):
                     datetime.fromtimestamp(check_in).strftime('%H:%M') if check_in else '—',
                     datetime.fromtimestamp(check_out).strftime('%H:%M') if check_out else '—',
                     f'{minutes // 60}h{minutes % 60:02d}m' if worked else '—',
-                    f'{int(row.get("late_minutes") or 0)} 分'
-                    if int(row.get("late_minutes") or 0) else '—',
-                    str(int(row.get('outs') or 0)),
+                    str(row.get('status_label') or '—'),
+                    str(int(row.get('passes') or 0) or int(row.get('outs') or 0)),
                 ]
                 for col, text in enumerate(values):
                     item = QTableWidgetItem(text)
                     item.setTextAlignment(Qt.AlignVCenter |
                                           (Qt.AlignLeft if col == 0 else Qt.AlignCenter))
-                    if col == 4 and row.get('late_minutes'):
+                    if col == 4 and row.get('status') in ('late', 'early',
+                                                          'late_early', 'absent'):
                         item.setForeground(QColor(THEME_MANAGER.current.warning))
+                    if col == 4 and row.get('status_detail'):
+                        item.setToolTip(str(row.get('status_detail')))
                     self.att_table.setItem(idx, col, item)
             self.att_empty.setVisible(not rows)
         if getattr(self, 'deploy_labels', None):
