@@ -35,6 +35,10 @@
 `hidden` 才创建入口与认证弹层，认证通过后 `QStackedWidget` 切到管理台；
 锁定后回到识别界面，识别界面本身不保留任何管理状态。
 
+`exposure` 与 `layout` 正交：`stage / portrait / compact` 每一档都能跑
+`pure` 或 `hidden`，同一份产物只改配置即可。唯一例外是 4–5 寸 `minimal`
+（800×480）：管理台最小高度约 592px，480 高的屏放不下，因此该档只建议 `pure`。
+
 ### 1.1 门禁 / 考勤两种用途
 
 `purpose` 决定识别结果怎么解释，采集、推理、人员库完全共用：
@@ -267,12 +271,13 @@ python -m PyInstaller packaging/edge_terminal.spec --noconfirm --clean
 
 | 文件 | 内容 |
 | --- | --- |
-| `01-stage-hidden-pass.png` | 1440×900 沉浸横屏，识别通过 |
-| `02-stage-pure-idle.png` | 同布局，纯识别待机（无入口） |
-| `03-portrait-hidden-pass.png` | 720×1280 竖屏门禁机 |
-| `13-attendance-7inch-checkin.png` | 600×1024 七寸竖屏 · 紧凑考勤面板 |
-| `04-compact-pure-idle.png` | 1024×600 紧凑横屏 |
-| `05-minimal-pure-deny.png` | 800×480 极简屏，拒绝态 |
+| `01-stage-hidden-pass.png` | 1440×900 沉浸横屏，有后台通过态 |
+| `02-stage-pure-idle.png` | 同尺寸，无后台纯识别待机 |
+| `03-portrait-hidden-pass.png` | 720×1280 竖屏，有后台通过态 |
+| `17-portrait-pure-pass.png` | 720×1280 竖屏，无后台通过态 |
+| `04-compact-pure-idle.png` | 1024×600 紧凑横屏，无后台待机 |
+| `18-compact-hidden-idle.png` | 1024×600 紧凑横屏，有后台待机 |
+| `05-minimal-pure-deny.png` | 800×480 极简屏，拒绝态（仅 pure） |
 | `06-auth-sheet.png` | 隐藏入口认证弹层 |
 | `07-admin-overview.png` | 管理台概览 |
 | `08-admin-people.png` | 管理台人员 |
@@ -281,9 +286,9 @@ python -m PyInstaller packaging/edge_terminal.spec --noconfirm --clean
 | `11-attendance-portrait-checkout.png` | 考勤模式 · 竖装机签退与工时 |
 | `12-admin-attendance.png` | 管理台班次制度与今日考勤（含状态列） |
 | `13-attendance-7inch-checkin.png` | 600×1024 七寸签到（紧凑面板） |
-| `14-idle-7inch-pure.png` | 600×1024 七寸纯识别待机 |
-| `15-admin-7inch-attendance.png` | 七寸隐藏后台 · 班次规则（单列） |
-| `16-admin-7inch-today.png` | 七寸隐藏后台 · 今日考勤 |
+| `14-idle-7inch-pure.png` | 600×1024 七寸无后台待机 |
+| `15-admin-7inch-attendance.png` | 七寸有后台 · 班次规则（单列） |
+| `16-admin-7inch-today.png` | 七寸有后台 · 今日考勤 |
 
 重新生成：
 

@@ -96,7 +96,7 @@ def _prepare_window(app, config, layout: str, exposure: str, width: int, height:
     window.view.set_frame(frame)
     window.view.set_stats({'total': 128, 'passed': 123, 'denied': 5})
     window.view.tick_clock(datetime(2026, 12, 3, 9, 41, 7))
-    window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 本地模式', 'v0.4.3-dev · FPS 30')
+    window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 本地模式', 'v0.4.4-dev · FPS 30')
     if window.console is not None:
         window.console.set_frame(frame)
     if result == 'pass':
@@ -110,7 +110,7 @@ def _prepare_window(app, config, layout: str, exposure: str, width: int, height:
         window.view.set_stats({'total': 12, 'passed': 12, 'denied': 9},
                               {'total': '今日打卡', 'passed': '已签到', 'denied': '已签退'})
         window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 考勤模式',
-                               'v0.4.3-dev · FPS 30')
+                               'v0.4.4-dev · FPS 30')
         window.view.show_attendance('林知远', _attendance_punch(attendance))
     app.processEvents()
     # 截图不走动画：先停掉动画，再展开到 100%，避免抓到淡入中间帧
@@ -174,8 +174,12 @@ def main() -> int:
                        '02-stage-pure-idle'))
     saved.append(_save(_prepare_window(app, config, 'portrait', 'hidden', 720, 1280, 'pass'),
                        '03-portrait-hidden-pass'))
+    saved.append(_save(_prepare_window(app, config, 'portrait', 'pure', 720, 1280, 'pass'),
+                       '17-portrait-pure-pass'))
     saved.append(_save(_prepare_window(app, config, 'compact', 'pure', 1024, 600, 'none'),
                        '04-compact-pure-idle'))
+    saved.append(_save(_prepare_window(app, config, 'compact', 'hidden', 1024, 600, 'none'),
+                       '18-compact-hidden-idle'))
     saved.append(_save(_prepare_window(app, config, 'minimal', 'pure', 800, 480, 'deny'),
                        '05-minimal-pure-deny'))
 
@@ -236,7 +240,7 @@ def main() -> int:
     window.view.set_stats({'total': 12, 'passed': 12, 'denied': 9},
                           {'total': '今日打卡', 'passed': '已签到', 'denied': '已签退'})
     window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 考勤模式',
-                           'v0.4.3-dev · FPS 30')
+                           'v0.4.4-dev · FPS 30')
     app.processEvents()
     saved.append(_save(window, '14-idle-7inch-pure'))
 

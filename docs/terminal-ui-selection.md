@@ -17,6 +17,13 @@
 完全隐形热区 `hidden`；手势 `longpress / tap / double / triple`。触摸屏优先
 `longpress`，鼠标设备用 `triple`，`hidden` 适合不想让访客看到入口的展厅。
 
+`pure` 与 `hidden` 不是按尺寸绑定的，**同一块屏两种都能跑**：`exposure` 只决定
+要不要创建后台，`layout` 只决定构图，两者正交。下面的尺寸表除了特别标注，
+每一档都给出纯识别与带后台两套配置。
+
+唯一例外是 4–5 寸 `minimal`（800×480）：`hidden` 虽然能创建管理台，但管理台
+最小高度约 592px，480 高的屏放不下，实际不可用，所以这一档只建议 `pure`。
+
 **七寸 600×1024 两种都支持**：
 
 - 无后台：`exposure=pure`，识别面板自动切紧凑版式（图 13/14）。
@@ -25,45 +32,65 @@
 
 ## 2. 再选布局：屏幕决定构图
 
-| `layout` | 建议分辨率 | 设备 | 构图 |
-| --- | --- | --- | --- |
-| `stage` | 1440×900 / 1920×1080 | 15.6–21.5 寸横屏壁挂、立式闸机 | 全屏画面 + 底部结果横幅 + 48px 状态栏 |
-| `portrait` | 720×1280 | 8–10.1 寸竖装门禁机 | 上 58% 画面 + 下 42% 面板，三列「上班/下班/工时」 |
-| `portrait`（紧凑） | 600×1024 | 7 寸竖装考勤机 | 下方面板只留姓名、状态大字、工时 |
-| `compact` | 1024×600 | 7–10.1 寸横屏、桌面一体机 | 全屏画面 + 104px 横幅 + 34px 状态栏 |
-| `minimal` | 800×480 | 4–5 寸嵌入屏、低配主板 | 仅画面 + 单行结果 + 时钟，无状态栏 |
+| `layout` | 建议分辨率 | 设备 | 无后台 `pure` | 有后台 `hidden` | 构图 |
+| --- | --- | --- | --- | --- | --- |
+| `stage` | 1440×900 / 1920×1080 | 15.6–21.5 寸横屏壁挂、立式闸机 | 支持（图 02） | 支持（图 01） | 全屏画面 + 底部结果横幅 + 48px 状态栏 |
+| `portrait` | 720×1280 | 8–10.1 寸竖装门禁机 | 支持（图 17） | 支持（图 03） | 上 58% 画面 + 下 42% 面板，三列「上班/下班/工时」 |
+| `portrait`（紧凑） | 600×1024 | 7 寸竖装考勤机 | 支持（图 13/14） | 支持（图 15/16） | 下方面板只留姓名、状态大字、工时 |
+| `compact` | 1024×600 | 7–10.1 寸横屏、桌面一体机 | 支持（图 04） | 支持（图 18） | 全屏画面 + 104px 横幅 + 34px 状态栏 |
+| `minimal` | 800×480 | 4–5 寸嵌入屏、低配主板 | 支持（图 05） | 不推荐：管理台最小 592 高，480 屏放不下 | 仅画面 + 单行结果 + 时钟，无状态栏 |
 
 `layout=auto` 的选型顺序：宽高比 < 1.05 → `portrait`；短边 ≤ 500 → `minimal`；
 短边 ≤ 660 或宽 < 1150 → `compact`；其余 `stage`。现场建议**显式写死布局**，
 避免系统任务栏/分辨率变化让 `auto` 选错。
 
-## 3. 六种现场组合
+## 3. 按尺寸的两套配置
 
-### 3.1 展厅 / 通道闸机：横屏 + 隐藏后台
+每一档先给无后台、再给有后台；两段配置只有 `exposure` 不同。
 
-15.6–21.5 寸横屏，识别通过即开闸，运维长按右下角进后台。
+### 3.1 15.6–21.5 寸横屏：展厅 / 通道闸机
+
+识别通过即开闸。交付给第三方、不想让现场改设置就用 `pure`；自己运维、需要
+长按右下角进后台就用 `hidden`。
 
 ```ini
+# 无后台
+layout = stage
+exposure = pure
+```
+
+```ini
+# 有后台
 layout = stage
 exposure = hidden
 entry = corner
 entry_gesture = longpress
 ```
 
-![横屏通过态](screenshots/terminal/01-stage-hidden-pass.png)
+![横屏无后台待机](screenshots/terminal/02-stage-pure-idle.png)
+![横屏有后台通过态](screenshots/terminal/01-stage-hidden-pass.png)
 
-### 3.2 办公区门禁：8–10 寸竖屏 + 隐藏后台
+### 3.2 8–10 寸竖屏：办公区门禁
 
-720×1280 竖装，三列指标能看清上下班与工时，管理台完整。
+720×1280 竖装，三列指标能看清上下班与工时。无后台版只有识别面板；有后台版
+管理台完整（图 03 右下角可见隐藏入口圆点）。
 
 ```ini
+# 无后台
+layout = portrait
+exposure = pure
+```
+
+```ini
+# 有后台
 layout = portrait
 exposure = hidden
 entry = corner
 entry_gesture = longpress
 ```
 
-![竖屏通过态](screenshots/terminal/03-portrait-hidden-pass.png)
+![竖屏无后台通过态](screenshots/terminal/17-portrait-pure-pass.png)
+![竖屏有后台通过态](screenshots/terminal/03-portrait-hidden-pass.png)
 
 ### 3.3 七寸考勤机（无后台）：只要刷脸打卡
 
@@ -96,22 +123,32 @@ purpose = attendance
 ![七寸管理台规则](screenshots/terminal/15-admin-7inch-attendance.png)
 ![七寸管理台今日考勤](screenshots/terminal/16-admin-7inch-today.png)
 
-### 3.5 前台 / 桌面机：10 寸横屏紧凑版
+### 3.5 7–10.1 寸横屏：前台 / 桌面机
 
-1024×600，画面占比更高，适合鼠标操作与人工核验。
+1024×600，画面占比更高，适合鼠标操作与人工核验。纯识别版没有入口；带后台版
+右下角保留一个隐藏圆点，鼠标三击进管理台。
 
 ```ini
+# 无后台
+layout = compact
+exposure = pure
+```
+
+```ini
+# 有后台
 layout = compact
 exposure = hidden
 entry = corner
 entry_gesture = triple
 ```
 
-![紧凑横屏待机](screenshots/terminal/04-compact-pure-idle.png)
+![紧凑横屏无后台待机](screenshots/terminal/04-compact-pure-idle.png)
+![紧凑横屏有后台待机](screenshots/terminal/18-compact-hidden-idle.png)
 
-### 3.6 嵌入式小屏：4–5 寸只做识别
+### 3.6 4–5 寸嵌入式小屏：只做识别
 
-800×480，结果只有一行，适合闸机副屏或低配主板；建议 `pure`。
+800×480，结果只有一行，适合闸机副屏或低配主板。这一档**只建议 `pure`**：
+管理台最小高度约 592px，480 高的屏放不下，`hidden` 即使能创建也点不开完整页面。
 
 ```ini
 layout = minimal
@@ -163,11 +200,15 @@ exposure = pure
 | `14-idle-7inch-pure.png` | 七寸纯识别待机 |
 | `15-admin-7inch-attendance.png` | 七寸管理台 · 班次规则 |
 | `16-admin-7inch-today.png` | 七寸管理台 · 今日考勤 |
+| `17-portrait-pure-pass.png` | 720×1280 竖屏无后台通过态 |
+| `18-compact-hidden-idle.png` | 1024×600 紧凑横屏有后台待机 |
 
 ## 7. 选型检查清单
 
 1. **现场要不要改人员/规则？** 要 → `hidden`；不要 → `pure`。
 2. **屏幕宽高比？** 竖装选 `portrait`；横装按短边选 `stage/compact/minimal`。
+   除 4–5 寸 `minimal` 外，每一档都能同时选 `pure` 或 `hidden`，不要因为尺寸小而
+   默认砍掉后台。
 3. **面板宽是否 < 660？** 是 → 七寸紧凑面板，只显示姓名/状态/工时。
 4. **是否触摸？** 触摸用 `longpress`；鼠标用 `triple`，避免误触。
 5. **600 宽且要后台？** 用本版窄屏管理台，最小 477px；仍建议 1024 高以保证

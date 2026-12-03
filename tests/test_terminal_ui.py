@@ -80,6 +80,14 @@ class TerminalUiTests(unittest.TestCase):
             self.assertIsNone(window.sheet)
             self.assertFalse(hasattr(window, 'enter_admin') and window.console is not None)
 
+    def test_hidden_available_for_every_layout(self):
+        # exposure 与 layout 正交：同一布局既能 pure 也能 hidden
+        for layout in ('stage', 'portrait', 'compact', 'minimal'):
+            window = self._window(layout, 'hidden')
+            self.assertIsNotNone(window.console, layout)
+            self.assertIsNotNone(window.entry, layout)
+            self.assertIsNotNone(window.sheet, layout)
+
     def test_pure_layout_renders_frame_and_result(self):
         from sideUI.terminal.demo import synthetic_scene
         for layout in ('stage', 'portrait', 'compact', 'minimal'):
