@@ -1,0 +1,306 @@
+"""四种端侧识别界面：沉浸横屏、竖屏门禁机、紧凑横屏、极简小屏。
+
+共同点
+------
+- **识别画面永远占满可用空间**，设置只在独立的管理模式里出现；
+- 结果、引导、统计都是浮层或独立面板，不与人脸画面抢横向空间；
+- 所有字号/留白由 ``Metrics`` 推导，窗口缩放时实时重排。
+
+差异
+----
+============  ==============================  =========================
+布局          典型设备                        构图
+============  ==============================  =========================
+stage         15.6–21.5 寸横屏壁挂/立式       全屏画面 + 底部结果横幅
+portrait      8–10.1 寸竖装门禁机             上 58% 画面 + 下 42% 结果面板
+compact       7–10.1 寸横屏/桌面机            全屏画面 + 紧凑横幅 + 状态栏
+minimal       4–5 寸嵌入屏 / 低配主板         仅画面 + 单行结果
+============  ==============================  =========================
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer
+from PySide6.QtWidgets import QGridLayout, QVBoxLayout, QWidget
+
+from ui_kit import THEME_MANAGER
+
+from .tokens import Metrics, metrics_for, pick_layout
+from .widgets import (CameraStage, HudLayer, PortraitPanel, StatusBar)
+
+
+class RecognitionView(QWidget):
+    """识别界面基类，统一对外 API，具体构图由子类决定。"""
+
+    ENTRY_SIZE = 56
+
+    def __init__(self, config, layout: str = 'auto', parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.config = config
+        self._ui_scale = config.get_float('Terminal', 'ui_scale', 1.0) if config else 1.0
+        self._requested_layout = layout
+        self._showing_result = False
+        self._engine_ok = True
+        self._camera_ok = True
+        self._metrics = Metrics()
+        self._result_timer = QTimer(self)
+        self._result_timer.setSingleShot(True)
+        self._result_timer.timeout.connect(self.reset_result)
+        self._build(layout)
+
+    # ------------------------------------------------------------------
+    def _build(self, layout: str) -> None:
+        raise NotImplementedError
+
+    def _layout_name(self) -> str:
+        return metrics_for(max(1, self.width()), max(1, self.height()),
+                           'stage').layout
+
+    def apply_metrics(self, metrics: Optional[Metrics] = None) -> None:
+        m = metrics or metrics_for(max(1, self.width()), max(1, self.height()),
+                                   self._requested_layout if self._requested_layout in
+                                   ('stage', 'portrait', 'compact', 'minimal')
+                                   else pick_layout(self.width(), self.height()),
+                                   self._ui_scale)
+        self._metrics = m
+        self.camera.set_metrics(m)
+        self.hud.apply_metrics(m)
+        if getattr(self, 'bar', None) is not None:
+            self.bar.set_metrics(m)
+        if getattr(self, 'panel', None) is not None:
+            self.panel.set_metrics(m)
+        self._after_metrics(m)
+
+    def _after_metrics(self, m: Metrics) -> None:
+        pass
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.apply_metrics()
+
+    # ------------------------------------------------------------------
+    # 统一 API
+    # ------------------------------------------------------------------
+    def set_frame(self, frame) -> None:
+        self.camera.set_frame(frame)
+
+    def set_detection(self, bbox) -> None:
+        self.camera.set_detection(bbox)
+
+    def set_camera_status(self, text: str, ok: bool) -> None:
+        self._camera_ok = bool(ok)
+        self.camera.set_hint(text)
+        if getattr(self, 'bar', None) is not None:
+            self.bar.set_dots(engine=self._engine_ok, camera=ok, cloud=None)
+        if not ok and not self._showing_result:
+            self.hud.set_guide('视频流未连接 · 请检查摄像头', 'warn')
+
+    def set_engine_status(self, text: str, ok: bool) -> None:
+        self._engine_ok = bool(ok)
+        if getattr(self, 'bar', None) is not None:
+            self.bar.set_dots(engine=ok, camera=self._camera_ok, cloud=None)
+        if not ok and not self._showing_result:
+            self.hud.set_guide('识别引擎降级 · 仍可维持本机记录', 'warn')
+
+    def set_result(self, name: str, passed: bool, score: float, liveness: float,
+                   latency: float, reason: str = '') -> None:
+        self._showing_result = True
+        self.camera.set_state('pass' if passed else 'deny')
+        try:
+            self.camera.flash(THEME_MANAGER.current.success if passed
+                              else THEME_MANAGER.current.danger, 0.9)
+        except Exception:
+            pass
+        self.hud.hide_guide()
+        self.hud.banner.show_result(name, passed, reason, score, liveness, latency)
+        self._result_timer.start(3200)
+
+    def reset_result(self) -> None:
+        self._showing_result = False
+        self.camera.set_state('idle')
+        self.camera.set_detection(None)
+        self.hud.banner.clear()
+        if self._camera_ok:
+            self.hud.set_guide('请正对屏幕 · 保持 0.5–1.2 米')
+        else:
+            self.hud.set_guide('视频流未连接 · 请检查摄像头', 'warn')
+
+    def set_stats(self, stats: dict) -> None:
+        self.hud.stats.set_stats(stats)
+
+    def tick_clock(self, now=None) -> None:
+        self.hud.clock.tick(now)
+
+    def set_footer(self, left: str, right: str) -> None:
+        if getattr(self, 'bar', None) is not None:
+            self.bar.set_text(left, right)
+        if getattr(self, 'panel', None) is not None:
+            self.panel.set_footer(right)
+
+    def entry_anchor(self) -> QRect:
+        """隐藏入口的推荐矩形（本控件坐标系）。"""
+        size = self.ENTRY_SIZE
+        bar = getattr(self, 'bar', None)
+        if bar is not None and bar.isVisible() and bar.height() > 0:
+            zone = bar.entry_rect()
+            origin = bar.mapTo(self, QPoint(0, 0))
+            width = max(size, zone.width())
+            x = min(max(0, origin.x() + zone.x()), max(0, self.width() - width - 2))
+            y = max(0, origin.y() + zone.y())
+            height = max(24, min(max(44, zone.height()), self.height() - y - 2))
+            return QRect(x, y, width, height)
+        if getattr(self, 'panel', None) is not None:
+            origin = self.panel.mapTo(self, QPoint(0, 0))
+            return QRect(origin.x() + self.panel.width() - size - 10,
+                         origin.y() + self.panel.height() - size - 10, size, size)
+        return QRect(self.width() - size - 8, self.height() - size - 8, size, size)
+
+
+class StageView(RecognitionView):
+    """沉浸横屏：全屏画面 + 底部结果横幅 + 48px 状态栏。"""
+
+    def _build(self, layout: str) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        wrap = QWidget(self)
+        grid = QGridLayout(wrap)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(0)
+        self.camera = CameraStage(wrap)
+        self.hud = HudLayer(parent=wrap)
+        grid.addWidget(self.camera, 0, 0)
+        grid.addWidget(self.hud, 0, 0)
+        self.camera.lower()
+        root.addWidget(wrap, 1)
+
+        self.bar = StatusBar(self)
+        root.addWidget(self.bar, 0)
+        self.panel = None
+        self.apply_metrics()
+
+
+class CompactView(RecognitionView):
+    """紧凑横屏：画面占满，结果横幅与状态栏压到最低高度。"""
+
+    def _build(self, layout: str) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        wrap = QWidget(self)
+        grid = QGridLayout(wrap)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(0)
+        self.camera = CameraStage(wrap)
+        self.hud = HudLayer(parent=wrap)
+        grid.addWidget(self.camera, 0, 0)
+        grid.addWidget(self.hud, 0, 0)
+        self.camera.lower()
+        root.addWidget(wrap, 1)
+
+        self.bar = StatusBar(self)
+        root.addWidget(self.bar, 0)
+        self.panel = None
+        self.apply_metrics()
+
+
+class MinimalView(RecognitionView):
+    """极简小屏：只保留画面、时钟与单行结果，命中最低配硬件。"""
+
+    def _build(self, layout: str) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        wrap = QWidget(self)
+        grid = QGridLayout(wrap)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(0)
+        self.camera = CameraStage(wrap)
+        self.hud = HudLayer(brand=False, clock=True, guide=True, banner=True,
+                            stats=False, parent=wrap)
+        grid.addWidget(self.camera, 0, 0)
+        grid.addWidget(self.hud, 0, 0)
+        self.camera.lower()
+        root.addWidget(wrap, 1)
+        self.bar = None
+        self.panel = None
+        self.apply_metrics()
+
+    def _after_metrics(self, m: Metrics) -> None:
+        self.camera.set_scrim(80, 170)
+
+
+class PortraitView(RecognitionView):
+    """竖屏门禁机：上方画面、下方独立结果面板，小屏也不挤压画面。"""
+
+    def _build(self, layout: str) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        wrap = QWidget(self)
+        grid = QGridLayout(wrap)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(0)
+        self.camera = CameraStage(wrap)
+        self.hud = HudLayer(brand=True, clock=True, guide=True, banner=False,
+                            stats=False, parent=wrap)
+        grid.addWidget(self.camera, 0, 0)
+        grid.addWidget(self.hud, 0, 0)
+        self.camera.lower()
+        root.addWidget(wrap, 58)
+
+        self.panel = PortraitPanel(self)
+        root.addWidget(self.panel, 42)
+        self.bar = None
+        self.apply_metrics()
+
+    def _after_metrics(self, m: Metrics) -> None:
+        self.camera.set_scrim(120, 90)
+
+    def set_result(self, name: str, passed: bool, score: float, liveness: float,
+                   latency: float, reason: str = '') -> None:
+        self._showing_result = True
+        self.camera.set_state('pass' if passed else 'deny')
+        self.camera.flash(THEME_MANAGER.current.success if passed
+                          else THEME_MANAGER.current.danger, 0.8)
+        self.hud.hide_guide()
+        self.panel.show_result(name, passed, reason, score, liveness, latency)
+        self._result_timer.start(3600)
+
+    def reset_result(self) -> None:
+        self._showing_result = False
+        self.camera.set_state('idle')
+        self.camera.set_detection(None)
+        self.panel.set_idle()
+        if self._camera_ok:
+            self.hud.set_guide('请正对屏幕 · 保持 0.5–1.2 米')
+        else:
+            self.hud.set_guide('视频流未连接 · 请检查摄像头', 'warn')
+
+    def set_stats(self, stats: dict) -> None:
+        self.panel.set_stats(stats)
+
+
+_VIEWS = {
+    'stage': StageView,
+    'compact': CompactView,
+    'minimal': MinimalView,
+    'portrait': PortraitView,
+}
+
+
+def build_view(config, layout: str = 'auto', parent: Optional[QWidget] = None) -> RecognitionView:
+    """按配置/尺寸创建识别界面；``auto`` 会在首次 resize 时选型。
+
+    为了在构造时就确定构图，``auto`` 会先读取配置里的 ``window_size``（如果有），
+    否则默认按 1280×800 选 ``stage``，随后 ``resizeEvent`` 只做度量重排。
+    真正需要自动换布局的部署，建议显式写 ``layout = stage|portrait|compact|minimal``。
+    """
+    chosen = layout if layout in _VIEWS else 'auto'
+    if chosen == 'auto':
+        chosen = pick_layout(1280, 800)
+    return _VIEWS[chosen](config, chosen, parent)

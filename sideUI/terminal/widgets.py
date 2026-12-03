@@ -1,0 +1,1557 @@
+"""端侧终端的可视组件：全屏舞台、HUD、隐藏入口、管理员认证弹层。
+
+这些组件刻意不复用旧 Kiosk 的 ``VideoCanvas``：旧组件带固定圆角、固定字号
+和半屏信息栏，无法做到「识别画面独占整屏」。这里所有尺寸都来自
+:class:`~sideUI.terminal.tokens.Metrics`，同一套代码适配 4–21.5 寸屏。
+"""
+
+from __future__ import annotations
+
+import time
+from typing import List, Optional, Sequence
+
+import numpy as np
+from PySide6.QtCore import (QEasingCurve, Property, QPropertyAnimation, QRect, QRectF, QSize,
+                            Qt, QTimer, Signal)
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QImage, QLinearGradient,
+                           QPainter, QPainterPath, QPen, QPixmap, QRadialGradient)
+from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
+                               QSizePolicy, QVBoxLayout, QWidget)
+
+from ui_kit import THEME_MANAGER
+
+from .tokens import Metrics
+
+STATUS_COLORS = {
+    'ok': 'success', 'warn': 'warning', 'danger': 'danger',
+    'busy': 'accent_2', 'idle': 'text_faint',
+}
+
+
+def _c(color: str, alpha: int = 255) -> QColor:
+    c = QColor(color)
+    c.setAlpha(max(0, min(255, alpha)))
+    return c
+
+
+def _rgba(color: str, alpha: float) -> str:
+    c = QColor(color)
+    return f'rgba({c.red()}, {c.green()}, {c.blue()}, {max(0.0, min(1.0, alpha)):.3f})'
+
+
+def _font(px: int, weight: QFont.Weight = QFont.Weight.Normal,
+          spacing: float = 0.0) -> QFont:
+    f = QFont()
+    f.setPixelSize(max(7, int(px)))
+    f.setWeight(weight)
+    if spacing:
+        f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, float(spacing))
+    return f
+
+
+def _state_color(state: str) -> str:
+    theme = THEME_MANAGER.current
+    return {
+        'pass': theme.success, 'deny': theme.danger, 'track': theme.accent,
+        'idle': theme.accent, 'ok': theme.success, 'warn': theme.warning,
+        'danger': theme.danger, 'busy': theme.accent_2,
+    }.get(state, theme.text_faint)
+
+
+class CameraStage(QWidget):
+    """全屏视频舞台：等比裁切铺满、镜像、扫描线、检测框、结果闪光。"""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setMinimumSize(200, 140)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self._pixmap: Optional[QPixmap] = None
+        self._bbox: Optional[Sequence[float]] = None
+        self._crop: Optional[QRectF] = None
+        self._mirror = True
+        self._state = 'idle'
+        self._phase = 0.0
+        self._flash = 0.0
+        self._flash_color = THEME_MANAGER.current.success
+        self._hint = '正在连接视频流'
+        self._metrics = Metrics()
+        self._top_scrim = 150
+        self._bottom_scrim = 200
+        self._frame_shape = (0, 0)
+        self._timer = QTimer(self)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
+    # ------------------------------------------------------------------
+    def set_metrics(self, metrics: Metrics) -> None:
+        self._metrics = metrics
+        self.update()
+
+    def set_mirror(self, mirror: bool) -> None:
+        self._mirror = bool(mirror)
+        self.update()
+
+    def set_scrim(self, top: int, bottom: int) -> None:
+        self._top_scrim = int(top)
+        self._bottom_scrim = int(bottom)
+        self.update()
+
+    def set_state(self, state: str) -> None:
+        self._state = state
+        self.update()
+
+    def set_hint(self, text: str) -> None:
+        self._hint = text
+        self.update()
+
+    def set_frame(self, frame: Optional[np.ndarray]) -> None:
+        if frame is None or getattr(frame, 'size', 0) == 0:
+            return
+        if frame.ndim == 3 and frame.shape[2] == 3:
+            rgb = np.ascontiguousarray(frame[:, :, ::-1])
+        elif frame.ndim == 2:
+            rgb = np.ascontiguousarray(np.repeat(frame[:, :, None], 3, axis=2))
+        else:
+            rgb = np.ascontiguousarray(frame)
+        height, width = rgb.shape[:2]
+        image = QImage(rgb.data, width, height, width * 3, QImage.Format_RGB888).copy()
+        self._pixmap = QPixmap.fromImage(image)
+        self._frame_shape = (height, width)
+        self.update()
+
+    def set_detection(self, bbox: Optional[Sequence[float]]) -> None:
+        self._bbox = list(bbox) if bbox is not None and len(bbox) >= 4 else None
+        self.update()
+
+    def flash(self, color: str, strength: float = 1.0) -> None:
+        self._flash = max(self._flash, max(0.0, min(1.0, strength)))
+        self._flash_color = color
+        self.update()
+
+    def has_frame(self) -> bool:
+        return self._pixmap is not None
+
+    # ------------------------------------------------------------------
+    def _tick(self) -> None:
+        if not self.isVisible():
+            return
+        self._phase = (self._phase + 0.012) % 1.0
+        if self._flash > 0:
+            self._flash = max(0.0, self._flash - 0.07)
+        if self._bbox is not None or self._flash > 0:
+            self.update()
+
+    def paintEvent(self, event) -> None:
+        theme = THEME_MANAGER.current
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        rect = QRectF(self.rect())
+        p.fillRect(rect, QColor('#04060b'))
+
+        if self._pixmap is None:
+            self._paint_placeholder(p, rect)
+        else:
+            self._paint_frame(p, rect)
+
+        self._paint_scrims(p, rect)
+        self._paint_brackets(p, rect)
+
+        if self._bbox is not None:
+            self._paint_bbox(p, rect)
+
+        if self._flash > 0.001:
+            p.fillRect(rect, _c(self._flash_color, int(16 * self._flash)))
+        p.end()
+
+    # ------------------------------------------------------------------
+    def _paint_frame(self, p: QPainter, rect: QRectF) -> None:
+        pm = self._pixmap
+        sw, sh = max(1, pm.width()), max(1, pm.height())
+        tw, th = max(1, self.width()), max(1, self.height())
+        src_ratio, dst_ratio = sw / sh, tw / th
+        if src_ratio > dst_ratio:
+            ch, cw = float(sh), sh * dst_ratio
+            sx, sy = (sw - cw) / 2.0, 0.0
+        else:
+            cw, ch = float(sw), sw / dst_ratio
+            sx, sy = 0.0, (sh - ch) / 2.0
+        draw_sx = sx
+        if self._mirror:
+            draw_sx = sw - sx - cw
+        p.drawPixmap(rect, pm, QRectF(draw_sx, sy, cw, ch))
+        self._crop = QRectF(sx, sy, cw, ch)
+
+    def _paint_placeholder(self, p: QPainter, rect: QRectF) -> None:
+        theme = THEME_MANAGER.current
+        grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        grad.setColorAt(0, _c(theme.bg_alt))
+        grad.setColorAt(1, _c(theme.bg))
+        p.fillRect(rect, QBrush(grad))
+        p.setPen(QPen(_c(theme.accent, 12), 1))
+        step = max(36, int(self._metrics.vmin * 0.07))
+        x = int(rect.left())
+        while x < rect.right():
+            p.drawLine(x, int(rect.top()), x, int(rect.bottom()))
+            x += step
+        y = int(rect.top())
+        while y < rect.bottom():
+            p.drawLine(int(rect.left()), y, int(rect.right()), y)
+            y += step
+        glow = QRadialGradient(rect.center(), max(rect.width(), rect.height()) * 0.45)
+        glow.setColorAt(0, _c(theme.accent, 24))
+        glow.setColorAt(1, _c(theme.accent, 0))
+        p.fillRect(rect, QBrush(glow))
+        p.setPen(_c(theme.text_faint))
+        p.setFont(_font(self._metrics.guide))
+        p.drawText(rect, Qt.AlignCenter, self._hint)
+
+    def _paint_scrims(self, p: QPainter, rect: QRectF) -> None:
+        if self._top_scrim > 0:
+            top = QLinearGradient(0, rect.top(), 0, rect.top() + rect.height() * 0.26)
+            top.setColorAt(0, _c('#000000', self._top_scrim))
+            top.setColorAt(1, _c('#000000', 0))
+            p.fillRect(QRectF(rect.left(), rect.top(), rect.width(), rect.height() * 0.26),
+                       QBrush(top))
+        if self._bottom_scrim > 0:
+            start = rect.top() + rect.height() * 0.52
+            bottom = QLinearGradient(0, start, 0, rect.bottom())
+            bottom.setColorAt(0, _c('#000000', 0))
+            bottom.setColorAt(1, _c('#000000', self._bottom_scrim))
+            p.fillRect(QRectF(rect.left(), start, rect.width(), rect.bottom() - start),
+                       QBrush(bottom))
+
+    def _paint_brackets(self, p: QPainter, rect: QRectF) -> None:
+        theme = THEME_MANAGER.current
+        color = _state_color(self._state)
+        # 取景框居中框住人脸区，而不是贴屏幕四角，避免与品牌/时钟重叠
+        side = min(rect.width() * 0.34, rect.height() * 0.46)
+        if side < 40:
+            return
+        cx = rect.center().x()
+        top = rect.top() + rect.height() * 0.10
+        left = cx - side / 2
+        right = cx + side / 2
+        bottom = min(rect.bottom() - 12, top + side * 1.30)
+        length = max(16.0, side * 0.13)
+        p.setPen(QPen(_c(color if self._state != 'idle' else theme.accent, 150), 2,
+                      Qt.SolidLine, Qt.RoundCap))
+        for (x, y, dx, dy) in ((left, top, 1, 1), (right, top, -1, 1),
+                               (left, bottom, 1, -1), (right, bottom, -1, -1)):
+            p.drawLine(float(x), float(y), float(x + dx * length), float(y))
+            p.drawLine(float(x), float(y), float(x), float(y + dy * length))
+
+    def _map_bbox(self, bbox: Sequence[float]) -> Optional[QRectF]:
+        if self._crop is None:
+            return None
+        crop = self._crop
+        if crop.width() <= 0 or crop.height() <= 0:
+            return None
+        scale = self.width() / crop.width()
+        x1 = (float(bbox[0]) - crop.x()) * scale
+        y1 = (float(bbox[1]) - crop.y()) * scale
+        w = (float(bbox[2]) - float(bbox[0])) * scale
+        h = (float(bbox[3]) - float(bbox[1])) * scale
+        if self._mirror:
+            x1 = self.width() - (x1 + w)
+        return QRectF(x1, y1, w, h)
+
+    def _paint_bbox(self, p: QPainter, rect: QRectF) -> None:
+        box = self._map_bbox(self._bbox or [])
+        if box is None or box.width() < 4 or box.height() < 4:
+            return
+        color = _state_color(self._state)
+        p.setPen(QPen(_c(color, 210), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawRoundedRect(box, 10, 10)
+        tick = min(box.width(), box.height()) * 0.18
+        p.setPen(QPen(_c(color, 240), 3, Qt.SolidLine, Qt.RoundCap))
+        for (x, y, dx, dy) in ((box.left(), box.top(), 1, 1), (box.right(), box.top(), -1, 1),
+                               (box.left(), box.bottom(), 1, -1), (box.right(), box.bottom(), -1, -1)):
+            p.drawLine(x, y, x + dx * tick, y)
+            p.drawLine(x, y, x, y + dy * tick)
+        if self._state == 'track':
+            y = box.top() + (self._phase * box.height())
+            grad = QLinearGradient(box.left(), 0, box.right(), 0)
+            grad.setColorAt(0, _c(color, 0))
+            grad.setColorAt(0.5, _c(color, 120))
+            grad.setColorAt(1, _c(color, 0))
+            p.setPen(QPen(QBrush(grad), 2))
+            p.drawLine(box.left() + 4, y, box.right() - 4, y)
+
+
+class BrandMark(QWidget):
+    """CAOS BIOGUARD 字标，字距由 QFont 控制，缩放时保持比例。"""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._metrics = Metrics()
+
+    def set_metrics(self, metrics: Metrics) -> None:
+        self._metrics = metrics
+        self.updateGeometry()
+        self.update()
+
+    def sizeHint(self) -> QSize:
+        m = self._metrics
+        title_font = _font(m.brand, QFont.Weight.Bold, 2.4)
+        sub_font = _font(max(8, m.tiny), QFont.Weight.Medium, 1.2)
+        title_w = (QFontMetrics(title_font).horizontalAdvance('CAOS ') +
+                   QFontMetrics(title_font).horizontalAdvance('BIOGUARD'))
+        sub_w = QFontMetrics(sub_font).horizontalAdvance('MULTIMODAL ACCESS TERMINAL')
+        return QSize(int(max(title_w, sub_w) + 10), int(m.brand * 1.35 + m.tiny * 2.0))
+
+    def paintEvent(self, event) -> None:
+        theme = THEME_MANAGER.current
+        m = self._metrics
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        base = _font(m.brand, QFont.Weight.Bold, 2.4)
+        p.setFont(base)
+        p.setPen(_c(theme.text, 235))
+        p.drawText(QRectF(0, 0, self.width(), m.brand * 1.25),
+                   Qt.AlignLeft | Qt.AlignVCenter, 'CAOS')
+        offset = QFontMetrics(base).horizontalAdvance('CAOS ')
+        p.setPen(_c(theme.accent, 245))
+        p.drawText(QRectF(offset, 0, max(0.0, self.width() - offset), m.brand * 1.25),
+                   Qt.AlignLeft | Qt.AlignVCenter, 'BIOGUARD')
+        p.setFont(_font(max(8, m.tiny), QFont.Weight.Medium, 1.2))
+        p.setPen(_c(theme.text_faint, 215))
+        p.drawText(QRectF(1, m.brand * 1.22, self.width(), m.tiny * 2.0),
+                   Qt.AlignLeft | Qt.AlignVCenter, 'MULTIMODAL ACCESS TERMINAL')
+        p.end()
+
+
+class ClockBlock(QWidget):
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(0)
+        self.time = QLabel('--:--:--')
+        self.date = QLabel('')
+        self.time.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.date.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        box.addWidget(self.time)
+        box.addWidget(self.date)
+        self._metrics = Metrics()
+
+    def set_metrics(self, metrics: Metrics) -> None:
+        self._metrics = metrics
+        self.time.setFont(_font(metrics.clock, QFont.Weight.DemiBold, 1.2))
+        self.date.setFont(_font(metrics.date))
+        self.date.setStyleSheet(f'color:{THEME_MANAGER.current.text_faint};')
+        self.updateGeometry()
+
+    def tick(self, now=None) -> None:
+        from datetime import datetime
+        now = now or datetime.now()
+        self.time.setText(now.strftime('%H:%M:%S'))
+        self.date.setText(f'{now:%m-%d}  周{"一二三四五六日"[now.weekday()]}')
+
+
+class StatusDot(QWidget):
+    """一个状态灯：圆点 + 可选文字；小屏只留圆点。"""
+
+    def __init__(self, text: str = '', parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._text = text
+        self._state = 'idle'
+        self._px = 11
+        self._label = True
+
+    def set_state(self, state: str, text: Optional[str] = None) -> None:
+        self._state = state
+        if text is not None:
+            self._text = text
+        self.setToolTip(self._text)
+        self.updateGeometry()
+        self.update()
+
+    def set_px(self, px: int, label: bool) -> None:
+        self._px = max(8, int(px))
+        self._label = bool(label)
+        self.updateGeometry()
+        self.update()
+
+    def sizeHint(self) -> QSize:
+        if not self._label:
+            return QSize(self._px * 2, self._px * 2)
+        fm = QFontMetrics(_font(self._px))
+        return QSize(int(fm.horizontalAdvance(self._text) + self._px * 2.4),
+                     int(self._px * 2))
+
+    def paintEvent(self, event) -> None:
+        theme = THEME_MANAGER.current
+        color = getattr(theme, STATUS_COLORS.get(self._state, 'text_faint'))
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        d = self._px
+        cy = self.height() / 2
+        p.setPen(Qt.NoPen)
+        p.setBrush(_c(color, 50))
+        p.drawEllipse(QRectF(0, cy - d * 0.8, d * 1.6, d * 1.6))
+        p.setBrush(_c(color))
+        p.drawEllipse(QRectF(d * 0.3, cy - d * 0.5, d, d))
+        if self._label:
+            p.setFont(_font(max(8, int(d * 0.92))))
+            p.setPen(_c(theme.text_muted, 230))
+            p.drawText(QRectF(d * 2.0, 0, self.width() - d * 2.0, self.height()),
+                       Qt.AlignLeft | Qt.AlignVCenter, self._text)
+        p.end()
+
+
+class PillLabel(QWidget):
+    """引导提示胶囊：小圆点 + 文案，宽度随文案伸缩。"""
+
+    def __init__(self, text: str = '', tone: str = 'idle',
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._text = text
+        self._tone = tone
+        self._metrics = Metrics()
+
+    def set_text(self, text: str, tone: Optional[str] = None) -> None:
+        self._text = text
+        if tone:
+            self._tone = tone
+        self.updateGeometry()
+        self.update()
+
+    def set_metrics(self, metrics: Metrics) -> None:
+        self._metrics = metrics
+        self.updateGeometry()
+        self.update()
+
+    def sizeHint(self) -> QSize:
+        m = self._metrics
+        fm = QFontMetrics(_font(m.guide, QFont.Weight.Medium))
+        return QSize(int(fm.horizontalAdvance(self._text) + m.guide * 3.0),
+                     int(m.guide * 2.15))
+
+    def paintEvent(self, event) -> None:
+        theme = THEME_MANAGER.current
+        color = _state_color(self._tone)
+        m = self._metrics
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(_c(color, 70), 1))
+        p.setBrush(_c(theme.surface, 205))
+        p.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2)
+        d = max(5.0, m.guide * 0.30)
+        cx = rect.left() + m.guide * 0.95
+        cy = rect.center().y()
+        p.setPen(Qt.NoPen)
+        p.setBrush(_c(color, 55))
+        p.drawEllipse(QRectF(cx - d, cy - d, d * 2, d * 2))
+        p.setBrush(_c(color))
+        p.drawEllipse(QRectF(cx - d * 0.42, cy - d * 0.42, d * 0.84, d * 0.84))
+        p.setFont(_font(m.guide, QFont.Weight.Medium, 0.4))
+        p.setPen(_c(theme.text, 240))
+        p.drawText(rect.adjusted(m.guide * 1.8, 0, -m.guide * 0.9, 0),
+                   Qt.AlignLeft | Qt.AlignVCenter, self._text)
+        p.end()
+
+
+class ResultBanner(QWidget):
+    """识别结果横幅：玻璃底、状态色条、姓名、原因、指标。"""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._metrics = Metrics()
+        self._state = 'idle'
+        self._name = ''
+        self._hint = ''
+        self._score = 0.0
+        self._liveness = 0.0
+        self._latency = 0.0
+        self._reveal = 0.0
+        self._anim: Optional[QPropertyAnimation] = None
+        self.setVisible(False)
+        self.setFixedHeight(self._metrics.banner_h)
+
+    # reveal 属性用于滑入动画 --------------------------------------------
+    def _get_reveal(self) -> float:
+        return self._reveal
+
+    def _set_reveal(self, value: float) -> None:
+        self._reveal = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    reveal = Property(float, _get_reveal, _set_reveal)
+
+    def set_metrics(self, metrics: Metrics) -> None:
+        self._metrics = metrics
+        self.setFixedHeight(max(0, metrics.banner_h))
+        if metrics.banner_w > 0:
+            self.setFixedWidth(metrics.banner_w)
+        self.update()
+
+    def show_result(self, name: str, passed: bool, reason: str,
+                    score: float = 0.0, liveness: float = 0.0,
+                    latency: float = 0.0) -> None:
+        self._state = 'pass' if passed else 'deny'
+        self._name = name if passed else (name or '未通过')
+        self._hint = '通行已开启 · 门禁已放行' if passed else (reason or '请调整姿态后重试')
+        self._score, self._liveness, self._latency = score, liveness, latency
+        self.setVisible(True)
+        self.raise_()
+        self._animate(0.0, 1.0)
+
+    def clear(self) -> None:
+        self.setVisible(False)
+        self._state = 'idle'
+        self._reveal = 0.0
+
+    def _animate(self, start: float, end: float) -> None:
+        anim = QPropertyAnimation(self, b'reveal', self)
+        anim.setDuration(220)
+        anim.setStartValue(start)
+        anim.setEndValue(end)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        anim.start(QPropertyAnimation.DeleteWhenStopped)
+        self._anim = anim
+
+    # ------------------------------------------------------------------
+    def paintEvent(self, event) -> None:
+        if self._state == 'idle' or self._metrics.banner_h <= 0:
+            return
+        theme = THEME_MANAGER.current
+        m = self._metrics
+        color = _state_color(self._state)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setOpacity(self._reveal)
+        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        rect.translate(0, (1.0 - self._reveal) * max(10, m.banner_h * 0.12))
+
+        # 外发光 + 玻璃底
+        for i, alpha in enumerate((10, 7, 4)):
+            p.setPen(Qt.NoPen)
+            p.setBrush(_c(color, alpha))
+            p.drawRoundedRect(rect.adjusted(-i * 2, -i * 2, i * 2, i * 2),
+                              m.radius + 4 + i * 2, m.radius + 4 + i * 2)
+        p.setPen(QPen(_c(color, 130), 1.2))
+        p.setBrush(_c(theme.surface, 238))
+        p.drawRoundedRect(rect, m.radius + 4, m.radius + 4)
+
+        bar_w = max(4.0, m.banner_h * 0.032)
+        bar = QRectF(rect.left() + m.banner_h * 0.10,
+                     rect.top() + m.banner_h * 0.20,
+                     bar_w, rect.height() - m.banner_h * 0.40)
+        p.setPen(Qt.NoPen)
+        p.setBrush(_c(color))
+        p.drawRoundedRect(bar, bar_w / 2, bar_w / 2)
+
+        # 头像
+        avatar_d = rect.height() - m.banner_h * 0.34
+        avatar = QRectF(bar.right() + m.banner_h * 0.14,
+                        rect.center().y() - avatar_d / 2, avatar_d, avatar_d)
+        p.setPen(QPen(_c(color, 95), 1))
+        p.setBrush(_c(theme.accent_soft, 220))
+        p.drawEllipse(avatar)
+        p.setFont(_font(avatar_d * 0.42, QFont.Weight.Bold))
+        p.setPen(_c(color, 240))
+        p.drawText(avatar, Qt.AlignCenter, (self._name or '?')[:1])
+
+        # 右侧状态图形
+        glyph_d = min(rect.height() * 0.52, m.banner_h * 0.56)
+        glyph_box = QRectF(rect.right() - glyph_d - m.banner_h * 0.16,
+                           rect.center().y() - glyph_d * 0.62, glyph_d, glyph_d)
+        _draw_glyph(p, glyph_box, self._state, color, max(2.0, glyph_d * 0.055))
+        p.setFont(_font(m.tiny, QFont.Weight.Medium))
+        p.setPen(_c(color, 240))
+        p.drawText(QRectF(glyph_box.left() - 20, glyph_box.bottom() + 4,
+                          glyph_box.width() + 40, m.tiny * 1.6),
+                   Qt.AlignHCenter | Qt.AlignTop, '通过' if self._state == 'pass' else '拒绝')
+
+        text_x = avatar.right() + m.banner_h * 0.13
+        text_w = glyph_box.left() - text_x - m.banner_h * 0.06
+        compact = rect.height() < 120
+        name_size = min(m.name, rect.height() * (0.36 if compact else 0.34))
+        p.setFont(_font(name_size, QFont.Weight.Bold, 0.6))
+        p.setPen(_c(theme.text, 248))
+        name_y = rect.top() + rect.height() * (0.10 if compact else 0.16)
+        p.drawText(QRectF(text_x, name_y, text_w, name_size * 1.2),
+                   Qt.AlignLeft | Qt.AlignVCenter, self._name)
+        hint_size = max(10, min(int(m.metric * 1.12), int(rect.height() * 0.17)))
+        p.setFont(_font(hint_size, QFont.Weight.Medium))
+        p.setPen(_c(color, 235))
+        p.drawText(QRectF(text_x, name_y + name_size * 1.18, text_w,
+                          max(12.0, rect.bottom() - (name_y + name_size * 1.18) - 4)),
+                   Qt.AlignLeft | Qt.AlignTop, self._hint)
+        if not compact:
+            p.setFont(_font(m.tiny, QFont.Weight.Normal, 0.3))
+            p.setPen(_c(theme.text_faint, 235))
+            detail = (f'相似度 {self._score:.2f} · 活体 {self._liveness:.2f}'
+                      f' · {self._latency:.0f} ms')
+            p.drawText(QRectF(text_x, rect.bottom() - m.tiny * 2.4, text_w, m.tiny * 1.8),
+                       Qt.AlignLeft | Qt.AlignBottom, detail)
+        p.end()
+
+
+def _draw_glyph(p: QPainter, box: QRectF, state: str, color: str, width: float) -> None:
+    p.save()
+    p.setRenderHint(QPainter.Antialiasing)
+    r = min(box.width(), box.height()) / 2.0
+    c = box.center()
+    p.setPen(QPen(_c(color, 225), width))
+    p.setBrush(_c(color, 24))
+    p.drawEllipse(c, r, r)
+    pen = QPen(_c(color, 245), width * 1.15, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    if state in ('pass', 'ok'):
+        path = QPainterPath()
+        path.moveTo(c.x() - r * 0.44, c.y() + r * 0.02)
+        path.lineTo(c.x() - r * 0.10, c.y() + r * 0.36)
+        path.lineTo(c.x() + r * 0.46, c.y() - r * 0.34)
+        p.drawPath(path)
+    elif state in ('deny', 'danger'):
+        p.drawLine(c.x() - r * 0.34, c.y() - r * 0.34, c.x() + r * 0.34, c.y() + r * 0.34)
+        p.drawLine(c.x() + r * 0.34, c.y() - r * 0.34, c.x() - r * 0.34, c.y() + r * 0.34)
+    else:
+        p.setBrush(_c(color, 210))
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(c, r * 0.24, r * 0.24)
+    p.restore()
+
+
+class StatsLine(QLabel):
+    def __init__(self, text: str = '', parent: Optional[QWidget] = None) -> None:
+        super().__init__(text, parent)
+        self.setAlignment(Qt.AlignCenter)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._metrics = Metrics()
+
+    def set_metrics(self, metrics: Metrics) -> None:
+        self._metrics = metrics
+        theme = THEME_MANAGER.current
+        self.setFont(_font(metrics.tiny, QFont.Weight.Medium, 0.4))
+        self.setStyleSheet(
+            f'color:{theme.text_muted};'
+            f'background:{_rgba(theme.bg, 0.62)};'
+            'border-radius:9px; padding:2px 10px;')
+
+    def set_stats(self, stats: dict) -> None:
+        self.setText(f'今日通行 {stats.get("total", 0)} · 通过 {stats.get("passed", 0)}'
+                     f' · 拒绝 {stats.get("denied", 0)}')
+
+
+class RailButton(QPushButton):
+    """管理台左侧图标导航：自绘线性图标 + 中文标签，避免依赖系统字形。"""
+
+    def __init__(self, kind: str, label: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__('', parent)
+        self._kind = kind
+        self._label = label
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMinimumHeight(64)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setStyleSheet('background: transparent; border: none;')
+
+    def paintEvent(self, event) -> None:
+        theme = THEME_MANAGER.current
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(2, 2, -2, -2)
+        if self.isChecked():
+            p.setPen(Qt.NoPen)
+            p.setBrush(_c(theme.accent_soft, 235))
+            p.drawRoundedRect(rect, 14, 14)
+        elif self.underMouse():
+            p.setPen(Qt.NoPen)
+            p.setBrush(_c(theme.surface_2, 200))
+            p.drawRoundedRect(rect, 14, 14)
+        color = theme.accent if self.isChecked() else theme.text_muted
+        self._paint_icon(p, rect.center().x(), rect.top() + 22, color)
+        p.setFont(_font(11, QFont.Weight.DemiBold if self.isChecked() else QFont.Weight.Normal))
+        p.setPen(_c(color, 245 if self.isChecked() else 225))
+        p.drawText(QRectF(rect.left(), rect.bottom() - 24, rect.width(), 20),
+                   Qt.AlignHCenter | Qt.AlignVCenter, self._label)
+        p.end()
+
+    def _paint_icon(self, p: QPainter, cx: float, cy: float, color: str) -> None:
+        pen = QPen(_c(color, 235), 1.7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        kind = self._kind
+        if kind == 'overview':
+            for dx in (-7, 1):
+                for dy in (-7, 1):
+                    p.drawRoundedRect(QRectF(cx + dx, cy + dy, 6, 6), 1.6, 1.6)
+        elif kind == 'people':
+            p.drawEllipse(QRectF(cx - 4, cy - 8, 8, 8))
+            p.drawArc(QRectF(cx - 9, cy - 1, 18, 14), 200 * 16, 140 * 16)
+        elif kind == 'params':
+            for i, (y, knob) in enumerate(((-7, -4), (0, 4), (7, -1))):
+                p.drawLine(cx - 9, cy + y, cx + 9, cy + y)
+                p.setBrush(_c(THEME_MANAGER.current.surface, 255))
+                p.drawEllipse(QRectF(cx + knob - 2.4, cy + y - 2.4, 4.8, 4.8))
+        elif kind == 'appearance':
+            p.drawEllipse(QRectF(cx - 8, cy - 8, 16, 16))
+            p.setBrush(_c(color, 90))
+            p.drawPie(QRectF(cx - 8, cy - 8, 16, 16), 90 * 16, 180 * 16)
+        elif kind == 'system':
+            p.drawEllipse(QRectF(cx - 8, cy - 8, 16, 16))
+            p.setBrush(_c(color, 235))
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(QRectF(cx - 1.2, cy - 4.6, 2.4, 2.4))
+            p.setPen(pen)
+            p.drawLine(cx, cy - 1, cx, cy + 4.5)
+        elif kind == 'lock':
+            p.drawRoundedRect(QRectF(cx - 7, cy - 1, 14, 10), 2.4, 2.4)
+            p.drawArc(QRectF(cx - 5, cy - 8, 10, 12), 0, 180 * 16)
+
+
+class StatusBar(QWidget):
+    """细状态栏：左设备、右版本，中间三颗状态灯；右端可作隐藏入口。"""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._metrics = Metrics()
+        self._left = ''
+        self._right = ''
+        self._dots_state = {'engine': 'idle', 'camera': 'idle', 'cloud': 'idle'}
+
+    def set_metrics(self, metrics: Metrics) -> None:
+        self._metrics = metrics
+        self.setFixedHeight(max(0, metrics.bar_h))
+        self.setVisible(metrics.bar_h > 0)
+        self.update()
+
+    def set_text(self, left: str, right: str) -> None:
+        self._left, self._right = left, right
+        self.update()
+
+    def set_dots(self, engine: Optional[bool] = None,
+                 camera: Optional[bool] = None,
+                 cloud: Optional[bool] = None) -> None:
+        for key, value in (('engine', engine), ('camera', camera), ('cloud', cloud)):
+            if value is None:
+                continue
+            self._dots_state[key] = 'ok' if value else 'warn'
+        self.update()
+
+    def entry_rect(self) -> QRect:
+        m = self._metrics
+        width = min(150, max(96, self.width() // 8))
+        return QRect(self.width() - width - 4, 2, max(1, width - 4),
+                     max(1, m.bar_h - 4))
+
+    def paintEvent(self, event) -> None:
+        m = self._metrics
+        if m.bar_h <= 0:
+            return
+        theme = THEME_MANAGER.current
+        p = QPainter(self)
+        p.fillRect(self.rect(), _c(theme.bg_alt, 235))
+        p.setPen(QPen(_c(theme.border_soft), 1))
+        p.drawLine(0, 0, self.width(), 0)
+        p.setFont(_font(max(8, m.tiny - 1), QFont.Weight.Normal, 0.3))
+        p.setPen(_c(theme.text_faint, 235))
+        p.drawText(QRectF(14, 0, self.width() * 0.42, self.height()),
+                   Qt.AlignLeft | Qt.AlignVCenter, self._left)
+        p.drawText(QRectF(self.width() * 0.38, 0, self.width() * 0.62 - 14, self.height()),
+                   Qt.AlignRight | Qt.AlignVCenter, self._right)
+        # 中间状态灯：引擎 / 相机 / 云边
+        if self.width() > 520:
+            cx = self.width() * 0.5 - 22
+            cy = self.height() / 2
+            for key in ('engine', 'camera', 'cloud'):
+                state = self._dots_state.get(key, 'idle')
+                color = getattr(theme, STATUS_COLORS.get(state, 'text_faint'))
+                p.setPen(Qt.NoPen)
+                p.setBrush(_c(color, 50))
+                p.drawEllipse(QRectF(cx - 4, cy - 4, 8, 8))
+                p.setBrush(_c(color, 230))
+                p.drawEllipse(QRectF(cx - 2.2, cy - 2.2, 4.4, 4.4))
+                cx += 22
+        p.end()
+
+
+class PortraitPanel(QWidget):
+    """竖屏门禁机的下半屏：结果主体，不用浮层，不会被画面挤压。"""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self._metrics = Metrics()
+        self._state = 'idle'
+        self._name = '请正对屏幕'
+        self._hint = '保持 0.5–1.2 米，正对摄像头'
+        self._score = 0.0
+        self._liveness = 0.0
+        self._latency = 0.0
+        self._stats = {'total': 0, 'passed': 0, 'denied': 0}
+        self._footer = ''
+        self._reveal = 1.0
+        self._anim: Optional[QPropertyAnimation] = None
+
+    def _get_reveal(self) -> float:
+        return self._reveal
+
+    def _set_reveal(self, value: float) -> None:
+        self._reveal = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    reveal = Property(float, _get_reveal, _set_reveal)
+
+    def set_metrics(self, metrics: Metrics) -> None:
+        self._metrics = metrics
+        self.update()
+
+    def set_stats(self, stats: dict) -> None:
+        self._stats = stats
+        self.update()
+
+    def set_idle(self, hint: str = '') -> None:
+        self._state = 'idle'
+        self._name = '请正对屏幕'
+        self._hint = hint or '保持 0.5–1.2 米，正对摄像头'
+        self._score = self._liveness = self._latency = 0.0
+        self._animate()
+
+    def show_result(self, name: str, passed: bool, reason: str,
+                    score: float, liveness: float, latency: float) -> None:
+        self._state = 'pass' if passed else 'deny'
+        self._name = name if passed else '未通过'
+        self._hint = '通行已开启 · 门禁已放行' if passed else (reason or '请调整姿态后重试')
+        self._score, self._liveness, self._latency = score, liveness, latency
+        self._animate()
+
+    def _animate(self) -> None:
+        anim = QPropertyAnimation(self, b'reveal', self)
+        anim.setDuration(240)
+        anim.setStartValue(0.35)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        anim.start(QPropertyAnimation.DeleteWhenStopped)
+        self._anim = anim
+
+    def paintEvent(self, event) -> None:
+        theme = THEME_MANAGER.current
+        m = self._metrics
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setOpacity(self._reveal)
+        rect = QRectF(self.rect())
+        p.fillRect(rect, _c(theme.bg_alt))
+        line = QLinearGradient(rect.left(), 0, rect.right(), 0)
+        line.setColorAt(0, _c(theme.accent, 0))
+        line.setColorAt(0.5, _c(_state_color(self._state), 220))
+        line.setColorAt(1, _c(theme.accent, 0))
+        p.fillRect(QRectF(rect.left(), 0, rect.width(), 3), QBrush(line))
+
+        color = _state_color(self._state)
+        w, h = rect.width(), rect.height()
+        pad = max(14.0, w * 0.055)
+        main_h = h * 0.58
+
+        # 主块：状态图形 + 姓名 + 提示，在 58% 高度内垂直居中
+        d = min(main_h * 0.52, w * 0.21, 168.0)
+        glyph = QRectF(pad, (main_h - d) / 2, d, d)
+        _draw_glyph(p, glyph, self._state, color, max(2.0, d * 0.045))
+
+        text_x = glyph.right() + pad * 0.55
+        text_w = max(10.0, w - text_x - pad)
+        name_h = m.name * 1.15
+        name_y = main_h * 0.5 - name_h * 0.72
+        p.setFont(_font(m.name, QFont.Weight.Bold, 0.5))
+        p.setPen(_c(theme.text, 250))
+        p.drawText(QRectF(text_x, name_y, text_w, name_h),
+                   Qt.AlignLeft | Qt.AlignVCenter, self._name)
+        p.setFont(_font(max(12, m.metric + 2), QFont.Weight.Medium))
+        p.setPen(_c(color, 235))
+        p.drawText(QRectF(text_x, name_y + name_h * 0.92, text_w, m.metric * 2.0),
+                   Qt.AlignLeft | Qt.AlignVCenter, self._hint)
+
+        # 指标带：58%–78% 之间，与主块用细线分隔
+        band_top = h * 0.585
+        p.setPen(QPen(_c(theme.border_soft), 1))
+        p.drawLine(int(pad), int(band_top), int(w - pad), int(band_top))
+        cols = (('相似度', f'{self._score:.2f}' if self._score else '—'),
+                ('活体分', f'{self._liveness:.2f}' if self._liveness else '—'),
+                ('耗时', f'{self._latency:.0f} ms' if self._latency else '—'))
+        col_w = (w - pad * 2) / 3
+        for i, (label, value) in enumerate(cols):
+            x = pad + i * col_w
+            p.setFont(_font(max(9, m.tiny), QFont.Weight.Normal, 0.4))
+            p.setPen(_c(theme.text_faint))
+            p.drawText(QRectF(x, band_top + 10, col_w, m.tiny * 1.6),
+                       Qt.AlignLeft | Qt.AlignVCenter, label)
+            p.setFont(_font(max(14, m.metric + 4), QFont.Weight.DemiBold))
+            p.setPen(_c(theme.text, 240))
+            p.drawText(QRectF(x, band_top + 10 + m.tiny * 1.9, col_w, m.metric * 2.1),
+                       Qt.AlignLeft | Qt.AlignVCenter, value)
+
+        # 结果补充说明：填充面板中段，同时交代「记录已落库」
+        if self._state in ('pass', 'deny') and h > 360:
+            text = ('门禁已放行 · 本次记录已写入本机' if self._state == 'pass'
+                    else '未放行 · 已写入异常记录')
+            p.setFont(_font(max(10, m.tiny + 1), QFont.Weight.Normal, 0.3))
+            p.setPen(_c(color, 180))
+            p.drawText(QRectF(pad, h * 0.72, w - pad * 2, m.tiny * 2.0),
+                       Qt.AlignHCenter | Qt.AlignVCenter, text)
+
+        # 底部：今日统计 + 设备版本
+        stats = self._stats or {}
+        stats_y = h * 0.80
+        p.setPen(QPen(_c(theme.border_soft), 1))
+        p.drawLine(int(pad), int(stats_y - 12), int(w - pad), int(stats_y - 12))
+        p.setFont(_font(max(9, m.tiny), QFont.Weight.Normal, 0.3))
+        p.setPen(_c(theme.text_muted, 235))
+        p.drawText(QRectF(pad, stats_y, w * 0.62, m.tiny * 2.0),
+                   Qt.AlignLeft | Qt.AlignVCenter,
+                   f'今日通行 {stats.get("total", 0)} · 通过 {stats.get("passed", 0)}'
+                   f' · 拒绝 {stats.get("denied", 0)}')
+        p.setPen(_c(theme.text_faint, 225))
+        p.drawText(QRectF(w * 0.42, stats_y, w * 0.58 - pad, m.tiny * 2.0),
+                   Qt.AlignRight | Qt.AlignVCenter, self._footer)
+        p.end()
+
+    def set_footer(self, text: str) -> None:
+        self._footer = text
+        self.update()
+
+
+class HudLayer(QWidget):
+    """浮在视频上的 HUD 层；鼠标事件全部穿透给下层舞台。"""
+
+    def __init__(self, *, brand: bool = True, clock: bool = True,
+                 guide: bool = True, banner: bool = True, stats: bool = True,
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WA_NoSystemBackground)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(16)
+        self.brand = BrandMark()
+        self.brand.setVisible(brand)
+        self.clock = ClockBlock()
+        self.clock.setVisible(clock)
+        top.addWidget(self.brand, 0, Qt.AlignTop)
+        top.addStretch(1)
+        top.addWidget(self.clock, 0, Qt.AlignTop)
+        root.addLayout(top)
+        root.addStretch(1)
+        self.guide = PillLabel('请正对屏幕 · 0.5–1.2 m')
+        self.guide.setVisible(guide)
+        root.addWidget(self.guide, 0, Qt.AlignHCenter)
+        root.addSpacing(10)
+        self.banner = ResultBanner()
+        self.banner.setVisible(False)
+        root.addWidget(self.banner, 0, Qt.AlignHCenter)
+        self.stats = StatsLine('')
+        self.stats.setVisible(stats)
+        root.addWidget(self.stats, 0, Qt.AlignHCenter)
+
+    def apply_metrics(self, m: Metrics) -> None:
+        self.layout().setContentsMargins(m.pad, max(10, int(m.pad * 0.7)),
+                                         m.pad, max(8, int(m.pad * 0.45)))
+        self.brand.set_metrics(m)
+        self.clock.set_metrics(m)
+        self.guide.set_metrics(m)
+        self.banner.set_metrics(m)
+        self.stats.set_metrics(m)
+        self.layout().setSpacing(max(4, m.gap // 2))
+
+    def set_guide(self, text: str, tone: str = 'idle') -> None:
+        self.guide.set_text(text, tone)
+        self.guide.setVisible(True)
+
+    def hide_guide(self) -> None:
+        self.guide.setVisible(False)
+
+
+# ---------------------------------------------------------------------------
+# 隐藏入口
+# ---------------------------------------------------------------------------
+class SecretEntry(QWidget):
+    """角落/状态栏里的隐藏入口。
+
+    - ``gesture='longpress'``：按住 1.1 秒触发（推荐触摸屏，防误触）；
+    - ``'tap'``：单击即触发；
+    - ``'double'`` / ``'triple'``：1.4 秒内连点 N 次；
+    - ``visible=False``：完全隐形，仅保留热区（适合 minimal 布局）。
+    """
+
+    triggered = Signal()
+
+    def __init__(self, gesture: str = 'longpress', visible: bool = True,
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._gesture = gesture
+        self._visible = visible
+        self._hover = False
+        self._pressed = False
+        self._progress = 0.0
+        self._taps = 0
+        self._last_tap = 0.0
+        self._long_fired = False
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_NoSystemBackground)
+        self.setFocusPolicy(Qt.NoFocus)
+        self._timer = QTimer(self)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._tick)
+        self._touch_timer = QTimer(self)
+        self._touch_timer.setSingleShot(True)
+        self._touch_timer.setInterval(1400)
+        self._touch_timer.timeout.connect(self._reset_taps)
+
+    def configure(self, gesture: str, visible: bool) -> None:
+        self._gesture = gesture or 'longpress'
+        self._visible = bool(visible)
+        self.update()
+
+    def _tick(self) -> None:
+        if not self._pressed:
+            return
+        elapsed = time.time() - self._press_at
+        span = 1.1
+        self._progress = min(1.0, elapsed / span)
+        self.update()
+        if self._progress >= 1.0 and not self._long_fired:
+            self._long_fired = True
+            self._timer.stop()
+            self._fire()
+
+    def _fire(self) -> None:
+        self._reset()
+        self.triggered.emit()
+
+    def _reset(self) -> None:
+        self._pressed = False
+        self._progress = 0.0
+        self._long_fired = False
+        self._timer.stop()
+        self.update()
+
+    def _reset_taps(self) -> None:
+        self._taps = 0
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.LeftButton:
+            return
+        self._pressed = True
+        self._press_at = time.time()
+        self._long_fired = False
+        if self._gesture == 'longpress':
+            self._progress = 0.0
+            self._timer.start()
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() != Qt.LeftButton:
+            return
+        was_pressed = self._pressed
+        long_fired = self._long_fired
+        self._pressed = False
+        self._timer.stop()
+        self._progress = 0.0
+        self.update()
+        if not was_pressed or long_fired:
+            self._long_fired = False
+            return
+        if self._gesture == 'tap':
+            self._fire()
+        elif self._gesture in ('double', 'triple'):
+            need = 2 if self._gesture == 'double' else 3
+            now = time.time()
+            if now - self._last_tap > 1.4:
+                self._taps = 0
+            self._last_tap = now
+            self._taps += 1
+            self._touch_timer.start()
+            if self._taps >= need:
+                self._reset_taps()
+                self._fire()
+        # longpress 的短按不触发
+
+    def enterEvent(self, event) -> None:
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        self._hover = False
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        if not self._visible:
+            return
+        theme = THEME_MANAGER.current
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect())
+        alpha = 0.16 + (0.44 if self._hover else 0.0) + (0.3 if self._pressed else 0.0)
+        d = min(rect.width(), rect.height()) * 0.42
+        circle = QRectF(rect.center().x() - d / 2, rect.center().y() - d / 2, d, d)
+        p.setPen(QPen(_c(theme.text_faint, int(255 * min(1.0, alpha + 0.15))), 1.2))
+        p.setBrush(_c(theme.surface, int(90 * min(1.0, alpha + 0.2))))
+        p.drawEllipse(circle)
+        p.setPen(Qt.NoPen)
+        p.setBrush(_c(theme.text_muted, int(255 * min(1.0, alpha + 0.2))))
+        p.drawEllipse(circle.center(), d * 0.10, d * 0.10)
+        if self._pressed and self._progress > 0:
+            p.setPen(QPen(_c(theme.accent, 230), 2.2, Qt.SolidLine, Qt.RoundCap))
+            p.setBrush(Qt.NoBrush)
+            p.drawArc(circle.adjusted(-4, -4, 4, 4), 90 * 16,
+                      -int(360 * 16 * self._progress))
+        p.end()
+
+
+# ---------------------------------------------------------------------------
+# 管理台通用小组件
+# ---------------------------------------------------------------------------
+class CameraPreview(QWidget):
+    """管理台/录入弹窗里的小预览，等比裁切 + 圆角。"""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setMinimumSize(220, 150)
+        self._pixmap: Optional[QPixmap] = None
+        self._bbox: Optional[Sequence[float]] = None
+        self._radius = 14
+        self._caption = ''
+
+    def set_frame(self, frame: Optional[np.ndarray]) -> None:
+        if frame is None or getattr(frame, 'size', 0) == 0:
+            return
+        rgb = np.ascontiguousarray(frame[:, :, ::-1]) if frame.ndim == 3 else frame
+        height, width = rgb.shape[:2]
+        image = QImage(rgb.data, width, height, width * 3, QImage.Format_RGB888).copy()
+        self._pixmap = QPixmap.fromImage(image)
+        self.update()
+
+    def set_bbox(self, bbox: Optional[Sequence[float]]) -> None:
+        self._bbox = list(bbox) if bbox is not None and len(bbox) >= 4 else None
+        self.update()
+
+    def set_caption(self, text: str) -> None:
+        self._caption = text
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        theme = THEME_MANAGER.current
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, self._radius, self._radius)
+        p.setClipPath(path)
+        p.fillRect(rect, _c(theme.bg))
+        if self._pixmap is not None:
+            pm = self._pixmap
+            sw, sh = pm.width(), pm.height()
+            tw, th = self.width(), self.height()
+            if sw / sh > tw / th:
+                ch, cw = sh, sh * tw / th
+                sx, sy = (sw - cw) / 2, 0
+            else:
+                cw, ch = sw, sw * th / tw
+                sx, sy = 0, (sh - ch) / 2
+            p.drawPixmap(rect, pm, QRectF(sx, sy, cw, ch))
+            if self._bbox:
+                k = tw / cw
+                x1 = (self._bbox[0] - sx) * k
+                y1 = (self._bbox[1] - sy) * k
+                box = QRectF(x1, y1, (self._bbox[2] - self._bbox[0]) * k,
+                             (self._bbox[3] - self._bbox[1]) * k)
+                p.setPen(QPen(_c(theme.accent, 220), 2))
+                p.drawRoundedRect(box, 8, 8)
+        else:
+            p.setPen(_c(theme.text_faint))
+            p.setFont(_font(12))
+            p.drawText(rect, Qt.AlignCenter, '等待视频流')
+        p.setClipping(False)
+        p.setPen(QPen(_c(theme.border), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(rect, self._radius, self._radius)
+        if self._caption:
+            p.setFont(_font(10, QFont.Weight.DemiBold))
+            fm = QFontMetrics(p.font())
+            w = fm.horizontalAdvance(self._caption) + 16
+            chip = QRectF(rect.left() + 10, rect.top() + 10, w, 22)
+            p.setPen(Qt.NoPen)
+            p.setBrush(_c(theme.surface_2, 220))
+            p.drawRoundedRect(chip, 11, 11)
+            p.setPen(_c(theme.accent))
+            p.drawText(chip, Qt.AlignCenter, self._caption)
+        p.end()
+
+
+class DotsRow(QWidget):
+    """口令输入点阵，8 个槽位。"""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._count = 0
+        self._slots = 8
+        self._px = 12
+        self.setFixedHeight(34)
+
+    def set_count(self, count: int) -> None:
+        self._count = max(0, min(self._slots, int(count)))
+        self.update()
+
+    def set_px(self, px: int) -> None:
+        self._px = max(8, int(px))
+        self.setFixedHeight(int(self._px * 2.8))
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        theme = THEME_MANAGER.current
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        gap = self._px * 1.05
+        total = self._slots * self._px + (self._slots - 1) * gap
+        start = (self.width() - total) / 2
+        cy = self.height() / 2
+        for i in range(self._slots):
+            cx = start + i * (self._px + gap) + self._px / 2
+            box = QRectF(cx - self._px / 2, cy - self._px / 2, self._px, self._px)
+            if i < self._count:
+                p.setPen(Qt.NoPen)
+                p.setBrush(_c(theme.accent))
+                p.drawEllipse(box)
+            else:
+                p.setPen(QPen(_c(theme.border), 1.2))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(box)
+        p.end()
+
+
+class AdminAuthSheet(QWidget):
+    """全屏遮罩 + 数字键盘 + 人脸验证；首次使用即引导设置口令。"""
+
+    unlocked = Signal()
+    cancelled = Signal()
+    faceRequested = Signal()
+
+    def __init__(self, auth, config, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.auth = auth
+        self.config = config
+        self._digits: List[str] = []
+        self._stage = 'verify'
+        self._setup_pin = ''
+        self._face_available = False
+        self._error = ''
+        self._hint = ''
+        self.setVisible(False)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self._lock_timer = QTimer(self)
+        self._lock_timer.setInterval(500)
+        self._lock_timer.timeout.connect(self._refresh_lock)
+        self._build()
+        self.apply_metrics(Metrics())
+
+    # ------------------------------------------------------------------
+    def _build(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 20, 20, 20)
+        root.addStretch(1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.card = QFrame()
+        self.card.setProperty('class', 'panel')
+        self.card.setAttribute(Qt.WA_StyledBackground, True)
+        self.card.setMaximumWidth(460)
+        row.addWidget(self.card)
+        row.addStretch(1)
+        root.addLayout(row)
+        root.addStretch(1)
+
+        box = QVBoxLayout(self.card)
+        box.setContentsMargins(30, 26, 30, 24)
+        box.setSpacing(12)
+
+        head = QHBoxLayout()
+        head.setSpacing(14)
+        self.icon = QLabel('PIN')
+        self.icon.setAlignment(Qt.AlignCenter)
+        self.icon.setFixedSize(46, 46)
+        head.addWidget(self.icon)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        self.title = QLabel('管理员验证')
+        self.title.setProperty('class', 'h1')
+        self.subtitle = QLabel('输入口令，或使用人脸验证')
+        self.subtitle.setProperty('class', 'cap')
+        titles.addWidget(self.title)
+        titles.addWidget(self.subtitle)
+        head.addLayout(titles, 1)
+        box.addLayout(head)
+
+        self.dots = DotsRow()
+        box.addWidget(self.dots)
+
+        keypad = QGridLayout()
+        keypad.setHorizontalSpacing(10)
+        keypad.setVerticalSpacing(10)
+        self.keys: List[QPushButton] = []
+        layout_map = [('1', 0, 0), ('2', 0, 1), ('3', 0, 2),
+                      ('4', 1, 0), ('5', 1, 1), ('6', 1, 2),
+                      ('7', 2, 0), ('8', 2, 1), ('9', 2, 2),
+                      ('退格', 3, 0), ('0', 3, 1), ('进入', 3, 2)]
+        for text, r, c in layout_map:
+            btn = QPushButton(text)
+            special = text in ('退格', '进入')
+            btn.setProperty('class', 'keyAction' if text == '进入' else 'key')
+            if special:
+                btn.setStyleSheet('font-size:16px;')
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setMinimumHeight(54)
+            if text == '进入':
+                btn.clicked.connect(self._submit)
+            elif text == '退格':
+                btn.clicked.connect(self._backspace)
+            else:
+                btn.clicked.connect(lambda _=False, d=text: self._digit(d))
+            keypad.addWidget(btn, r, c)
+            self.keys.append(btn)
+        box.addLayout(keypad)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        self.face_btn = QPushButton('人脸验证')
+        self.face_btn.setProperty('class', 'ghost')
+        self.face_btn.setMinimumHeight(42)
+        self.face_btn.setVisible(False)
+        self.face_btn.clicked.connect(self._request_face)
+        self.cancel_btn = QPushButton('取消')
+        self.cancel_btn.setProperty('class', 'ghost')
+        self.cancel_btn.setMinimumHeight(42)
+        self.cancel_btn.clicked.connect(self._cancel)
+        actions.addWidget(self.face_btn)
+        actions.addStretch(1)
+        actions.addWidget(self.cancel_btn)
+        box.addLayout(actions)
+
+        self.error = QLabel('')
+        self.error.setAlignment(Qt.AlignCenter)
+        self.error.setWordWrap(True)
+        self.error.setMinimumHeight(18)
+        box.addWidget(self.error)
+        self.hint = QLabel('')
+        self.hint.setProperty('class', 'cap')
+        self.hint.setAlignment(Qt.AlignCenter)
+        self.hint.setWordWrap(True)
+        box.addWidget(self.hint)
+
+    # ------------------------------------------------------------------
+    def apply_metrics(self, m: Metrics) -> None:
+        compact = m.height < 700
+        self.card.setMaximumWidth(int(min(460, max(336, m.width * 0.42))))
+        box = self.card.layout()
+        if box is not None:
+            box.setContentsMargins(*( (22, 16, 22, 14) if compact else (30, 26, 30, 24) ))
+            box.setSpacing(8 if compact else 12)
+            if box.count() >= 2:
+                keys_layout = box.itemAt(2).layout()
+                if keys_layout is not None:
+                    keys_layout.setVerticalSpacing(8 if compact else 10)
+        key_px = max(36, min(58, int(m.height * (0.072 if compact else 0.082))))
+        for btn in getattr(self, 'keys', []):
+            btn.setMinimumHeight(key_px)
+            if btn.text().isdigit():
+                btn.setStyleSheet(f'font-size:{max(16, int(key_px * 0.48))}px;')
+        self.dots.set_px(max(9, int(m.tiny * (0.95 if compact else 1.1))))
+        self.icon.setStyleSheet(
+            f'background:{_rgba(THEME_MANAGER.current.accent_soft, 0.9)};'
+            f'border-radius:14px; font-size:12px; font-weight:800;'
+            f'color:{THEME_MANAGER.current.accent};')
+        self.hint.setVisible(m.height >= 560)
+
+    def set_face_available(self, available: bool) -> None:
+        self._face_available = bool(available)
+        self.face_btn.setVisible(self._face_available and self._stage == 'verify')
+
+    # ------------------------------------------------------------------
+    def open_sheet(self, geometry: Optional[QRect] = None) -> None:
+        if geometry is not None:
+            self.setGeometry(geometry)
+        else:
+            self.setGeometry(self.parentWidget().rect())
+        self._digits.clear()
+        self._setup_pin = ''
+        self._error = ''
+        self._stage = 'verify' if self.auth.has_pin() else 'setup'
+        self.set_face_available(self._face_available)
+        self.show()
+        self.raise_()
+        self.setFocus()
+        self._refresh()
+        self._refresh_lock()
+        if self.auth.locked_for() > 0:
+            self._lock_timer.start()
+
+    def close_sheet(self) -> None:
+        self._lock_timer.stop()
+        self.hide()
+
+    def _refresh(self) -> None:
+        if self._stage == 'setup':
+            self.title.setText('设置管理员口令')
+            self.subtitle.setText('首次使用，请设置 4–8 位数字口令')
+            self._hint = '设置后，隐藏入口只对知道口令或管理员人脸的人开放'
+        elif self._stage == 'confirm':
+            self.title.setText('确认管理员口令')
+            self.subtitle.setText('再次输入以确认')
+            self._hint = '两次输入需完全一致'
+        else:
+            self.title.setText('管理员验证')
+            self.subtitle.setText('输入口令，或使用人脸验证')
+            self._hint = '连续 5 次错误将锁定 30 秒'
+        self.hint.setText(self._hint)
+        self.dots.set_count(len(self._digits))
+        self.face_btn.setVisible(self._face_available and self._stage == 'verify')
+        self._update_error()
+        self._set_enabled(self.auth.locked_for() <= 0)
+
+    def _update_error(self) -> None:
+        self.error.setText(self._error)
+        self.error.setStyleSheet(f'color:{THEME_MANAGER.current.danger}; font-size:12px;')
+
+    def _set_enabled(self, enabled: bool) -> None:
+        for btn in self.keys:
+            btn.setEnabled(enabled)
+
+    def _digit(self, digit: str) -> None:
+        if self.auth.locked_for() > 0:
+            return
+        if len(self._digits) >= 8:
+            return
+        self._digits.append(digit)
+        self._error = ''
+        self.dots.set_count(len(self._digits))
+        self._update_error()
+
+    def _backspace(self) -> None:
+        if self._digits:
+            self._digits.pop()
+            self.dots.set_count(len(self._digits))
+
+    def _submit(self) -> None:
+        if self.auth.locked_for() > 0:
+            return
+        value = ''.join(self._digits)
+        if not value:
+            self._error = '请输入口令'
+            self._update_error()
+            return
+        if self._stage == 'setup':
+            error = self._validate_pin(value)
+            if error:
+                self._error = error
+                self._digits.clear()
+                self.dots.set_count(0)
+                self._update_error()
+                return
+            self._setup_pin = value
+            self._digits.clear()
+            self._stage = 'confirm'
+            self._refresh()
+            return
+        if self._stage == 'confirm':
+            if value != self._setup_pin:
+                self._error = '两次输入不一致，请重新设置'
+                self._digits.clear()
+                self._setup_pin = ''
+                self._stage = 'setup'
+                self._refresh()
+                return
+            self.auth.set_pin(value)
+            self._digits.clear()
+            self.close_sheet()
+            self.unlocked.emit()
+            return
+        if self.auth.verify_pin(value):
+            self.auth.reset_attempts()
+            self._digits.clear()
+            self.close_sheet()
+            self.unlocked.emit()
+        else:
+            remaining = self.auth.register_failure()
+            self._digits.clear()
+            self.dots.set_count(0)
+            if remaining <= 0:
+                self._error = '错误次数过多，已锁定 30 秒'
+                self._lock_timer.start()
+            else:
+                self._error = f'口令不正确，还可尝试 {remaining} 次'
+            self._refresh_lock()
+
+    def _validate_pin(self, pin: str) -> str:
+        from .auth import validate_pin
+        return validate_pin(pin)
+
+    def _refresh_lock(self) -> None:
+        remaining = self.auth.locked_for()
+        if remaining > 0:
+            self._set_enabled(False)
+            self.error.setText(f'已锁定，剩余 {int(remaining) + 1} 秒')
+            self._update_error()
+        else:
+            self._lock_timer.stop()
+            self._set_enabled(True)
+            if self._error.startswith('已锁定'):
+                self._error = ''
+            self._update_error()
+
+    def _request_face(self) -> None:
+        self._error = '请正对摄像头…'
+        self._update_error()
+        self.faceRequested.emit()
+
+    def face_result(self, ok: bool, text: str = '') -> None:
+        if ok:
+            self.auth.reset_attempts()
+            self.close_sheet()
+            self.unlocked.emit()
+        else:
+            self._error = text or '人脸验证未通过，请重试或使用口令'
+            self._update_error()
+
+    def _cancel(self) -> None:
+        self.close_sheet()
+        self.cancelled.emit()
+
+    # ------------------------------------------------------------------
+    def keyPressEvent(self, event) -> None:
+        text = event.text()
+        if text.isdigit():
+            self._digit(text)
+        elif event.key() in (Qt.Key_Backspace, Qt.Key_Delete):
+            self._backspace()
+        elif event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self._submit()
+        elif event.key() == Qt.Key_Escape:
+            self._cancel()
+        else:
+            super().keyPressEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(0, 0, 0, 200))
+        p.end()
+
+    def mousePressEvent(self, event) -> None:
+        # 点击卡片外区域不关闭，避免误触丢失输入；只能显式取消
+        super().mousePressEvent(event)

@@ -1,0 +1,987 @@
+"""全屏管理台：与识别画面完全分离，只在通过认证后整屏接管。
+
+设计原则
+--------
+- **不在识别页里塞设置**：管理台是一整套独立界面，退出后回到纯识别；
+- **整屏三栏**：左侧图标导航、顶部状态与自动锁定、右侧内容滚动区；
+- **小屏可用**：1024×600 下导航收窄为 84px，内容全部放进 QScrollArea；
+- **所有操作可回退**：参数保存后立即生效，人脸录入三帧取均值，删除需选中行。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
+                               QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+                               QLineEdit, QPushButton, QScrollArea, QSizePolicy, QSlider,
+                               QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem,
+                               QVBoxLayout, QWidget)
+
+from ui_kit import (THEMES, THEME_MANAGER, Card, MetricTile, SectionHeader, StatusPill,
+                    theme_names)
+from version import CURRENT_VERSION
+
+from .auth import AdminAuth, AdminSession, face_template
+from .tokens import LAYOUT_LABELS, EXPOSURE_LABELS, admin_metrics
+from .widgets import CameraPreview, RailButton, _c, _font, _rgba
+
+
+class AdminBackdrop(QWidget):
+    """管理台背景：纯色 + 细网格 + 顶部一层极淡光晕，不跑动画。"""
+
+    def paintEvent(self, event) -> None:
+        theme = THEME_MANAGER.current
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(theme.bg))
+        p.setPen(QPen(_c(theme.accent, 10), 1))
+        step = 56
+        for x in range(0, self.width(), step):
+            p.drawLine(x, 0, x, self.height())
+        for y in range(0, self.height(), step):
+            p.drawLine(0, y, self.width(), y)
+        from PySide6.QtGui import QLinearGradient, QBrush
+        grad = QLinearGradient(0, 0, 0, max(1, self.height() * 0.45))
+        grad.setColorAt(0, _c(theme.accent, 18))
+        grad.setColorAt(1, _c(theme.accent, 0))
+        p.fillRect(self.rect(), QBrush(grad))
+        p.end()
+
+
+class ThemeSwatch(QPushButton):
+    """可视化主题卡片：底色 + 主色条 + 名称。"""
+
+    def __init__(self, key: str, name: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.theme_key = key
+        self.theme_name = name
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMinimumSize(150, 92)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setToolTip(f'切换为「{name}」')
+
+    def paintEvent(self, event) -> None:
+        theme = THEMES.get(self.theme_key, THEME_MANAGER.current)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        p.setPen(QPen(_c(THEME_MANAGER.current.accent if self.isChecked()
+                         else THEME_MANAGER.current.border, 220), 2))
+        p.setBrush(QColor(theme.bg))
+        p.drawRoundedRect(rect, 14, 14)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(theme.accent))
+        p.drawRoundedRect(QRectF(rect.left() + 12, rect.top() + 12, 30, 5), 2.5, 2.5)
+        p.setBrush(QColor(theme.surface_2))
+        p.drawRoundedRect(QRectF(rect.left() + 12, rect.top() + 26,
+                                 rect.width() * 0.5, 10), 5, 5)
+        p.setBrush(QColor(theme.border))
+        p.drawRoundedRect(QRectF(rect.left() + 12, rect.top() + 42,
+                                 rect.width() * 0.34, 8), 4, 4)
+        p.setFont(_font(13, QFont.Weight.DemiBold))
+        p.setPen(QColor(theme.text))
+        p.drawText(QRectF(rect.left() + 12, rect.bottom() - 30, rect.width() - 24, 22),
+                   Qt.AlignLeft | Qt.AlignVCenter, self.theme_name)
+        if self.isChecked():
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(theme.accent))
+            p.drawEllipse(QRectF(rect.right() - 22, rect.top() + 10, 10, 10))
+        p.end()
+
+
+class AdminConsole(QWidget):
+    """整屏管理台。"""
+
+    lockRequested = Signal()
+    themeRequested = Signal(str)
+    subjectsChanged = Signal()
+    message = Signal(str, str)
+
+    def __init__(self, config, repo, events, auth: AdminAuth,
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.config = config
+        self.repo = repo
+        self.events = events
+        self.auth = auth
+        self._session: Optional[AdminSession] = None
+        self._frame: Optional[np.ndarray] = None
+        self._engine = None
+        self.model_provider = None
+        self.pool = None
+        self._nav_buttons: List[QPushButton] = []
+        self.setAttribute(Qt.WA_StyledBackground, False)
+        self._build()
+        self.refresh()
+
+    # ------------------------------------------------------------------
+    # 构建
+    # ------------------------------------------------------------------
+    def _build(self) -> None:
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self.backdrop = AdminBackdrop(self)
+        self.backdrop.lower()
+
+        # 左侧导航
+        self.rail = QFrame(self)
+        self.rail.setObjectName('AdminRail')
+        self.rail.setFixedWidth(104)
+        rail_box = QVBoxLayout(self.rail)
+        rail_box.setContentsMargins(10, 18, 10, 16)
+        rail_box.setSpacing(8)
+        self.logo = QLabel('CB')
+        self.logo.setAlignment(Qt.AlignCenter)
+        self.logo.setFixedSize(44, 44)
+        self.logo.setStyleSheet(
+            f'background:{_rgba(THEME_MANAGER.current.accent, 0.16)};'
+            f'color:{THEME_MANAGER.current.accent}; border-radius:12px;'
+            f'font-size:15px; font-weight:800; letter-spacing:1px;')
+        rail_box.addWidget(self.logo, 0, Qt.AlignHCenter)
+        rail_box.addSpacing(10)
+
+        self.stack = QStackedWidget(self)
+        items = (('overview', '概览'), ('people', '人员'), ('params', '参数'),
+                 ('appearance', '外观'), ('system', '系统'))
+        for idx, (kind, label) in enumerate(items):
+            btn = RailButton(kind, label)
+            btn.clicked.connect(lambda _=False, i=idx: self._show_page(i))
+            rail_box.addWidget(btn)
+            self._nav_buttons.append(btn)
+        self._nav_buttons[0].setChecked(True)
+        rail_box.addStretch(1)
+        self.lock_btn = RailButton('lock', '锁定')
+        self.lock_btn.clicked.connect(self.lockRequested.emit)
+        rail_box.addWidget(self.lock_btn)
+        root.addWidget(self.rail)
+
+        # 右侧内容
+        content = QWidget(self)
+        content.setObjectName('AdminContent')
+        root.addWidget(content, 1)
+        outer = QVBoxLayout(content)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        header = QWidget(content)
+        header.setFixedHeight(78)
+        head = QHBoxLayout(header)
+        head.setContentsMargins(26, 14, 24, 12)
+        head.setSpacing(14)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        self.title = QLabel('管理中心')
+        self.title.setProperty('class', 'h1')
+        self.subtitle = QLabel('')
+        self.subtitle.setProperty('class', 'cap')
+        titles.addWidget(self.title)
+        titles.addWidget(self.subtitle)
+        head.addLayout(titles)
+        head.addStretch(1)
+        self.session_pill = StatusPill('已解锁', 'ok')
+        head.addWidget(self.session_pill)
+        self.countdown = QLabel('自动锁定 02:00')
+        self.countdown.setProperty('class', 'cap')
+        head.addWidget(self.countdown)
+        self.back_btn = QPushButton('锁定并返回识别')
+        self.back_btn.setProperty('class', 'primary')
+        self.back_btn.setMinimumHeight(38)
+        self.back_btn.clicked.connect(self.lockRequested.emit)
+        head.addWidget(self.back_btn)
+        outer.addWidget(header)
+
+        self.pages = QStackedWidget(content)
+        outer.addWidget(self.pages, 1)
+        self.pages.addWidget(self._scroll(self._build_overview()))
+        self.pages.addWidget(self._scroll(self._build_people()))
+        self.pages.addWidget(self._scroll(self._build_params()))
+        self.pages.addWidget(self._scroll(self._build_appearance()))
+        self.pages.addWidget(self._scroll(self._build_system()))
+
+        self._session_timer = QTimer(self)
+        self._session_timer.setInterval(1000)
+        self._session_timer.timeout.connect(self._tick_session)
+
+    def _scroll(self, body: QWidget) -> QScrollArea:
+        area = QScrollArea(self)
+        area.setProperty('class', 'page')
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        area.setWidget(body)
+        return area
+
+    def _page(self) -> QWidget:
+        page = QWidget()
+        page.setProperty('class', 'pageBody')
+        box = QVBoxLayout(page)
+        box.setContentsMargins(26, 10, 26, 24)
+        box.setSpacing(16)
+        return page
+
+    # ------------------------------------------------------------------
+    # 概览
+    # ------------------------------------------------------------------
+    def _build_overview(self) -> QWidget:
+        page = self._page()
+        box = page.layout()
+        tiles = QHBoxLayout()
+        tiles.setSpacing(12)
+        self.tile_total = MetricTile('今日通行', '0', '含拒绝')
+        self.tile_pass = MetricTile('通过', '0', '已放行')
+        self.tile_deny = MetricTile('拒绝', '0', '未匹配/活体失败')
+        self.tile_subjects = MetricTile('在册人员', '0', '人脸 + 多模态')
+        for tile in (self.tile_total, self.tile_pass, self.tile_deny, self.tile_subjects):
+            tiles.addWidget(tile)
+        box.addLayout(tiles)
+
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        recent = Card()
+        rl = QVBoxLayout(recent)
+        rl.setContentsMargins(18, 16, 18, 14)
+        rl.setSpacing(10)
+        bar = QHBoxLayout()
+        bar.addWidget(SectionHeader('最近事件', '本机 SQLite · 断网不丢'))
+        bar.addStretch(1)
+        refresh = QPushButton('刷新')
+        refresh.setProperty('class', 'ghost')
+        refresh.clicked.connect(self.refresh)
+        bar.addWidget(refresh)
+        rl.addLayout(bar)
+        self.recent_table = QTableWidget(0, 4)
+        self.recent_table.setHorizontalHeaderLabels(['时间', '主体', '模态', '结果'])
+        self._style_table(self.recent_table)
+        header = self.recent_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        rl.addWidget(self.recent_table, 1)
+        row.addWidget(recent, 3)
+
+        preview_card = Card()
+        pl = QVBoxLayout(preview_card)
+        pl.setContentsMargins(16, 14, 16, 14)
+        pl.setSpacing(10)
+        pl.addWidget(SectionHeader('实时画面', '用于核对机位与识别质量'))
+        self.preview = CameraPreview()
+        self.preview.setMinimumHeight(190)
+        self.preview.set_caption('PREVIEW')
+        pl.addWidget(self.preview, 1)
+        pills = QHBoxLayout()
+        pills.setSpacing(8)
+        self.engine_pill = StatusPill('引擎待检测', 'idle')
+        self.camera_pill = StatusPill('视频流待检测', 'idle')
+        pills.addWidget(self.engine_pill)
+        pills.addWidget(self.camera_pill)
+        pills.addStretch(1)
+        pl.addLayout(pills)
+        row.addWidget(preview_card, 2)
+        box.addLayout(row, 1)
+        page.setMinimumHeight(560)
+        return page
+
+    def _style_table(self, table: QTableWidget) -> None:
+        table.verticalHeader().setVisible(False)
+        table.setShowGrid(False)
+        table.setAlternatingRowColors(True)
+        table.setSelectionBehavior(QTableWidget.SelectRows)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setMinimumHeight(180)
+
+    # ------------------------------------------------------------------
+    # 人员
+    # ------------------------------------------------------------------
+    def _build_people(self) -> QWidget:
+        page = self._page()
+        box = page.layout()
+        card = Card()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(10)
+        bar.addWidget(SectionHeader('人员与模板', '删除会同时清理人脸库与多模态模板'))
+        bar.addStretch(1)
+        self.people_filter = QLineEdit()
+        self.people_filter.setPlaceholderText('搜索姓名')
+        self.people_filter.setProperty('class', 'search')
+        self.people_filter.setFixedWidth(200)
+        self.people_filter.textChanged.connect(self._filter_people)
+        bar.addWidget(self.people_filter)
+        self.enroll_btn = QPushButton('＋ 录入人脸')
+        self.enroll_btn.setProperty('class', 'primary')
+        self.enroll_btn.setMinimumHeight(36)
+        self.enroll_btn.clicked.connect(self._open_enroll)
+        bar.addWidget(self.enroll_btn)
+        self.del_btn = QPushButton('删除选中')
+        self.del_btn.setProperty('class', 'danger')
+        self.del_btn.setMinimumHeight(36)
+        self.del_btn.clicked.connect(self._delete_selected)
+        bar.addWidget(self.del_btn)
+        layout.addLayout(bar)
+
+        self.people_table = QTableWidget(0, 4)
+        self.people_table.setHorizontalHeaderLabels(['主体', '人脸模板', '多模态模板', '最近更新'])
+        self._style_table(self.people_table)
+        header = self.people_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        for i in (1, 2, 3):
+            header.setSectionResizeMode(i, QHeaderView.ResizeToContents)
+        layout.addWidget(self.people_table, 1)
+
+        self.people_empty = QLabel('还没有录入人员。点击「录入人脸」开始，采集 3 帧可提升质量。')
+        self.people_empty.setProperty('class', 'cap')
+        self.people_empty.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.people_empty)
+        box.addWidget(card, 1)
+        page.setMinimumHeight(520)
+        return page
+
+    # ------------------------------------------------------------------
+    # 参数
+    # ------------------------------------------------------------------
+    def _build_params(self) -> QWidget:
+        page = self._page()
+        box = page.layout()
+        card = Card()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(16)
+        layout.addWidget(SectionHeader('识别参数', '修改保存后立即生效；阈值过低会增加误识风险'))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(28)
+        grid.setVerticalSpacing(16)
+        grid.setColumnStretch(1, 1)
+
+        self.threshold_slider = QSlider(Qt.Horizontal)
+        self.threshold_slider.setRange(20, 85)
+        self.threshold_slider.setValue(int(self.config.get_float('Kiosk', 'threshold', 0.40) * 100))
+        self.threshold_value = QLabel(f'{self.threshold_slider.value() / 100:.2f}')
+        self.threshold_value.setProperty('class', 'code')
+        grid.addWidget(QLabel('人脸 1:N 相似度阈值'), 0, 0)
+        row = QHBoxLayout()
+        row.addWidget(self.threshold_slider, 1)
+        row.addWidget(self.threshold_value)
+        grid.addLayout(row, 0, 1)
+
+        self.live_combo = QComboBox()
+        self.live_combo.addItems(['strict', 'degraded', 'off'])
+        self.live_combo.setCurrentText(self.config.get('Kiosk', 'liveness_mode', 'strict'))
+        grid.addWidget(QLabel('活体检测模式'), 1, 0)
+        grid.addWidget(self.live_combo, 1, 1)
+
+        self.live_threshold = QSlider(Qt.Horizontal)
+        self.live_threshold.setRange(40, 95)
+        self.live_threshold.setValue(
+            int(self.config.get_float('Kiosk', 'liveness_threshold', 0.72) * 100))
+        self.live_value = QLabel(f'{self.live_threshold.value() / 100:.2f}')
+        self.live_value.setProperty('class', 'code')
+        grid.addWidget(QLabel('活体阈值'), 2, 0)
+        row2 = QHBoxLayout()
+        row2.addWidget(self.live_threshold, 1)
+        row2.addWidget(self.live_value)
+        grid.addLayout(row2, 2, 1)
+
+        self.cooldown_spin = QDoubleSpinBox()
+        self.cooldown_spin.setRange(0.5, 30.0)
+        self.cooldown_spin.setSingleStep(0.5)
+        self.cooldown_spin.setValue(self.config.get_float('Kiosk', 'cooldown', 3.0))
+        self.cooldown_spin.setSuffix(' 秒')
+        grid.addWidget(QLabel('同一人重复识别冷却'), 3, 0)
+        grid.addWidget(self.cooldown_spin, 3, 1)
+
+        self.camera_spin = QSpinBox()
+        self.camera_spin.setRange(0, 8)
+        self.camera_spin.setValue(self.config.get_int('Kiosk', 'camera_index', 0))
+        grid.addWidget(QLabel('摄像头索引（重启生效）'), 4, 0)
+        grid.addWidget(self.camera_spin, 4, 1)
+
+        self.mirror_check = QCheckBox('前置摄像头镜像画面')
+        self.mirror_check.setChecked(self.config.get_bool('Terminal', 'mirror', True))
+        grid.addWidget(QLabel('画面方向'), 5, 0)
+        grid.addWidget(self.mirror_check, 5, 1)
+        layout.addLayout(grid)
+        self.param_pill = StatusPill('参数未修改', 'idle')
+        layout.addWidget(self.param_pill, alignment=Qt.AlignLeft)
+        row3 = QHBoxLayout()
+        save = QPushButton('保存并生效')
+        save.setProperty('class', 'primary')
+        save.setMaximumWidth(180)
+        save.setMinimumHeight(38)
+        save.clicked.connect(self._save_params)
+        row3.addWidget(save)
+        row3.addStretch(1)
+        layout.addLayout(row3)
+        layout.addStretch(1)
+        box.addWidget(card)
+        box.addStretch(1)
+        self.threshold_slider.valueChanged.connect(
+            lambda v: self.threshold_value.setText(f'{v / 100:.2f}'))
+        self.live_threshold.valueChanged.connect(
+            lambda v: self.live_value.setText(f'{v / 100:.2f}'))
+        return page
+
+    # ------------------------------------------------------------------
+    # 外观
+    # ------------------------------------------------------------------
+    def _build_appearance(self) -> QWidget:
+        page = self._page()
+        box = page.layout()
+        card = Card()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(14)
+        layout.addWidget(SectionHeader('外观主题', '点击即时切换，写入配置后重启仍生效'))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(12)
+        self._swatches: List[ThemeSwatch] = []
+        current = self.config.get('UI', 'theme', 'obsidian')
+        for idx, (key, name) in enumerate(theme_names()):
+            swatch = ThemeSwatch(key, name)
+            swatch.setChecked(key == current)
+            swatch.clicked.connect(lambda _=False, k=key: self._apply_theme(k))
+            grid.addWidget(swatch, idx // 2, idx % 2)
+            self._swatches.append(swatch)
+        layout.addLayout(grid)
+        hint = QLabel('深空青 / 极光紫 / 熔金橙适合门禁机常亮；晨雾白适合前台办公环境。'
+                      '主题即时生效，管理台与识别界面同步。')
+        hint.setProperty('class', 'cap')
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        layout.addStretch(1)
+        box.addWidget(card)
+
+        deploy = Card()
+        dl = QVBoxLayout(deploy)
+        dl.setContentsMargins(22, 20, 22, 18)
+        dl.setSpacing(12)
+        dl.addWidget(SectionHeader('部署形态', 'config.ini · [Terminal] 段，重启终端生效'))
+        grid2 = QGridLayout()
+        grid2.setHorizontalSpacing(30)
+        grid2.setVerticalSpacing(9)
+        self.deploy_labels: Dict[str, QLabel] = {}
+        for row, key in enumerate(('界面布局', '暴露模式', '隐藏入口', '入口手势', '画面镜像')):
+            cap = QLabel(key)
+            cap.setProperty('class', 'cap')
+            value = QLabel('—')
+            value.setProperty('class', 'code')
+            grid2.addWidget(cap, row, 0)
+            grid2.addWidget(value, row, 1)
+            self.deploy_labels[key] = value
+        grid2.setColumnStretch(1, 1)
+        dl.addLayout(grid2)
+        note = QLabel('入口建议：触摸屏用 longpress（长按 1.1 秒），鼠标用 triple；'
+                      '入口位置 statusbar 需要当前布局有底部状态栏。')
+        note.setProperty('class', 'cap')
+        note.setWordWrap(True)
+        dl.addWidget(note)
+        box.addWidget(deploy)
+        box.addStretch(1)
+        page.setMinimumHeight(420)
+        return page
+
+    # ------------------------------------------------------------------
+    # 系统
+    # ------------------------------------------------------------------
+    def _build_system(self) -> QWidget:
+        page = self._page()
+        box = page.layout()
+
+        info = Card()
+        il = QVBoxLayout(info)
+        il.setContentsMargins(22, 20, 22, 18)
+        il.setSpacing(12)
+        il.addWidget(SectionHeader('系统信息', '版本、设备与部署形态'))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(30)
+        grid.setVerticalSpacing(9)
+        self.sys_labels: Dict[str, QLabel] = {}
+        for row, key in enumerate(('版本', '设备 ID', '界面布局', '暴露模式',
+                                   '隐藏入口', '人脸引擎', '数据库', '管理员人脸')):
+            cap = QLabel(key)
+            cap.setProperty('class', 'cap')
+            value = QLabel('—')
+            value.setProperty('class', 'code')
+            value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            grid.addWidget(cap, row, 0)
+            grid.addWidget(value, row, 1)
+            self.sys_labels[key] = value
+        grid.setColumnStretch(1, 1)
+        il.addLayout(grid)
+        box.addWidget(info)
+
+        security = Card()
+        sl = QVBoxLayout(security)
+        sl.setContentsMargins(22, 20, 22, 18)
+        sl.setSpacing(12)
+        sl.addWidget(SectionHeader('管理员安全', '口令用于隐藏入口，人脸只存在本机且不进通行库'))
+        pin_row = QHBoxLayout()
+        pin_row.setSpacing(10)
+        self.new_pin = QLineEdit()
+        self.new_pin.setPlaceholderText('新口令（4–8 位数字）')
+        self.new_pin.setEchoMode(QLineEdit.Password)
+        self.new_pin.setMaxLength(8)
+        self.confirm_pin = QLineEdit()
+        self.confirm_pin.setPlaceholderText('再次输入')
+        self.confirm_pin.setEchoMode(QLineEdit.Password)
+        self.confirm_pin.setMaxLength(8)
+        save_pin = QPushButton('更新口令')
+        save_pin.setMinimumHeight(36)
+        save_pin.clicked.connect(self._save_pin)
+        pin_row.addWidget(self.new_pin, 1)
+        pin_row.addWidget(self.confirm_pin, 1)
+        pin_row.addWidget(save_pin)
+        sl.addLayout(pin_row)
+
+        face_row = QHBoxLayout()
+        face_row.setSpacing(10)
+        self.face_state = QLabel('管理员人脸：未录入')
+        self.face_state.setProperty('class', 'cap')
+        face_row.addWidget(self.face_state, 1)
+        enroll_face = QPushButton('录入管理员人脸')
+        enroll_face.setMinimumHeight(36)
+        enroll_face.clicked.connect(lambda: self._open_enroll(admin_face=True))
+        remove_face = QPushButton('移除')
+        remove_face.setProperty('class', 'danger')
+        remove_face.setMinimumHeight(36)
+        remove_face.clicked.connect(self._remove_admin_face)
+        face_row.addWidget(enroll_face)
+        face_row.addWidget(remove_face)
+        sl.addLayout(face_row)
+        box.addWidget(security)
+
+        behavior = Card()
+        bl = QVBoxLayout(behavior)
+        bl.setContentsMargins(22, 20, 22, 18)
+        bl.setSpacing(12)
+        bl.addWidget(SectionHeader('管理台行为', '无人操作时自动退回识别界面'))
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        row.addWidget(QLabel('自动锁定'))
+        self.idle_spin = QSpinBox()
+        self.idle_spin.setRange(30, 900)
+        self.idle_spin.setSingleStep(30)
+        self.idle_spin.setSuffix(' 秒')
+        self.idle_spin.setValue(self.config.get_int('Terminal', 'admin_idle_timeout', 120))
+        row.addWidget(self.idle_spin)
+        save_idle = QPushButton('保存')
+        save_idle.setMinimumHeight(34)
+        save_idle.clicked.connect(self._save_idle)
+        row.addWidget(save_idle)
+        row.addStretch(1)
+        bl.addLayout(row)
+        tip = QLabel('部署形态（布局 / 暴露模式 / 隐藏入口）在 config.ini 的 [Terminal] 段修改，'
+                     '重启终端生效；管理台只做运行期可安全调整的设置。')
+        tip.setProperty('class', 'cap')
+        tip.setWordWrap(True)
+        bl.addWidget(tip)
+        box.addWidget(behavior)
+        box.addStretch(1)
+        page.setMinimumHeight(600)
+        return page
+
+    # ------------------------------------------------------------------
+    # 生命周期
+    # ------------------------------------------------------------------
+    def activate(self) -> None:
+        self._session = self.auth.make_session()
+        self._session_timer.start()
+        self._tick_session()
+        self.refresh()
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
+    def deactivate(self) -> None:
+        self._session_timer.stop()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:
+        if self._session is not None and event.type() in (
+                QEvent.Type.MouseButtonPress, QEvent.Type.KeyPress,
+                QEvent.Type.Wheel, QEvent.Type.TouchBegin):
+            self._session.touch()
+        return super().eventFilter(obj, event)
+
+    def _tick_session(self) -> None:
+        if self._session is None:
+            return
+        remaining = int(self._session.remaining())
+        self.countdown.setText(f'自动锁定 {remaining // 60:02d}:{remaining % 60:02d}')
+        if self._session.expired():
+            self._session_timer.stop()
+            self.lockRequested.emit()
+
+    def _show_page(self, index: int) -> None:
+        for i, btn in enumerate(self._nav_buttons):
+            btn.setChecked(i == index)
+        self.pages.setCurrentIndex(index)
+        titles = ('概览', '人员与模板', '识别参数', '外观主题', '系统与安全')
+        self.title.setText(titles[index] if 0 <= index < len(titles) else '管理中心')
+        if self._session is not None:
+            self._session.touch()
+
+    # ------------------------------------------------------------------
+    # 数据刷新
+    # ------------------------------------------------------------------
+    def set_frame(self, frame) -> None:
+        self._frame = frame
+        if frame is not None:
+            self.preview.set_frame(frame)
+
+    def set_camera_status(self, text: str, ok: bool) -> None:
+        self.camera_pill.set_state('ok' if ok else 'warn', '视频流在线' if ok else '视频流异常')
+        self.camera_pill.setToolTip(text)
+
+    def set_engine_status(self, text: str, ok: bool) -> None:
+        self.engine_pill.set_state('ok' if ok else 'warn', '引擎就绪' if ok else '引擎降级')
+        self.engine_pill.setToolTip(text)
+
+    def current_frame(self) -> Optional[np.ndarray]:
+        return None if self._frame is None else self._frame.copy()
+
+    def face_engine(self):
+        if self._engine is None:
+            from biometrics.engines.face import FaceEngine
+            self._engine = FaceEngine()
+        if self.model_provider is not None:
+            model = self.model_provider()
+            if model is not None and getattr(self._engine, '_app', None) is None:
+                self._engine.set_model(model)
+        return self._engine
+
+    def refresh(self) -> None:
+        stats = self.events.stats_today()
+        names = self.repo.names()
+        bio = self.repo.bio_summary() or {}
+        self.tile_total.set_value(str(stats.get('total', 0)))
+        self.tile_pass.set_value(str(stats.get('passed', 0)))
+        self.tile_deny.set_value(str(stats.get('denied', 0)))
+        self.tile_subjects.set_value(str(len(names)))
+
+        events = self.events.recent(limit=12)
+        self.recent_table.setRowCount(len(events))
+        for row, event in enumerate(events):
+            when = datetime.fromtimestamp(event.ts).strftime('%m-%d %H:%M:%S')
+            values = [when, event.subject, event.modality,
+                      '通过' if event.passed else '拒绝']
+            for col, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(Qt.AlignVCenter |
+                                      (Qt.AlignLeft if col == 1 else Qt.AlignCenter))
+                if col == 3:
+                    item.setForeground(QColor(THEME_MANAGER.current.success if event.passed
+                                              else THEME_MANAGER.current.danger))
+                self.recent_table.setItem(row, col, item)
+
+        self.people_table.setRowCount(len(names))
+        for row, name in enumerate(names):
+            has_face = self.repo.embedding(name) is not None
+            mods = 0
+            try:
+                if self.repo.bio_store:
+                    mods = len(self.repo.bio_store.modalities_of(name))
+            except Exception:
+                mods = 0
+            values = [name, '有' if has_face else '—', str(mods), '—']
+            for col, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(Qt.AlignVCenter |
+                                      (Qt.AlignLeft if col == 0 else Qt.AlignCenter))
+                self.people_table.setItem(row, col, item)
+        self.people_empty.setVisible(not names)
+        self._filter_people(self.people_filter.text())
+
+        self.sys_labels['版本'].setText(f'v{CURRENT_VERSION}')
+        self.sys_labels['设备 ID'].setText(self.config.get('Kiosk', 'device_id', 'EDGE-KIOSK-01'))
+        layout_key = self.config.get('Terminal', 'layout', 'auto')
+        self.sys_labels['界面布局'].setText(
+            f'{layout_key} · {LAYOUT_LABELS.get(layout_key, "按窗口自动")}')
+        exposure = self.config.get('Terminal', 'exposure', 'hidden')
+        self.sys_labels['暴露模式'].setText(EXPOSURE_LABELS.get(exposure, exposure))
+        entry = self.config.get('Terminal', 'entry', 'corner')
+        gesture = self.config.get('Terminal', 'entry_gesture', 'longpress')
+        self.sys_labels['隐藏入口'].setText(f'{entry} / {gesture}')
+        self.sys_labels['人脸引擎'].setText('InsightFace buffalo_l（惰性加载）')
+        self.sys_labels['数据库'].setText('SQLite WAL · dd/kiosk_events.db')
+        self.sys_labels['管理员人脸'].setText('已录入' if self.auth.has_face() else '未录入')
+        self.face_state.setText(f'管理员人脸：{"已录入，可用于免口令进入" if self.auth.has_face() else "未录入"}')
+        if getattr(self, 'deploy_labels', None):
+            entry_visible = self.config.get_bool('Terminal', 'entry_visible', True)
+            self.deploy_labels['界面布局'].setText(
+                f'{layout_key} · {LAYOUT_LABELS.get(layout_key, "按窗口自动")}')
+            self.deploy_labels['暴露模式'].setText(EXPOSURE_LABELS.get(exposure, exposure))
+            self.deploy_labels['隐藏入口'].setText(
+                f'{entry}' + ('（隐形热区）' if not entry_visible else ''))
+            self.deploy_labels['入口手势'].setText(gesture)
+            self.deploy_labels['画面镜像'].setText(
+                '开启' if self.config.get_bool('Terminal', 'mirror', True) else '关闭')
+        self.subtitle.setText(
+            f'{self.config.get("Kiosk", "company", "Caos BioGuard")} · '
+            f'{self.config.get("Kiosk", "device_id", "EDGE-KIOSK-01")} · '
+            f'{LAYOUT_LABELS.get(layout_key, "自动布局")}')
+
+    # ------------------------------------------------------------------
+    # 操作
+    # ------------------------------------------------------------------
+    def _filter_people(self, text: str) -> None:
+        needle = (text or '').strip().lower()
+        for row in range(self.people_table.rowCount()):
+            item = self.people_table.item(row, 0)
+            self.people_table.setRowHidden(
+                row, bool(needle) and (item is None or needle not in item.text().lower()))
+
+    def _delete_selected(self) -> None:
+        rows = sorted({index.row() for index in self.people_table.selectedIndexes()})
+        if not rows:
+            self.message.emit('请先选择要删除的主体', 'warn')
+            return
+        names = []
+        for row in rows:
+            item = self.people_table.item(row, 0)
+            if item is not None:
+                names.append(item.text())
+        for name in names:
+            self.repo.remove(name)
+        self.message.emit(f'已删除 {len(names)} 个主体及其模板', 'ok')
+        self.refresh()
+        self.subjectsChanged.emit()
+
+    def _save_params(self) -> None:
+        self.config.set('Kiosk', 'threshold', f'{self.threshold_slider.value() / 100:.2f}')
+        self.config.set('Kiosk', 'liveness_mode', self.live_combo.currentText())
+        self.config.set('Kiosk', 'liveness_threshold',
+                        f'{self.live_threshold.value() / 100:.2f}')
+        self.config.set('Kiosk', 'cooldown', f'{self.cooldown_spin.value():.1f}')
+        self.config.set('Kiosk', 'camera_index', str(self.camera_spin.value()))
+        self.config.set('Terminal', 'mirror', '1' if self.mirror_check.isChecked() else '0')
+        self.param_pill.set_state('ok', '已保存')
+        self.message.emit('识别参数已保存（摄像头索引重启后生效）', 'ok')
+        self.subjectsChanged.emit()
+
+    def _save_pin(self) -> None:
+        from .auth import validate_pin
+        pin = self.new_pin.text().strip()
+        confirm = self.confirm_pin.text().strip()
+        error = validate_pin(pin)
+        if error:
+            self.message.emit(error, 'danger')
+            return
+        if pin != confirm:
+            self.message.emit('两次输入的口令不一致', 'danger')
+            return
+        self.auth.set_pin(pin)
+        self.new_pin.clear()
+        self.confirm_pin.clear()
+        self.message.emit('管理员口令已更新', 'ok')
+
+    def _save_idle(self) -> None:
+        self.config.set('Terminal', 'admin_idle_timeout', str(self.idle_spin.value()))
+        if self._session is not None:
+            self._session.timeout = float(self.idle_spin.value())
+        self.message.emit('自动锁定时间已更新', 'ok')
+
+    def _remove_admin_face(self) -> None:
+        if not self.auth.has_face():
+            self.message.emit('尚未录入管理员人脸', 'info')
+            return
+        self.auth.clear_face()
+        self.refresh()
+        self.message.emit('管理员人脸已移除，之后仅可用口令进入', 'ok')
+
+    def _apply_theme(self, key: str) -> None:
+        for swatch in self._swatches:
+            swatch.setChecked(swatch.theme_key == key)
+        self.themeRequested.emit(key)
+
+    def _open_enroll(self, admin_face: bool = False) -> None:
+        if self._frame is None:
+            self.message.emit('视频流未就绪，暂时无法录入', 'warn')
+            return
+        dialog = EnrollDialog(self, admin_face=admin_face, parent=self)
+        if dialog.exec() == QDialog.Accepted:
+            self.refresh()
+            self.subjectsChanged.emit()
+
+    # ------------------------------------------------------------------
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.backdrop.setGeometry(self.rect())
+        compact = self.width() < 1000
+        self.rail.setFixedWidth(84 if compact else 104)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.backdrop.setGeometry(self.rect())
+
+
+class EnrollDialog(QDialog):
+    """三帧采集录入。``admin_face=True`` 时写入管理员人脸，而不是通行人员库。"""
+
+    def __init__(self, console: AdminConsole, admin_face: bool = False,
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent or console)
+        self.console = console
+        self.admin_face = admin_face
+        self._embeddings: List[np.ndarray] = []
+        self._crops: List[np.ndarray] = []
+        self._qualities: List[float] = []
+        self._busy = False
+        self.setWindowTitle('录入管理员人脸' if admin_face else '录入人员人脸')
+        self.setModal(True)
+        self.setMinimumWidth(560)
+        self._build()
+        self._tick_preview = QTimer(self)
+        self._tick_preview.setInterval(120)
+        self._tick_preview.timeout.connect(self._pull_frame)
+        self._tick_preview.start()
+
+    def _build(self) -> None:
+        box = QVBoxLayout(self)
+        box.setContentsMargins(24, 22, 24, 20)
+        box.setSpacing(12)
+        title = QLabel('录入管理员人脸' if self.admin_face else '录入人员人脸')
+        title.setProperty('class', 'h1')
+        box.addWidget(title)
+        hint = QLabel('正对摄像头，采集 3 帧取平均特征；管理员人脸不会进入通行库。'
+                      if self.admin_face else
+                      '输入姓名后正对摄像头，采集 3 帧取平均特征，质量越好识别越稳。')
+        hint.setProperty('class', 'cap')
+        hint.setWordWrap(True)
+        box.addWidget(hint)
+
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText('姓名（必填）')
+        self.name_edit.setVisible(not self.admin_face)
+        box.addWidget(self.name_edit)
+
+        self.preview = CameraPreview()
+        self.preview.setMinimumHeight(260)
+        self.preview.set_caption('CAPTURE')
+        box.addWidget(self.preview, 1)
+
+        self.progress = QLabel('已采集 0 / 3')
+        self.progress.setProperty('class', 'cap')
+        self.progress.setAlignment(Qt.AlignCenter)
+        box.addWidget(self.progress)
+        self.status = QLabel('')
+        self.status.setAlignment(Qt.AlignCenter)
+        self.status.setWordWrap(True)
+        box.addWidget(self.status)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.capture_btn = QPushButton('采集一帧')
+        self.capture_btn.setProperty('class', 'primary')
+        self.capture_btn.setMinimumHeight(40)
+        self.capture_btn.clicked.connect(self._capture)
+        self.finish_btn = QPushButton('保存')
+        self.finish_btn.setMinimumHeight(40)
+        self.finish_btn.setEnabled(False)
+        self.finish_btn.clicked.connect(self._finish)
+        cancel = QPushButton('取消')
+        cancel.setProperty('class', 'ghost')
+        cancel.setMinimumHeight(40)
+        cancel.clicked.connect(self.reject)
+        row.addWidget(self.capture_btn)
+        row.addWidget(self.finish_btn)
+        row.addStretch(1)
+        row.addWidget(cancel)
+        box.addLayout(row)
+
+    def _pull_frame(self) -> None:
+        frame = self.console.current_frame()
+        if frame is not None:
+            self.preview.set_frame(frame)
+
+    def _set_status(self, text: str, error: bool = False) -> None:
+        color = THEME_MANAGER.current.danger if error else THEME_MANAGER.current.text_muted
+        self.status.setStyleSheet(f'color:{color}; font-size:12px;')
+        self.status.setText(text)
+
+    def _capture(self) -> None:
+        if self._busy:
+            return
+        if not self.admin_face and not self.name_edit.text().strip():
+            self._set_status('请先填写姓名', True)
+            self.name_edit.setFocus()
+            return
+        frame = self.console.current_frame()
+        if frame is None:
+            self._set_status('视频流未就绪，请稍后重试', True)
+            return
+        self._busy = True
+        self.capture_btn.setEnabled(False)
+        self._set_status('正在提取特征…')
+        from sideUI.kiosk.workers import run_task
+
+        def job():
+            engine = self.console.face_engine()
+            return face_template(engine, frame)
+
+        def done(result: Dict[str, Any]) -> None:
+            self._busy = False
+            self.capture_btn.setEnabled(True)
+            quality = float(result.get('quality', 0))
+            if quality < 0.40:
+                self._set_status(f'质量不足（{quality:.2f}），请正对光源重试', True)
+                return
+            self._embeddings.append(np.asarray(result['embedding'], dtype=np.float32))
+            self._crops.append(result['crop'])
+            self._qualities.append(quality)
+            self.progress.setText(f'已采集 {len(self._embeddings)} / 3')
+            self.finish_btn.setEnabled(True)
+            self._set_status(f'第 {len(self._embeddings)} 帧已采集 · 质量 {quality:.2f}')
+            if len(self._embeddings) >= 3:
+                self._set_status('已采集 3 帧，可以保存', False)
+
+        def failed(text: str) -> None:
+            self._busy = False
+            self.capture_btn.setEnabled(True)
+            self._set_status(text, True)
+
+        pool = self.console.pool
+        if pool is None:
+            try:
+                done(job())
+            except Exception as exc:
+                failed(str(exc))
+            return
+        run_task(pool, job, done, failed)
+
+    def _finish(self) -> None:
+        if not self._embeddings:
+            return
+        matrix = np.stack(self._embeddings).astype(np.float32)
+        embedding = matrix.mean(axis=0)
+        embedding /= (np.linalg.norm(embedding) or 1.0)
+        quality = float(np.mean(self._qualities)) if self._qualities else 0.0
+        try:
+            if self.admin_face:
+                self.console.auth.save_face(embedding, quality)
+                self.console.message.emit('管理员人脸已更新，可在隐藏入口直接刷脸进入', 'ok')
+            else:
+                name = self.name_edit.text().strip()
+                self.console.repo.add_face(name, embedding, self._crops[-1], quality=quality)
+                self.console.message.emit(f'{name} 已录入人脸模板', 'ok')
+        except Exception as exc:
+            self._set_status(f'保存失败：{exc}', True)
+            return
+        self.accept()
+
+    def reject(self) -> None:
+        self._tick_preview.stop()
+        super().reject()

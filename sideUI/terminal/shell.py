@@ -1,0 +1,442 @@
+"""端侧终端主壳：识别界面 + 隐藏入口 + 全屏管理台 + 采集/推理线程。
+
+与旧 ``sideUI.kiosk`` 的关系
+----------------------------
+数据层（配置、事件库、主体库）与线程模型（采集/推理/任务池）直接复用，
+UI 与交互完全重写：识别页面不再承载任何设置项，管理台是独立整屏。
+"""
+
+from __future__ import annotations
+
+import sys
+import time
+from typing import Dict, Optional
+
+import numpy as np
+from PySide6.QtCore import QPoint, QRect, QThreadPool, QTimer, Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import (QApplication, QMainWindow, QStackedWidget, QVBoxLayout, QWidget)
+
+from hardware import HardwareManager
+from ui_kit import Toast, THEME_MANAGER
+from version import CURRENT_VERSION
+
+from sideUI.kiosk.data import EventStore, SubjectRepository
+from sideUI.kiosk.workers import (CameraWorker, DemoStreamWorker, FaceResult,
+                                  InferenceWorker, run_task)
+
+from .admin import AdminConsole
+from .auth import AdminAuth, check_liveness, face_template
+from .config import TerminalConfig
+from .tokens import LAYOUTS, TerminalTheme, admin_metrics, metrics_for, pick_layout
+from .view import build_view
+from .widgets import AdminAuthSheet, SecretEntry
+
+
+class TerminalWindow(QMainWindow):
+    """端侧终端窗口；``preview=True`` 时不启动任何采集/推理线程。"""
+
+    def __init__(self, config: Optional[TerminalConfig] = None,
+                 layout: Optional[str] = None,
+                 exposure: Optional[str] = None,
+                 preview: bool = False,
+                 theme: Optional[TerminalTheme] = None,
+                 allow_escape: bool = False) -> None:
+        super().__init__()
+        self.config = config or TerminalConfig()
+        self.preview = bool(preview)
+        self.allow_escape = bool(allow_escape)
+        self.exposure = exposure or self.config.exposure
+        self.layout_key = self._resolve_layout(layout)
+        self.repo = SubjectRepository(self.config)
+        self.events = EventStore()
+        self.auth = AdminAuth(self.config)
+        self._pool = QThreadPool.globalInstance()
+        self._theme = theme or TerminalTheme(QApplication.instance())
+        self._camera: Optional[CameraWorker] = None
+        self._demo: Optional[DemoStreamWorker] = None
+        self._inference: Optional[InferenceWorker] = None
+        self._face_engine_obj = None
+        self.hardware: Optional[HardwareManager] = None
+        self._last_frame: Optional[np.ndarray] = None
+        self._frame_count = 0
+        self._fps = 0.0
+        self._last_fps_count = 0
+        self._last_emit: Dict[str, float] = {}
+        self._suspended = False
+        self._shutting_down = False
+
+        self.setWindowTitle('Caos BioGuard · 端侧终端')
+        self._build()
+        if not self.preview:
+            if self.config.get_bool('Hardware', 'enabled', True):
+                try:
+                    self.hardware = HardwareManager.from_config(self.config)
+                except Exception:
+                    self.hardware = None
+            self._start_threads()
+        self._apply_theme(self.config.get('UI', 'theme', 'obsidian'), persist=False)
+
+        self._clock = QTimer(self)
+        self._clock.setInterval(1000)
+        self._clock.timeout.connect(self._tick_clock)
+        self._clock.start()
+        self._tick_clock()
+
+        self._stats_timer = QTimer(self)
+        self._stats_timer.setInterval(3000)
+        self._stats_timer.timeout.connect(self._refresh_stats)
+        self._stats_timer.start()
+        self._refresh_stats()
+
+        self._fps_timer = QTimer(self)
+        self._fps_timer.setInterval(1000)
+        self._fps_timer.timeout.connect(self._tick_fps)
+        self._fps_timer.start()
+
+        self._demo_fallback = QTimer(self)
+        self._demo_fallback.setSingleShot(True)
+        self._demo_fallback.timeout.connect(self._fallback_demo)
+        self._demo_kick = QTimer(self)
+        self._demo_kick.setSingleShot(True)
+        self._demo_kick.timeout.connect(self._start_demo)
+
+    # ------------------------------------------------------------------
+    def _resolve_layout(self, override: Optional[str]) -> str:
+        key = (override or self.config.layout or 'auto').strip().lower()
+        if key in LAYOUTS:
+            return key
+        screen = QGuiApplication.primaryScreen()
+        geometry = screen.availableGeometry() if screen is not None else None
+        if geometry is None:
+            return 'stage'
+        return pick_layout(geometry.width(), geometry.height())
+
+    def _build(self) -> None:
+        central = QWidget(self)
+        central.setObjectName('TerminalRoot')
+        self.setCentralWidget(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.stack = QStackedWidget(central)
+        outer.addWidget(self.stack)
+
+        self.view = build_view(self.config, self.layout_key)
+        self.view.camera.set_mirror(self.config.get_bool('Terminal', 'mirror', True))
+        self.stack.addWidget(self.view)
+
+        self.toast = Toast(central)
+        self.console: Optional[AdminConsole] = None
+        self.entry: Optional[SecretEntry] = None
+        self.sheet: Optional[AdminAuthSheet] = None
+
+        if self.exposure == 'hidden':
+            self.console = AdminConsole(self.config, self.repo, self.events,
+                                        self.auth, self)
+            self.console.lockRequested.connect(self.leave_admin)
+            self.console.themeRequested.connect(self._apply_theme)
+            self.console.subjectsChanged.connect(self._on_subjects_changed)
+            self.console.message.connect(self.toast_message)
+            self.console.pool = self._pool
+            self.console.model_provider = lambda: getattr(self._inference, '_model', None)
+            self.stack.addWidget(self.console)
+
+            visible = self.config.get_bool('Terminal', 'entry_visible', True)
+            if self.config.entry_mode == 'hidden':
+                visible = False
+            self.entry = SecretEntry(self.config.entry_gesture, visible, self.view)
+            self.entry.triggered.connect(self._on_entry)
+            self.entry.show()
+
+            self.sheet = AdminAuthSheet(self.auth, self.config, central)
+            self.sheet.unlocked.connect(self.enter_admin)
+            self.sheet.faceRequested.connect(self._verify_admin_face)
+
+        self._place_overlays()
+
+    # ------------------------------------------------------------------
+    # 生命周期
+    # ------------------------------------------------------------------
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._place_overlays()
+        if self.view is not None:
+            self.view.apply_metrics()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self._place_overlays)
+
+    def _place_overlays(self) -> None:
+        central = self.centralWidget()
+        if central is None:
+            return
+        if self.entry is not None and self.view is not None:
+            self.entry.setGeometry(self.view.entry_anchor())
+            self.entry.raise_()
+        if self.sheet is not None:
+            self.sheet.setGeometry(central.rect())
+            self.sheet.apply_metrics(admin_metrics(central.width(), central.height()))
+        if getattr(self, 'toast', None) is not None:
+            self.toast.setGeometry(central.rect())
+            self.toast._reposition()
+
+    # ------------------------------------------------------------------
+    # 隐藏入口与认证
+    # ------------------------------------------------------------------
+    def _on_entry(self) -> None:
+        if self.console is not None and self.console.isVisible():
+            return
+        if self.sheet is None or self.sheet.isVisible():
+            return
+        self.sheet.set_face_available(self.auth.has_face())
+        self.sheet.open_sheet(self.centralWidget().rect())
+        self.sheet.raise_()
+
+    def enter_admin(self) -> None:
+        if self.console is None:
+            return
+        self._suspended = True
+        self.view.reset_result()
+        self.console.pool = self._pool
+        self.console.activate()
+        self.console.set_frame(self._last_frame)
+        self.stack.setCurrentWidget(self.console)
+        self.toast_message('管理员模式 · 无操作将自动锁定', 'info')
+
+    def leave_admin(self) -> None:
+        if self.console is None:
+            return
+        self.console.deactivate()
+        self.stack.setCurrentWidget(self.view)
+        self._suspended = False
+        self.view.reset_result()
+        self._refresh_stats()
+        self.toast_message('已锁定，返回识别界面', 'info')
+
+    def _verify_admin_face(self) -> None:
+        if self.sheet is None:
+            return
+        frame = None if self._last_frame is None else self._last_frame.copy()
+        if frame is None:
+            self.sheet.face_result(False, '视频流未就绪，请使用口令')
+            return
+        mode = self.config.get('Terminal', 'admin_face_liveness', 'degraded')
+
+        def job():
+            engine = self._face_engine()
+            template = face_template(engine, frame)
+            ok_live, live_score, reason = check_liveness(
+                frame, template['bbox'], mode,
+                self.config.get_float('Terminal', 'admin_face_liveness_threshold', 0.50))
+            if not ok_live:
+                return False, 0.0, f'活体未通过（{live_score:.2f}），请正对镜头'
+            ok, score = self.auth.verify_face(template['embedding'])
+            return ok, score, ''
+
+        def done(result) -> None:
+            ok, score, text = result
+            if ok:
+                self.toast_message(f'人脸验证通过 · 相似度 {score:.2f}', 'ok')
+            self.sheet.face_result(bool(ok), text or f'人脸不匹配（{score:.2f}）')
+
+        def failed(text: str) -> None:
+            self.sheet.face_result(False, text)
+
+        run_task(self._pool, job, done, failed)
+
+    def _face_engine(self):
+        if self._face_engine_obj is None:
+            from biometrics.engines.face import FaceEngine
+            self._face_engine_obj = FaceEngine()
+        model = getattr(self._inference, '_model', None) if self._inference else None
+        if model is not None and getattr(self._face_engine_obj, '_app', None) is None:
+            self._face_engine_obj.set_model(model)
+        return self._face_engine_obj
+
+    # ------------------------------------------------------------------
+    # 采集与推理
+    # ------------------------------------------------------------------
+    def _start_threads(self) -> None:
+        self._inference = InferenceWorker(self.repo, self.config)
+        self._inference.resultReady.connect(self._on_result)
+        self._inference.statusChanged.connect(self._on_engine_status)
+        self._inference.start()
+
+        self._camera = CameraWorker(self.config.get_int('Kiosk', 'camera_index', 0))
+        self._camera.frameReady.connect(self._on_frame)
+        self._camera.statusChanged.connect(self._on_camera_status)
+        self._camera.start()
+        self._demo_fallback.start(1600)
+
+    def _start_demo(self) -> None:
+        if self._demo is not None:
+            return
+        if self._camera is not None:
+            try:
+                self._camera.frameReady.disconnect()
+                self._camera.statusChanged.disconnect()
+                self._camera.stop()
+            except Exception:
+                pass
+        self._demo = DemoStreamWorker()
+        self._demo.frameReady.connect(self._on_frame)
+        self._demo.statusChanged.connect(self._on_camera_status)
+        self._demo.start()
+
+    def _fallback_demo(self) -> None:
+        if self._frame_count == 0:
+            if self._camera is not None:
+                self._camera.stop()
+            self._start_demo()
+
+    def _on_camera_status(self, text: str, ok: bool) -> None:
+        sender = self.sender()
+        if sender is self._camera and self._demo is not None and not ok and '停止' in text:
+            return
+        self.view.set_camera_status(text, ok)
+        if self.console is not None:
+            self.console.set_camera_status(text, ok)
+        if not ok and sender is self._camera and any(k in text for k in ('不可用', '中断', '异常')):
+            self._demo_kick.start(200)
+
+    def _on_engine_status(self, text: str, ok: bool) -> None:
+        self.view.set_engine_status(text, ok)
+        if self.console is not None:
+            self.console.set_engine_status(text, ok)
+
+    def _on_frame(self, frame: np.ndarray) -> None:
+        if self._shutting_down:
+            return
+        self._frame_count += 1
+        self._last_frame = frame
+        self.view.set_frame(frame)
+        if self.console is not None and self.console.isVisible() and self._frame_count % 3 == 0:
+            self.console.set_frame(frame)
+        if not self._suspended and self._inference is not None and self._frame_count % 2 == 0:
+            self._inference.submit(frame)
+
+    def _on_result(self, result: FaceResult) -> None:
+        if self._suspended:
+            return
+        self.view.set_detection(result.bbox if result.bbox else None)
+        if result.reason == '人脸引擎未加载':
+            self.view.set_engine_status('人脸引擎未加载（可继续本机记录）', False)
+            return
+        if result.faces == 0:
+            return
+        now = time.time()
+        key = result.name or result.reason or 'unknown'
+        cooldown = self.config.get_float('Kiosk', 'cooldown', 3.0)
+        shown = now - self._last_emit.get(key, 0.0) >= cooldown
+        if shown:
+            self._last_emit[key] = now
+        self.view.set_result(result.name, result.passed, result.score,
+                             result.liveness, result.latency_ms, result.reason)
+        if shown and (result.passed or result.name or result.liveness < 0.55):
+            from sideUI.kiosk.data import EdgeEvent
+            self.events.add(EdgeEvent(
+                ts=now, subject=result.name or '未注册人员', modality='face',
+                score=result.score, liveness=result.liveness, passed=result.passed,
+                device_id=self.config.get('Kiosk', 'device_id', ''),
+                detail=result.reason or f'活体 {result.liveness:.2f}'))
+            self._refresh_stats()
+            if result.passed and self.hardware is not None:
+                try:
+                    self.hardware.unlock()
+                except Exception:
+                    pass
+
+    # ------------------------------------------------------------------
+    # 主题与状态
+    # ------------------------------------------------------------------
+    def _apply_theme(self, key: str, persist: bool = True) -> None:
+        self._theme.apply(key)
+        if persist:
+            self.config.set('UI', 'theme', key)
+            self.toast_message(f'已切换主题：{THEME_MANAGER.current.name}', 'info')
+        if self.view is not None:
+            self.view.update()
+        if self.console is not None:
+            self.console.refresh()
+
+    def _on_subjects_changed(self) -> None:
+        if self._inference is not None:
+            self._inference.refresh_gallery()
+        self.view.camera.set_mirror(self.config.get_bool('Terminal', 'mirror', True))
+
+    def _tick_clock(self) -> None:
+        self.view.tick_clock()
+        device = self.config.get('Kiosk', 'device_id', 'EDGE-KIOSK-01')
+        company = self.config.get('Kiosk', 'company', 'Caos BioGuard')
+        self.view.set_footer(f'{company} · {device} · 本地模式',
+                             f'v{CURRENT_VERSION} · FPS {self._fps:.0f}')
+
+    def _tick_fps(self) -> None:
+        self._fps = float(self._frame_count - self._last_fps_count)
+        self._last_fps_count = self._frame_count
+
+    def _refresh_stats(self) -> None:
+        try:
+            stats = self.events.stats_today()
+        except Exception:
+            stats = {}
+        self.view.set_stats(stats)
+
+    def toast_message(self, text: str, state: str = 'ok') -> None:
+        self.toast.show_message(text, state)
+        self.toast.raise_()
+
+    # ------------------------------------------------------------------
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key_Escape and self.allow_escape:
+            self.close()
+            return
+        if event.key() == Qt.Key_F11:
+            if self.isFullScreen():
+                self.showNormal()
+            else:
+                self.showFullScreen()
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self._shutting_down = True
+        self._suspended = True
+        for timer in (getattr(self, '_demo_fallback', None), getattr(self, '_demo_kick', None),
+                      getattr(self, '_stats_timer', None), getattr(self, '_fps_timer', None),
+                      getattr(self, '_clock', None)):
+            if timer is not None:
+                timer.stop()
+        if self.console is not None:
+            try:
+                self.console.deactivate()
+            except Exception:
+                pass
+        for worker in (self._inference, self._camera, self._demo):
+            if worker is None:
+                continue
+            for signal_name in ('frameReady', 'resultReady', 'statusChanged'):
+                try:
+                    getattr(worker, signal_name).disconnect()
+                except Exception:
+                    pass
+            try:
+                worker.stop()
+                if not worker.wait(5000):
+                    worker.terminate()
+                    worker.wait(1000)
+            except Exception:
+                pass
+        try:
+            if self.hardware is not None:
+                self.hardware.shutdown()
+        except Exception:
+            pass
+        try:
+            self.events.close()
+        except Exception:
+            pass
+        super().closeEvent(event)
