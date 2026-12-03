@@ -204,6 +204,18 @@ class TerminalUiTests(unittest.TestCase):
         window.set_purpose('access')
         self.assertEqual(window.view._purpose, 'access')
 
+    def test_portrait_panel_compacts_on_7inch(self):
+        window = TerminalWindow(self.config, layout='portrait', exposure='pure',
+                                preview=True)
+        window.resize(600, 1024)
+        window.show()
+        self.app.processEvents()
+        self.windows.append(window)
+        self.assertTrue(window.view.panel._compact)
+        window.resize(720, 1280)
+        self.app.processEvents()
+        self.assertFalse(window.view.panel._compact)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

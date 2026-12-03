@@ -849,6 +849,7 @@ class PortraitPanel(QWidget):
         self._footer = ''
         self._reveal = 1.0
         self._anim: Optional[QPropertyAnimation] = None
+        self._compact = False
 
     def _get_reveal(self) -> float:
         return self._reveal
@@ -897,6 +898,83 @@ class PortraitPanel(QWidget):
         anim.start(QPropertyAnimation.DeleteWhenStopped)
         self._anim = anim
 
+    def resizeEvent(self, event) -> None:
+        # 7 寸竖屏（600×1024 一类）面板只有 400 多像素高，三列指标会挤成一团，
+        # 这里切成「姓名 + 状态大字 + 工时」的紧凑版式。
+        self._compact = self.width() < 660
+        super().resizeEvent(event)
+
+    def _state_word(self) -> str:
+        return {
+            'in': '签到', 'out': '签退', 'away': '外出', 'reset': '更新',
+            'pass': '通过', 'deny': '未通过', 'idle': '待识别',
+        }.get(self._state, '—')
+
+    def _paint_compact(self, p: QPainter) -> None:
+        theme = THEME_MANAGER.current
+        color = _state_color(self._state)
+        w, h = float(self.width()), float(self.height())
+        pad = max(14.0, w * 0.055)
+
+        p.fillRect(QRectF(pad, h * 0.07, max(4.0, w * 0.009), h * 0.20), color)
+
+        p.setFont(_font(min(self._metrics.name, w * 0.098), QFont.Weight.Bold, 0.5))
+        p.setPen(_c(theme.text, 250))
+        p.drawText(QRectF(pad + w * 0.035, h * 0.05, w - pad * 2, h * 0.17),
+                   Qt.AlignLeft | Qt.AlignVCenter, self._name)
+
+        p.setFont(_font(min(w * 0.165, h * 0.235), QFont.Weight.Bold, 0.6))
+        p.setPen(_c(color, 245))
+        p.drawText(QRectF(pad, h * 0.235, w - pad * 2, h * 0.25),
+                   Qt.AlignLeft | Qt.AlignVCenter, self._state_word())
+
+        hint = self._hint or ''
+        if '·' in hint:
+            hint = hint.split('·', 1)[1].strip()
+        p.setFont(_font(max(11, min(w * 0.033, 19)), QFont.Weight.Medium))
+        p.setPen(_c(theme.text_muted, 235))
+        p.drawText(QRectF(pad, h * 0.495, w - pad * 2, h * 0.075),
+                   Qt.AlignLeft | Qt.AlignVCenter, hint)
+
+        p.setPen(QPen(_c(theme.border_soft), 1))
+        p.drawLine(int(pad), int(h * 0.605), int(w - pad), int(h * 0.605))
+
+        cols = self._columns or ()
+        if cols and cols[0][0] == '上班':
+            label, value = '工时', cols[2][1]
+            if value == '—':
+                value = '0h00m'
+        elif self._state in ('pass', 'deny'):
+            label, value = '相似度', f'{self._score:.2f}'
+        elif self._state == 'idle':
+            label, value = '', ''
+        else:
+            label, value = '工时', '0h00m'
+
+        if label:
+            p.setFont(_font(max(10, min(w * 0.026, 15)), QFont.Weight.Normal, 0.3))
+            p.setPen(_c(theme.text_faint))
+            p.drawText(QRectF(pad, h * 0.63, w - pad * 2, h * 0.06),
+                       Qt.AlignLeft | Qt.AlignVCenter, label)
+            p.setFont(_font(min(w * 0.095, h * 0.15), QFont.Weight.DemiBold, 0.4))
+            p.setPen(_c(theme.text, 245))
+            p.drawText(QRectF(pad, h * 0.685, w - pad * 2, h * 0.14),
+                       Qt.AlignLeft | Qt.AlignVCenter, value)
+
+        stats = self._stats or {}
+        names = {'total': '今日通行', 'passed': '通过', 'denied': '拒绝'}
+        names.update(self._stats_labels or {})
+        p.setFont(_font(max(9, min(w * 0.020, 12)), QFont.Weight.Normal, 0.2))
+        p.setPen(_c(theme.text_muted, 235))
+        p.drawText(QRectF(pad, h * 0.875, w * 0.72, h * 0.08),
+                   Qt.AlignLeft | Qt.AlignVCenter,
+                   f'{names["total"]} {stats.get("total", 0)}'
+                   f' · {names["passed"]} {stats.get("passed", 0)}'
+                   f' · {names["denied"]} {stats.get("denied", 0)}')
+        p.setPen(_c(theme.text_faint, 225))
+        p.drawText(QRectF(w * 0.55, h * 0.875, w * 0.45 - pad, h * 0.08),
+                   Qt.AlignRight | Qt.AlignVCenter, self._footer)
+
     def paintEvent(self, event) -> None:
         theme = THEME_MANAGER.current
         m = self._metrics
@@ -910,6 +988,11 @@ class PortraitPanel(QWidget):
         line.setColorAt(0.5, _c(_state_color(self._state), 220))
         line.setColorAt(1, _c(theme.accent, 0))
         p.fillRect(QRectF(rect.left(), 0, rect.width(), 3), QBrush(line))
+
+        if self._compact:
+            self._paint_compact(p)
+            p.end()
+            return
 
         color = _state_color(self._state)
         w, h = rect.width(), rect.height()

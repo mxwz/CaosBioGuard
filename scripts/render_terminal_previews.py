@@ -96,7 +96,7 @@ def _prepare_window(app, config, layout: str, exposure: str, width: int, height:
     window.view.set_frame(frame)
     window.view.set_stats({'total': 128, 'passed': 123, 'denied': 5})
     window.view.tick_clock(datetime(2026, 12, 3, 9, 41, 7))
-    window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 本地模式', 'v0.4.1-dev · FPS 30')
+    window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 本地模式', 'v0.4.2-dev · FPS 30')
     if window.console is not None:
         window.console.set_frame(frame)
     if result == 'pass':
@@ -110,7 +110,7 @@ def _prepare_window(app, config, layout: str, exposure: str, width: int, height:
         window.view.set_stats({'total': 12, 'passed': 12, 'denied': 9},
                               {'total': '今日打卡', 'passed': '已签到', 'denied': '已签退'})
         window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 考勤模式',
-                               'v0.4.1-dev · FPS 30')
+                               'v0.4.2-dev · FPS 30')
         window.view.show_attendance('林知远', _attendance_punch(attendance))
     app.processEvents()
     # 截图不走动画：先停掉动画，再展开到 100%，避免抓到淡入中间帧
@@ -224,6 +224,10 @@ def main() -> int:
     saved.append(_save(_prepare_window(app, config, 'portrait', 'hidden', 720, 1280,
                                        'none', attendance='check_out'),
                        '11-attendance-portrait-checkout'))
+    # 7 寸竖屏（600×1024）：面板自动切紧凑版式，只留姓名 + 状态大字 + 工时
+    saved.append(_save(_prepare_window(app, config, 'portrait', 'pure', 600, 1024,
+                                       'none', attendance='check_in'),
+                       '13-attendance-7inch-checkin'))
 
     # 管理台：考勤规则与今日考勤
     window = _prepare_window(app, config, 'stage', 'hidden', 1440, 900, 'none')
