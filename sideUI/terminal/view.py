@@ -87,6 +87,9 @@ class RecognitionView(QWidget):
     def set_frame(self, frame) -> None:
         self.camera.set_frame(frame)
 
+    def set_guide(self, text: str, tone: str = 'idle') -> None:
+        self.hud.set_guide(text, tone)
+
     def set_detection(self, bbox) -> None:
         self.camera.set_detection(bbox)
 
@@ -96,14 +99,14 @@ class RecognitionView(QWidget):
         if getattr(self, 'bar', None) is not None:
             self.bar.set_dots(engine=self._engine_ok, camera=ok, cloud=None)
         if not ok and not self._showing_result:
-            self.hud.set_guide('视频流未连接 · 请检查摄像头', 'warn')
+            self.set_guide('视频流未连接 · 请检查摄像头', 'warn')
 
     def set_engine_status(self, text: str, ok: bool) -> None:
         self._engine_ok = bool(ok)
         if getattr(self, 'bar', None) is not None:
             self.bar.set_dots(engine=ok, camera=self._camera_ok, cloud=None)
         if not ok and not self._showing_result:
-            self.hud.set_guide('识别引擎降级 · 仍可维持本机记录', 'warn')
+            self.set_guide('识别引擎降级 · 仍可维持本机记录', 'warn')
 
     def set_result(self, name: str, passed: bool, score: float, liveness: float,
                    latency: float, reason: str = '') -> None:
@@ -143,7 +146,7 @@ class RecognitionView(QWidget):
     def set_purpose(self, purpose: str) -> None:
         self._purpose = 'attendance' if purpose == 'attendance' else 'access'
         if not self._showing_result:
-            self.hud.set_guide(self._idle_guide())
+            self.set_guide(self._idle_guide())
 
     def _idle_guide(self) -> str:
         if getattr(self, '_purpose', 'access') == 'attendance':
@@ -156,9 +159,9 @@ class RecognitionView(QWidget):
         self.camera.set_detection(None)
         self.hud.banner.clear()
         if self._camera_ok:
-            self.hud.set_guide(self._idle_guide())
+            self.set_guide(self._idle_guide())
         else:
-            self.hud.set_guide('视频流未连接 · 请检查摄像头', 'warn')
+            self.set_guide('视频流未连接 · 请检查摄像头', 'warn')
 
     def set_stats(self, stats: dict, labels: Optional[dict] = None) -> None:
         self.hud.stats.set_stats(stats, labels)
@@ -293,6 +296,15 @@ class PortraitView(RecognitionView):
 
     def _after_metrics(self, m: Metrics) -> None:
         self.camera.set_scrim(120, 90)
+        if not self._showing_result and self.panel.width() < 660:
+            self.hud.hide_guide()
+
+    def set_guide(self, text: str, tone: str = 'idle') -> None:
+        # 七寸紧凑面板下方已经有大字提示，画面上再挂引导胶囊就是重复
+        if tone == 'idle' and self.panel.width() < 660:
+            self.hud.hide_guide()
+            return
+        super().set_guide(text, tone)
 
     def set_result(self, name: str, passed: bool, score: float, liveness: float,
                    latency: float, reason: str = '') -> None:
@@ -328,9 +340,9 @@ class PortraitView(RecognitionView):
         self.camera.set_detection(None)
         self.panel.set_idle()
         if self._camera_ok:
-            self.hud.set_guide(self._idle_guide())
+            self.set_guide(self._idle_guide())
         else:
-            self.hud.set_guide('视频流未连接 · 请检查摄像头', 'warn')
+            self.set_guide('视频流未连接 · 请检查摄像头', 'warn')
 
     def set_stats(self, stats: dict, labels: Optional[dict] = None) -> None:
         self.panel.set_stats(stats, labels)

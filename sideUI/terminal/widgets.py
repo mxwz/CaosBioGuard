@@ -915,29 +915,34 @@ class PortraitPanel(QWidget):
         color = _state_color(self._state)
         w, h = float(self.width()), float(self.height())
         pad = max(14.0, w * 0.055)
+        idle = self._state == 'idle'
 
         p.fillRect(QRectF(pad, h * 0.07, max(4.0, w * 0.009), h * 0.20), color)
 
-        p.setFont(_font(min(self._metrics.name, w * 0.098), QFont.Weight.Bold, 0.5))
-        p.setPen(_c(theme.text, 250))
-        p.drawText(QRectF(pad + w * 0.035, h * 0.05, w - pad * 2, h * 0.17),
-                   Qt.AlignLeft | Qt.AlignVCenter, self._name)
+        if not idle:
+            p.setFont(_font(min(self._metrics.name, w * 0.098), QFont.Weight.Bold, 0.5))
+            p.setPen(_c(theme.text, 250))
+            p.drawText(QRectF(pad + w * 0.035, h * 0.05, w - pad * 2, h * 0.17),
+                       Qt.AlignLeft | Qt.AlignVCenter, self._name)
 
-        p.setFont(_font(min(w * 0.165, h * 0.235), QFont.Weight.Bold, 0.6))
+        word = '请正对屏幕' if idle else self._state_word()
+        p.setFont(_font(min(w * (0.12 if idle else 0.165), h * 0.235),
+                        QFont.Weight.Bold, 0.6))
         p.setPen(_c(color, 245))
-        p.drawText(QRectF(pad, h * 0.235, w - pad * 2, h * 0.25),
-                   Qt.AlignLeft | Qt.AlignVCenter, self._state_word())
+        p.drawText(QRectF(pad, h * (0.30 if idle else 0.235), w - pad * 2, h * 0.25),
+                   Qt.AlignLeft | Qt.AlignVCenter, word)
 
         hint = self._hint or ''
         if '·' in hint:
             hint = hint.split('·', 1)[1].strip()
         p.setFont(_font(max(11, min(w * 0.033, 19)), QFont.Weight.Medium))
         p.setPen(_c(theme.text_muted, 235))
-        p.drawText(QRectF(pad, h * 0.495, w - pad * 2, h * 0.075),
+        p.drawText(QRectF(pad, h * (0.555 if idle else 0.495), w - pad * 2, h * 0.075),
                    Qt.AlignLeft | Qt.AlignVCenter, hint)
 
-        p.setPen(QPen(_c(theme.border_soft), 1))
-        p.drawLine(int(pad), int(h * 0.605), int(w - pad), int(h * 0.605))
+        if not idle:
+            p.setPen(QPen(_c(theme.border_soft), 1))
+            p.drawLine(int(pad), int(h * 0.605), int(w - pad), int(h * 0.605))
 
         cols = self._columns or ()
         if cols and cols[0][0] == '上班':

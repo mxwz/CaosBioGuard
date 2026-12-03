@@ -212,9 +212,16 @@ class TerminalUiTests(unittest.TestCase):
         self.app.processEvents()
         self.windows.append(window)
         self.assertTrue(window.view.panel._compact)
+        window.view.reset_result()
+        self.app.processEvents()
+        self.assertFalse(window.view.hud.guide.isVisible(),
+                         '七寸紧凑面板不应再叠一枚引导胶囊')
         window.resize(720, 1280)
         self.app.processEvents()
         self.assertFalse(window.view.panel._compact)
+        window.view.reset_result()
+        self.app.processEvents()
+        self.assertTrue(window.view.hud.guide.isVisible())
 
 
 if __name__ == '__main__':

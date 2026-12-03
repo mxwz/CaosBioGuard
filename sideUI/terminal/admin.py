@@ -16,11 +16,12 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QTime, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
-                               QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-                               QLineEdit, QPushButton, QScrollArea, QSizePolicy, QSlider,
-                               QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem,
-                               QTimeEdit, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QComboBox, QDialog,
+                               QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout,
+                               QHeaderView, QLabel, QLineEdit, QPushButton, QScrollArea,
+                               QSizePolicy, QSlider, QSpinBox, QStackedWidget,
+                               QTableWidget, QTableWidgetItem, QTimeEdit, QVBoxLayout,
+                               QWidget)
 
 from ui_kit import (THEMES, THEME_MANAGER, Card, MetricTile, SectionHeader, StatusPill,
                     theme_names)
@@ -113,12 +114,14 @@ class AdminConsole(QWidget):
         self.attendance = attendance
         self._session: Optional[AdminSession] = None
         self._frame: Optional[np.ndarray] = None
+        self._page_bodies: List[QWidget] = []
         self._engine = None
         self.model_provider = None
         self.pool = None
         self._nav_buttons: List[QPushButton] = []
         self.setAttribute(Qt.WA_StyledBackground, False)
         self._build()
+        self._apply_responsive(self.width())
         self.refresh()
 
     # ------------------------------------------------------------------
@@ -177,6 +180,7 @@ class AdminConsole(QWidget):
         head = QHBoxLayout(header)
         head.setContentsMargins(26, 14, 24, 12)
         head.setSpacing(14)
+        self._head = head
         titles = QVBoxLayout()
         titles.setSpacing(2)
         self.title = QLabel('管理中心')
@@ -227,6 +231,7 @@ class AdminConsole(QWidget):
         box = QVBoxLayout(page)
         box.setContentsMargins(26, 10, 26, 24)
         box.setSpacing(16)
+        self._page_bodies.append(page)
         return page
 
     # ------------------------------------------------------------------
@@ -312,6 +317,7 @@ class AdminConsole(QWidget):
         layout.setSpacing(12)
 
         bar = QHBoxLayout()
+        self._people_bar = bar
         bar.setSpacing(10)
         bar.addWidget(SectionHeader('人员与模板', '删除会同时清理人脸库与多模态模板'))
         bar.addStretch(1)
@@ -358,6 +364,7 @@ class AdminConsole(QWidget):
         box = page.layout()
 
         mode_card = Card()
+        self.mode_card = mode_card
         mode_card.setMaximumWidth(330)
         ml = QVBoxLayout(mode_card)
         ml.setContentsMargins(18, 16, 18, 16)
@@ -463,38 +470,22 @@ class AdminConsole(QWidget):
         self.unlock_check.setChecked(
             self.config.get_bool('Terminal', 'attendance_unlock', False))
 
-        grid.addWidget(QLabel('班次类型'), 0, 0)
-        grid.addWidget(self.shift_combo, 0, 1)
-        grid.addWidget(QLabel('迟到判定'), 0, 2)
-        grid.addWidget(self.late_check, 0, 3)
+        self.att_grid = grid
 
-        grid.addWidget(QLabel('上班窗开启'), 1, 0)
-        grid.addWidget(self.in_open_edit, 1, 1)
-        grid.addWidget(QLabel('上班窗关闭'), 1, 2)
-        grid.addWidget(self.in_close_edit, 1, 3)
+        def pair(left_text: str, left_widget, right_text: str, right_widget):
+            return (QLabel(left_text), left_widget, QLabel(right_text), right_widget)
 
-        grid.addWidget(QLabel('最晚签到'), 2, 0)
-        grid.addWidget(self.in_deadline_edit, 2, 1)
-        grid.addWidget(QLabel('迟到宽限'), 2, 2)
-        grid.addWidget(self.grace_spin, 2, 3)
-
-        grid.addWidget(QLabel('下班窗开启'), 3, 0)
-        grid.addWidget(self.out_open_edit, 3, 1)
-        grid.addWidget(QLabel('下班窗关闭'), 3, 2)
-        grid.addWidget(self.out_close_edit, 3, 3)
-
-        grid.addWidget(QLabel('应满足工时'), 4, 0)
-        grid.addWidget(self.req_hours, 4, 1)
-        grid.addWidget(QLabel('早退宽限'), 4, 2)
-        grid.addWidget(self.early_grace_spin, 4, 3)
-
-        grid.addWidget(QLabel('跨天切分'), 5, 0)
-        grid.addWidget(self.cutoff_edit, 5, 1)
-        grid.addWidget(QLabel('计时精度'), 5, 2)
-        grid.addWidget(self.second_check, 5, 3)
-
-        grid.addWidget(QLabel('门禁联动'), 6, 0)
-        grid.addWidget(self.unlock_check, 6, 1, 1, 3)
+        self._att_pairs = [
+            pair('班次类型', self.shift_combo, '迟到判定', self.late_check),
+            pair('上班窗开启', self.in_open_edit, '上班窗关闭', self.in_close_edit),
+            pair('最晚签到', self.in_deadline_edit, '迟到宽限', self.grace_spin),
+            pair('下班窗开启', self.out_open_edit, '下班窗关闭', self.out_close_edit),
+            pair('应满足工时', self.req_hours, '早退宽限', self.early_grace_spin),
+            pair('跨天切分', self.cutoff_edit, '计时精度', self.second_check),
+        ]
+        self._att_unlock_label = QLabel('门禁联动')
+        self._att_narrow = False
+        self._layout_attendance_grid(False)
 
         for widget in (self.shift_combo, self.in_open_edit, self.in_close_edit,
                        self.in_deadline_edit, self.out_open_edit, self.out_close_edit,
@@ -522,6 +513,7 @@ class AdminConsole(QWidget):
         row.addStretch(1)
         rl.addLayout(row)
         top_row = QHBoxLayout()
+        self._att_top_row = top_row
         top_row.setSpacing(16)
         top_row.addWidget(mode_card, 0, Qt.AlignTop)
         top_row.addWidget(rule_card, 1)
@@ -566,6 +558,47 @@ class AdminConsole(QWidget):
         self.second_check.toggled.connect(self._refresh_rule_hint)
         self._refresh_rule_hint()
         return page
+
+    def _layout_attendance_grid(self, narrow: bool) -> None:
+        """双列紧凑；七寸屏改成单列，避免 4 列并排把页面撑到 900 宽。"""
+        if getattr(self, 'att_grid', None) is None:
+            return
+        self._att_narrow = narrow
+        grid = self.att_grid
+        while grid.count():
+            grid.takeAt(0)
+        grid.setColumnStretch(2, 1 if narrow else 0)
+        grid.setColumnStretch(4, 0 if narrow else 1)
+        if narrow:
+            row = 0
+            for left_label, left_widget, right_label, right_widget in self._att_pairs:
+                grid.addWidget(left_label, row, 0)
+                grid.addWidget(left_widget, row, 1, 1, 2)
+                row += 1
+                grid.addWidget(right_label, row, 0)
+                grid.addWidget(right_widget, row, 1, 1, 2)
+                row += 1
+            grid.addWidget(self._att_unlock_label, row, 0)
+            grid.addWidget(self.unlock_check, row, 1, 1, 2)
+            for widget in (self.shift_combo, self.in_open_edit, self.in_close_edit,
+                           self.in_deadline_edit, self.out_open_edit,
+                           self.out_close_edit, self.cutoff_edit, self.grace_spin,
+                           self.early_grace_spin, self.req_hours):
+                widget.setMaximumWidth(260)
+        else:
+            for row, (left_label, left_widget, right_label, right_widget) in enumerate(
+                    self._att_pairs):
+                grid.addWidget(left_label, row, 0)
+                grid.addWidget(left_widget, row, 1)
+                grid.addWidget(right_label, row, 2)
+                grid.addWidget(right_widget, row, 3)
+            grid.addWidget(self._att_unlock_label, len(self._att_pairs), 0)
+            grid.addWidget(self.unlock_check, len(self._att_pairs), 1, 1, 3)
+            for widget in (self.shift_combo, self.in_open_edit, self.in_close_edit,
+                           self.in_deadline_edit, self.out_open_edit,
+                           self.out_close_edit, self.cutoff_edit, self.grace_spin,
+                           self.early_grace_spin, self.req_hours):
+                widget.setMaximumWidth(180)
 
     def _refresh_rule_hint(self, *_args) -> None:
         if getattr(self, 'rule_hint', None) is None:
@@ -1133,15 +1166,45 @@ class AdminConsole(QWidget):
             self.subjectsChanged.emit()
 
     # ------------------------------------------------------------------
+    def _apply_responsive(self, width: int) -> None:
+        narrow = width < 760
+        compact = width < 1000
+        self.rail.setFixedWidth(64 if narrow else (84 if compact else 104))
+        # 600 宽的七寸屏放不下「品牌 · 设备 · 布局」这行副标题，
+        # 窄屏直接收起，避免它把整个管理台的最小宽度撑到 700 以上。
+        self.subtitle.setVisible(not narrow)
+        if getattr(self, '_head', None) is not None:
+            if narrow:
+                self._head.setContentsMargins(14, 10, 12, 8)
+                self._head.setSpacing(8)
+            else:
+                self._head.setContentsMargins(26, 14, 24, 12)
+                self._head.setSpacing(14)
+            self._head.invalidate()
+        if getattr(self, 'att_grid', None) is not None:
+            self._layout_attendance_grid(narrow)
+            self._att_top_row.setDirection(
+                QBoxLayout.Direction.TopToBottom if narrow
+                else QBoxLayout.Direction.LeftToRight)
+            self.mode_card.setMaximumWidth(16777215 if narrow else 330)
+        for body in getattr(self, '_page_bodies', ()):
+            body.layout().setContentsMargins(*(12, 8, 12, 16) if narrow
+                                             else (26, 10, 26, 24))
+        if getattr(self, '_people_bar', None) is not None:
+            self._people_bar.setDirection(
+                QBoxLayout.Direction.TopToBottom if narrow
+                else QBoxLayout.Direction.LeftToRight)
+        self.updateGeometry()
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self.backdrop.setGeometry(self.rect())
-        compact = self.width() < 1000
-        self.rail.setFixedWidth(84 if compact else 104)
+        self._apply_responsive(self.width())
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self.backdrop.setGeometry(self.rect())
+        self._apply_responsive(self.width())
 
 
 class EnrollDialog(QDialog):

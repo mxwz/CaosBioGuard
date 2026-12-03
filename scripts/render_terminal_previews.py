@@ -96,7 +96,7 @@ def _prepare_window(app, config, layout: str, exposure: str, width: int, height:
     window.view.set_frame(frame)
     window.view.set_stats({'total': 128, 'passed': 123, 'denied': 5})
     window.view.tick_clock(datetime(2026, 12, 3, 9, 41, 7))
-    window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 本地模式', 'v0.4.2-dev · FPS 30')
+    window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 本地模式', 'v0.4.3-dev · FPS 30')
     if window.console is not None:
         window.console.set_frame(frame)
     if result == 'pass':
@@ -110,7 +110,7 @@ def _prepare_window(app, config, layout: str, exposure: str, width: int, height:
         window.view.set_stats({'total': 12, 'passed': 12, 'denied': 9},
                               {'total': '今日打卡', 'passed': '已签到', 'denied': '已签退'})
         window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 考勤模式',
-                               'v0.4.2-dev · FPS 30')
+                               'v0.4.3-dev · FPS 30')
         window.view.show_attendance('林知远', _attendance_punch(attendance))
     app.processEvents()
     # 截图不走动画：先停掉动画，再展开到 100%，避免抓到淡入中间帧
@@ -229,6 +229,17 @@ def main() -> int:
                                        'none', attendance='check_in'),
                        '13-attendance-7inch-checkin'))
 
+    # 七寸纯识别待机：没有后台，只有一个刷脸界面
+    window = _prepare_window(app, config, 'portrait', 'pure', 600, 1024, 'none')
+    window.view.set_purpose('attendance')
+    window.view.reset_result()
+    window.view.set_stats({'total': 12, 'passed': 12, 'denied': 9},
+                          {'total': '今日打卡', 'passed': '已签到', 'denied': '已签退'})
+    window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 考勤模式',
+                           'v0.4.3-dev · FPS 30')
+    app.processEvents()
+    saved.append(_save(window, '14-idle-7inch-pure'))
+
     # 管理台：考勤规则与今日考勤
     window = _prepare_window(app, config, 'stage', 'hidden', 1440, 900, 'none')
     window.enter_admin()
@@ -256,6 +267,35 @@ def main() -> int:
     area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())
     app.processEvents()
     saved.append(_save(window, '12-admin-attendance'))
+
+    # 七寸带后台：600×1024 隐藏入口进管理台，规则单列、后台不撑出屏幕
+    def attendance_admin_7inch() -> "object":
+        win = _prepare_window(app, config, 'portrait', 'hidden', 600, 1024, 'none')
+        win.enter_admin()
+        win.toast.hide()
+        console = win.console
+        console._switch_purpose('attendance')
+        app.processEvents()
+        win.toast.hide()
+        _fill_demo(console)
+        console.att_table.setRowCount(3)
+        for r, values in enumerate(rows):
+            for c, text in enumerate(values):
+                console.att_table.setItem(r, c, QTableWidgetItem(text))
+        console.att_empty.setVisible(False)
+        console._show_page(2)
+        app.processEvents()
+        return win, console.pages.currentWidget()
+
+    window, area = attendance_admin_7inch()
+    area.verticalScrollBar().setValue(0)
+    app.processEvents()
+    saved.append(_save(window, '15-admin-7inch-attendance'))
+
+    window, area = attendance_admin_7inch()
+    area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())
+    app.processEvents()
+    saved.append(_save(window, '16-admin-7inch-today'))
 
     tmp.cleanup()
     for path in saved:
