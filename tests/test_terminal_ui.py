@@ -13,16 +13,20 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 import numpy as np  # noqa: E402
+from PySide6.QtCore import QRect  # noqa: E402
+from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from sideUI.terminal.auth import AdminAuth, hash_pin, validate_pin, verify_pin_hash  # noqa: E402
 from sideUI.terminal.config import TerminalConfig  # noqa: E402
 from sideUI.terminal.shell import TerminalWindow  # noqa: E402
-from sideUI.terminal.tokens import metrics_for, pick_layout  # noqa: E402
+from sideUI.terminal.tokens import (layout_fits, metrics_for, pick_layout,
+                                    safe_layout)  # noqa: E402
 from sideUI.terminal.view import (CompactView, MinimalView, PortraitView,  # noqa: E402
                                   StageView)
 
@@ -47,7 +51,23 @@ class TerminalUiTests(unittest.TestCase):
 
     # ------------------------------------------------------------------
     def _window(self, layout: str = 'stage', exposure: str = 'pure') -> TerminalWindow:
-        window = TerminalWindow(self.config, layout=layout, exposure=exposure, preview=True)
+        # 显式布局会按真实可用区域校验；测试里给每种布局一块匹配的屏幕，
+        # 避免 offscreen 默认 800×800 让 stage 被安全回退。
+        sizes = {'stage': (1440, 900), 'portrait': (720, 1280),
+                 'compact': (1024, 600), 'minimal': (800, 480)}
+
+        class Screen:
+            def __init__(self, width, height):
+                self._rect = QRect(0, 0, width, height)
+
+            def availableGeometry(self):
+                return self._rect
+
+        width, height = sizes.get(layout, (1440, 900))
+        with patch.object(QGuiApplication, 'primaryScreen',
+                          return_value=Screen(width, height)):
+            window = TerminalWindow(self.config, layout=layout, exposure=exposure,
+                                    preview=True)
         window.resize(1280, 800)
         window.show()
         self.app.processEvents()
@@ -62,12 +82,40 @@ class TerminalUiTests(unittest.TestCase):
         self.assertEqual(pick_layout(800, 480), 'minimal')
         self.assertEqual(pick_layout(720, 1280), 'portrait')
 
+        # 显式布局放不下时不能硬上，必须收敛到当前屏幕可读的布局
+        self.assertFalse(layout_fits('stage', 600, 1024))
+        self.assertEqual(safe_layout('stage', 600, 1024), 'portrait')
+        self.assertFalse(layout_fits('portrait', 1024, 600))
+        self.assertEqual(safe_layout('portrait', 1024, 600), 'compact')
+        self.assertFalse(layout_fits('stage', 800, 480))
+        self.assertEqual(safe_layout('stage', 800, 480), 'minimal')
+        self.assertEqual(safe_layout('compact', 1440, 900), 'compact')
+
         portrait = metrics_for(720, 1280, 'portrait')
         compact = metrics_for(1024, 600, 'compact')
         minimal = metrics_for(800, 480, 'minimal')
         self.assertGreater(portrait.name, compact.name)
         self.assertGreater(compact.name, minimal.name)
         self.assertEqual(minimal.bar_h, 0)
+
+    def test_explicit_layout_falls_back_on_small_screen(self):
+        class Screen:
+            def availableGeometry(self):
+                return QRect(0, 0, 600, 1024)
+
+        with patch.object(QGuiApplication, 'primaryScreen', return_value=Screen()):
+            window = TerminalWindow(self.config, layout='stage', exposure='pure',
+                                    preview=True)
+        self.windows.append(window)
+        self.assertEqual(window.layout_key, 'portrait')
+        self.assertEqual(window.layout_fallback[:2], ('stage', 'portrait'))
+
+    def test_pure_edition_forces_pure(self):
+        with patch.dict(os.environ, {'CAOS_TERMINAL_EDITION': 'pure'}):
+            window = self._window('stage', 'hidden')
+        self.assertEqual(window.exposure, 'pure')
+        self.assertIsNone(window.console)
+        self.assertIsNone(window.entry)
 
     def test_four_pure_layouts_have_no_admin(self):
         cases = (('stage', StageView), ('portrait', PortraitView),

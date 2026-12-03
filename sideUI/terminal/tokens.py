@@ -34,6 +34,47 @@ ENTRY_MODES = ('corner', 'statusbar', 'hidden')
 ENTRY_GESTURES = ('tap', 'longpress', 'double', 'triple')
 
 
+LAYOUT_MINIMUMS = {
+    # layout: (最小宽, 最小高, 最小宽高比, 最大宽高比)
+    'stage': (1100, 650, 1.20, 4.00),
+    'portrait': (480, 720, 0.35, 1.05),
+    'compact': (760, 440, 1.10, 4.00),
+    'minimal': (480, 320, 0.35, 4.00),
+}
+
+
+def layout_fits(layout: str, width: int, height: int) -> bool:
+    """判断某个布局在当前可用区域里是否可读。
+
+    显式布局（config/服务端下发）不能只看名字：把 ``stage`` 推到 600×1024 的
+    七寸屏上，横幅和状态栏会挤爆。这里用最小尺寸和宽高比做闸门，失败时由
+    ``safe_layout`` 回退，避免现场黑屏或只剩一条缝。
+    """
+    limits = LAYOUT_MINIMUMS.get(layout)
+    if limits is None:
+        return False
+    width = max(1, int(width))
+    height = max(1, int(height))
+    min_w, min_h, min_ratio, max_ratio = limits
+    ratio = width / height
+    return width >= min_w and height >= min_h and min_ratio <= ratio <= max_ratio
+
+
+def safe_layout(requested: str, width: int, height: int) -> str:
+    """把请求布局收敛到当前屏幕放得下的布局。
+
+    顺序：请求布局 → ``pick_layout`` 自动结果 → 紧凑横屏 → 极简 → 竖屏 → 横屏。
+    全部不满足时退到 ``minimal``，保证至少能刷脸。
+    """
+    if requested in LAYOUTS and layout_fits(requested, width, height):
+        return requested
+    candidates = [pick_layout(width, height), 'compact', 'minimal', 'portrait', 'stage']
+    for candidate in candidates:
+        if layout_fits(candidate, width, height):
+            return candidate
+    return 'minimal'
+
+
 def pick_layout(width: int, height: int) -> str:
     """按窗口比例与短边自动选择布局，供 ``layout=auto`` 使用。"""
     width = max(1, int(width))

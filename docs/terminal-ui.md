@@ -6,6 +6,8 @@
 
 > 现场选型（要不要后台、用哪种布局、六种组合与截图）见
 > [`terminal-ui-selection.md`](terminal-ui-selection.md)。
+> 首次部署、静态 IP、服务端切布局与离线兜底见
+> [`terminal-deployment.md`](terminal-deployment.md)。
 
 代码位置：
 
@@ -138,12 +140,18 @@
 工时和底部统计**，去掉三列指标、补充说明与多余文案，字号按面板宽度重新推算，
 避免三列数字在窄屏上缩成小字。
 
-`layout=auto` 时按窗口短边与宽高比选型：
+`layout=auto` 时按目标屏的 `availableGeometry`（已扣任务栏/缩放）短边与宽高比选型：
 
 1. 宽高比 < 1.05 → `portrait`
 2. 短边 ≤ 500 → `minimal`
 3. 短边 ≤ 660 或宽 < 1150 → `compact`
 4. 其余 → `stage`
+
+显式 `layout` 也要过最小尺寸闸门：`stage` 至少 1100×650、`portrait` 至少
+480×720、`compact` 至少 760×440、`minimal` 至少 480×320；放不下时按
+`compact → minimal → portrait → stage` 回退，并把 `requested → effective`
+记录在 `TerminalWindow.layout_fallback`，避免服务端下发一个七寸屏放不下的
+布局导致黑屏或内容溢出。
 
 所有字号、圆角、留白都由 `tokens.metrics_for(w, h, layout, ui_scale)` 从短边推导，
 缩放窗口会实时重排；`ui_scale` 用于在同一块屏上整体放大/缩小（1.0 为基准）。

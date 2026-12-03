@@ -25,11 +25,11 @@ from sideUI.kiosk.data import EventStore, SubjectRepository
 from sideUI.kiosk.workers import (CameraWorker, DemoStreamWorker, FaceResult,
                                   InferenceWorker, run_task)
 
-from .admin import AdminConsole
 from .attendance import AttendanceService
 from .auth import AdminAuth, check_liveness, face_template
 from .config import TerminalConfig
-from .tokens import LAYOUTS, TerminalTheme, admin_metrics, metrics_for, pick_layout
+from .edition import current_edition, is_pure_edition
+from .tokens import (LAYOUTS, TerminalTheme, admin_metrics, metrics_for, safe_layout)
 from .view import build_view
 from .widgets import AdminAuthSheet, SecretEntry
 
@@ -47,7 +47,10 @@ class TerminalWindow(QMainWindow):
         self.config = config or TerminalConfig()
         self.preview = bool(preview)
         self.allow_escape = bool(allow_escape)
-        self.exposure = exposure or self.config.exposure
+        self.edition = current_edition()
+        # 纯识别构建是硬闸门：即使配置/命令行写了 hidden，也不会创建后台
+        self.exposure = 'pure' if is_pure_edition() else (exposure or self.config.exposure)
+        self.layout_fallback = None
         self.layout_key = self._resolve_layout(layout)
         self.purpose = self.config.purpose
         self.repo = SubjectRepository(self.config)
@@ -107,13 +110,18 @@ class TerminalWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _resolve_layout(self, override: Optional[str]) -> str:
         key = (override or self.config.layout or 'auto').strip().lower()
-        if key in LAYOUTS:
-            return key
         screen = QGuiApplication.primaryScreen()
         geometry = screen.availableGeometry() if screen is not None else None
         if geometry is None:
-            return 'stage'
-        return pick_layout(geometry.width(), geometry.height())
+            return 'stage' if key not in LAYOUTS else key
+        width, height = geometry.width(), geometry.height()
+        if key in LAYOUTS:
+            effective = safe_layout(key, width, height)
+            if effective != key:
+                # 显式布局放不下时记录回退原因，管理台“系统”页/日志可查
+                self.layout_fallback = (key, effective, width, height)
+            return effective
+        return safe_layout('auto', width, height)
 
     def _build(self) -> None:
         central = QWidget(self)
@@ -137,6 +145,8 @@ class TerminalWindow(QMainWindow):
         self.sheet: Optional[AdminAuthSheet] = None
 
         if self.exposure == 'hidden':
+            # 延迟导入，纯识别构建可以把整个 admin 模块裁掉
+            from .admin import AdminConsole
             self.console = AdminConsole(self.config, self.repo, self.events,
                                         self.auth, self, attendance=self.attendance)
             self.console.lockRequested.connect(self.leave_admin)

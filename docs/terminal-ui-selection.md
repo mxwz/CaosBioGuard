@@ -4,6 +4,9 @@
 所有界面来自同一套 `sideUI/terminal` 代码，打包也是同一个可执行文件，差别只在
 `config.ini` 的 `exposure` 与 `layout`。截图均为 2026-12 离屏渲染，姓名为演示数据。
 
+> 首次上电怎么配静态 IP、纯识别版怎么进部署模式、服务端怎么切布局、断网
+> 怎么兜底，见 [`terminal-deployment.md`](terminal-deployment.md)。
+
 ![七寸纯识别待机](screenshots/terminal/14-idle-7inch-pure.png)
 
 ## 1. 先选暴露模式：要不要后台
@@ -225,8 +228,12 @@ python -m sideUI.terminal --layout portrait --exposure pure --width 600 --height
 # 七寸有后台（预览）
 python -m sideUI.terminal --layout portrait --exposure hidden --windowed --width 600 --height 1024
 
-# 打包（两种模式共用一个产物）
+# 打包：完整版（hidden 可用）
 python -m PyInstaller packaging/edge_terminal.spec --noconfirm --clean
+
+# 打包：纯识别版（不含管理台代码，配置改 hidden 也无效）
+python -m PyInstaller packaging/edge_terminal_pure.spec --noconfirm --clean
 ```
 
-产物 `dist/CaosBioGuardTerminal/`，每台设备只放一份 `config.ini` 决定模式。
+尺寸不拆包：同一产物用 `layout` 适配；能力拆两个构建：`full` / `pure`。
+产物分别在 `dist/CaosBioGuardTerminal/` 与 `dist/CaosBioGuardTerminalPure/`。
