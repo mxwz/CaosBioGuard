@@ -26,7 +26,7 @@ else
   export QT_QPA_PLATFORM="offscreen"
 fi
 
-if pgrep -f "deploy/launch.py" >/dev/null; then
+if pgrep -f "[d]eploy/launch.py" >/dev/null; then
   echo "[launch] 已在运行，跳过"
 else
   if [ -n "${CAOS_UI:-}" ]; then

@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 # 停止一体化运行（UI + Web 后台）。
-set -euo pipefail
+# 用 [x] 括号技巧，避免 pkill -f 把执行本脚本的 shell 自己匹配掉。
+set -uo pipefail
 
-pkill -f "deploy/launch.py" 2>/dev/null && echo "[launch] 已停止" || true
+kill_pattern() {
+  local pattern="$1" label="$2"
+  if pkill -f "$pattern" 2>/dev/null; then
+    echo "[$label] 已停止"
+  fi
+}
+
+kill_pattern "[d]eploy/launch.py" "launch"
 # 兼容旧脚本直接起的两个进程
-pkill -f "python -m sideUI.terminal" 2>/dev/null && echo "[terminal] 已停止" || true
-pkill -f "python -m sideUI.kiosk.app" 2>/dev/null && echo "[kiosk] 已停止" || true
-pkill -f "python -m web_admin.app" 2>/dev/null && echo "[web] 已停止" || true
+kill_pattern "[s]ideUI.terminal" "terminal"
+kill_pattern "[s]ideUI.kiosk.app" "kiosk"
+kill_pattern "[w]eb_admin.app" "web_admin"
