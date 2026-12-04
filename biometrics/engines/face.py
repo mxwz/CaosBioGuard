@@ -63,7 +63,19 @@ class FaceEngine(ImageEngine):
         return self._ensure_model()
 
     def _model_name_or_path(self) -> str:
-        """PyInstaller 离线包优先使用内置模型目录。"""
+        """模型解析顺序：环境变量 → 仓库 models/ → PyInstaller 内置 → 默认名称（~/.insightface）。
+
+        仓库内置模型让「克隆即用」成立：源码部署不需要再往 ~/.insightface 手工拷模型，
+        也不能依赖运行期联网下载（现场经常没有外网）。
+        """
+        override = os.environ.get('CAOS_FACE_MODEL_DIR', '').strip()
+        if override:
+            candidate = Path(override)
+            if candidate.exists() and any(candidate.glob('*.onnx')):
+                return str(candidate)
+        repo_models = Path(__file__).resolve().parents[2] / 'models' / 'insightface' / self._model_name
+        if repo_models.exists() and any(repo_models.glob('*.onnx')):
+            return str(repo_models)
         meipass = getattr(sys, '_MEIPASS', '')
         if meipass:
             bundled = Path(meipass) / 'insightface' / 'models' / self._model_name

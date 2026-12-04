@@ -1,0 +1,4 @@
+# 依赖模型用 Git LFS 管理（单个 onnx 超过 GitHub 100MB 硬限制）
+models/**/*.onnx filter=lfs diff=lfs merge=lfs -text
+models/**/*.pt filter=lfs diff=lfs merge=lfs -text
+models/**/*.pth filter=lfs diff=lfs merge=lfs -text

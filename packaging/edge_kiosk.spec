@@ -16,7 +16,9 @@ ROOT = os.path.abspath(os.path.join(SPECPATH, '..'))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-model_dir = os.path.expanduser(os.path.join('~', '.insightface', 'models', 'buffalo_l'))
+repo_model_dir = os.path.join(ROOT, 'models', 'insightface', 'buffalo_l')
+user_model_dir = os.path.expanduser(os.path.join('~', '.insightface', 'models', 'buffalo_l'))
+model_dir = repo_model_dir if os.path.isdir(repo_model_dir) else user_model_dir
 datas = []
 if os.path.isdir(model_dir):
     datas.append((model_dir, os.path.join('insightface', 'models', 'buffalo_l')))
