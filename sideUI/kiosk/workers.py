@@ -218,7 +218,19 @@ class InferenceWorker(QThread):
 
     def stop(self) -> None:
         self._running = False
-        self._queue.put((np.zeros((2, 2, 3), np.uint8), -1))
+        # 队列只有 1 格：满时 put 会永久阻塞（退出卡死就是这么来的），必须 put_nowait
+        sentinel = (np.zeros((2, 2, 3), np.uint8), -1, 0.0)
+        try:
+            self._queue.put_nowait(sentinel)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(sentinel)
+            except queue.Full:
+                pass
 
     def _load_model(self) -> None:
         if self._model is not None:

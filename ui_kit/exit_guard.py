@@ -30,14 +30,6 @@ def force_quit(window: Optional[QWidget] = None) -> None:
     “尽力清理 + 硬兜底”：300ms 后请求 quit，1.2s 后无论清理是否完成都 ``os._exit``。
     """
     app = QApplication.instance()
-    if window is not None:
-        try:
-            window.setProperty('caos_force_quit', True)
-            window.close()
-        except Exception:
-            pass
-    if app is not None:
-        QTimer.singleShot(300, app.quit)
 
     def _hard_exit() -> None:
         try:
@@ -46,7 +38,8 @@ def force_quit(window: Optional[QWidget] = None) -> None:
         except Exception:
             pass
 
-    # 用独立定时器而不是 QTimer：即便 UI 线程正卡在 closeEvent 里，也能到点硬退
+    # 用独立定时器而不是 QTimer：即便 UI 线程正卡在 closeEvent 里，也能到点硬退。
+    # 必须先挂上再 close——closeEvent 一旦阻塞，后面的代码根本执行不到。
     try:
         import threading
         t = threading.Timer(1.2, _hard_exit)
@@ -54,6 +47,15 @@ def force_quit(window: Optional[QWidget] = None) -> None:
         t.start()
     except Exception:
         QTimer.singleShot(1200, _hard_exit)
+
+    if window is not None:
+        try:
+            window.setProperty('caos_force_quit', True)
+            window.close()
+        except Exception:
+            pass
+    if app is not None:
+        QTimer.singleShot(300, app.quit)
 
 
 def install_exit_shortcut(window: QWidget) -> QShortcut:
