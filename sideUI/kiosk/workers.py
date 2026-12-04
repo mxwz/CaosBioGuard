@@ -86,7 +86,8 @@ class CameraWorker(QThread):
             source = open_camera(**opts)
             self.info = source.info
             fails = 0
-            self.statusChanged.emit(f'摄像头 {source.info.backend} 已连接 · {source.info.color.upper()}', True)
+            # 把实际后端/通道/分辨率/设备节点一起报出来，现场排障不用再猜接的是哪个口
+            self.statusChanged.emit(f'摄像头已连接 · {source.info.describe()}', True)
             while self._running:
                 frame = source.read()
                 if frame is None:

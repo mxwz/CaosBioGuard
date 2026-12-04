@@ -28,7 +28,7 @@ from typing import Optional, Tuple
 
 import numpy as np
 
-from platform_utils import IS_LINUX, IS_WINDOWS, default_camera_backend
+from platform_utils import IS_LINUX, IS_WINDOWS
 
 
 @dataclass
@@ -87,11 +87,12 @@ def _node_name(index: int) -> str:
         return ''
 
 
-# 树莓派 libcamera 的 ISP 会注册一堆 video 节点（pispbe/unicam/rp1-cfe），
-# 它们打不开也出不了帧，自动探测时必须排到最后，否则会误判成“有摄像头”。
+# 树莓派 libcamera 的 ISP 会注册一堆 video 节点：rp1-cfe-*（前端）、pispbe-*（后端 ISP）、
+# rpi-hevc-dec（硬解）。它们打不开也出不了帧，自动探测必须认出来，否则会误判成“有摄像头”。
 def _is_virtual_node(name: str) -> bool:
     lowered = name.lower()
-    return any(tag in lowered for tag in ('pisp', 'unicam', 'rp1-cfe', 'rp1_cci', 'codec'))
+    return any(tag in lowered for tag in (
+        'pisp', 'unicam', 'rp1-cfe', 'rp1_cfe', 'cfe', 'codec', '-dec', '-enc'))
 
 
 def _is_usb_node(name: str) -> bool:
@@ -100,7 +101,11 @@ def _is_usb_node(name: str) -> bool:
 
 
 def _linux_candidates(preferred: int) -> list:
-    """按“像真摄像头”的程度排序候选节点，preferred 放最前。"""
+    """按“像真摄像头”的程度排序候选节点，preferred 放最前。
+
+    有真实节点时完全不碰虚拟节点；只有全是虚拟节点时才退回全量（多半会失败，
+    说明这台机器没接 USB 摄像头，应走 CSI）。
+    """
     nodes = []
     for path in list_video_devices():
         try:
@@ -109,18 +114,32 @@ def _linux_candidates(preferred: int) -> list:
             continue
         name = _node_name(index)
         if _is_virtual_node(name):
-            rank = 2
-        elif _is_usb_node(name):
-            rank = 0
-        else:
-            rank = 1
-        nodes.append((rank, index, name))
-    nodes.sort(key=lambda item: (item[0], item[1]))
+            continue
+        nodes.append((0 if _is_usb_node(name) else 1, index))
+    nodes.sort()
     ordered = [item[1] for item in nodes]
+    if not ordered:
+        ordered = real_video_devices()
     if preferred in ordered:
         ordered.remove(preferred)
         ordered.insert(0, preferred)
     return ordered
+
+
+def real_video_devices() -> list:
+    """只返回“像真摄像头”的节点序号（排除树莓派 ISP/解码器虚拟节点）。"""
+    if not IS_LINUX:
+        return []
+    out = []
+    for path in list_video_devices():
+        try:
+            index = int(os.path.basename(path).replace('video', ''))
+        except ValueError:
+            continue
+        name = _node_name(index)
+        if name and not _is_virtual_node(name):
+            out.append(index)
+    return out
 
 
 class CVSource(BaseSource):
@@ -145,11 +164,13 @@ class CVSource(BaseSource):
             # 最多试 6 个节点：每个最多等 1.6s，再多人也等不起
             candidates = (extra or [index])[:6]
 
-        backend = default_camera_backend()
         problems = []
         opened_index = index
+        # Linux 只试 V4L2：CAP_ANY 会连带尝试 GStreamer/Obsensor，每个失败要等 3 秒
+        attempts = ((cv2.CAP_V4L2,), (cv2.CAP_DSHOW,), (None,)) if IS_LINUX else (
+            (cv2.CAP_DSHOW,), (None,)) if IS_WINDOWS else ((None,),)
         for candidate in candidates:
-            for cap_backend in (backend, None):
+            for (cap_backend,) in attempts:
                 try:
                     args = (candidate,) if cap_backend is None else (candidate, cap_backend)
                     cap = cv2.VideoCapture(*args)
@@ -356,7 +377,10 @@ def open_camera(backend: str = 'auto', index: int = 0, width: int = 1280, height
     elif backend == 'gstreamer':
         source = _try_gst()
     else:  # auto
-        if _picamera2_available() and not list_video_devices():
+        # 树莓派常见形态：只接 CSI（system 里一堆 ISP 虚拟节点，没有真 V4L2 摄像头）。
+        # 这种机器先走 picamera2，能省掉几十秒的无效 V4L2 扫描。
+        has_real_v4l = bool(real_video_devices())
+        if _picamera2_available() and not has_real_v4l:
             source = _try_csi()
         if source is None:
             source = _try_cv(scan=True)
@@ -373,8 +397,8 @@ def open_camera(backend: str = 'auto', index: int = 0, width: int = 1280, height
 def probe_cameras(max_index: int = 4) -> list:
     """快速探测可用设备，供部署脚本/诊断页使用；不抛异常。
 
-    Linux 上按 sysfs 名称遍历真实节点（树莓派 ISP 虚拟节点会被排到最后并自然失败），
-    Windows 上按 0..max_index-1 顺序试。
+    Linux 只遍历真实节点（树莓派 ISP/解码器虚拟节点会被排除），
+    一个都没有时再单独试 CSI，返回 ``('csi', ...)``。
     """
     found = []
     if IS_LINUX:
@@ -391,6 +415,14 @@ def probe_cameras(max_index: int = 4) -> list:
         found.append((index, info))
         if len(found) >= max_index:
             break
+    if not found and IS_LINUX and _picamera2_available():
+        try:
+            src = CSISource(1280, 720, color='rgb')
+        except Exception:
+            return found
+        info = src.info.describe()
+        src.release()
+        found.append(('csi', info))
     return found
 
 
@@ -398,22 +430,15 @@ def environment_hint() -> str:
     """一句话说明当前机器适合哪种摄像头接法。"""
     if IS_WINDOWS:
         return 'Windows：USB/UVC 摄像头（DirectShow）'
-    devices = list_video_devices()
-    if devices:
-        real = []
-        for path in devices:
-            try:
-                index = int(os.path.basename(path).replace('video', ''))
-            except ValueError:
-                continue
-            name = _node_name(index)
-            if name and not _is_virtual_node(name):
-                real.append(f'{path}({name})')
-        if real:
-            return 'Linux：可用 ' + '、'.join(real[:3]) + ('…' if len(real) > 3 else '')
-        return f'Linux：{len(devices)} 个 V4L2 节点均为系统虚拟节点，需接 USB/CSI 摄像头'
+    real = real_video_devices()
+    if real:
+        names = [f'/dev/video{i}({_node_name(i) or "camera"})' for i in real[:3]]
+        return 'Linux：USB/UVC ' + '、'.join(names) + ('…' if len(real) > 3 else '')
     if _picamera2_available():
-        return '树莓派：未发现 V4L2 节点，走 CSI（picamera2）'
+        return '树莓派：CSI 摄像头（picamera2），USB 摄像头同样支持'
+    nodes = list_video_devices()
+    if nodes:
+        return f'Linux：{len(nodes)} 个 V4L2 节点均为系统虚拟节点，需接 USB/CSI 摄像头'
     if IS_LINUX:
         return 'Linux：未检测到摄像头节点'
     return '当前平台摄像头支持有限，建议 USB/UVC'
