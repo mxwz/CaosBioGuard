@@ -80,6 +80,15 @@ class TerminalWindow(QMainWindow):
         self._hold_exit = HoldToExitOverlay(self)
         self._hold_exit.triggered.connect(lambda: force_quit(self))
         self._hold_exit.show()
+
+        # 演示流回退定时器要先于 _start_threads 建好，_start_threads 会立刻 arm 它
+        self._demo_fallback = QTimer(self)
+        self._demo_fallback.setSingleShot(True)
+        self._demo_fallback.timeout.connect(self._fallback_demo)
+        self._demo_kick = QTimer(self)
+        self._demo_kick.setSingleShot(True)
+        self._demo_kick.timeout.connect(self._start_demo)
+
         if not self.preview:
             if self.config.get_bool('Hardware', 'enabled', True):
                 try:
@@ -105,13 +114,6 @@ class TerminalWindow(QMainWindow):
         self._fps_timer.setInterval(1000)
         self._fps_timer.timeout.connect(self._tick_fps)
         self._fps_timer.start()
-
-        self._demo_fallback = QTimer(self)
-        self._demo_fallback.setSingleShot(True)
-        self._demo_fallback.timeout.connect(self._fallback_demo)
-        self._demo_kick = QTimer(self)
-        self._demo_kick.setSingleShot(True)
-        self._demo_kick.timeout.connect(self._start_demo)
 
     # ------------------------------------------------------------------
     def _resolve_layout(self, override: Optional[str]) -> str:
