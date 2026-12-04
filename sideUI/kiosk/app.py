@@ -348,8 +348,9 @@ class KioskWindow(QMainWindow):
         self.admin.syncRequested.connect(lambda: self.toast_message('云边同步模块将在本批次后续接入', 'info'))
 
         self.toast = Toast(central)
-        # 角落里的强制退出热区：极小圆点、无文字，按住 10 秒才退出
-        self.hold_exit = HoldToExitOverlay(central, hold_ms=10000)
+        # 角落里的强制退出热区：极小圆点、无文字，按住 10 秒才退出。
+        # 挂在窗口上而不是中央控件上，布局超高时也不会被顶出屏幕。
+        self.hold_exit = HoldToExitOverlay(self, hold_ms=10000)
         self.hold_exit.triggered.connect(lambda: force_quit(self))
         self.hold_exit.show()
         self.hold_exit.raise_()
@@ -682,9 +683,9 @@ class KioskWindow(QMainWindow):
         if cw is None:
             return
         if getattr(self, 'hold_exit', None):
-            # 贴右下角，只留一个小点；不参与布局，也不抢焦点
-            self.hold_exit.move(cw.width() - self.hold_exit.width() - 6,
-                                cw.height() - self.hold_exit.height() - 4)
+            # 贴窗口右下角，只留一个小点；不参与布局，也不抢焦点
+            self.hold_exit.move(self.width() - self.hold_exit.width() - 8,
+                                self.height() - self.hold_exit.height() - 8)
             self.hold_exit.raise_()
         if getattr(self, 'toast', None):
             self.toast.setGeometry(self.centralWidget().rect())
