@@ -18,8 +18,8 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (QApplication, QMainWindow, QStackedWidget, QVBoxLayout, QWidget)
 
 from hardware import HardwareManager
-from ui_kit import (HoldToExitOverlay, Toast, THEME_MANAGER, force_quit, handle_exit_key,
-                    install_exit_shortcut)
+from ui_kit import (HoldToExitOverlay, LoadingScreen, Toast, THEME_MANAGER, force_quit,
+                    handle_exit_key, install_exit_shortcut)
 from version import CURRENT_VERSION
 
 from sideUI.kiosk.data import EventStore, SubjectRepository
@@ -114,6 +114,37 @@ class TerminalWindow(QMainWindow):
         self._fps_timer.setInterval(1000)
         self._fps_timer.timeout.connect(self._tick_fps)
         self._fps_timer.start()
+
+        # 启动加载层：引擎/摄像头就绪前顶在最上层，避免先看到半成品界面。
+        # 预览模式不需要（截图要的是成品画面）。
+        self._loading: Optional[LoadingScreen] = None
+        if not self.preview:
+            self._loading = LoadingScreen(self)
+            self._loading.setGeometry(self.rect())
+            self._loading.set_status('正在加载人脸引擎…')
+            self._loading.show()
+            self._loading.raise_()
+            self._loading_timeout = QTimer(self)
+            self._loading_timeout.setSingleShot(True)
+            self._loading_timeout.timeout.connect(self._finish_loading)
+            self._loading_timeout.start(30000)
+
+    # ------------------------------------------------------------------
+    def _finish_loading(self) -> None:
+        """首帧到达 / 超时后收起加载层；重复调用安全。"""
+        loading = getattr(self, '_loading', None)
+        if loading is None:
+            return
+        self._loading = None
+        timer = getattr(self, '_loading_timeout', None)
+        if timer is not None:
+            timer.stop()
+        loading.finish()
+
+    def _set_loading_status(self, text: str) -> None:
+        loading = getattr(self, '_loading', None)
+        if loading is not None:
+            loading.set_status(text)
 
     # ------------------------------------------------------------------
     def _resolve_layout(self, override: Optional[str]) -> str:
@@ -211,6 +242,10 @@ class TerminalWindow(QMainWindow):
         if getattr(self, 'toast', None) is not None:
             self.toast.setGeometry(central.rect())
             self.toast._reposition()
+        loading = getattr(self, '_loading', None)
+        if loading is not None:
+            loading.setGeometry(central.rect())
+            loading.raise_()
 
     # ------------------------------------------------------------------
     # 隐藏入口与认证
@@ -330,6 +365,9 @@ class TerminalWindow(QMainWindow):
         self._demo.frameReady.connect(self._on_frame)
         self._demo.statusChanged.connect(self._on_camera_status)
         self._demo.start()
+        if self._loading is not None:
+            self._set_loading_status('未检测到摄像头 · 使用演示画面')
+            QTimer.singleShot(700, self._finish_loading)
 
     def _fallback_demo(self) -> None:
         if self._frame_count > 0:
@@ -352,6 +390,8 @@ class TerminalWindow(QMainWindow):
         self.view.set_camera_status(text, ok)
         if self.console is not None:
             self.console.set_camera_status(text, ok)
+        if self._loading is not None:
+            self._set_loading_status('正在连接摄像头…' if ok is False and '连接' in text else text)
         if not ok and sender is self._camera and any(k in text for k in ('不可用', '中断', '异常')):
             self._demo_kick.start(200)
 
@@ -359,13 +399,21 @@ class TerminalWindow(QMainWindow):
         self.view.set_engine_status(text, ok)
         if self.console is not None:
             self.console.set_engine_status(text, ok)
+        if self._loading is not None and not ok:
+            self._set_loading_status(text)
+        elif self._loading is not None and ok:
+            self._set_loading_status('人脸引擎就绪，正在等待画面…')
 
     def _on_frame(self, frame: np.ndarray) -> None:
         if self._shutting_down:
             return
+        first = self._frame_count == 0
         self._frame_count += 1
         self._last_frame = frame
         self.view.set_frame(frame)
+        if first and self._loading is not None:
+            self._set_loading_status('画面已就绪')
+            QTimer.singleShot(180, self._finish_loading)
         if self.console is not None and self.console.isVisible() and self._frame_count % 3 == 0:
             self.console.set_frame(frame)
         if not self._suspended and self._inference is not None and self._frame_count % 2 == 0:

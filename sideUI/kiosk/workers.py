@@ -178,8 +178,19 @@ class InferenceWorker(QThread):
 
     def _build_gate(self) -> FacePadGate:
         mode = self.config.get('Kiosk', 'liveness_mode', 'strict')
+        # 现场没有 PAD 模型（_14_best.pth.tar）时，strict 会把每一张真人脸都拒掉。
+        # 这里显式降级为启发式强证据否决，并在状态栏/审计里标注，不静默。
+        try:
+            from biometrics.liveness import FaceLivenessDetector as _Det
+            has_model = _Det(None).has_model
+        except Exception:
+            has_model = False
+        if not has_model and mode != 'off':
+            mode = 'degraded'
         policy = LivenessPolicy(mode=mode,
                                 passive_threshold=self.config.get_float('Kiosk', 'liveness_threshold', 0.72),
+                                heuristic_threshold=self.config.get_float(
+                                    'Kiosk', 'liveness_heuristic_threshold', 0.40),
                                 consecutive=2, ema_alpha=0.55)
         return FacePadGate(FaceLivenessDetector(None, policy), policy)
 
@@ -253,8 +264,22 @@ class InferenceWorker(QThread):
         faces = self._model.get(frame)
         if not faces:
             return FaceResult(faces=0)
-        # 取面积最大的人脸
-        face = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
+        # 背景杂物（海报、显示器、挂钩）常被检成小脸；只保留“够大、够像正脸”的框，
+        # 取面积最大的一个。阈值按画面短边比例算，和分辨率无关。
+        height, width = frame.shape[:2]
+        short = float(min(height, width)) or 1.0
+        valid = []
+        for face in faces:
+            bx1, by1, bx2, by2 = [float(v) for v in face.bbox[:4]]
+            fw, fh = max(1.0, bx2 - bx1), max(1.0, by2 - by1)
+            if min(fw, fh) < short * 0.12:
+                continue
+            if fw / fh < 0.55 or fw / fh > 1.9:
+                continue
+            valid.append(face)
+        if not valid:
+            return FaceResult(faces=0)
+        face = max(valid, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
         bbox = [float(v) for v in face.bbox]
         emb = np.asarray(face.embedding, dtype=np.float32)
         emb = emb / (np.linalg.norm(emb) + 1e-9)
@@ -271,11 +296,12 @@ class InferenceWorker(QThread):
         threshold = self.config.get_float('Kiosk', 'threshold', 0.40)
         matched = bool(name) and score >= threshold and margin >= 0.04
         passed = matched and live.passed
+        # 先报“身份”结论，再报活体：没录入的人脸本来就会失败，报“活体失败”会误导现场
         reason = ''
-        if not live.passed:
-            reason = '活体未通过'
-        elif not matched:
-            reason = '未匹配到人员' if score < threshold else '相似度差距过小'
+        if not matched:
+            reason = '未注册人员' if score < threshold else '相似度差距过小'
+        elif not live.passed:
+            reason = '活体校验未通过'
         return FaceResult(bbox=bbox, name=name if matched else '', score=score,
                           liveness=live.score, passed=passed, reason=reason,
                           faces=len(faces), crop=crop, embedding=emb)

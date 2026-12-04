@@ -174,6 +174,25 @@ class FaceLivenessDetector:
             'sharpness': sharp, 'high_freq_ratio': spec_ratio, 'spectral_peak': peak_ratio, 'saturation': color,
         }, reasons
 
+    @staticmethod
+    def _strong_spoof(metrics: Dict[str, float], reasons: List[str]) -> bool:
+        """只认“强证据”才算翻拍/打印。
+
+        启发式分数天然对清晰度、曝光、肤色占比敏感：正常摄像头逆光、过曝、
+        距离远都会把分数压到 0.4 以下。把分数当硬阈值会变成“真人一律不通过”，
+        所以改成规则否决——只有出现屏幕栅格强周期峰或画面极度平滑才算攻击。
+        """
+        if not metrics:
+            return False
+        peak = float(metrics.get('spectral_peak', 0.0))
+        sharp = float(metrics.get('sharpness', 1.0))
+        high = float(metrics.get('high_freq_ratio', 0.0))
+        if peak >= 0.62:
+            return True
+        if sharp <= 0.12:
+            return True
+        return bool(high >= 0.90 and sharp <= 0.20)
+
     def evaluate(self, frame: np.ndarray, bbox: Sequence[float],
                  landmarks: Optional[np.ndarray] = None) -> LivenessReport:
         t0 = time.perf_counter()
@@ -189,13 +208,16 @@ class FaceLivenessDetector:
                 )
             except Exception as exc:
                 score, metrics, reasons = self._heuristic_score(patch)
-                passed = score >= self.policy.heuristic_threshold
-                report = LivenessReport(passed=passed, score=score, mode='heuristic',
-                                        reasons=reasons + [f'模型推理失败，降级启发式: {exc}'])
+                strong = self._strong_spoof(metrics, reasons)
+                report = LivenessReport(passed=not strong, score=score, mode='heuristic',
+                                        reasons=reasons + [f'模型推理失败，降级启发式: {exc}'],
+                                        spoof_type='print/screen' if strong else '')
         else:
             score, metrics, reasons = self._heuristic_score(patch)
-            passed = score >= self.policy.heuristic_threshold
-            report = LivenessReport(passed=passed, score=score, mode='heuristic', reasons=reasons)
+            strong = self._strong_spoof(metrics, reasons)
+            report = LivenessReport(passed=not strong, score=score, mode='heuristic',
+                                    reasons=reasons,
+                                    spoof_type='print/screen' if strong else '')
         report.latency_ms = (time.perf_counter() - t0) * 1000.0
         return report
 
@@ -236,10 +258,16 @@ class TemporalGuard:
         else:
             self.streak = 0
 
-        # 降级模式按启发式阈值确认；否则 EMA 会被 0.72 的模型阈值永久否决
-        gate = self.policy.passive_threshold if report.mode.startswith('model') else self.policy.heuristic_threshold
+        # 降级模式按启发式规则确认；否则 EMA 会被 0.72 的模型阈值永久否决
+        heuristic = report.mode.startswith('heuristic')
+        if heuristic:
+            # 启发式只看“强证据”：单帧没发现翻拍特征就算通过，再用连续帧压抖动
+            passed_now = bool(report.passed and self.streak >= self.policy.consecutive)
+        else:
+            gate = self.policy.passive_threshold
+            passed_now = bool(self.ema >= gate * 0.95 and self.streak >= self.policy.consecutive)
         smoothed = LivenessReport(
-            passed=bool(self.ema >= gate * 0.95 and self.streak >= self.policy.consecutive),
+            passed=passed_now,
             score=float(self.ema),
             mode=report.mode + '+temporal',
             reasons=list(report.reasons) + [
@@ -360,14 +388,18 @@ class FacePadGate:
                 report.passed = True
                 report.mode = 'hybrid'
 
-        # 模型缺失时的策略裁决
+        # 模型缺失时的策略裁决：不再“一律拒绝”，否则没有 PAD 模型的设备上
+        # 真人永远过不去。改为强证据否决 + 显式降级标注，审计可追溯。
         if not self.detector.has_model and report.mode.startswith('heuristic'):
-            if self.policy.mode == 'strict':
+            strong = report.spoof_type == 'print/screen'
+            if strong:
                 report.passed = False
-                report.reasons.append('未加载 PAD 模型，严格模式拒绝放行')
-            elif self.policy.mode == 'degraded':
-                report.reasons.append('未加载 PAD 模型，降级模式放行（需记录审计）')
-                report.score = max(report.score, 0.55)
+                report.reasons.append('启发式判定疑似屏幕翻拍/打印，已拒绝')
+            elif self.policy.mode == 'off':
+                report.reasons.append('活体检测已关闭')
+            else:
+                report.reasons.append('PAD 模型未加载：启发式降级放行（未发现翻拍特征，建议补模型）')
+            report.mode = report.mode + '+degraded'
         return report
 
 

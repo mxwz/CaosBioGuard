@@ -256,12 +256,38 @@ class CVSource(BaseSource):
             pass
 
 
+def _skin_fraction(frame: np.ndarray) -> float:
+    """估计画面里“像肤色”的像素占比，用 YCrCb 的经典区间。
+
+    只用来判断通道序：同样的像素按 BGR / RGB 两种解释解出来，哪个更像人脸肤色，
+    哪个就是真实通道序。画面里没脸时会接近 0，此时靠“差异是否显著”避免误判。
+    """
+    try:
+        import cv2
+    except Exception:
+        return 0.0
+    if frame is None or frame.ndim != 3 or frame.shape[2] < 3:
+        return 0.0
+    small = np.ascontiguousarray(frame[::4, ::4, :3])
+    if small.size == 0:
+        return 0.0
+    try:
+        ycrcb = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)
+    except Exception:
+        return 0.0
+    y = ycrcb[:, :, 0].astype(np.int16)
+    cr = ycrcb[:, :, 1].astype(np.int16)
+    cb = ycrcb[:, :, 2].astype(np.int16)
+    mask = (y > 40) & (cr >= 133) & (cr <= 180) & (cb >= 75) & (cb <= 130)
+    return float(mask.mean())
+
+
 class CSISource(BaseSource):
     """树莓派 CSI 摄像头：picamera2。
 
-    通道色是最容易踩坑的地方：``RGB888`` 在部分 picamera2 版本上实际按 OpenCV 约定
-    给的是 BGR，直接反通道会得到一张蓝脸。所以这里优先要 ``BGR888``（零转换），
-    只有拿不到时才退回 ``RGB888`` 并做一次反通道，两种板子都不会串色。
+    通道色是最容易踩坑的地方：不同 picamera2 版本/传感器上，``BGR888`` 与
+    ``RGB888`` 的实际字节序并不完全一致，写死一种就会出现“蓝脸”。这里在启动时
+    用肤色占比自动判一次通道序，显式配置 ``color=bgr|rgb`` 时以配置为准。
     """
 
     def __init__(self, width: int, height: int, color: str = 'bgr') -> None:
@@ -282,16 +308,66 @@ class CSISource(BaseSource):
         time.sleep(0.4)  # 首帧曝光需要稳定时间，否则第一帧全黑
         # BGR888 原样输出；RGB888 需要反通道。显式指定 color 时以配置为准。
         self._color = 'bgr' if fmt == 'BGR888' else 'rgb'
-        if (color or 'auto').lower() in ('bgr', 'rgb', 'gray'):
+        self._auto = (color or 'auto').lower() not in ('bgr', 'rgb', 'gray')
+        self._auto_locked = not self._auto
+        self._auto_frames = 0
+        auto_note = ''
+        if self._auto:
+            self._color, auto_note = self._detect_color()
+        else:
             self._color = color.lower()
         self.info = CameraInfo(backend='csi', color=self._color, width=int(width),
-                               height=int(height), detail=f'picamera2 {fmt}')
+                               height=int(height),
+                               detail=f'picamera2 {fmt}{auto_note}')
+
+    def _detect_color(self, probe=None) -> Tuple[str, str]:
+        """用肤色占比判通道序；判不出来就先保持默认，之后每 10 帧再试。"""
+        if probe is None:
+            try:
+                probe = self._picam.capture_array('main')
+            except Exception:
+                return self._color, ''
+            self._pending_probe = probe
+        if probe is None or getattr(probe, 'ndim', 0) != 3 or probe.shape[2] < 3:
+            return self._color, ''
+        as_bgr = _skin_fraction(probe)
+        as_rgb = _skin_fraction(np.ascontiguousarray(probe[:, :, ::-1]))
+        if max(as_bgr, as_rgb) < 0.02:
+            return self._color, ' · 尚无肤色样本'
+        # 两种解释差距不明显时不做切换，避免把灰墙误判成肤色
+        if as_bgr >= as_rgb * 1.25:
+            self._auto_locked = True
+            return 'bgr', f' · 自动识色 BGR({as_bgr:.2f}/{as_rgb:.2f})'
+        if as_rgb >= as_bgr * 1.25:
+            self._auto_locked = True
+            return 'rgb', f' · 自动识色 RGB({as_rgb:.2f}/{as_bgr:.2f})'
+        return self._color, f' · 识色待定({as_bgr:.2f}/{as_rgb:.2f})'
+
+    def _maybe_recheck_color(self, frame: np.ndarray) -> None:
+        """摄像头刚打开时画面里可能没人：每隔 10 帧再判一次，直到有结论。"""
+        if not self._auto or self._auto_locked:
+            return
+        self._auto_frames += 1
+        if self._auto_frames % 10 != 0:
+            return
+        color, note = self._detect_color(np.array(frame, copy=False))
+        if color != self._color:
+            self._color = color
+            self.info.color = color
+            self.info.detail = (self.info.detail.split(' · 识色')[0]
+                                + (note or '')).strip()
 
     def read(self) -> Optional[np.ndarray]:
+        pending = getattr(self, '_pending_probe', None)
+        if pending is not None:
+            self._pending_probe = None
+            self._maybe_recheck_color(pending)
+            return _to_bgr(pending, self._color)
         try:
             frame = self._picam.capture_array('main')
         except Exception:
             return None
+        self._maybe_recheck_color(frame)
         return _to_bgr(frame, self._color)
 
     def release(self) -> None:

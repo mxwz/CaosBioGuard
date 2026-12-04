@@ -226,10 +226,13 @@ class LivenessTests(unittest.TestCase):
         self.assertTrue(any('降级' in r for r in report.reasons))
 
     def test_strict_without_model(self):
+        # 语义变更：没有 PAD 模型时 strict 不再“一律拒绝”（真人会被永久挡在门外），
+        # 改为“强证据否决 + 降级标注”。这里合成脸没有翻拍特征，应当放行。
         policy = LivenessPolicy(mode='strict', consecutive=1)
         gate = FacePadGate(FaceLivenessDetector(None, policy), policy)
         report = gate.check(self._face(), [100, 60, 200, 180])
-        self.assertFalse(report.passed)
+        self.assertTrue(report.passed)
+        self.assertIn('degraded', report.mode)
 
     def test_temporal_requires_streak(self):
         policy = LivenessPolicy(mode='degraded', consecutive=3, heuristic_threshold=0.5)
