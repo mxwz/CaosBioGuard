@@ -15,7 +15,8 @@ from typing import Dict, Optional
 import numpy as np
 from PySide6.QtCore import QPoint, QRect, QThreadPool, QTimer, Qt, Signal
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (QApplication, QMainWindow, QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QDialog, QMainWindow, QStackedWidget,
+                               QVBoxLayout, QWidget)
 
 from hardware import HardwareManager
 from ui_kit import (LoadingScreen, Toast, THEME_MANAGER, force_quit, handle_exit_key,
@@ -320,7 +321,7 @@ class TerminalWindow(QMainWindow):
             return
         dialog = PinDialog(self.auth, self.centralWidget())
         dialog.move(self.centralWidget().rect().center() - dialog.rect().center())
-        if dialog.exec() == dialog.Accepted:
+        if dialog.exec() == QDialog.DialogCode.Accepted:
             force_quit(self)
 
     def enter_admin(self) -> None:
