@@ -4,7 +4,8 @@
 这里给两条**不依赖口令**的退路：
 
 1. ``Ctrl+Q``（Q 大小写均可，CapsLock 不影响）——任何界面下直接结束进程；
-2. ``HoldToExit`` 长按按钮——按住 3 秒，进度条走满才退出，避免误触。
+2. ``HoldToExitOverlay`` 长按热区——角落一个很小的圆点，**不带任何文字**，
+   按住 10 秒才退出（进度环走满），松手即取消。
 
 两条路都走同一个 ``force_quit``：先走窗口的 ``closeEvent`` 收线程/释放摄像头，
 再 ``QApplication.quit()``，保证不会留下后台线程占着相机。
@@ -15,7 +16,7 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QShortcut
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 from .theme import THEME_MANAGER
@@ -68,12 +69,12 @@ def handle_exit_key(event) -> bool:
 class HoldToExit(QPushButton):
     """长按退出按钮：按住 ``hold_ms`` 毫秒才触发，松手/移出即取消。
 
-    默认 3 秒；按钮自带进度绘制，现场能看到“还差多少”，不会误以为没反应。
+    默认 10 秒；按钮自带进度绘制，现场能看到“还差多少”，不会误以为没反应。
     """
 
     triggered = Signal()
 
-    def __init__(self, text: str = '长按退出', hold_ms: int = 3000,
+    def __init__(self, text: str = '', hold_ms: int = 10000,
                  parent: Optional[QWidget] = None) -> None:
         super().__init__(text, parent)
         self.hold_ms = max(800, int(hold_ms))
@@ -84,7 +85,7 @@ class HoldToExit(QPushButton):
         self._timer.timeout.connect(self._tick)
         self.setCursor(Qt.PointingHandCursor)
         self.setProperty('class', 'ghost')
-        self.setToolTip(f'按住 {self.hold_ms / 1000:.1f} 秒强制退出应用（无需管理员口令）')
+        self.setToolTip(f'按住 {self.hold_ms / 1000:.0f} 秒强制退出应用（无需管理员口令）')
         self.setMinimumHeight(36)
 
     # ------------------------------------------------------------------
@@ -99,14 +100,14 @@ class HoldToExit(QPushButton):
         self._timer.stop()
         self._holding = False
         self._elapsed = 0.0
-        self.setText('长按退出')
+        if not self.text():
+            self.setText('')
         self.update()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self._holding = True
             self._elapsed = 0.0
-            self.setText('继续按住…')
             self._timer.start()
         super().mousePressEvent(event)
 
@@ -136,22 +137,23 @@ class HoldToExit(QPushButton):
 
 
 class HoldToExitOverlay(QWidget):
-    """无边框热区：浮在角落，半透明，按住同样时长触发退出。
+    """角落里的极小热区：没有任何文字，只有一个小圆点，按住 10 秒才退出。
 
-    给布局很满的生产端用——不占状态栏位置，又能被现场找到。
+    给生产端用——不占布局、不写“退出”二字（避免被现场人员当成可点的按钮），
+    但位置固定、颜色极淡，维护人员知道在哪；按住时圆点外圈画进度弧。
     """
 
     triggered = Signal()
 
-    def __init__(self, parent: QWidget, hold_ms: int = 3000,
-                 size: int = 56) -> None:
+    def __init__(self, parent: QWidget, hold_ms: int = 10000,
+                 size: int = 26) -> None:
         super().__init__(parent)
         self.hold_ms = max(800, int(hold_ms))
         self._elapsed = 0.0
         self._holding = False
         self.setFixedSize(size, size)
         self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip('按住 3 秒强制退出')
+        self.setToolTip(f'按住 {self.hold_ms / 1000:.0f} 秒强制退出')
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self._timer = QTimer(self)
         self._timer.setInterval(50)
@@ -180,22 +182,34 @@ class HoldToExitOverlay(QWidget):
     def mouseReleaseEvent(self, event):
         self._stop()
 
+    def leaveEvent(self, event):
+        if self._holding:
+            self._stop()
+        super().leaveEvent(event)
+
     def paintEvent(self, event):
         theme = THEME_MANAGER.current
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        rect = QRectF(6, 6, self.width() - 12, self.height() - 12)
-        p.setBrush(QColor(0, 0, 0, 60))
-        p.setPen(QPen(QColor(255, 255, 255, 40), 1))
-        p.drawEllipse(rect)
         ratio = min(1.0, self._elapsed / self.hold_ms) if self._holding else 0.0
-        if ratio > 0:
+        # 静止时只留一个几乎看不出来的小点；按住才逐渐亮起
+        base = 60 if not theme.dark else 64
+        alpha = int(base + 60 * ratio)
+        dot = QRectF(self.rect()).adjusted(9, 9, -9, -9)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(theme.text_faint if not theme.dark else '#ffffff'))
+        p.setOpacity(alpha / 255.0)
+        p.drawEllipse(dot)
+        p.setOpacity(1.0)
+        ring = QRectF(self.rect()).adjusted(4.5, 4.5, -4.5, -4.5)
+        if ratio <= 0:
             p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(QColor(theme.warning), 3, Qt.SolidLine, Qt.RoundCap))
-            p.drawArc(rect.adjusted(2, 2, -2, -2), 90 * 16, int(-360 * 16 * ratio))
-        p.setPen(QColor(255, 255, 255, 150))
-        f = QFont()
-        f.setPointSizeF(7.5)
-        p.setFont(f)
-        p.drawText(rect, Qt.AlignCenter, '退出')
+            p.setPen(QPen(QColor(theme.text_faint if not theme.dark else '#ffffff'), 1))
+            p.setOpacity(0.16)
+            p.drawEllipse(ring)
+            p.setOpacity(1.0)
+        else:
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(theme.warning), 2, Qt.SolidLine, Qt.RoundCap))
+            p.drawArc(ring, 90 * 16, int(-360 * 16 * ratio))
         p.end()

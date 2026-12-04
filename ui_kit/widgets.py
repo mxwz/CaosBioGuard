@@ -330,6 +330,9 @@ class VideoCanvas(QWidget):
         self._detail = ''
         self._scan = 0.0
         self._active = False
+        # 装饰层（扫描线、LIVE 胶囊）只给“无摄像头演示画面”用；
+        # 真摄像头接上后画面必须干净，不留任何叠加元素。
+        self._decor = True
         self._timer = QTimer(self)
         self._timer.setInterval(33)
         self._timer.timeout.connect(self._tick)
@@ -347,12 +350,20 @@ class VideoCanvas(QWidget):
         img = QPixmap.fromImage(_qimage(rgb))
         self._pixmap = img
         self._active = True
-        self._status_state('ok', '视频流在线')
+        # 状态文案由外部（摄像头/演示流）决定，这里不覆盖，避免演示画面被写成“在线”
         self.update()
 
     def set_status(self, text: str, state: str = 'idle') -> None:
         self._status = text
         self._state = state
+        self.update()
+
+    def set_decor(self, enabled: bool) -> None:
+        """演示装饰开关：接上真摄像头后关掉扫描线与画面内状态胶囊。"""
+        enabled = bool(enabled)
+        if enabled == self._decor:
+            return
+        self._decor = enabled
         self.update()
 
     def set_detection(self, bbox: Optional[Sequence[float]]) -> None:
@@ -408,8 +419,8 @@ class VideoCanvas(QWidget):
         grad.setColorAt(1, _c('#000000', 0))
         p.fillRect(self.rect(), QBrush(grad))
 
-        # 扫描线
-        if self._active and not self._result:
+        # 扫描线（仅演示画面）
+        if self._decor and self._active and not self._result:
             y = rect.top() + (self._scan / 100.0) * rect.height()
             for i in range(10):
                 alpha = int(90 * (1 - i / 10))
@@ -434,13 +445,16 @@ class VideoCanvas(QWidget):
             p.setPen(QPen(_c(theme.accent, 220), 2))
             p.drawRoundedRect(r, 10, 10)
 
-        # 顶部 LIVE + 状态
-        self._paint_chip(p, QPointF(rect.left() + 28, rect.top() + 26), '●  LIVE', theme.danger if self._active else theme.text_faint)
-        chip_color = {'ok': theme.success, 'danger': theme.danger, 'warn': theme.warning}.get(self._state, theme.text_faint)
-        self._paint_chip(p, QPointF(rect.left() + 104, rect.top() + 26), self._status, chip_color)
+        # 顶部 LIVE + 状态（仅演示画面；真实摄像头画面保持干净）
+        chip_color = {'ok': theme.success, 'danger': theme.danger,
+                      'warn': theme.warning}.get(self._state, theme.text_faint)
+        if self._decor:
+            self._paint_chip(p, QPointF(rect.left() + 28, rect.top() + 26), '●  LIVE',
+                             theme.danger if self._active else theme.text_faint)
+            self._paint_chip(p, QPointF(rect.left() + 104, rect.top() + 26), self._status, chip_color)
 
-        # 识别结果浮层
-        if self._result:
+        # 识别结果浮层（真实摄像头画面只留检测框，结果看右侧信息栏）
+        if self._result and self._decor:
             self._paint_result(p, rect, chip_color)
 
         p.end()

@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QHBoxLayout, QLa
                                QMainWindow, QMenu, QPushButton, QSizePolicy, QVBoxLayout,
                                QWidget)
 
-from ui_kit import (AnimatedStackedWidget, Card, HoldToExit, IconTabBar, KioskBackground,
+from ui_kit import (AnimatedStackedWidget, Card, HoldToExitOverlay, IconTabBar, KioskBackground,
                     StatusPill, THEME_MANAGER, Toast, force_quit, handle_exit_key,
                     install_exit_shortcut, theme_names)
 from hardware import HardwareManager
@@ -172,10 +172,14 @@ class KioskWindow(QMainWindow):
         self._inference: Optional[InferenceWorker] = None
         self.hardware: Optional[HardwareManager] = None
         self._admin_unlocked = False
+        self._test_mode = False
         self._pending_page = 4
         self._shutting_down = False
         self._last_emit: Dict[str, float] = {}
         self._frame_count = 0
+        self._camera_frames = 0
+        self._demo_interim = False
+        self._camera_live = False
         self._fps = 0.0
         self._result_clear_timer = QTimer(self)
         self._result_clear_timer.setSingleShot(True)
@@ -190,6 +194,7 @@ class KioskWindow(QMainWindow):
         self.setWindowTitle('Caos BioGuard · 多模态门禁终端')
         self.resize(1440, 900)
         self._build_ui()
+        self.recognize.set_focus_mode(True)
         install_exit_shortcut(self)
         if self.config.get_bool('Hardware', 'enabled', True):
             self.hardware = HardwareManager.from_config(self.config)
@@ -256,7 +261,7 @@ class KioskWindow(QMainWindow):
         th.addSpacing(10)
 
         self.engine_pill = StatusPill('引擎加载中', 'busy')
-        self.camera_pill = StatusPill('视频流', 'idle')
+        self.camera_pill = StatusPill('● 未连接摄像头', 'danger')
         self.cloud_pill = StatusPill('云边待连接', 'idle')
         th.addWidget(self.engine_pill)
         th.addWidget(self.camera_pill)
@@ -267,13 +272,11 @@ class KioskWindow(QMainWindow):
         self.theme_btn.setFixedHeight(38)
         self.theme_btn.setToolTip('切换主题')
         self.theme_btn.clicked.connect(self._theme_menu)
-        self.hold_exit = HoldToExit('长按退出', hold_ms=3000)
-        self.hold_exit.triggered.connect(lambda: force_quit(self))
         self.lock_btn = QPushButton('管理员')
         self.lock_btn.setMinimumHeight(36)
-        self.lock_btn.clicked.connect(self._ask_admin)
+        self.lock_btn.setToolTip('登录管理员（解锁管理页与识别测试）')
+        self.lock_btn.clicked.connect(self._toggle_admin)
         th.addWidget(self.theme_btn)
-        th.addWidget(self.hold_exit)
         th.addWidget(self.lock_btn)
         if not self.config.get_bool('Kiosk', 'fullscreen', True):
             close = QPushButton('✕')
@@ -287,6 +290,7 @@ class KioskWindow(QMainWindow):
         body.setSpacing(14)
         nav_card = Card()
         nav_card.setFixedWidth(208)
+        self.nav_card = nav_card
         nv = QVBoxLayout(nav_card)
         nv.setContentsMargins(6, 12, 6, 12)
         nv.setSpacing(8)
@@ -304,6 +308,8 @@ class KioskWindow(QMainWindow):
         nav_footer.setContentsMargins(12, 0, 6, 4)
         nv.addWidget(nav_footer)
         body.addWidget(nav_card)
+        # 默认（未解锁）不显示导航：整块宽度都给识别画面，人脸检测区域更大
+        nav_card.setVisible(False)
 
         self.stack = QWidget()
         self.pages = AnimatedStackedWidget()
@@ -342,6 +348,11 @@ class KioskWindow(QMainWindow):
         self.admin.syncRequested.connect(lambda: self.toast_message('云边同步模块将在本批次后续接入', 'info'))
 
         self.toast = Toast(central)
+        # 角落里的强制退出热区：极小圆点、无文字，按住 10 秒才退出
+        self.hold_exit = HoldToExitOverlay(central, hold_ms=10000)
+        self.hold_exit.triggered.connect(lambda: force_quit(self))
+        self.hold_exit.show()
+        self.hold_exit.raise_()
         self.login = AdminLoginOverlay(self.config, central)
         self.login.unlocked.connect(self._on_unlocked)
         self.login.hide()
@@ -354,6 +365,13 @@ class KioskWindow(QMainWindow):
             return
         self.pages.fade_to(index)
 
+    def _toggle_admin(self) -> None:
+        """右上角按钮：解锁后点它 = 退出管理员模式，回默认识别界面。"""
+        if self._admin_unlocked:
+            self._lock_admin()
+        else:
+            self._ask_admin()
+
     def _ask_admin(self, target_page: int = 4) -> None:
         self._pending_page = target_page
         if self._admin_unlocked:
@@ -364,21 +382,38 @@ class KioskWindow(QMainWindow):
 
     def _on_unlocked(self) -> None:
         self._admin_unlocked = True
+        # 只有管理员登录后才出现导航栏（也就是“图1”的管理工作台形态）
+        self.nav_card.setVisible(True)
+        self.lock_btn.setText('管理员已解锁')
+        self.lock_btn.setToolTip('点击退出管理员模式，回到默认识别界面')
+        self.login.hide()
         target = self._pending_page
         self.nav._buttons[4].setVisible(True)
-        self.lock_btn.setText('管理已解锁')
         self.nav.set_current(target)
         self.pages.fade_to(target)
+        self._set_test_mode(True)
         self.admin.refresh()
-        self.toast_message('管理员已解锁', 'ok')
+        self.toast_message('管理员已解锁 · 识别改为测试模式，不记通行', 'ok')
 
     def _lock_admin(self) -> None:
         self._admin_unlocked = False
+        self._set_test_mode(False)
+        self.nav_card.setVisible(False)
         self.nav._buttons[4].setVisible(False)
         self.nav.set_current(0)
         self.pages.fade_to(0)
         self.lock_btn.setText('管理员')
-        self.toast_message('已锁定管理功能', 'info')
+        self.lock_btn.setToolTip('登录管理员（解锁管理页与识别测试）')
+        self.recognize.reset_result()
+        self.toast_message('已退出管理员模式', 'info')
+
+    def _set_test_mode(self, enabled: bool) -> None:
+        """识别测试模式：只看“录没录上/像不像”，不写通行记录、不开门。"""
+        self._test_mode = bool(enabled)
+        self.recognize.set_test_mode(self._test_mode)
+        self.recognize.set_focus_mode(not self._test_mode)
+        if self._test_mode:
+            self.camera_pill.setToolTip('测试模式：识别结果不计入考勤/门禁')
 
     def _theme_menu(self) -> None:
         menu = QMenu(self)
@@ -410,40 +445,102 @@ class KioskWindow(QMainWindow):
         self._camera.frameReady.connect(self._on_frame)
         self._camera.statusChanged.connect(self._on_camera_status)
         self._camera.start()
+        self._demo_waits = 0
         self._demo_fallback.start(1400)
 
-    def _start_demo(self) -> None:
+    def _start_demo(self, interim: bool = False) -> None:
+        """起内置演示画面。
+
+        ``interim=True`` 表示摄像头还在打开（CSI 要 2s+），先用演示垫着，
+        摄像头真出帧了立刻换掉；所以此时不能停摄像头线程。
+        """
         if self._demo is not None:
             return
-        if self._camera is not None:
+        if not interim and self._camera is not None:
             try:
                 self._camera.frameReady.disconnect()
                 self._camera.statusChanged.disconnect()
                 self._camera.stop()
             except Exception:
                 pass
+        self._demo_interim = interim
         self._demo = DemoStreamWorker()
-        self._demo.frameReady.connect(self._on_frame)
+        self._demo.frameReady.connect(self._on_demo_frame)
         self._demo.statusChanged.connect(self._on_camera_status)
         self._demo.start()
-        self.camera_pill.set_state('warn', '演示视频流')
-        self.camera_pill.setToolTip('未连接摄像头，当前为内置演示画面')
+        self._set_camera_state(False)
+
+    def _stop_demo(self) -> None:
+        if self._demo is None:
+            return
+        worker, self._demo = self._demo, None
+        try:
+            worker.frameReady.disconnect()
+            worker.statusChanged.disconnect()
+        except Exception:
+            pass
+        try:
+            worker.stop()
+            # 必须等线程真正退出：QThread 在运行中被回收会直接 abort 整个进程
+            if not worker.wait(3000):
+                worker.terminate()
+                worker.wait(1000)
+        except Exception:
+            pass
+
+    def _set_camera_state(self, live: bool) -> None:
+        """统一摄像头在线/离线表现：绿=已连接、红=未连接，画面装饰只留离线时。"""
+        self._camera_live = bool(live)
+        if getattr(self, 'recognize', None) is not None:
+            self.recognize.canvas.set_decor(not live)
+        if live:
+            self.camera_pill.set_state('ok', '● 已连接摄像头')
+            self.camera_pill.setToolTip('摄像头已连接，画面为实时图像')
+        else:
+            self.camera_pill.set_state('danger', '● 未连接摄像头')
+            self.camera_pill.setToolTip('未连接摄像头，显示内置演示画面')
 
     def _fallback_demo(self) -> None:
-        if self._frame_count == 0:
-            if self._camera is not None:
-                self._camera.stop()
-            self._start_demo()
+        """1.4 秒没画面就先垫演示，再给摄像头两轮机会；确认不来才停线程。"""
+        if self._camera_frames > 0:
+            return
+        camera = self._camera
+        opening = bool(camera is not None and camera.isRunning()
+                       and getattr(camera, 'info', None) is None)
+        if self._demo is None:
+            self._start_demo(interim=opening)
+        self._demo_waits = getattr(self, '_demo_waits', 0) + 1
+        if opening and self._demo_waits < 3:
+            self._demo_fallback.start(2500)
+            return
+        if camera is not None:
+            try:
+                camera.stop()
+            except Exception:
+                pass
+
+    def _on_demo_frame(self, frame: np.ndarray) -> None:
+        """演示帧：不跑推理、不进业务，只在没有摄像头画面时填充监控区。"""
+        if getattr(self, '_shutting_down', False) or self._camera_frames > 0:
+            return
+        self.recognize.set_frame(frame)
 
     def _on_camera_status(self, text: str, ok: bool) -> None:
         sender = self.sender()
+        if sender is self._demo:
+            # 演示流永远代表“没有摄像头”，不要把它的状态当成在线
+            self._set_camera_state(False)
+            self.recognize.set_status('未连接摄像头', False)
+            return
         # 摄像头线程收尾时的「已停止」不应覆盖已接管的演示流
         if sender is self._camera and self._demo is not None and not ok and '停止' in text:
             return
-        short = text if ok else ('视频流中断' if '中断' in text else '视频流未连接')
-        self.camera_pill.set_state('ok' if ok else 'warn', short)
-        self.camera_pill.setToolTip(text)
-        self.recognize.set_status(text, ok)
+        if not ok and self._demo is not None:
+            # 已经用演示垫着，就别让“打开失败”把画面打回空白
+            self.recognize.set_status('未连接摄像头', False)
+            return
+        self._set_camera_state(bool(ok))
+        self.recognize.set_status('已连接摄像头' if ok else '未连接摄像头', bool(ok))
         if not ok and sender is self._camera and ('不可用' in text or '中断' in text or '异常' in text):
             self._demo_kick.start(200)
 
@@ -456,8 +553,13 @@ class KioskWindow(QMainWindow):
             self.footer_right.setToolTip(text)
 
     def _on_frame(self, frame: np.ndarray) -> None:
+        """摄像头帧：真正连上后画面保持干净，同时撤掉垫场演示。"""
         if getattr(self, '_shutting_down', False):
             return
+        self._camera_frames += 1
+        if self._demo is not None:
+            self._stop_demo()
+            self._set_camera_state(True)
         self._frame_count += 1
         if self._frame_count % 2 == 0 and self._inference is not None:
             self._inference.submit(frame)
@@ -485,8 +587,10 @@ class KioskWindow(QMainWindow):
             self._last_emit[key] = now
             shown = True
         self.recognize.set_result(result.name, result.passed, result.score,
-                                  result.liveness, result.latency_ms, result.reason)
-        if shown and (result.passed or result.name or result.liveness < 0.55):
+                                  result.liveness, result.latency_ms, result.reason,
+                                  test=self._test_mode)
+        # 测试模式只验证“录没录上、像不像”，不写通行库、不触发开门
+        if not self._test_mode and shown and (result.passed or result.name or result.liveness < 0.55):
             self.events.add(EdgeEvent(
                 ts=now, subject=result.name or '未注册人员', modality='face',
                 score=result.score, liveness=result.liveness, passed=result.passed,
@@ -574,6 +678,14 @@ class KioskWindow(QMainWindow):
     # ------------------------------------------------------------------
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        cw = self.centralWidget()
+        if cw is None:
+            return
+        if getattr(self, 'hold_exit', None):
+            # 贴右下角，只留一个小点；不参与布局，也不抢焦点
+            self.hold_exit.move(cw.width() - self.hold_exit.width() - 6,
+                                cw.height() - self.hold_exit.height() - 4)
+            self.hold_exit.raise_()
         if getattr(self, 'toast', None):
             self.toast.setGeometry(self.centralWidget().rect())
             self.toast._reposition()

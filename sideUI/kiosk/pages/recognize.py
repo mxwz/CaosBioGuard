@@ -36,7 +36,9 @@ class RecognizePage(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._test_mode = False
         root = QHBoxLayout(self)
+        self._root = root
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(18)
 
@@ -84,7 +86,14 @@ class RecognizePage(QWidget):
         rc.addLayout(top)
 
         self.state_pill = StatusPill('待机', 'idle')
-        rc.addWidget(self.state_pill, alignment=Qt.AlignLeft)
+        self.test_pill = StatusPill('测试 · 不记通行', 'warn')
+        self.test_pill.setVisible(False)
+        pill_row = QHBoxLayout()
+        pill_row.setSpacing(8)
+        pill_row.addWidget(self.state_pill)
+        pill_row.addWidget(self.test_pill)
+        pill_row.addStretch(1)
+        rc.addLayout(pill_row)
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(18)
@@ -134,6 +143,11 @@ class RecognizePage(QWidget):
     def set_frame(self, frame) -> None:
         self.canvas.set_frame(frame)
 
+    def set_focus_mode(self, focused: bool) -> None:
+        """默认（未解锁）把宽度更多让给监控画面，人脸区域更大。"""
+        self._root.setStretch(0, 4 if focused else 3)
+        self._root.setStretch(1, 2)
+
     def set_status(self, text: str, ok: bool) -> None:
         self.canvas.set_status(text, 'ok' if ok else 'danger')
 
@@ -144,28 +158,44 @@ class RecognizePage(QWidget):
         self.canvas.set_detection(bbox)
 
     def set_result(self, name: str, passed: bool, score: float, liveness: float,
-                   latency: float, reason: str = '') -> None:
+                   latency: float, reason: str = '', test: bool = False) -> None:
         self.name_label.setText(name or '未识别')
         self.avatar.set_name(name or '?')
         if passed:
-            self.state_pill.set_state('ok', '验证通过')
-            self.sub_label.setText('门禁已放行')
+            self.state_pill.set_state('ok', '测试通过' if test else '验证通过')
+            self.sub_label.setText('人脸已录入，测试通过（不记通行）' if test else '门禁已放行')
             self.canvas.show_result(name, True, f'相似度 {score:.2f} · 活体 {liveness:.2f}')
         else:
             state = 'danger' if name else 'warn'
-            self.state_pill.set_state(state, reason or '未通过')
-            self.sub_label.setText(reason or '请调整姿态后重试')
+            label = reason or '未通过'
+            self.state_pill.set_state(state, f'测试 · {label}' if test else label)
+            if test:
+                self.sub_label.setText('未匹配到已录入人脸（测试不记通行）' if not name
+                                       else '测试未通过：' + label)
+            else:
+                self.sub_label.setText(reason or '请调整姿态后重试')
             self.canvas.show_result(name or '未通过', False,
                                     reason or f'相似度 {score:.2f} · 活体 {liveness:.2f}')
         self.score_label.setText(f'{score:.2f}' if score > 0 else '—')
         self.live_label.setText(f'{liveness:.2f}' if liveness > 0 else '—')
         self.latency_label.setText(f'{latency:.0f} ms')
 
+    def set_test_mode(self, enabled: bool) -> None:
+        """管理台里的识别只做“录没录上”的验证，不产生任何通行/门禁后果。"""
+        self._test_mode = bool(enabled)
+        self.test_pill.setVisible(self._test_mode)
+        if self._test_mode:
+            self.name_label.setText('测试：等待人脸')
+            self.sub_label.setText('仅校验是否已录入，不写通行记录、不开门')
+        else:
+            self.reset_result()
+
     def reset_result(self) -> None:
-        self.name_label.setText('等待识别')
+        self.name_label.setText('测试：等待人脸' if self._test_mode else '等待识别')
         self.avatar.set_name('?')
         self.state_pill.set_state('idle', '待机')
-        self.sub_label.setText('请正对屏幕，保持 0.5–1.2 米距离')
+        self.sub_label.setText('仅校验是否已录入，不写通行记录、不开门' if self._test_mode
+                               else '请正对屏幕，保持 0.5–1.2 米距离')
         self.score_label.setText('—')
         self.live_label.setText('—')
         self.latency_label.setText('—')
