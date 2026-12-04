@@ -356,6 +356,7 @@ class CSISource(BaseSource):
             self.info.color = color
             self.info.detail = (self.info.detail.split(' · 识色')[0]
                                 + (note or '')).strip()
+            print(f'[camera] 通道序自动纠正为 {color.upper()}（{note.strip(" ·")}）', flush=True)
 
     def read(self) -> Optional[np.ndarray]:
         pending = getattr(self, '_pending_probe', None)
