@@ -211,7 +211,7 @@ class RecognizePage(QWidget):
             item = self.recent_box.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
-        for event in events[:6]:
+        for event in events[:4]:
             self.recent_box.addWidget(EventRow(event))
         if not events:
             empty = QLabel('暂无通行记录')

@@ -669,7 +669,7 @@ class KioskWindow(QMainWindow):
     def _refresh_stats(self) -> None:
         stats = self.events.stats_today()
         self.recognize.set_stats(stats)
-        self.recognize.set_recent(self.events.recent(limit=8))
+        self.recognize.set_recent(self.events.recent(limit=4))
         self.records.refresh()
         self.admin.set_today(stats.get('total', 0))
 
@@ -677,16 +677,25 @@ class KioskWindow(QMainWindow):
         self.toast.show_message(text, state)
 
     # ------------------------------------------------------------------
+    def _place_hold_exit(self) -> None:
+        """把退出热区钉在右下角、抬到底部状态文字上方；全屏切换/布局超高都不影响。"""
+        widget = getattr(self, 'hold_exit', None)
+        if widget is None:
+            return
+        widget.move(self.width() - widget.width() - 10,
+                    self.height() - widget.height() - 34)
+        widget.raise_()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._place_hold_exit()
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         cw = self.centralWidget()
         if cw is None:
             return
-        if getattr(self, 'hold_exit', None):
-            # 贴窗口右下角，只留一个小点；不参与布局，也不抢焦点
-            self.hold_exit.move(self.width() - self.hold_exit.width() - 8,
-                                self.height() - self.hold_exit.height() - 8)
-            self.hold_exit.raise_()
+        self._place_hold_exit()
         if getattr(self, 'toast', None):
             self.toast.setGeometry(self.centralWidget().rect())
             self.toast._reposition()

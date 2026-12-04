@@ -198,8 +198,9 @@ class TerminalWindow(QMainWindow):
             return
         hold = getattr(self, '_hold_exit', None)
         if hold is not None:
-            # 右下角留一点边距，避开状态栏文字与隐藏管理入口
-            hold.move(central.width() - hold.width() - 14, central.height() - hold.height() - 14)
+            # 钉在右下角、抬到状态栏文字上方，避免压住版本号/FPS
+            hold.move(central.width() - hold.width() - 10,
+                      central.height() - hold.height() - 36)
             hold.raise_()
         if self.entry is not None and self.view is not None:
             self.entry.setGeometry(self.view.entry_anchor())
