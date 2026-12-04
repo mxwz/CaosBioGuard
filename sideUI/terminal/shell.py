@@ -174,7 +174,7 @@ class TerminalWindow(QMainWindow):
         outer.addWidget(self.stack)
 
         self.view = build_view(self.config, self.layout_key)
-        self.view.camera.set_mirror(self.config.get_bool('Terminal', 'mirror', True))
+        self.view.camera.set_mirror(self.config.get_bool('Terminal', 'mirror', False))
         self.view.set_purpose(self.purpose)
         self.stack.addWidget(self.view)
 
@@ -249,20 +249,32 @@ class TerminalWindow(QMainWindow):
         view = self.view
         if view is not None:
             bar = getattr(view, 'bar', None)
-            bar_h = bar.height() if bar is not None and bar.isVisible() else 22
-            bottom = view.height() - bar_h - 10
-            # 右侧给版本号/FPS 留出固定空位，按钮排在它左边，不互相压字
-            reserve = 280 if view.width() >= 800 else 12
-            right = view.width() - reserve
+            bar_on = bar is not None and bar.isVisible() and bar.height() >= 30
             exit_pill = getattr(self, 'exit_pill', None)
             admin_pill = getattr(self, 'admin_pill', None)
-            if exit_pill is not None:
-                exit_pill.move(right - exit_pill.width(), bottom - exit_pill.height())
-                exit_pill.raise_()
-                right = exit_pill.x() - 10
-            if admin_pill is not None:
-                admin_pill.move(right - admin_pill.width(), bottom - admin_pill.height())
-                admin_pill.raise_()
+            pills = [w for w in (admin_pill, exit_pill) if w is not None]
+            reserve = 0
+            if pills:
+                reserve = sum(w.width() for w in pills) + 10 * (len(pills) - 1) + 14
+            if bar is not None and hasattr(bar, 'set_right_reserved'):
+                bar.set_right_reserved(reserve if bar_on else 0)
+            if bar_on:
+                # 直接落在状态灯那一行里：与三颗灯同一水平带，右对齐
+                row_h = bar.height()
+                bottom_pad = max(3, (row_h - max(w.height() for w in pills)) // 2) if pills else 4
+                right = view.width() - 12
+                for w in reversed(pills):
+                    w.move(right - w.width(), view.height() - row_h + bottom_pad)
+                    w.raise_()
+                    right = w.x() - 10
+            else:
+                # 无状态栏的布局：贴在底部，右侧留出版本号位置
+                right = view.width() - 12
+                bottom = view.height() - 12
+                for w in reversed(pills):
+                    w.move(right - w.width(), bottom - w.height())
+                    w.raise_()
+                    right = w.x() - 10
         if self.sheet is not None:
             self.sheet.setGeometry(central.rect())
             self.sheet.apply_metrics(admin_metrics(central.width(), central.height()))
@@ -566,7 +578,7 @@ class TerminalWindow(QMainWindow):
     def _on_subjects_changed(self) -> None:
         if self._inference is not None:
             self._inference.refresh_gallery()
-        self.view.camera.set_mirror(self.config.get_bool('Terminal', 'mirror', True))
+        self.view.camera.set_mirror(self.config.get_bool('Terminal', 'mirror', False))
 
     def _tick_clock(self) -> None:
         self.view.tick_clock()

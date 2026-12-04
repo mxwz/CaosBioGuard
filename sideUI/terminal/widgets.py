@@ -71,7 +71,7 @@ class CameraStage(QWidget):
         self._pixmap: Optional[QPixmap] = None
         self._bbox: Optional[Sequence[float]] = None
         self._crop: Optional[QRectF] = None
-        self._mirror = True
+        self._mirror = False
         self._state = 'idle'
         self._phase = 0.0
         self._flash = 0.0
@@ -779,7 +779,9 @@ class StatusBar(QWidget):
         self._metrics = Metrics()
         self._left = ''
         self._right = ''
+        self._right_reserved = 0
         self._dots_state = {'engine': 'idle', 'camera': 'idle', 'cloud': 'idle'}
+        self.setToolTip('状态灯（左→右）：人脸引擎 · 摄像头 · 云边服务；绿色=正常，灰色=未连接/未就绪')
 
     def set_metrics(self, metrics: Metrics) -> None:
         self._metrics = metrics
@@ -790,6 +792,13 @@ class StatusBar(QWidget):
     def set_text(self, left: str, right: str) -> None:
         self._left, self._right = left, right
         self.update()
+
+    def set_right_reserved(self, px: int) -> None:
+        """给右侧按钮留位：版本号/FPS 文字整体左移，不被按钮压住。"""
+        px = max(0, int(px))
+        if px != self._right_reserved:
+            self._right_reserved = px
+            self.update()
 
     def set_dots(self, engine: Optional[bool] = None,
                  camera: Optional[bool] = None,
@@ -819,7 +828,9 @@ class StatusBar(QWidget):
         p.setPen(_c(theme.text_faint, 235))
         p.drawText(QRectF(14, 0, self.width() * 0.42, self.height()),
                    Qt.AlignLeft | Qt.AlignVCenter, self._left)
-        p.drawText(QRectF(self.width() * 0.38, 0, self.width() * 0.62 - 14, self.height()),
+        p.drawText(QRectF(self.width() * 0.38, 0,
+                          max(40, self.width() * 0.62 - 14 - self._right_reserved),
+                          self.height()),
                    Qt.AlignRight | Qt.AlignVCenter, self._right)
         # 中间状态灯：引擎 / 相机 / 云边
         if self.width() > 520:
@@ -1733,7 +1744,7 @@ class ControlPill(QWidget):
     held = Signal()
 
     def __init__(self, text: str, hold_ms: int = 0, parent: Optional[QWidget] = None,
-                 min_width: int = 112, height: int = 46) -> None:
+                 min_width: int = 104, height: int = 40) -> None:
         super().__init__(parent)
         self._text = text
         self._hold_ms = max(0, int(hold_ms))
@@ -1818,7 +1829,7 @@ class ControlPill(QWidget):
 
         text_alpha = 150 if not self._hover else 225
         p.setPen(_c(theme.text_muted, text_alpha))
-        p.setFont(_font(15, QFont.Weight.DemiBold, 0.4))
+        p.setFont(_font(13, QFont.Weight.DemiBold, 0.4))
         p.drawText(rect, Qt.AlignCenter, self._text)
 
         if self._progress > 0:

@@ -17,7 +17,7 @@ TERMINAL_DEFAULTS = {
     'entry': 'corner',           # corner | statusbar | hidden
     'entry_gesture': 'longpress',  # tap | longpress | double | triple
     'entry_visible': '1',        # 0 = 完全隐形的热区
-    'mirror': '1',
+    'mirror': '0',
     'ui_scale': '1.0',
     'admin_idle_timeout': '120',
     'admin_pin': '',

@@ -713,7 +713,7 @@ class AdminConsole(QWidget):
         grid.addWidget(self.camera_spin, 4, 1)
 
         self.mirror_check = QCheckBox('前置摄像头镜像画面')
-        self.mirror_check.setChecked(self.config.get_bool('Terminal', 'mirror', True))
+        self.mirror_check.setChecked(self.config.get_bool('Terminal', 'mirror', False))
         grid.addWidget(QLabel('画面方向'), 5, 0)
         grid.addWidget(self.mirror_check, 5, 1)
         layout.addLayout(grid)
@@ -1103,7 +1103,7 @@ class AdminConsole(QWidget):
                 f'{entry}' + ('（隐形热区）' if not entry_visible else ''))
             self.deploy_labels['入口手势'].setText(gesture)
             self.deploy_labels['画面镜像'].setText(
-                '开启' if self.config.get_bool('Terminal', 'mirror', True) else '关闭')
+                '开启' if self.config.get_bool('Terminal', 'mirror', False) else '关闭')
         self.subtitle.setText(
             f'{self.config.get("Kiosk", "company", "Caos BioGuard")} · '
             f'{self.config.get("Kiosk", "device_id", "EDGE-KIOSK-01")} · '
