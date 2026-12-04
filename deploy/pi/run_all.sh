@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # 树莓派一体化启动：同一个 venv 里跑边缘 Kiosk + Web 管理后台。
 # 用法：bash deploy/pi/run_all.sh
-#   CAOS_QT_PLATFORM=xcb  有桌面/接屏时用，默认 offscreen 无头运行
-#   FLASK_PORT=6100       后台端口
+#   CAOS_QT_PLATFORM=xcb|wayland|offscreen  强制指定 Qt 后端
+#   FLASK_PORT=6100                         后台端口
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -13,8 +13,19 @@ PY="$ROOT/.venv/bin/python"
 
 mkdir -p logs sideUI/dd sideUI/face_images dd web_admin/uploads
 
-QT_PLATFORM="${CAOS_QT_PLATFORM:-offscreen}"
 PORT="${FLASK_PORT:-6100}"
+
+# 有本地图形会话（XWayland/Xorg）就上屏，否则无头运行，保证能起来
+if [ -n "${CAOS_QT_PLATFORM:-}" ]; then
+  QT_PLATFORM="$CAOS_QT_PLATFORM"
+elif [ -S /tmp/.X11-unix/X0 ] || [ -n "${DISPLAY:-}" ]; then
+  QT_PLATFORM="xcb"
+  export DISPLAY="${DISPLAY:-:0}"
+  [ -f "$HOME/.Xauthority" ] && export XAUTHORITY="$HOME/.Xauthority"
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+else
+  QT_PLATFORM="offscreen"
+fi
 
 start_web() {
   if pgrep -f "python -m web_admin.app" >/dev/null; then
