@@ -205,6 +205,8 @@ exposure = pure
 | `16-admin-7inch-today.png` | 七寸管理台 · 今日考勤 |
 | `17-portrait-pure-pass.png` | 720×1280 竖屏无后台通过态 |
 | `18-compact-hidden-idle.png` | 1024×600 紧凑横屏有后台待机 |
+| `19-layout-chooser-7inch.png` | 七寸首次启动布局选择（只问一次） |
+| `20-layout-chooser-stage.png` | 横屏首次启动布局选择（只问一次） |
 
 ## 7. 选型检查清单
 

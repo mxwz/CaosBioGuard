@@ -25,6 +25,9 @@ TERMINAL_DEFAULTS = {
     'admin_face_liveness': 'degraded',  # off | degraded | strict
     'window_width': '1280',
     'window_height': '800',
+    # 首次启动布局选择：0=还没确认过（会弹一次），1=已确认（永不自动再弹）
+    'layout_chosen': '0',
+    'layout_chooser_timeout': '10',
     # 用途：门禁 / 考勤，运行期可在管理台切换
     'purpose': 'access',         # access | attendance
     'attendance_shift': 'fixed',  # fixed | flexible | hybrid
@@ -48,8 +51,30 @@ class TerminalConfig(KioskConfig):
 
     def __init__(self, path: Optional[Path] = None) -> None:
         super().__init__(path)
+        existed = self.path.exists()
+        had_marker = (
+            self._parser.has_section('Terminal')
+            and self._parser.has_option('Terminal', 'layout_chosen')
+        )
         self._ensure('Terminal', TERMINAL_DEFAULTS)
         self._ensure('Kiosk', {'fullscreen': '1'})
+        if existed and not had_marker:
+            # 老现场升级：不把“第一次选择”强加给已经在运行的设备；
+            # 新设备/新配置没有这个文件，保持 layout_chosen=0，首启才弹一次。
+            self.set('Terminal', 'layout_chosen', '1')
+
+    @property
+    def needs_layout_chooser(self) -> bool:
+        return not self.get_bool('Terminal', 'layout_chosen', False)
+
+    @property
+    def layout_chooser_timeout(self) -> int:
+        return max(3, self.get_int('Terminal', 'layout_chooser_timeout', 10))
+
+    def mark_layout_chosen(self, layout: str) -> None:
+        """首次选择成功后落盘；之后任何启动路径都不会再弹选择页。"""
+        self.set('Terminal', 'layout', layout)
+        self.set('Terminal', 'layout_chosen', '1')
 
     @property
     def layout(self) -> str:

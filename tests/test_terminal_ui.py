@@ -23,6 +23,7 @@ from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from sideUI.terminal.auth import AdminAuth, hash_pin, validate_pin, verify_pin_hash  # noqa: E402
+from sideUI.terminal.chooser import LayoutChooser  # noqa: E402
 from sideUI.terminal.config import TerminalConfig  # noqa: E402
 from sideUI.terminal.shell import TerminalWindow  # noqa: E402
 from sideUI.terminal.tokens import (layout_fits, metrics_for, pick_layout,
@@ -116,6 +117,31 @@ class TerminalUiTests(unittest.TestCase):
         self.assertEqual(window.exposure, 'pure')
         self.assertIsNone(window.console)
         self.assertIsNone(window.entry)
+
+    def test_first_run_chooser_only_once(self):
+        self.assertTrue(self.config.needs_layout_chooser)
+        self.config.mark_layout_chosen('portrait')
+        self.assertFalse(self.config.needs_layout_chooser)
+
+        again = TerminalConfig(self.config_path)
+        self.assertFalse(again.needs_layout_chooser)
+        self.assertEqual(again.get('Terminal', 'layout'), 'portrait')
+
+    def test_legacy_config_skips_chooser(self):
+        # 已经在跑的现场升级时没有 layout_chosen，不能强塞一次选择页
+        path = Path(self._tmp.name) / 'legacy.ini'
+        path.write_text('[Terminal]\nlayout = stage\n', encoding='utf-8')
+        legacy = TerminalConfig(path)
+        self.assertFalse(legacy.needs_layout_chooser)
+
+    def test_chooser_timeout_uses_recommended(self):
+        chooser = LayoutChooser('portrait', timeout=3)
+        self.assertEqual(chooser.selected_layout, 'portrait')
+        chooser._choose('compact')
+        self.assertEqual(chooser.selected_layout, 'compact')
+        chooser._finish(chooser.selected_layout)
+        self.assertEqual(chooser.selected_layout, 'compact')
+        chooser.close()
 
     def test_four_pure_layouts_have_no_admin(self):
         cases = (('stage', StageView), ('portrait', PortraitView),

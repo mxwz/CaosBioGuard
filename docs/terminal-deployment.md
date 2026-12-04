@@ -116,6 +116,24 @@ purpose = attendance
 
 导入后设备把文件改名为 `provision.done`，避免重复导入；失败保留原文件并写 `provision.err`。
 
+### 2.6 首次布局选择：只问一次
+
+新设备第一次启动时，在进入识别界面之前弹一次“选择屏幕布局”：
+
+- 自动高亮当前屏幕的推荐布局，10 秒倒计时后自动使用推荐项；
+- 点卡片或“使用此布局”立即确认，Esc/关闭窗口也按当前选中项确认；
+- 确认后写 `[Terminal] layout=<选择>` 和 `layout_chosen=1`；
+- **之后无论断电、重启、换分辨率、服务端离线，都不再弹**；开机直接进识别界面。
+
+![七寸首次布局选择](screenshots/terminal/19-layout-chooser-7inch.png)
+![横屏首次布局选择](screenshots/terminal/20-layout-chooser-stage.png)
+
+出厂配置要显式写 `layout_chosen=0`，首次开机会询问；已经在运行的老现场升级时
+配置里没有这个键，程序会自动补 `layout_chosen=1`，不会打断现有设备。维护时
+要重新打开选择页，只能手工删掉这个键（或用部署脚本重置），程序不会自动再问。
+
+`--preview` 和显式 `--layout` 不触发选择页，避免截图、调试被拦截。
+
 ## 3. 自动布局：先归整，再兜底
 
 ### 3.1 归整规则
@@ -285,6 +303,7 @@ purpose = attendance
 | `pure` 构建硬闸门（配置改 `hidden` 也无效） | 已落地：`edition.py` + 延迟导入 |
 | `layout=auto` 按可用区域归整 | 已落地：`pick_layout` |
 | 显式布局最小尺寸校验与回退 | 已落地：`layout_fits` / `safe_layout`，回退原因记录在 `TerminalWindow.layout_fallback` |
+| 首次启动布局选择，且只问一次 | 已落地：`chooser.py` + `layout_chosen`，确认后断电重启不再弹 |
 | 部署模式（触摸向导 / USB / `:8080/setup`） | 待接入，接口按本文第 2 节约定 |
 | 服务端策略下发与 ACK | 待接入，协议按本文第 4 节约定 |
 | 改 IP 两阶段提交与回滚 | 待接入，流程按本文第 5 节约定 |

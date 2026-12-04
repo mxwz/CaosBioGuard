@@ -8,7 +8,8 @@
     python -m sideUI.terminal --preview --layout minimal --windowed
 
 所有命令行参数只覆盖本次运行，不写回 config.ini；部署形态请写
-``[Terminal]`` 段，避免现场误改。
+``[Terminal]`` 段，避免现场误改。新设备首次正常启动会先弹一次布局选择页，
+确认后写 ``layout_chosen=1``，后续断电重启直接进入识别界面。
 """
 
 from __future__ import annotations
@@ -19,13 +20,14 @@ from pathlib import Path
 from typing import List, Optional
 
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog
 
 from ui_kit import THEMES
 
+from .chooser import LayoutChooser
 from .config import TerminalConfig
 from .shell import TerminalWindow
-from .tokens import EXPOSURES, LAYOUTS, TerminalTheme
+from .tokens import EXPOSURES, LAYOUTS, TerminalTheme, safe_layout
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -70,14 +72,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     theme = TerminalTheme(app)
     theme.apply(args.theme or config.get('UI', 'theme', 'obsidian'))
 
+    screens = QGuiApplication.screens()
+    screen = None
+    if screens:
+        screen = screens[max(0, min(args.screen, len(screens) - 1))]
+    geometry = screen.availableGeometry() if screen is not None else None
+
+    # 首次启动只问一次：确认后写 layout_chosen=1，之后断电/重启/换分辨率都不再弹。
+    # 预览模式与显式 --layout 不拦截，方便截图和调试。
+    if config.needs_layout_chooser and not args.preview and not args.layout and geometry:
+        recommended = safe_layout('auto', geometry.width(), geometry.height())
+        chooser = LayoutChooser(recommended, config.layout_chooser_timeout)
+        chooser.setScreen(screen)
+        chooser.resize(geometry.size())
+        chooser.showFullScreen()
+        if chooser.exec() == QDialog.Accepted:
+            config.mark_layout_chosen(chooser.selected_layout)
+
     window = TerminalWindow(config, layout=args.layout, exposure=args.exposure,
                             preview=args.preview, theme=theme,
                             allow_escape=args.allow_escape)
 
-    screen = None
-    screens = QGuiApplication.screens()
-    if screens:
-        screen = screens[max(0, min(args.screen, len(screens) - 1))]
     if screen is not None:
         window.setScreen(screen)
 

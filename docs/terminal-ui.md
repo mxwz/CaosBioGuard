@@ -297,6 +297,8 @@ python -m PyInstaller packaging/edge_terminal.spec --noconfirm --clean
 | `14-idle-7inch-pure.png` | 600×1024 七寸无后台待机 |
 | `15-admin-7inch-attendance.png` | 七寸有后台 · 班次规则（单列） |
 | `16-admin-7inch-today.png` | 七寸有后台 · 今日考勤 |
+| `19-layout-chooser-7inch.png` | 七寸首次启动布局选择 |
+| `20-layout-chooser-stage.png` | 横屏首次启动布局选择 |
 
 重新生成：
 
