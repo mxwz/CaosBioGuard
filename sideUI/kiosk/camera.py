@@ -306,8 +306,10 @@ class CSISource(BaseSource):
             self._picam.configure(config)
         self._picam.start()
         time.sleep(0.4)  # 首帧曝光需要稳定时间，否则第一帧全黑
-        # BGR888 原样输出；RGB888 需要反通道。显式指定 color 时以配置为准。
-        self._color = 'bgr' if fmt == 'BGR888' else 'rgb'
+        # picamera2 的格式名和内存字节序是反的：要 "BGR888" 实际拿到的是 RGB 字节，
+        # 要 "RGB888" 才是 BGR 字节。默认按这个规律给，避免开机第一帧就“蓝脸”。
+        self._default_color = 'rgb' if fmt == 'BGR888' else 'bgr'
+        self._color = self._default_color
         self._auto = (color or 'auto').lower() not in ('bgr', 'rgb', 'gray')
         self._auto_locked = not self._auto
         self._auto_frames = 0
@@ -332,13 +334,13 @@ class CSISource(BaseSource):
             return self._color, ''
         as_bgr = _skin_fraction(probe)
         as_rgb = _skin_fraction(np.ascontiguousarray(probe[:, :, ::-1]))
-        if max(as_bgr, as_rgb) < 0.02:
+        if max(as_bgr, as_rgb) < 0.04:
             return self._color, ' · 尚无肤色样本'
-        # 两种解释差距不明显时不做切换，避免把灰墙误判成肤色
-        if as_bgr >= as_rgb * 1.25:
+        # 两种解释差距不明显时不做切换，避免把木墙/米色背景误判成肤色
+        if as_bgr >= max(0.04, as_rgb * 1.6):
             self._auto_locked = True
             return 'bgr', f' · 自动识色 BGR({as_bgr:.2f}/{as_rgb:.2f})'
-        if as_rgb >= as_bgr * 1.25:
+        if as_rgb >= max(0.04, as_bgr * 1.6):
             self._auto_locked = True
             return 'rgb', f' · 自动识色 RGB({as_rgb:.2f}/{as_bgr:.2f})'
         return self._color, f' · 识色待定({as_bgr:.2f}/{as_rgb:.2f})'

@@ -490,7 +490,7 @@ class TerminalWindow(QMainWindow):
             self.console.set_frame(frame)
         # 推理只负责“是谁/活体”，队列只有 1 格，旧帧自动丢
         if not self._suspended and self._inference is not None:
-            self._inference.submit(frame, seq)
+            self._inference.submit(frame, seq, time.time())
 
     def _on_tracked(self, box, seq: int, ts: float) -> None:
         """跟踪线程的输出：只接受比已画过的更新的帧，避免回跳。"""
@@ -525,15 +525,14 @@ class TerminalWindow(QMainWindow):
             return
         self._last_result_ts = time.time()
         if result.bbox:
-            # 检测结果只用来校准跟踪器：结果新鲜且和当前框差得远才换模板，
-            # 否则旧框会把已经跟到人的框拽回去（之前“一顿一顿”的主因）。
+            # 几何只由跟踪线程决定：推理结果最多在“框已经丢了”时补种一次，
+            # 而且必须足够新鲜（旧帧的框会把跟得好好的框拽到别处，表现为乱飘）。
             age = max(0.0, time.time() - float(result.ts))
-            if not self._tracker.active or (age < 0.6 and self._box_iou(result.bbox) < 0.25):
+            if not self._tracker.active and age < 0.35:
                 self._tracker.reseed(result.bbox)
-                if not self._tracker.active:
-                    self.view.set_detection(result.bbox)
+                print(f'[track] 用推理结果补种模板 age={age*1000:.0f}ms', flush=True)
         else:
-            if result.faces == 0 and time.time() - self._last_box_ts > 1.5:
+            if result.faces == 0 and not self._tracker.active:
                 self._tracker.clear()
                 self.view.set_detection(None)
         if result.reason == '人脸引擎未加载':

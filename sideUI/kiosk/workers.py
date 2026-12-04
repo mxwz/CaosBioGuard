@@ -201,9 +201,9 @@ class InferenceWorker(QThread):
     def refresh_gallery(self) -> None:
         self._refresh()
 
-    def submit(self, frame: np.ndarray, seq: int = -1) -> None:
-        """投递一帧；``seq`` 原样带回结果，便于和跟踪线程对齐。"""
-        job = (frame, int(seq))
+    def submit(self, frame: np.ndarray, seq: int = -1, ts: float = 0.0) -> None:
+        """投递一帧；``seq``/``ts`` 原样带回结果，便于判断结果有多旧。"""
+        job = (frame, int(seq), float(ts) or time.time())
         try:
             self._queue.put_nowait(job)
         except queue.Full:
@@ -250,10 +250,12 @@ class InferenceWorker(QThread):
                 continue
             if not self._running:
                 break
-            try:
-                frame, seq = item if isinstance(item, tuple) else (item, -1)
-            except Exception:
-                continue
+            if isinstance(item, tuple) and len(item) >= 3:
+                frame, seq, job_ts = item[0], item[1], item[2]
+            elif isinstance(item, tuple):
+                frame, seq, job_ts = item[0], item[1], 0.0
+            else:
+                frame, seq, job_ts = item, -1, 0.0
             if frame is None or frame.size == 0 or frame.shape[0] < 4:
                 continue
             t0 = time.perf_counter()
@@ -263,6 +265,8 @@ class InferenceWorker(QThread):
                 res = FaceResult(reason=f'推理异常: {exc}')
                 traceback.print_exc()
             res.seq = int(seq)
+            if job_ts:
+                res.ts = float(job_ts)
             res.latency_ms = (time.perf_counter() - t0) * 1000
             self.resultReady.emit(res)
 
