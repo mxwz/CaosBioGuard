@@ -42,6 +42,8 @@ class TerminalWindow(QMainWindow):
 
     # 跟踪线程 → UI：框、帧序号、该帧时间戳
     trackedBox = Signal(object, int, float)
+    # 云边探测线程 → UI：是否连通、说明
+    cloudProbe = Signal(bool, str)
 
     def __init__(self, config: Optional[TerminalConfig] = None,
                  layout: Optional[str] = None,
@@ -230,6 +232,14 @@ class TerminalWindow(QMainWindow):
         # 跟踪专用线程：每帧只把最新的框投回 UI，UI 线程不再跑模板匹配
         self.trackedBox.connect(self._on_tracked, Qt.QueuedConnection)
         self._tracker.start(lambda box, seq, ts: self.trackedBox.emit(box, seq, ts))
+
+        # 云边状态：别一直挂灰点，真去探一次（不启用/连不上就说明原因）
+        self.cloudProbe.connect(self._on_cloud_status)
+        self._cloud_timer = QTimer(self)
+        self._cloud_timer.setInterval(60000)
+        self._cloud_timer.timeout.connect(self._probe_cloud)
+        self._cloud_timer.start()
+        QTimer.singleShot(1200, self._probe_cloud)
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -508,6 +518,32 @@ class TerminalWindow(QMainWindow):
             if time.time() - self._last_result_ts > 1.5:
                 self.view.set_detection(None)
 
+    def _probe_cloud(self) -> None:
+        """云边服务灯：未启用就说“未启用”，启用了就探一次 3306，别一直挂灰点。"""
+        if not self.config.get_bool('Cloud', 'enabled', False):
+            self.cloudProbe.emit(False, '未启用（config.ini [Cloud] enabled = False）')
+            return
+        host = (self.config.get('Cloud', 'host', 'localhost') or 'localhost').strip()
+        note_prefix = f'{host}:3306'
+
+        def job() -> None:
+            import socket
+            try:
+                with socket.create_connection((host, 3306), timeout=2.0):
+                    self.cloudProbe.emit(True, f'{note_prefix} 已连接')
+            except Exception as exc:
+                self.cloudProbe.emit(False, f'{note_prefix} 不可达（{exc}）')
+
+        import threading
+        threading.Thread(target=job, name='cloud-probe', daemon=True).start()
+
+    def _on_cloud_status(self, ok: bool, note: str) -> None:
+        if getattr(self, 'view', None) is not None:
+            self.view.set_cloud_status(note, ok)
+        if getattr(self, '_cloud_note', None) != note:
+            self._cloud_note = note
+            print(f'[cloud] {"已连接" if ok else "未连接"} · {note}', flush=True)
+
     def _box_iou(self, bbox) -> float:
         a = self._last_box
         if not a or not bbox:
@@ -679,7 +715,7 @@ class TerminalWindow(QMainWindow):
         self._tracker.stop()
         for timer in (getattr(self, '_demo_fallback', None), getattr(self, '_demo_kick', None),
                       getattr(self, '_stats_timer', None), getattr(self, '_fps_timer', None),
-                      getattr(self, '_clock', None)):
+                      getattr(self, '_clock', None), getattr(self, '_cloud_timer', None)):
             if timer is not None:
                 timer.stop()
         if self.console is not None:
@@ -697,9 +733,9 @@ class TerminalWindow(QMainWindow):
                     pass
             try:
                 worker.stop()
-                if not worker.wait(5000):
-                    worker.terminate()
-                    worker.wait(1000)
+                # 只等很短的时间：推理可能正卡在 onnxruntime 里，terminate 会拖死进程。
+                # 真收不干净也没关系，force_quit 的硬兜底会直接结束进程。
+                worker.wait(600)
             except Exception:
                 pass
         try:

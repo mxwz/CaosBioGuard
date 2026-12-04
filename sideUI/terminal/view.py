@@ -45,6 +45,7 @@ class RecognitionView(QWidget):
         self._showing_result = False
         self._engine_ok = True
         self._camera_ok = True
+        self._cloud_ok = False
         self._metrics = Metrics()
         self._result_timer = QTimer(self)
         self._result_timer.setSingleShot(True)
@@ -107,6 +108,14 @@ class RecognitionView(QWidget):
             self.bar.set_dots(engine=ok, camera=self._camera_ok, cloud=None)
         if not ok and not self._showing_result:
             self.set_guide('识别引擎降级 · 仍可维持本机记录', 'warn')
+
+    def set_cloud_status(self, text: str, ok: bool) -> None:
+        """云边同步那颗灯：只有真的启用并连得上才亮绿。"""
+        self._cloud_ok = bool(ok)
+        if getattr(self, 'bar', None) is not None:
+            self.bar.set_dots(cloud=ok)
+            tip = '状态灯（左→右）：人脸引擎 · 摄像头 · 云边服务；绿色=正常，灰色=未连接/未就绪'
+            self.bar.setToolTip(f'{tip}\n云边服务：{text}')
 
     def set_result(self, name: str, passed: bool, score: float, liveness: float,
                    latency: float, reason: str = '') -> None:

@@ -330,7 +330,7 @@ class TrackingWorker:
         self._wake.set()
         thread = self._thread
         if thread is not None and thread.is_alive():
-            thread.join(timeout=1.0)
+            thread.join(timeout=0.3)
 
     # -- 线程本体 -------------------------------------------------------
     def start(self, emit) -> None:

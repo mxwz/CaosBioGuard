@@ -23,7 +23,12 @@ from .theme import THEME_MANAGER
 
 
 def force_quit(window: Optional[QWidget] = None) -> None:
-    """强制结束：优先正常关窗做清理，随后一定 quit，避免线程把进程挂住。"""
+    """强制结束：先尝试正常关窗清理，但绝不让清理把进程挂住。
+
+    现场实测：``closeEvent`` 里逐个 wait/terminate 采集与推理线程时，若推理正卡在
+    onnxruntime 里，terminate 会把进程拖死（界面没反应、SSH 也进不来）。这里改成
+    “尽力清理 + 硬兜底”：300ms 后请求 quit，1.2s 后无论清理是否完成都 ``os._exit``。
+    """
     app = QApplication.instance()
     if window is not None:
         try:
@@ -32,9 +37,23 @@ def force_quit(window: Optional[QWidget] = None) -> None:
         except Exception:
             pass
     if app is not None:
-        # 给 closeEvent 里的 stop/wait 留一点时间，再硬收尾
         QTimer.singleShot(300, app.quit)
-        QTimer.singleShot(1500, lambda: (app.exit(0) if app else None))
+
+    def _hard_exit() -> None:
+        try:
+            import os
+            os._exit(0)
+        except Exception:
+            pass
+
+    # 用独立定时器而不是 QTimer：即便 UI 线程正卡在 closeEvent 里，也能到点硬退
+    try:
+        import threading
+        t = threading.Timer(1.2, _hard_exit)
+        t.daemon = True
+        t.start()
+    except Exception:
+        QTimer.singleShot(1200, _hard_exit)
 
 
 def install_exit_shortcut(window: QWidget) -> QShortcut:
