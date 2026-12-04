@@ -257,20 +257,35 @@ class CVSource(BaseSource):
 
 
 class CSISource(BaseSource):
-    """树莓派 CSI 摄像头：picamera2 → RGB888 → BGR。"""
+    """树莓派 CSI 摄像头：picamera2。
 
-    def __init__(self, width: int, height: int, color: str = 'rgb') -> None:
+    通道色是最容易踩坑的地方：``RGB888`` 在部分 picamera2 版本上实际按 OpenCV 约定
+    给的是 BGR，直接反通道会得到一张蓝脸。所以这里优先要 ``BGR888``（零转换），
+    只有拿不到时才退回 ``RGB888`` 并做一次反通道，两种板子都不会串色。
+    """
+
+    def __init__(self, width: int, height: int, color: str = 'bgr') -> None:
         from picamera2 import Picamera2  # type: ignore  # 仅树莓派系统自带
 
         self._picam = Picamera2()
-        config = self._picam.create_preview_configuration(
-            main={'size': (int(width), int(height)), 'format': 'RGB888'})
-        self._picam.configure(config)
+        fmt = 'BGR888'
+        try:
+            config = self._picam.create_preview_configuration(
+                main={'size': (int(width), int(height)), 'format': fmt})
+            self._picam.configure(config)
+        except Exception:
+            fmt = 'RGB888'
+            config = self._picam.create_preview_configuration(
+                main={'size': (int(width), int(height)), 'format': fmt})
+            self._picam.configure(config)
         self._picam.start()
         time.sleep(0.4)  # 首帧曝光需要稳定时间，否则第一帧全黑
-        self._color = color
-        self.info = CameraInfo(backend='csi', color=color, width=int(width), height=int(height),
-                               detail='picamera2')
+        # BGR888 原样输出；RGB888 需要反通道。显式指定 color 时以配置为准。
+        self._color = 'bgr' if fmt == 'BGR888' else 'rgb'
+        if (color or 'auto').lower() in ('bgr', 'rgb', 'gray'):
+            self._color = color.lower()
+        self.info = CameraInfo(backend='csi', color=self._color, width=int(width),
+                               height=int(height), detail=f'picamera2 {fmt}')
 
     def read(self) -> Optional[np.ndarray]:
         try:
@@ -351,9 +366,8 @@ def open_camera(backend: str = 'auto', index: int = 0, width: int = 1280, height
             return None
 
     def _try_csi() -> Optional[BaseSource]:
-        use_color = 'rgb' if color == 'auto' else color
         try:
-            return CSISource(width, height, color=use_color)
+            return CSISource(width, height, color=color)
         except Exception as exc:
             errors.append(f'csi: {exc}')
             return None
@@ -417,7 +431,7 @@ def probe_cameras(max_index: int = 4) -> list:
             break
     if not found and IS_LINUX and _picamera2_available():
         try:
-            src = CSISource(1280, 720, color='rgb')
+            src = CSISource(1280, 720, color='auto')
         except Exception:
             return found
         info = src.info.describe()
