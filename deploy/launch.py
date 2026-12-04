@@ -40,8 +40,20 @@ def _port_open(port: int, host: str = '127.0.0.1', timeout: float = 0.4) -> bool
 
 
 def _read_config():
-    from managers import ConfigManager
-    return ConfigManager(str(ROOT / 'config.ini'))
+    """只读两三个键，用标准库 configparser，避免启动器把 cv2/onnxruntime 拉起来。"""
+    import configparser
+    parser = configparser.ConfigParser()
+    path = ROOT / 'config.ini'
+    if path.exists():
+        parser.read(path, encoding='utf-8')
+    return parser
+
+
+def _value(parser, section: str, key: str, default: str = '') -> str:
+    try:
+        return parser.get(section, key, fallback=default) or default
+    except Exception:
+        return default
 
 
 def _ensure_dirs() -> None:
@@ -110,10 +122,13 @@ def main() -> int:
     _ensure_dirs()
 
     config = _read_config()
-    kind = (args.ui or config.get('UI', 'app', 'terminal')).strip().lower()
+    kind = (args.ui or _value(config, 'UI', 'app', 'terminal')).strip().lower()
     if kind not in ('terminal', 'kiosk', 'web'):
         kind = 'terminal'
-    port = config.get_int('WebAdmin', 'Port', 6100)
+    try:
+        port = int(_value(config, 'WebAdmin', 'port', '6100'))
+    except ValueError:
+        port = 6100
 
     print(f'[launch] root={ROOT} ui={kind} port={port} autostart={args.autostart}')
 
