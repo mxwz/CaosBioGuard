@@ -180,10 +180,17 @@ class CameraStage(QWidget):
         else:
             cw, ch = float(sw), sw / dst_ratio
             sx, sy = 0.0, (sh - ch) / 2.0
-        draw_sx = sx
+        # 镜像必须真的把像素翻过来。原来只改了取样起点，中心裁切时起点恰好不变，
+        # 等于“画面没镜像、检测框却按镜像映射”，框就跑到人脸的另一侧。
+        p.save()
         if self._mirror:
-            draw_sx = sw - sx - cw
-        p.drawPixmap(rect, pm, QRectF(draw_sx, sy, cw, ch))
+            p.translate(rect.left() + rect.width(), rect.top())
+            p.scale(-1.0, 1.0)
+            target = QRectF(0.0, 0.0, rect.width(), rect.height())
+        else:
+            target = rect
+        p.drawPixmap(target, pm, QRectF(sx, sy, cw, ch))
+        p.restore()
         self._crop = QRectF(sx, sy, cw, ch)
 
     def _paint_placeholder(self, p: QPainter, rect: QRectF) -> None:
