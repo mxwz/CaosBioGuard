@@ -18,8 +18,8 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (QApplication, QMainWindow, QStackedWidget, QVBoxLayout, QWidget)
 
 from hardware import HardwareManager
-from ui_kit import (HoldToExitOverlay, LoadingScreen, Toast, THEME_MANAGER, force_quit,
-                    handle_exit_key, install_exit_shortcut)
+from ui_kit import (LoadingScreen, Toast, THEME_MANAGER, force_quit, handle_exit_key,
+                    install_exit_shortcut)
 from version import CURRENT_VERSION
 
 from sideUI.kiosk.data import EventStore, SubjectRepository
@@ -31,8 +31,9 @@ from .auth import AdminAuth, check_liveness, face_template
 from .config import TerminalConfig
 from .edition import current_edition, is_pure_edition
 from .tokens import (LAYOUTS, TerminalTheme, admin_metrics, metrics_for, safe_layout)
+from .tracking import FaceTracker
 from .view import build_view
-from .widgets import AdminAuthSheet, SecretEntry
+from .widgets import AdminAuthSheet, ControlPill, PinDialog
 
 
 class TerminalWindow(QMainWindow):
@@ -67,6 +68,8 @@ class TerminalWindow(QMainWindow):
         self.hardware: Optional[HardwareManager] = None
         self._last_frame: Optional[np.ndarray] = None
         self._frame_count = 0
+        self._last_result_ts = 0.0
+        self._tracker = FaceTracker()
         self._fps = 0.0
         self._last_fps_count = 0
         self._last_emit: Dict[str, float] = {}
@@ -75,11 +78,8 @@ class TerminalWindow(QMainWindow):
 
         self.setWindowTitle('Caos BioGuard · 端侧终端')
         self._build()
-        # 退出兜底：Ctrl+Q 立即退出；右下角圆形热区长按 3 秒退出（都不需要口令）
+        # 退出兜底：Ctrl+Q 立即退出；底部「退出」短按要口令、长按 10 秒强制退出
         install_exit_shortcut(self)
-        self._hold_exit = HoldToExitOverlay(self)
-        self._hold_exit.triggered.connect(lambda: force_quit(self))
-        self._hold_exit.show()
 
         # 演示流回退定时器要先于 _start_threads 建好，_start_threads 会立刻 arm 它
         self._demo_fallback = QTimer(self)
@@ -197,16 +197,25 @@ class TerminalWindow(QMainWindow):
             self.console.model_provider = lambda: getattr(self._inference, '_model', None)
             self.stack.addWidget(self.console)
 
-            visible = self.config.get_bool('Terminal', 'entry_visible', True)
-            if self.config.entry_mode == 'hidden':
-                visible = False
-            self.entry = SecretEntry(self.config.entry_gesture, visible, self.view)
-            self.entry.triggered.connect(self._on_entry)
-            self.entry.show()
-
+            # 隐藏入口不再用状态栏那颗“看不见的点”，统一走底部的「管理员」按钮
+            self.entry = None
             self.sheet = AdminAuthSheet(self.auth, self.config, central)
             self.sheet.unlocked.connect(self.enter_admin)
             self.sheet.faceRequested.connect(self._verify_admin_face)
+
+        # 底部常驻的两个小按钮：都看得见、都不显眼。
+        # 「管理员」只认长按 1.1 秒；「退出」短按要口令，长按 10 秒强制退出。
+        self.admin_pill: Optional[ControlPill] = None
+        if self.console is not None:
+            self.admin_pill = ControlPill('管理员', hold_ms=1100, parent=self.view)
+            self.admin_pill.tapped.connect(
+                lambda: self.toast_message('长按「管理员」1 秒进入管理台', 'info'))
+            self.admin_pill.held.connect(self._on_entry)
+            self.admin_pill.show()
+        self.exit_pill = ControlPill('退出', hold_ms=10000, parent=self.view)
+        self.exit_pill.tapped.connect(self._request_exit)
+        self.exit_pill.held.connect(lambda: force_quit(self))
+        self.exit_pill.show()
 
         self._place_overlays()
 
@@ -236,6 +245,24 @@ class TerminalWindow(QMainWindow):
         if self.entry is not None and self.view is not None:
             self.entry.setGeometry(self.view.entry_anchor())
             self.entry.raise_()
+        # 底部两个常驻按钮：贴着状态栏上沿、靠右排列
+        view = self.view
+        if view is not None:
+            bar = getattr(view, 'bar', None)
+            bar_h = bar.height() if bar is not None and bar.isVisible() else 22
+            bottom = view.height() - bar_h - 10
+            # 右侧给版本号/FPS 留出固定空位，按钮排在它左边，不互相压字
+            reserve = 280 if view.width() >= 800 else 12
+            right = view.width() - reserve
+            exit_pill = getattr(self, 'exit_pill', None)
+            admin_pill = getattr(self, 'admin_pill', None)
+            if exit_pill is not None:
+                exit_pill.move(right - exit_pill.width(), bottom - exit_pill.height())
+                exit_pill.raise_()
+                right = exit_pill.x() - 10
+            if admin_pill is not None:
+                admin_pill.move(right - admin_pill.width(), bottom - admin_pill.height())
+                admin_pill.raise_()
         if self.sheet is not None:
             self.sheet.setGeometry(central.rect())
             self.sheet.apply_metrics(admin_metrics(central.width(), central.height()))
@@ -259,10 +286,25 @@ class TerminalWindow(QMainWindow):
         self.sheet.open_sheet(self.centralWidget().rect())
         self.sheet.raise_()
 
+    def _request_exit(self) -> None:
+        """短按「退出」：必须口令；没设口令时只提示长按强制退出。"""
+        if not self.auth.has_pin():
+            self.toast_message('未设置管理员口令；长按「退出」10 秒可强制退出', 'warn')
+            return
+        locked = self.auth.locked_for()
+        if locked > 0:
+            self.toast_message(f'口令已锁定，{int(locked)} 秒后再试', 'warn')
+            return
+        dialog = PinDialog(self.auth, self.centralWidget())
+        dialog.move(self.centralWidget().rect().center() - dialog.rect().center())
+        if dialog.exec() == dialog.Accepted:
+            force_quit(self)
+
     def enter_admin(self) -> None:
         if self.console is None:
             return
         self._suspended = True
+        self._tracker.stop()
         self.view.reset_result()
         self.console.pool = self._pool
         self.console.activate()
@@ -411,18 +453,33 @@ class TerminalWindow(QMainWindow):
         self._frame_count += 1
         self._last_frame = frame
         self.view.set_frame(frame)
+        # 帧间用跟踪器接力：检测框跟着人走，而不是等下一次推理才跳一格
+        if not self._suspended:
+            box = self._tracker.update(frame)
+            if box is not None:
+                self.view.set_detection(box)
+            elif time.time() - self._last_result_ts > 1.5:
+                self.view.set_detection(None)
         if first and self._loading is not None:
             self._set_loading_status('画面已就绪')
             QTimer.singleShot(180, self._finish_loading)
         if self.console is not None and self.console.isVisible() and self._frame_count % 3 == 0:
             self.console.set_frame(frame)
-        if not self._suspended and self._inference is not None and self._frame_count % 2 == 0:
+        # 每帧都投递：推理队列只有 1 格，旧帧会被丢掉，保证结果总是最新的
+        if not self._suspended and self._inference is not None:
             self._inference.submit(frame)
 
     def _on_result(self, result: FaceResult) -> None:
         if self._suspended:
             return
-        self.view.set_detection(result.bbox if result.bbox else None)
+        self._last_result_ts = time.time()
+        if result.bbox:
+            self.view.set_detection(result.bbox)
+            if self._last_frame is not None:
+                self._tracker.reset(self._last_frame, result.bbox)
+        else:
+            self.view.set_detection(None)
+            self._tracker.stop()
         if result.reason == '人脸引擎未加载':
             self.view.set_engine_status('人脸引擎未加载（可继续本机记录）', False)
             return
@@ -564,6 +621,7 @@ class TerminalWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._shutting_down = True
         self._suspended = True
+        self._tracker.stop()
         for timer in (getattr(self, '_demo_fallback', None), getattr(self, '_demo_kick', None),
                       getattr(self, '_stats_timer', None), getattr(self, '_fps_timer', None),
                       getattr(self, '_clock', None)):
@@ -603,3 +661,6 @@ class TerminalWindow(QMainWindow):
         except Exception:
             pass
         super().closeEvent(event)
+
+
+

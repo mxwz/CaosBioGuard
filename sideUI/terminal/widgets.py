@@ -15,8 +15,8 @@ from PySide6.QtCore import (QEasingCurve, Property, QPropertyAnimation, QRect, Q
                             Qt, QTimer, Signal)
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QImage, QLinearGradient,
                            QPainter, QPainterPath, QPen, QPixmap, QRadialGradient)
-from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
-                               QSizePolicy, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 
 from ui_kit import THEME_MANAGER
 
@@ -1713,3 +1713,205 @@ class AdminAuthSheet(QWidget):
     def mousePressEvent(self, event) -> None:
         # 点击卡片外区域不关闭，避免误触丢失输入；只能显式取消
         super().mousePressEvent(event)
+
+
+class ControlPill(QWidget):
+    """底部常驻的小按钮：有文字、能看见、但不抢戏。
+
+    ``hold_ms > 0`` 时支持长按触发 ``held``；短按触发 ``tapped``（可用来弹口令）。
+    默认半透明描边，鼠标悬停才提亮，避免在门禁机上像“操作台”。
+    """
+
+    tapped = Signal()
+    held = Signal()
+
+    def __init__(self, text: str, hold_ms: int = 0, parent: Optional[QWidget] = None,
+                 min_width: int = 112, height: int = 46) -> None:
+        super().__init__(parent)
+        self._text = text
+        self._hold_ms = max(0, int(hold_ms))
+        self._hover = False
+        self._pressed = False
+        self._progress = 0.0
+        self._fired = False
+        self._press_at = 0.0
+        metrics = QFontMetrics(_font(13, QFont.Weight.DemiBold, 0.4))
+        width = max(int(min_width), metrics.horizontalAdvance(text) + 40)
+        self.setFixedSize(width, int(height))
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_NoSystemBackground)
+        self.setFocusPolicy(Qt.NoFocus)
+        self._timer = QTimer(self)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._tick)
+
+    @property
+    def text(self) -> str:
+        return self._text
+
+    def _tick(self) -> None:
+        if not self._pressed or self._hold_ms <= 0:
+            return
+        self._progress = min(1.0, (time.time() - self._press_at) * 1000.0 / self._hold_ms)
+        self.update()
+        if self._progress >= 1.0 and not self._fired:
+            self._fired = True
+            self._timer.stop()
+            self.hold_reset()
+            self.held.emit()
+
+    def hold_reset(self) -> None:
+        self._pressed = False
+        self._progress = 0.0
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.LeftButton:
+            return
+        self._pressed = True
+        self._press_at = time.time()
+        self._fired = False
+        if self._hold_ms > 0:
+            self._progress = 0.0
+            self._timer.start()
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() != Qt.LeftButton:
+            return
+        was = self._pressed
+        fired = self._fired
+        self._timer.stop()
+        self._pressed = False
+        self._fired = False
+        self._progress = 0.0
+        self.update()
+        if not was or fired:
+            return
+        self.tapped.emit()
+
+    def enterEvent(self, event) -> None:
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        self._hover = False
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        theme = THEME_MANAGER.current
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        alpha = 0.10 if not self._hover else 0.20
+        border = _c(theme.border, 150 if not self._hover else 220)
+        p.setPen(QPen(border, 1))
+        p.setBrush(_c(theme.surface, int(alpha * 255)))
+        p.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2)
+
+        text_alpha = 150 if not self._hover else 225
+        p.setPen(_c(theme.text_muted, text_alpha))
+        p.setFont(_font(15, QFont.Weight.DemiBold, 0.4))
+        p.drawText(rect, Qt.AlignCenter, self._text)
+
+        if self._progress > 0:
+            track = rect.adjusted(10, 0, -10, 0)
+            y = track.bottom() - 4
+            p.setPen(Qt.NoPen)
+            p.setBrush(_c(theme.border_soft, 160))
+            p.drawRoundedRect(QRectF(track.left(), y, track.width(), 2.4), 1.2, 1.2)
+            p.setBrush(_c(theme.warning if self._text == '退出' else theme.accent, 220))
+            p.drawRoundedRect(QRectF(track.left(), y, track.width() * self._progress, 2.4), 1.2, 1.2)
+        p.end()
+
+
+class PinDialog(QDialog):
+    """退出前的口令确认框：只做“验证并关闭”，不接触管理台。"""
+
+    def __init__(self, auth, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._auth = auth
+        self.setModal(True)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFixedSize(400, 268)
+        self._build()
+
+    def _build(self) -> None:
+        theme = THEME_MANAGER.current
+        card = QFrame(self)
+        card.setObjectName('PinCard')
+        card.setGeometry(0, 0, self.width(), self.height())
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(26, 22, 26, 20)
+        layout.setSpacing(10)
+
+        title = QLabel('退出终端')
+        title.setStyleSheet(f'color:{theme.text};font-size:20px;font-weight:700;')
+        layout.addWidget(title)
+
+        hint = QLabel('输入管理员口令确认退出；长按「退出」10 秒可强制退出。')
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f'color:{theme.text_muted};font-size:12px;')
+        layout.addWidget(hint)
+
+        self.input = QLineEdit()
+        self.input.setEchoMode(QLineEdit.Password)
+        self.input.setPlaceholderText('管理员口令')
+        self.input.setMaxLength(8)
+        self.input.setStyleSheet(
+            f'QLineEdit{{background:{theme.surface};border:1px solid {theme.border_soft};'
+            f'border-radius:10px;padding:10px 12px;color:{theme.text};font-size:16px;}}'
+            f'QLineEdit:focus{{border-color:{theme.accent};}}')
+        self.input.returnPressed.connect(self._submit)
+        layout.addWidget(self.input)
+
+        self.error = QLabel('')
+        self.error.setStyleSheet(f'color:{theme.danger};font-size:12px;')
+        self.error.setFixedHeight(18)
+        layout.addWidget(self.error)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = QPushButton('取消')
+        cancel.setCursor(Qt.PointingHandCursor)
+        cancel.setStyleSheet(
+            f'QPushButton{{background:transparent;border:1px solid {theme.border_soft};'
+            f'border-radius:10px;padding:8px 18px;color:{theme.text_muted};font-size:13px;}}')
+        cancel.clicked.connect(self.reject)
+        confirm = QPushButton('确认退出')
+        confirm.setCursor(Qt.PointingHandCursor)
+        confirm.setStyleSheet(
+            f'QPushButton{{background:{theme.danger};border:none;border-radius:10px;'
+            f'padding:8px 18px;color:#0b0f16;font-size:13px;font-weight:700;}}')
+        confirm.clicked.connect(self._submit)
+        row.addWidget(cancel)
+        row.addWidget(confirm)
+        layout.addLayout(row)
+
+        card.setStyleSheet(
+            f'QFrame#PinCard{{background:{theme.surface_2};border:1px solid {theme.border};'
+            f'border-radius:16px;}}')
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.input.setFocus()
+
+    def _submit(self) -> None:
+        pin = self.input.text().strip()
+        if not pin:
+            self.error.setText('请输入口令')
+            return
+        if self._auth.verify_pin(pin):
+            self._auth.reset_attempts()
+            self.accept()
+            return
+        left = self._auth.register_failure()
+        locked = self._auth.locked_for()
+        if locked > 0:
+            self.error.setText(f'口令错误次数过多，{int(locked)} 秒后再试')
+        else:
+            self.error.setText(f'口令不正确，还可尝试 {left} 次')
+        self.input.selectAll()
+
+
