@@ -76,53 +76,156 @@ def _to_bgr(frame: Optional[np.ndarray], source_color: str) -> Optional[np.ndarr
     return np.ascontiguousarray(frame)
 
 
+def _node_name(index: int) -> str:
+    """Linux 下读 /sys 里的设备名，用来区分 USB 摄像头和树莓派 ISP 虚拟节点。"""
+    if not IS_LINUX:
+        return ''
+    try:
+        with open(f'/sys/class/video4linux/video{index}/name', encoding='utf-8') as fh:
+            return fh.read().strip()
+    except Exception:
+        return ''
+
+
+# 树莓派 libcamera 的 ISP 会注册一堆 video 节点（pispbe/unicam/rp1-cfe），
+# 它们打不开也出不了帧，自动探测时必须排到最后，否则会误判成“有摄像头”。
+def _is_virtual_node(name: str) -> bool:
+    lowered = name.lower()
+    return any(tag in lowered for tag in ('pisp', 'unicam', 'rp1-cfe', 'rp1_cci', 'codec'))
+
+
+def _is_usb_node(name: str) -> bool:
+    lowered = name.lower()
+    return any(tag in lowered for tag in ('usb', 'uvc', 'webcam', 'camera'))
+
+
+def _linux_candidates(preferred: int) -> list:
+    """按“像真摄像头”的程度排序候选节点，preferred 放最前。"""
+    nodes = []
+    for path in list_video_devices():
+        try:
+            index = int(os.path.basename(path).replace('video', ''))
+        except ValueError:
+            continue
+        name = _node_name(index)
+        if _is_virtual_node(name):
+            rank = 2
+        elif _is_usb_node(name):
+            rank = 0
+        else:
+            rank = 1
+        nodes.append((rank, index, name))
+    nodes.sort(key=lambda item: (item[0], item[1]))
+    ordered = [item[1] for item in nodes]
+    if preferred in ordered:
+        ordered.remove(preferred)
+        ordered.insert(0, preferred)
+    return ordered
+
+
 class CVSource(BaseSource):
-    """OpenCV 采集：USB/UVC 摄像头（Windows DirectShow、Linux V4L2）。"""
+    """OpenCV 采集：USB/UVC 摄像头（Windows DirectShow、Linux V4L2）。
+
+    ``index`` 给 -1 时自动探测：Linux 按 sysfs 名称排序后逐个试，读到帧才算成功，
+    这样树莓派上即使插着 CSI 排线、系统又注册了一堆 ISP 虚拟节点，也不会选错。
+    """
 
     def __init__(self, index: int, width: int, height: int, color: str = 'bgr',
-                 fourcc: str = 'MJPG', backend_name: str = 'usb') -> None:
+                 fourcc: str = 'MJPG', backend_name: str = 'usb', scan: bool = False) -> None:
         import cv2
 
         self._cv2 = cv2
         self._cap = None
         self._color = color
-        applied = False
-        backend = default_camera_backend()
-        for attempt in ((index, backend), (index, None)):
-            try:
-                cap = cv2.VideoCapture(*[v for v in attempt if v is not None])
-            except Exception:
-                continue
-            if cap.isOpened():
-                self._cap = cap
-                applied = True
-                break
-            cap.release()
-        if not applied or self._cap is None:
-            raise RuntimeError(f'无法打开摄像头 #{index}')
+        self._calibrated = color != 'auto'
+        candidates = [index]
+        if scan:
+            extra = _linux_candidates(index) if IS_LINUX else [index] + [
+                i for i in range(4) if i != index]
+            # 最多试 6 个节点：每个最多等 1.6s，再多人也等不起
+            candidates = (extra or [index])[:6]
 
-        if fourcc and hasattr(cv2, 'VideoWriter_fourcc'):
-            try:
-                self._cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc[:4]))
-            except Exception:
-                pass
-        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        backend = default_camera_backend()
+        problems = []
+        opened_index = index
+        for candidate in candidates:
+            for cap_backend in (backend, None):
+                try:
+                    args = (candidate,) if cap_backend is None else (candidate, cap_backend)
+                    cap = cv2.VideoCapture(*args)
+                except Exception as exc:
+                    problems.append(f'#{candidate}: {exc}')
+                    continue
+                if not cap.isOpened():
+                    cap.release()
+                    continue
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                if fourcc and hasattr(cv2, 'VideoWriter_fourcc'):
+                    try:
+                        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc[:4]))
+                    except Exception:
+                        pass
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+                # 真要读到一帧才算“这个节点能用”
+                first = self._grab_first(cap)
+                if first is None:
+                    cap.release()
+                    problems.append(f'#{candidate}: 打开成功但读不到帧')
+                    continue
+                self._cap = cap
+                self._pending = first
+                opened_index = candidate
+                break
+            if self._cap is not None:
+                break
+        if self._cap is None:
+            detail = '；'.join(problems[:4])
+            raise RuntimeError(f'无法打开摄像头 #{index}' + (f'（{detail}）' if detail else ''))
+
         real_w = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
         real_h = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-        node = ''
-        if IS_LINUX:
-            node = f'/dev/video{index}'
+        name = _node_name(opened_index)
+        detail = f'/dev/video{opened_index}' if IS_LINUX else f'index {opened_index}'
+        if name:
+            detail = f'{detail} · {name}'
         self.info = CameraInfo(
-            backend=backend_name, color=color, width=real_w or width, height=real_h or height,
-            detail=node,
+            backend=backend_name, color=self._color, width=real_w or width, height=real_h or height,
+            detail=detail,
         )
 
+    @staticmethod
+    def _grab_first(cap, timeout: float = 1.6):
+        """在一定时间内反复抓帧；V4L2 刚打开时前几帧常是空/黑。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            ok, frame = cap.read()
+            if ok and frame is not None and getattr(frame, 'size', 0):
+                return frame
+            time.sleep(0.05)
+        return None
+
+    def _calibrate(self, frame) -> None:
+        """color=auto：灰度摄像头只有单通道或三通道相同，自动认成 gray。"""
+        if isinstance(frame, np.ndarray) and frame.ndim == 3 and frame.shape[2] == 3:
+            probe = frame[::8, ::8]
+            if np.array_equal(probe[:, :, 0], probe[:, :, 1]) and np.array_equal(
+                    probe[:, :, 1], probe[:, :, 2]):
+                self._color = 'gray'
+        self._calibrated = True
+        self.info.color = self._color
+
     def read(self) -> Optional[np.ndarray]:
-        ok, frame = self._cap.read()
+        pending = getattr(self, '_pending', None)
+        if pending is not None:
+            self._pending = None
+            ok, frame = True, pending
+        else:
+            ok, frame = self._cap.read()
         if not ok or frame is None:
             return None
+        if not self._calibrated:
+            self._calibrate(frame)
         return _to_bgr(frame, self._color)
 
     def release(self) -> None:
@@ -219,10 +322,9 @@ def open_camera(backend: str = 'auto', index: int = 0, width: int = 1280, height
 
     errors = []
 
-    def _try_cv(tag: str = 'usb') -> Optional[BaseSource]:
-        use_color = 'bgr' if color == 'auto' else color
+    def _try_cv(tag: str = 'usb', scan: bool = True) -> Optional[BaseSource]:
         try:
-            return CVSource(index, width, height, color=use_color, fourcc=fourcc)
+            return CVSource(index, width, height, color=color, fourcc=fourcc, scan=scan)
         except Exception as exc:
             errors.append(f'{tag}: {exc}')
             return None
@@ -249,15 +351,15 @@ def open_camera(backend: str = 'auto', index: int = 0, width: int = 1280, height
     if backend == 'csi':
         source = _try_csi()
     elif backend == 'usb':
-        source = _try_cv()
+        # 显式给了 index 就优先它，扫不到再用别的节点，避免插拔后编号漂移
+        source = _try_cv(scan=True)
     elif backend == 'gstreamer':
         source = _try_gst()
     else:  # auto
-        has_v4l = bool(list_video_devices()) or not IS_LINUX
-        if _picamera2_available() and not has_v4l:
+        if _picamera2_available() and not list_video_devices():
             source = _try_csi()
         if source is None:
-            source = _try_cv()
+            source = _try_cv(scan=True)
         if source is None:
             source = _try_csi()
         if source is None:
@@ -269,16 +371,26 @@ def open_camera(backend: str = 'auto', index: int = 0, width: int = 1280, height
 
 
 def probe_cameras(max_index: int = 4) -> list:
-    """快速探测可用设备，供部署脚本/诊断页使用；不抛异常。"""
+    """快速探测可用设备，供部署脚本/诊断页使用；不抛异常。
+
+    Linux 上按 sysfs 名称遍历真实节点（树莓派 ISP 虚拟节点会被排到最后并自然失败），
+    Windows 上按 0..max_index-1 顺序试。
+    """
     found = []
-    for i in range(max_index):
+    if IS_LINUX:
+        candidates = _linux_candidates(-1)[:max(1, max_index * 4)]
+    else:
+        candidates = list(range(max_index))
+    for index in candidates:
         try:
-            src = open_camera('usb', i)
+            src = CVSource(index, 1280, 720, color='auto')
         except Exception:
             continue
         info = src.info.describe()
         src.release()
-        found.append((i, info))
+        found.append((index, info))
+        if len(found) >= max_index:
+            break
     return found
 
 
@@ -288,7 +400,18 @@ def environment_hint() -> str:
         return 'Windows：USB/UVC 摄像头（DirectShow）'
     devices = list_video_devices()
     if devices:
-        return f'Linux：检测到 {", ".join(devices)}，USB/UVC 优先'
+        real = []
+        for path in devices:
+            try:
+                index = int(os.path.basename(path).replace('video', ''))
+            except ValueError:
+                continue
+            name = _node_name(index)
+            if name and not _is_virtual_node(name):
+                real.append(f'{path}({name})')
+        if real:
+            return 'Linux：可用 ' + '、'.join(real[:3]) + ('…' if len(real) > 3 else '')
+        return f'Linux：{len(devices)} 个 V4L2 节点均为系统虚拟节点，需接 USB/CSI 摄像头'
     if _picamera2_available():
         return '树莓派：未发现 V4L2 节点，走 CSI（picamera2）'
     if IS_LINUX:
