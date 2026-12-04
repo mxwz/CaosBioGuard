@@ -54,6 +54,9 @@ class FaceTracker:
         self._hits = 0
         self._cascade = None
         self._cascade_failed = False
+        self._yunet = None
+        self._yunet_failed = False
+        self._tick = 0
 
     @property
     def active(self) -> bool:
@@ -91,13 +94,49 @@ class FaceTracker:
             self._cascade = None
         return self._cascade
 
+    def _yunet_detector(self):
+        """优先用 YuNet（快且准）；模型缺失/版本不支持时回退 Haar。"""
+        if self._yunet is not None or self._yunet_failed:
+            return self._yunet
+        try:
+            import cv2
+            from pathlib import Path
+            model = Path(__file__).resolve().parents[2] / 'models' / 'face' / 'face_detection_yunet_2023mar.onnx'
+            if not model.exists() or not hasattr(cv2, 'FaceDetectorYN'):
+                raise RuntimeError('yunet missing')
+            self._yunet = cv2.FaceDetectorYN.create(
+                str(model), '', (320, 320), 0.55, 0.3, 5000)
+        except Exception:
+            self._yunet_failed = True
+            self._yunet = None
+        return self._yunet
+
     def _detect(self, gray: np.ndarray) -> list:
-        """小图上的 Haar 人脸检测，返回候选框（小图坐标）。"""
+        """小图上的轻量人脸检测，返回候选框（小图坐标）。"""
+        h, w = gray.shape[:2]
+        min_side = max(18, int(min(h, w) * 0.18))
+
+        detector = self._yunet_detector()
+        if detector is not None:
+            try:
+                import cv2
+                detector.setInputSize((w, h))
+                bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+                _n, faces = detector.detect(bgr)
+                out = []
+                if faces is not None:
+                    for f in faces:
+                        x, y, fw, fh = f[:4]
+                        if fw < min_side or fh < min_side:
+                            continue
+                        out.append([int(x), int(y), int(x + fw), int(y + fh)])
+                return out
+            except Exception:
+                self._yunet_failed = True
+
         cascade = self._haar()
         if cascade is None:
             return []
-        h, w = gray.shape[:2]
-        min_side = max(18, int(min(h, w) * 0.18))
         try:
             faces = cascade.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=4,
                                              minSize=(min_side, min_side))
@@ -160,7 +199,10 @@ class FaceTracker:
     def track(self, gray: np.ndarray, frame: np.ndarray) -> Optional[list]:
         """核心一步：返回原始像素坐标框（可能带外推），失败返回 None。"""
         if not self.active:
-            # 没有模板时用 Haar 直接抓一个，先让框出现，等检测结果再校准
+            # 没有模板时周期性用轻量检测器抓框；没人脸时每 2 帧跑一次，省 CPU
+            self._tick += 1
+            if self._tick % 2:
+                return None
             faces = self._detect(gray)
             if faces:
                 best = max(faces, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
