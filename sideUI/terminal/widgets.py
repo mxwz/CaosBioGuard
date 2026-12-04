@@ -1744,7 +1744,7 @@ class ControlPill(QWidget):
     held = Signal()
 
     def __init__(self, text: str, hold_ms: int = 0, parent: Optional[QWidget] = None,
-                 min_width: int = 104, height: int = 40) -> None:
+                 min_width: int = 120, height: int = 44) -> None:
         super().__init__(parent)
         self._text = text
         self._hold_ms = max(0, int(hold_ms))
@@ -1829,7 +1829,7 @@ class ControlPill(QWidget):
 
         text_alpha = 150 if not self._hover else 225
         p.setPen(_c(theme.text_muted, text_alpha))
-        p.setFont(_font(13, QFont.Weight.DemiBold, 0.4))
+        p.setFont(_font(14, QFont.Weight.DemiBold, 0.4))
         p.drawText(rect, Qt.AlignCenter, self._text)
 
         if self._progress > 0:

@@ -1021,7 +1021,7 @@ class AdminConsole(QWidget):
         self.people_empty.setVisible(not names)
         self._filter_people(self.people_filter.text())
 
-        self.sys_labels['版本'].setText(f'v{CURRENT_VERSION}')
+        self.sys_labels['版本'].setText(f'{CURRENT_VERSION}')
         self.sys_labels['设备 ID'].setText(self.config.get('Kiosk', 'device_id', 'EDGE-KIOSK-01'))
         layout_key = self.config.get('Terminal', 'layout', 'auto')
         self.sys_labels['界面布局'].setText(

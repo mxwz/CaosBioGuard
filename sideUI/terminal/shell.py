@@ -586,7 +586,7 @@ class TerminalWindow(QMainWindow):
         company = self.config.get('Kiosk', 'company', 'Caos BioGuard')
         mode = '考勤模式' if self.purpose == 'attendance' else '本地模式'
         self.view.set_footer(f'{company} · {device} · {mode}',
-                             f'v{CURRENT_VERSION} · FPS {self._fps:.0f}')
+                             f'{CURRENT_VERSION} · FPS {self._fps:.0f}')
 
     def _tick_fps(self) -> None:
         self._fps = float(self._frame_count - self._last_fps_count)
