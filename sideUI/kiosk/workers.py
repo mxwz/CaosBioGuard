@@ -38,6 +38,7 @@ class FaceResult:
     crop: Optional[np.ndarray] = None
     embedding: Optional[np.ndarray] = None
     latency_ms: float = 0.0
+    seq: int = -1
     ts: float = field(default_factory=time.time)
 
 
@@ -200,22 +201,24 @@ class InferenceWorker(QThread):
     def refresh_gallery(self) -> None:
         self._refresh()
 
-    def submit(self, frame: np.ndarray) -> None:
+    def submit(self, frame: np.ndarray, seq: int = -1) -> None:
+        """投递一帧；``seq`` 原样带回结果，便于和跟踪线程对齐。"""
+        job = (frame, int(seq))
         try:
-            self._queue.put_nowait(frame)
+            self._queue.put_nowait(job)
         except queue.Full:
             try:
                 self._queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._queue.put_nowait(frame)
+                self._queue.put_nowait(job)
             except queue.Full:
                 pass
 
     def stop(self) -> None:
         self._running = False
-        self._queue.put(np.zeros((2, 2, 3), np.uint8))
+        self._queue.put((np.zeros((2, 2, 3), np.uint8), -1))
 
     def _load_model(self) -> None:
         if self._model is not None:
@@ -242,11 +245,15 @@ class InferenceWorker(QThread):
         self._load_model()
         while self._running:
             try:
-                frame = self._queue.get(timeout=0.5)
+                item = self._queue.get(timeout=0.5)
             except queue.Empty:
                 continue
             if not self._running:
                 break
+            try:
+                frame, seq = item if isinstance(item, tuple) else (item, -1)
+            except Exception:
+                continue
             if frame is None or frame.size == 0 or frame.shape[0] < 4:
                 continue
             t0 = time.perf_counter()
@@ -255,6 +262,7 @@ class InferenceWorker(QThread):
             except Exception as exc:
                 res = FaceResult(reason=f'推理异常: {exc}')
                 traceback.print_exc()
+            res.seq = int(seq)
             res.latency_ms = (time.perf_counter() - t0) * 1000
             self.resultReady.emit(res)
 

@@ -13,7 +13,7 @@ import time
 from typing import Dict, Optional
 
 import numpy as np
-from PySide6.QtCore import QPoint, QRect, QThreadPool, QTimer, Qt
+from PySide6.QtCore import QPoint, QRect, QThreadPool, QTimer, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (QApplication, QMainWindow, QStackedWidget, QVBoxLayout, QWidget)
 
@@ -31,13 +31,16 @@ from .auth import AdminAuth, check_liveness, face_template
 from .config import TerminalConfig
 from .edition import current_edition, is_pure_edition
 from .tokens import (LAYOUTS, TerminalTheme, admin_metrics, metrics_for, safe_layout)
-from .tracking import FaceTracker
+from .tracking import TrackingWorker
 from .view import build_view
 from .widgets import AdminAuthSheet, ControlPill, PinDialog
 
 
 class TerminalWindow(QMainWindow):
     """端侧终端窗口；``preview=True`` 时不启动任何采集/推理线程。"""
+
+    # 跟踪线程 → UI：框、帧序号、该帧时间戳
+    trackedBox = Signal(object, int, float)
 
     def __init__(self, config: Optional[TerminalConfig] = None,
                  layout: Optional[str] = None,
@@ -69,7 +72,11 @@ class TerminalWindow(QMainWindow):
         self._last_frame: Optional[np.ndarray] = None
         self._frame_count = 0
         self._last_result_ts = 0.0
-        self._tracker = FaceTracker()
+        self._tracker = TrackingWorker(scale=0.5)
+        self._seq = 0
+        self._last_box_seq = -1
+        self._last_box_ts = 0.0
+        self._last_box = None
         self._fps = 0.0
         self._last_fps_count = 0
         self._last_emit: Dict[str, float] = {}
@@ -219,6 +226,10 @@ class TerminalWindow(QMainWindow):
 
         self._place_overlays()
 
+        # 跟踪专用线程：每帧只把最新的框投回 UI，UI 线程不再跑模板匹配
+        self.trackedBox.connect(self._on_tracked, Qt.QueuedConnection)
+        self._tracker.start(lambda box, seq, ts: self.trackedBox.emit(box, seq, ts))
+
     # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
@@ -316,7 +327,8 @@ class TerminalWindow(QMainWindow):
         if self.console is None:
             return
         self._suspended = True
-        self._tracker.stop()
+        self._tracker.clear()
+        self._last_box = None
         self.view.reset_result()
         self.console.pool = self._pool
         self.console.activate()
@@ -463,35 +475,66 @@ class TerminalWindow(QMainWindow):
             return
         first = self._frame_count == 0
         self._frame_count += 1
+        self._seq += 1
+        seq = self._seq
         self._last_frame = frame
         self.view.set_frame(frame)
-        # 帧间用跟踪器接力：检测框跟着人走，而不是等下一次推理才跳一格
+        # 跟踪在独立线程：这里只投最新帧，不等它算完，重绘不会被模板匹配拖住
         if not self._suspended:
-            box = self._tracker.update(frame)
-            if box is not None:
-                self.view.set_detection(box)
-            elif time.time() - self._last_result_ts > 1.5:
-                self.view.set_detection(None)
+            self._tracker.push(frame, seq, time.time())
         if first and self._loading is not None:
             self._set_loading_status('画面已就绪')
             QTimer.singleShot(180, self._finish_loading)
         if self.console is not None and self.console.isVisible() and self._frame_count % 3 == 0:
             self.console.set_frame(frame)
-        # 每帧都投递：推理队列只有 1 格，旧帧会被丢掉，保证结果总是最新的
+        # 推理只负责“是谁/活体”，队列只有 1 格，旧帧自动丢
         if not self._suspended and self._inference is not None:
-            self._inference.submit(frame)
+            self._inference.submit(frame, seq)
+
+    def _on_tracked(self, box, seq: int, ts: float) -> None:
+        """跟踪线程的输出：只接受比已画过的更新的帧，避免回跳。"""
+        if self._shutting_down or self._suspended:
+            return
+        if int(seq) < self._last_box_seq:
+            return
+        self._last_box_seq = int(seq)
+        if box:
+            self._last_box_ts = time.time()
+            self._last_box = list(box)
+            self.view.set_detection(box)
+        else:
+            self._last_box = None
+            if time.time() - self._last_result_ts > 1.5:
+                self.view.set_detection(None)
+
+    def _box_iou(self, bbox) -> float:
+        a = self._last_box
+        if not a or not bbox:
+            return 0.0
+        ax1, ay1, ax2, ay2 = [float(v) for v in a[:4]]
+        bx1, by1, bx2, by2 = [float(v) for v in bbox[:4]]
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        union = max(1e-6, (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter)
+        return inter / union
 
     def _on_result(self, result: FaceResult) -> None:
         if self._suspended:
             return
         self._last_result_ts = time.time()
         if result.bbox:
-            self.view.set_detection(result.bbox)
-            if self._last_frame is not None:
-                self._tracker.reset(self._last_frame, result.bbox)
+            # 检测结果只用来校准跟踪器：结果新鲜且和当前框差得远才换模板，
+            # 否则旧框会把已经跟到人的框拽回去（之前“一顿一顿”的主因）。
+            age = max(0.0, time.time() - float(result.ts))
+            if not self._tracker.active or (age < 0.6 and self._box_iou(result.bbox) < 0.25):
+                self._tracker.reseed(result.bbox)
+                if not self._tracker.active:
+                    self.view.set_detection(result.bbox)
         else:
-            self.view.set_detection(None)
-            self._tracker.stop()
+            if result.faces == 0 and time.time() - self._last_box_ts > 1.5:
+                self._tracker.clear()
+                self.view.set_detection(None)
         if result.reason == '人脸引擎未加载':
             self.view.set_engine_status('人脸引擎未加载（可继续本机记录）', False)
             return
