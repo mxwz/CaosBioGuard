@@ -298,7 +298,22 @@ class TerminalWindow(QMainWindow):
         self._camera.frameReady.connect(self._on_frame)
         self._camera.statusChanged.connect(self._on_camera_status)
         self._camera.start()
+        self._demo_waits = 0
         self._demo_fallback.start(1600)
+
+    def _fallback_demo(self) -> None:
+        """等不到画面才切演示流；CSI 初始化要 2s+，不能 1.6s 就判死。"""
+        if self._frame_count > 0:
+            return
+        camera = self._camera
+        if camera is not None and camera.isRunning() and getattr(camera, 'info', None) is None:
+            self._demo_waits = getattr(self, '_demo_waits', 0) + 1
+            if self._demo_waits <= 6:
+                self._demo_fallback.start(1500)
+                return
+        if camera is not None:
+            camera.stop()
+        self._start_demo()
 
     def _start_demo(self) -> None:
         if self._demo is not None:
@@ -316,10 +331,18 @@ class TerminalWindow(QMainWindow):
         self._demo.start()
 
     def _fallback_demo(self) -> None:
-        if self._frame_count == 0:
-            if self._camera is not None:
-                self._camera.stop()
-            self._start_demo()
+        if self._frame_count > 0:
+            return
+        # 摄像头还在打开（CSI 初始化 2s+ / USB 首帧慢）就先再等一轮，别把还在启动的线程停掉
+        camera = self._camera
+        if camera is not None and camera.isRunning() and getattr(camera, 'info', None) is None:
+            self._demo_waits = getattr(self, '_demo_waits', 0) + 1
+            if self._demo_waits <= 6:
+                self._demo_fallback.start(1500)
+                return
+        if camera is not None:
+            camera.stop()
+        self._start_demo()
 
     def _on_camera_status(self, text: str, ok: bool) -> None:
         sender = self.sender()
