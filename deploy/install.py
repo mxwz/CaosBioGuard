@@ -68,6 +68,11 @@ host = 0.0.0.0
 port = 6100
 protocol = http
 
+[Sync]
+endpoint = http://127.0.0.1:6100/api/sync/events
+device_id = caos-terminal-01
+secret =
+
 [Security]
 encryptionkey = {key}
 flask_secret_key = {secret}
@@ -103,6 +108,9 @@ def ensure_config() -> None:
         'Startup': {'autostart': '0', 'force_fullscreen': '1'},
         'WebAdmin': {'host': '0.0.0.0', 'port': '6100', 'protocol': 'http'},
         'Deployment': {'operation_mode': 'online', 'network_scope': 'lan', 'topology': 'integrated'},
+        # 云边一体：端侧默认走本机回环访问同机管理服务，管理服务监听 0.0.0.0 对外
+        'Sync': {'endpoint': 'http://127.0.0.1:6100/api/sync/events',
+                 'device_id': 'caos-terminal-01', 'secret': ''},
     }
     for section, values in defaults.items():
         if not parser.has_section(section):

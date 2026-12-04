@@ -8,6 +8,7 @@ UI 与交互完全重写：识别页面不再承载任何设置项，管理台�
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from typing import Dict, Optional
@@ -240,6 +241,17 @@ class TerminalWindow(QMainWindow):
         self._cloud_timer.timeout.connect(self._probe_cloud)
         self._cloud_timer.start()
         QTimer.singleShot(1200, self._probe_cloud)
+
+        # 现场自检钩子：CAOS_SELFTEST_EXIT_SEC=N 时 N 秒后走真实强制退出路径，
+        # 用来在没有键盘/鼠标触屏的环境下验证“退出不卡死”。生产默认不设置即无影响。
+        selftest = os.environ.get('CAOS_SELFTEST_EXIT_SEC', '').strip()
+        if selftest:
+            try:
+                delay_ms = max(1, int(float(selftest) * 1000))
+                print(f'[selftest] {delay_ms}ms 后触发 force_quit', flush=True)
+                QTimer.singleShot(delay_ms, lambda: force_quit(self))
+            except ValueError:
+                print(f'[selftest] 忽略非法值 {selftest!r}', flush=True)
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -519,20 +531,29 @@ class TerminalWindow(QMainWindow):
                 self.view.set_detection(None)
 
     def _probe_cloud(self) -> None:
-        """云边服务灯：未启用就说“未启用”，启用了就探一次 3306，别一直挂灰点。"""
-        if not self.config.get_bool('Cloud', 'enabled', False):
-            self.cloudProbe.emit(False, '未启用（config.ini [Cloud] enabled = False）')
-            return
-        host = (self.config.get('Cloud', 'host', 'localhost') or 'localhost').strip()
-        note_prefix = f'{host}:3306'
+        """云边服务灯：探 [Sync] endpoint 那台服务（默认本机回环 127.0.0.1:6100）。
+
+        一体化部署里“云”就是同机跑的管理服务：端侧走回环，管理服务监听 0.0.0.0
+        供外部访问。探活用 /api/health，比之前的 3306 更贴近真实链路。
+        """
+        endpoint = (self.config.get('Sync', 'endpoint', '')
+                    or 'http://127.0.0.1:6100/api/sync/events').strip()
+        try:
+            from urllib.parse import urlparse
+            parsed = urlparse(endpoint)
+            base = f'{parsed.scheme}://{parsed.netloc}'
+        except Exception:
+            base = 'http://127.0.0.1:6100'
+        label = base.replace('http://', '').replace('https://', '')
 
         def job() -> None:
-            import socket
+            import urllib.request
             try:
-                with socket.create_connection((host, 3306), timeout=2.0):
-                    self.cloudProbe.emit(True, f'{note_prefix} 已连接')
+                with urllib.request.urlopen(base + '/api/health', timeout=2.0) as resp:
+                    ok = 200 <= resp.status < 300
+                self.cloudProbe.emit(ok, f'{label} ' + ('已连接' if ok else '响应异常'))
             except Exception as exc:
-                self.cloudProbe.emit(False, f'{note_prefix} 不可达（{exc}）')
+                self.cloudProbe.emit(False, f'{label} 不可达（{exc}）')
 
         import threading
         threading.Thread(target=job, name='cloud-probe', daemon=True).start()

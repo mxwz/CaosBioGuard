@@ -22,6 +22,11 @@ elif [ -S /tmp/.X11-unix/X0 ] || [ -n "${DISPLAY:-}" ]; then
   export DISPLAY="${DISPLAY:-:0}"
   [ -f "$HOME/.Xauthority" ] && export XAUTHORITY="$HOME/.Xauthority"
   export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  # 中文输入法：从 SSH 拉起 Qt 时必须显式带 fcitx 的 IM 模块，否则输入框只能打英文
+  export GTK_IM_MODULE=fcitx
+  export QT_IM_MODULE=fcitx
+  export XMODIFIERS="@im=fcitx"
+  pgrep -x fcitx >/dev/null 2>&1 || (setsid fcitx -d >/dev/null 2>&1 &)
 else
   export QT_QPA_PLATFORM="offscreen"
 fi

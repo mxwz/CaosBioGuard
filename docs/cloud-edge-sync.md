@@ -97,3 +97,10 @@
 - 全链路 HTTPS；内网也建议签名，防横向移动。
 - HMAC 只保证完整性与来源，不替代 TLS。
 - 事件 payload 不含原始生物特征模板；模板同步走独立加密通道（Fernet + 设备公钥）。
+
+## 6. 云边一体的实际形态（Pi 单机）
+
+- 「云」= 同机 `web_admin`（Flask），监听 `0.0.0.0:6100`，局域网内其它设备可直接访问管理后台。
+- 「边」= 端侧 terminal，按 `[Sync] endpoint = http://127.0.0.1:6100/api/sync/events` 走**回环**访问本机服务，不绕交换机。
+- 探活：`GET /api/health`（免登录，返回 `{"ok": true}`）。端侧状态栏第三颗灯每 60 秒探一次，绿灯=本机服务可达。
+- 待补齐：`POST /api/sync/events` 接收端（HMAC 校验 + 幂等入库）与端侧 `SyncOutbox` 接线，当前仓库只有客户端代码 `biometrics/sync.py`。

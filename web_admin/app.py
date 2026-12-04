@@ -374,11 +374,18 @@ setup_auth()
 # Session configuration
 app.permanent_session_lifetime = timedelta(days=1)
 
+@app.route('/api/health')
+def health():
+    """给端侧/外部探活用的极轻接口：不登录也能访问，只回服务是否在。"""
+    return jsonify({'ok': True, 'service': 'caos-web-admin',
+                    'time': time.time(), 'version': os.environ.get('CAOS_VERSION', '')})
+
+
 @app.before_request
 def check_auth():
     """Check authentication before request"""
     # Allow API endpoints to bypass session auth (they should use tokens if needed, but for now we open them for client sync)
-    allowed_endpoints = ['login', 'static', 'face_image', 'sync_config', 'api_face_sync_push', 'api_face_sync_all', 'api_face_delete', 'sync_now', 'mobile_app']
+    allowed_endpoints = ['login', 'static', 'face_image', 'sync_config', 'api_face_sync_push', 'api_face_sync_all', 'api_face_delete', 'sync_now', 'mobile_app', 'health']
     
     # We must explicitly allow the delete method, since the endpoint name might be generated differently
     if request.path.startswith('/api/face/') and request.method == 'DELETE':
