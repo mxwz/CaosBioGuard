@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -80,7 +81,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # 首次启动只问一次：确认后写 layout_chosen=1，之后断电/重启/换分辨率都不再弹。
     # 预览模式与显式 --layout 不拦截，方便截图和调试。
-    if config.needs_layout_chooser and not args.preview and not args.layout and geometry:
+    if (config.needs_layout_chooser and not args.preview and not args.layout and geometry
+            and not os.environ.get('CAOS_SKIP_LAYOUT_CHOOSER')):
         recommended = safe_layout('auto', geometry.width(), geometry.height())
         chooser = LayoutChooser(recommended, config.layout_chooser_timeout)
         chooser.setScreen(screen)
@@ -96,8 +98,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if screen is not None:
         window.setScreen(screen)
 
-    fullscreen = args.fullscreen or (
-        not args.windowed and config.get_bool('Kiosk', 'fullscreen', True))
+    # 生产端强制全屏：[Startup] force_fullscreen 优先，回退旧的 [Kiosk] fullscreen
+    force_fullscreen = config.get_bool(
+        'Startup', 'force_fullscreen', config.get_bool('Kiosk', 'fullscreen', True))
+    fullscreen = args.fullscreen or (not args.windowed and force_fullscreen)
     if fullscreen:
         if screen is not None:
             window.move(screen.geometry().topLeft())

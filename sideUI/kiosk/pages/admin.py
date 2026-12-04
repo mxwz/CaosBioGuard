@@ -9,9 +9,9 @@ from datetime import datetime
 from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDoubleSpinBox, QFrame, QGridLayout,
-                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton,
-                               QSlider, QSpinBox, QStackedWidget, QTableWidget,
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFrame,
+                               QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                               QPushButton, QSlider, QSpinBox, QStackedWidget, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ui_kit import Card, MetricTile, SectionHeader, StatusPill, theme_names
@@ -257,7 +257,7 @@ class AdminPage(QWidget):
         grid = QGridLayout()
         grid.setHorizontalSpacing(24)
         grid.setVerticalSpacing(9)
-        for row, key in enumerate(('版本', '设备 ID', '运行模式', '人脸引擎', '模板库', '数据库')):
+        for row, key in enumerate(('版本', '设备 ID', '运行模式', '人脸引擎', '模板库', '数据库', '摄像头')):
             cap = QLabel(key)
             cap.setProperty('class', 'faint')
             val = QLabel('—')
@@ -267,6 +267,17 @@ class AdminPage(QWidget):
             grid.addWidget(val, row, 1)
             self.sys_labels[key] = val
         layout.addLayout(grid)
+
+        # 开机自启：写的是当前用户目录下的启动项，不需要管理员权限
+        auto_row = QHBoxLayout()
+        auto_row.setSpacing(10)
+        self.autostart_box = QCheckBox('开机自启（登录后自动运行）')
+        self.autostart_box.toggled.connect(self._toggle_autostart)
+        self.autostart_hint = QLabel('')
+        self.autostart_hint.setProperty('class', 'faint')
+        auto_row.addWidget(self.autostart_box)
+        auto_row.addWidget(self.autostart_hint, 1)
+        layout.addLayout(auto_row)
         self.pin_edit = QLineEdit()
         self.pin_edit.setPlaceholderText('修改管理员 PIN（留空则不修改）')
         self.pin_edit.setEchoMode(QLineEdit.Password)
@@ -310,6 +321,45 @@ class AdminPage(QWidget):
         self.sys_labels['人脸引擎'].setText('InsightFace buffalo_l（惰性加载）')
         self.sys_labels['模板库'].setText(str(self.repo.bio_store is not None))
         self.sys_labels['数据库'].setText('SQLite WAL · dd/kiosk_events.db')
+        backend = self.config.get('Camera', 'backend', 'auto')
+        index = self.config.get_int('Camera', 'index', 0)
+        color = self.config.get('Camera', 'color', 'auto')
+        width = self.config.get_int('Camera', 'width', 1280)
+        height = self.config.get_int('Camera', 'height', 720)
+        try:
+            from sideUI.kiosk.camera import environment_hint
+            hint = environment_hint()
+        except Exception:
+            hint = ''
+        self.sys_labels['摄像头'].setText(
+            f'{backend} #{index} · {width}x{height} · {color}' + (f' · {hint}' if hint else ''))
+        try:
+            from autostart import status as autostart_status
+            state = autostart_status()
+            self.autostart_box.blockSignals(True)
+            self.autostart_box.setChecked(bool(state.get('enabled')))
+            self.autostart_box.setEnabled(bool(state.get('supported')))
+            self.autostart_hint.setText(
+                f'{state.get("method", "")} · {state.get("detail") or state.get("path", "")}')
+            self.autostart_box.blockSignals(False)
+        except Exception as exc:
+            self.autostart_hint.setText(f'自启状态不可用：{exc}')
+
+    def _toggle_autostart(self, checked: bool) -> None:
+        try:
+            from autostart import disable, enable
+            result = enable() if checked else disable()
+        except Exception as exc:
+            result = {'ok': False, 'error': str(exc)}
+        if result.get('ok'):
+            self.config.set('Startup', 'autostart', '1' if checked else '0')
+            self.message.emit('已开启开机自启' if checked else '已关闭开机自启', 'ok')
+            self.refresh()
+        else:
+            self.message.emit(f'自启设置失败：{result.get("error", "未知错误")}', 'danger')
+            self.autostart_box.blockSignals(True)
+            self.autostart_box.setChecked(not checked)
+            self.autostart_box.blockSignals(False)
 
     def set_today(self, total: int) -> None:
         self.tile_today.set_value(str(total))

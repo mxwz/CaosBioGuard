@@ -22,7 +22,6 @@ from PySide6.QtCore import QObject, QRunnable, QThread, QThreadPool, Signal, Slo
 
 from biometrics import FaceLivenessDetector, FacePadGate, LivenessPolicy
 from biometrics.base import cosine_similarity
-from platform_utils import default_camera_backend
 
 from .data import KioskConfig, SubjectRepository
 
@@ -46,38 +45,51 @@ class CameraWorker(QThread):
     frameReady = Signal(object)
     statusChanged = Signal(str, bool)
 
-    def __init__(self, index: int = 0, width: int = 1280, height: int = 720, parent=None):
+    def __init__(self, index: int = 0, width: int = 1280, height: int = 720,
+                 config: Any = None, parent=None):
         super().__init__(parent)
+        self.config = config
         self.index = int(index)
         self.width = width
         self.height = height
         self._running = False
+        self.info = None
+
+    def _options(self) -> Dict[str, Any]:
+        """[Camera] 段优先，缺省时沿用旧的 [Kiosk] camera_index。"""
+        opts = {
+            'backend': 'auto', 'index': self.index, 'width': self.width,
+            'height': self.height, 'color': 'auto', 'fourcc': 'MJPG', 'pipeline': '',
+        }
+        cfg = self.config
+        if cfg is None:
+            return opts
+        opts['backend'] = cfg.get('Camera', 'backend', 'auto').strip() or 'auto'
+        opts['index'] = cfg.get_int('Camera', 'index', self.index)
+        opts['width'] = cfg.get_int('Camera', 'width', self.width)
+        opts['height'] = cfg.get_int('Camera', 'height', self.height)
+        opts['color'] = cfg.get('Camera', 'color', 'auto').strip() or 'auto'
+        opts['fourcc'] = cfg.get('Camera', 'fourcc', 'MJPG').strip() or 'MJPG'
+        opts['pipeline'] = cfg.get('Camera', 'pipeline', '').strip()
+        return opts
 
     def stop(self) -> None:
         self._running = False
 
     def run(self) -> None:
+        from .camera import open_camera
+
         self._running = True
-        cap = None
+        source = None
         try:
-            backend = default_camera_backend()
-            if backend is not None:
-                cap = cv2.VideoCapture(self.index, backend)
-            else:
-                cap = cv2.VideoCapture(self.index)
-            if not cap.isOpened():
-                cap = cv2.VideoCapture(self.index)
-            if not cap.isOpened():
-                self.statusChanged.emit('摄像头不可用，已切换演示画面', False)
-                return
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            opts = self._options()
+            source = open_camera(**opts)
+            self.info = source.info
             fails = 0
-            self.statusChanged.emit(f'摄像头 #{self.index} 已连接', True)
+            self.statusChanged.emit(f'摄像头 {source.info.backend} 已连接 · {source.info.color.upper()}', True)
             while self._running:
-                ok, frame = cap.read()
-                if not ok or frame is None:
+                frame = source.read()
+                if frame is None:
                     fails += 1
                     if fails > 30:
                         self.statusChanged.emit('视频流中断', False)
@@ -87,10 +99,10 @@ class CameraWorker(QThread):
                 fails = 0
                 self.frameReady.emit(frame)
         except Exception as exc:
-            self.statusChanged.emit(f'摄像头异常: {exc}', False)
+            self.statusChanged.emit(f'摄像头不可用: {exc}', False)
         finally:
-            if cap is not None:
-                cap.release()
+            if source is not None:
+                source.release()
             self.statusChanged.emit('视频流已停止', False)
 
 

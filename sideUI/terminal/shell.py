@@ -18,7 +18,8 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (QApplication, QMainWindow, QStackedWidget, QVBoxLayout, QWidget)
 
 from hardware import HardwareManager
-from ui_kit import Toast, THEME_MANAGER
+from ui_kit import (HoldToExitOverlay, Toast, THEME_MANAGER, force_quit, handle_exit_key,
+                    install_exit_shortcut)
 from version import CURRENT_VERSION
 
 from sideUI.kiosk.data import EventStore, SubjectRepository
@@ -74,6 +75,11 @@ class TerminalWindow(QMainWindow):
 
         self.setWindowTitle('Caos BioGuard · 端侧终端')
         self._build()
+        # 退出兜底：Ctrl+Q 立即退出；右下角圆形热区长按 3 秒退出（都不需要口令）
+        install_exit_shortcut(self)
+        self._hold_exit = HoldToExitOverlay(self)
+        self._hold_exit.triggered.connect(lambda: force_quit(self))
+        self._hold_exit.show()
         if not self.preview:
             if self.config.get_bool('Hardware', 'enabled', True):
                 try:
@@ -188,6 +194,11 @@ class TerminalWindow(QMainWindow):
         central = self.centralWidget()
         if central is None:
             return
+        hold = getattr(self, '_hold_exit', None)
+        if hold is not None:
+            # 右下角留一点边距，避开状态栏文字与隐藏管理入口
+            hold.move(central.width() - hold.width() - 14, central.height() - hold.height() - 14)
+            hold.raise_()
         if self.entry is not None and self.view is not None:
             self.entry.setGeometry(self.view.entry_anchor())
             self.entry.raise_()
@@ -280,7 +291,8 @@ class TerminalWindow(QMainWindow):
         self._inference.statusChanged.connect(self._on_engine_status)
         self._inference.start()
 
-        self._camera = CameraWorker(self.config.get_int('Kiosk', 'camera_index', 0))
+        self._camera = CameraWorker(self.config.get_int('Kiosk', 'camera_index', 0),
+                                    config=self.config)
         self._camera.frameReady.connect(self._on_frame)
         self._camera.statusChanged.connect(self._on_camera_status)
         self._camera.start()
@@ -462,6 +474,8 @@ class TerminalWindow(QMainWindow):
 
     # ------------------------------------------------------------------
     def keyPressEvent(self, event) -> None:
+        if handle_exit_key(event):
+            return
         if event.key() == Qt.Key_Escape and self.allow_escape:
             self.close()
             return

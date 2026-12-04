@@ -22,8 +22,9 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QHBoxLayout, QLa
                                QMainWindow, QMenu, QPushButton, QSizePolicy, QVBoxLayout,
                                QWidget)
 
-from ui_kit import (AnimatedStackedWidget, Card, IconTabBar, KioskBackground, StatusPill,
-                    THEME_MANAGER, Toast, theme_names)
+from ui_kit import (AnimatedStackedWidget, Card, HoldToExit, IconTabBar, KioskBackground,
+                    StatusPill, THEME_MANAGER, Toast, force_quit, handle_exit_key,
+                    install_exit_shortcut, theme_names)
 from hardware import HardwareManager
 from version import CURRENT_VERSION
 
@@ -189,6 +190,7 @@ class KioskWindow(QMainWindow):
         self.setWindowTitle('Caos BioGuard · 多模态门禁终端')
         self.resize(1440, 900)
         self._build_ui()
+        install_exit_shortcut(self)
         if self.config.get_bool('Hardware', 'enabled', True):
             self.hardware = HardwareManager.from_config(self.config)
         self._apply_theme(self.config.get('UI', 'theme', 'obsidian'), persist=False)
@@ -260,14 +262,18 @@ class KioskWindow(QMainWindow):
         th.addWidget(self.camera_pill)
         th.addWidget(self.cloud_pill)
 
-        self.theme_btn = QPushButton('◐')
-        self.theme_btn.setFixedSize(38, 38)
+        self.theme_btn = QPushButton('主题')
+        self.theme_btn.setMinimumWidth(64)
+        self.theme_btn.setFixedHeight(38)
         self.theme_btn.setToolTip('切换主题')
         self.theme_btn.clicked.connect(self._theme_menu)
+        self.hold_exit = HoldToExit('长按退出', hold_ms=3000)
+        self.hold_exit.triggered.connect(lambda: force_quit(self))
         self.lock_btn = QPushButton('管理员')
         self.lock_btn.setMinimumHeight(36)
         self.lock_btn.clicked.connect(self._ask_admin)
         th.addWidget(self.theme_btn)
+        th.addWidget(self.hold_exit)
         th.addWidget(self.lock_btn)
         if not self.config.get_bool('Kiosk', 'fullscreen', True):
             close = QPushButton('✕')
@@ -399,7 +405,8 @@ class KioskWindow(QMainWindow):
         self._inference.statusChanged.connect(self._on_engine_status)
         self._inference.start()
 
-        self._camera = CameraWorker(self.config.get_int('Kiosk', 'camera_index', 0))
+        self._camera = CameraWorker(self.config.get_int('Kiosk', 'camera_index', 0),
+                                    config=self.config)
         self._camera.frameReady.connect(self._on_frame)
         self._camera.statusChanged.connect(self._on_camera_status)
         self._camera.start()
@@ -573,6 +580,11 @@ class KioskWindow(QMainWindow):
         if getattr(self, 'login', None):
             self.login.setGeometry(self.centralWidget().rect())
 
+    def keyPressEvent(self, event):
+        if handle_exit_key(event):
+            return
+        super().keyPressEvent(event)
+
     def closeEvent(self, event):
         self._shutting_down = True
         for timer in (self._demo_fallback, self._demo_kick, self._result_clear_timer,
@@ -619,7 +631,10 @@ def main() -> int:
     config = KioskConfig()
     THEME_MANAGER.apply(app, config.get('UI', 'theme', 'obsidian'))
     window = KioskWindow()
-    if config.get_bool('Kiosk', 'fullscreen', True):
+    fullscreen = (config.get_bool('Startup', 'force_fullscreen', True)
+                  or config.get_bool('Kiosk', 'fullscreen', True))
+    if fullscreen:
+        window.resize(window.screen().geometry().size() if window.screen() else window.size())
         window.showFullScreen()
     else:
         window.show()

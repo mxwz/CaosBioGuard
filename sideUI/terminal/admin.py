@@ -815,7 +815,7 @@ class AdminConsole(QWidget):
         grid.setVerticalSpacing(9)
         self.sys_labels: Dict[str, QLabel] = {}
         for row, key in enumerate(('版本', '设备 ID', '界面布局', '暴露模式',
-                                   '隐藏入口', '人脸引擎', '数据库', '管理员人脸')):
+                                   '隐藏入口', '人脸引擎', '数据库', '管理员人脸', '摄像头')):
             cap = QLabel(key)
             cap.setProperty('class', 'cap')
             value = QLabel('—')
@@ -888,6 +888,15 @@ class AdminConsole(QWidget):
         row.addWidget(save_idle)
         row.addStretch(1)
         bl.addLayout(row)
+        auto_row = QHBoxLayout()
+        auto_row.setSpacing(12)
+        self.autostart_box = QCheckBox('开机自启（登录后自动运行）')
+        self.autostart_box.toggled.connect(self._toggle_autostart)
+        self.autostart_hint = QLabel('')
+        self.autostart_hint.setProperty('class', 'cap')
+        auto_row.addWidget(self.autostart_box)
+        auto_row.addWidget(self.autostart_hint, 1)
+        bl.addLayout(auto_row)
         tip = QLabel('部署形态（布局 / 暴露模式 / 隐藏入口）在 config.ini 的 [Terminal] 段修改，'
                      '重启终端生效；管理台只做运行期可安全调整的设置。')
         tip.setProperty('class', 'cap')
@@ -1025,6 +1034,23 @@ class AdminConsole(QWidget):
         self.sys_labels['人脸引擎'].setText('InsightFace buffalo_l（惰性加载）')
         self.sys_labels['数据库'].setText('SQLite WAL · dd/kiosk_events.db')
         self.sys_labels['管理员人脸'].setText('已录入' if self.auth.has_face() else '未录入')
+        backend = self.config.get('Camera', 'backend', 'auto')
+        index = self.config.get_int('Camera', 'index', 0)
+        color = self.config.get('Camera', 'color', 'auto')
+        width = self.config.get_int('Camera', 'width', 1280)
+        height = self.config.get_int('Camera', 'height', 720)
+        self.sys_labels['摄像头'].setText(f'{backend} #{index} · {width}x{height} · {color}')
+        try:
+            from autostart import status as autostart_status
+            state = autostart_status()
+            self.autostart_box.blockSignals(True)
+            self.autostart_box.setChecked(bool(state.get('enabled')))
+            self.autostart_box.setEnabled(bool(state.get('supported')))
+            self.autostart_hint.setText(
+                f'{state.get("method", "")} · {state.get("detail") or state.get("path", "")}')
+            self.autostart_box.blockSignals(False)
+        except Exception as exc:
+            self.autostart_hint.setText(f'自启状态不可用：{exc}')
         self.face_state.setText(f'管理员人脸：{"已录入，可用于免口令进入" if self.auth.has_face() else "未录入"}')
         purpose = self.config.get('Terminal', 'purpose', 'access')
         if getattr(self, 'purpose_pill', None) is not None:
@@ -1142,6 +1168,22 @@ class AdminConsole(QWidget):
         if self._session is not None:
             self._session.timeout = float(self.idle_spin.value())
         self.message.emit('自动锁定时间已更新', 'ok')
+
+    def _toggle_autostart(self, checked: bool) -> None:
+        try:
+            from autostart import disable, enable
+            result = enable() if checked else disable()
+        except Exception as exc:
+            result = {'ok': False, 'error': str(exc)}
+        if result.get('ok'):
+            self.config.set('Startup', 'autostart', '1' if checked else '0')
+            self.message.emit('已开启开机自启' if checked else '已关闭开机自启', 'ok')
+            self.refresh()
+        else:
+            self.message.emit(f'自启设置失败：{result.get("error", "未知错误")}', 'danger')
+            self.autostart_box.blockSignals(True)
+            self.autostart_box.setChecked(not checked)
+            self.autostart_box.blockSignals(False)
 
     def _remove_admin_face(self) -> None:
         if not self.auth.has_face():

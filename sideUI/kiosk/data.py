@@ -36,7 +36,7 @@ class KioskConfig:
         self._defaults()
 
     def _defaults(self) -> None:
-        self._ensure('UI', {'theme': 'obsidian'})
+        self._ensure('UI', {'theme': 'obsidian', 'app': 'terminal'})
         self._ensure('Kiosk', {
             'camera_index': '0',
             'fullscreen': '1',
@@ -48,6 +48,17 @@ class KioskConfig:
             'company': 'Caos BioGuard',
             'admin_pin': '',
         })
+        # 摄像头：auto 即可跨平台；插着 USB 用 USB，树莓派没 V4L2 节点走 CSI
+        self._ensure('Camera', {
+            'backend': 'auto',
+            'index': '0',
+            'width': '1280',
+            'height': '720',
+            'color': 'auto',
+            'fourcc': 'MJPG',
+            'pipeline': '',
+        })
+        self._ensure('Startup', {'autostart': '0', 'force_fullscreen': '1'})
 
     def _ensure(self, section: str, values: Dict[str, str]) -> None:
         if section not in self._parser:
