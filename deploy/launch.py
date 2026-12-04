@@ -99,9 +99,11 @@ def stop_web_admin(proc: subprocess.Popen | None) -> None:
             pass
 
 
-def run_ui(kind: str) -> int:
-    # 无人值守启动：不再弹“首次布局选择”模态框，由 auto 布局按屏幕自适应
-    os.environ.setdefault('CAOS_SKIP_LAYOUT_CHOOSER', '1')
+def run_ui(kind: str, skip_layout_chooser: bool = False) -> int:
+    # 只有开机自启（无人值守）才跳过“首次布局选择”；手动/部署启动保留首启向导，
+    # 否则新设备第一次上电永远见不到布局选择页。
+    if skip_layout_chooser:
+        os.environ.setdefault('CAOS_SKIP_LAYOUT_CHOOSER', '1')
     if kind == 'kiosk':
         from sideUI.kiosk.app import main as ui_main
         return ui_main()
@@ -138,7 +140,7 @@ def main() -> int:
         return 0
 
     try:
-        return run_ui(kind)
+        return run_ui(kind, skip_layout_chooser=bool(args.autostart))
     finally:
         stop_web_admin(web_proc)
 
