@@ -111,6 +111,7 @@ secret = 同一把 HMAC 密钥
 CaosBioGuard/
 ├─ deploy/
 │  ├─ launch.py              所有角色共用入口
+│  ├─ start.py               预检 + 一键启动
 │  ├─ pi/                    边缘启动/停止/唤醒脚本
 │  ├─ Dockerfile.web         云端容器
 │  └─ Dockerfile.edge        边缘容器
@@ -120,6 +121,7 @@ CaosBioGuard/
 ├─ web_admin/                云端后台 + 边缘本地后台（两者共用）
 ├─ biometrics/               人脸/多模态、同步协议（两者共用）
 ├─ managers.py               数据层、云边读写代理（两者共用）
+├─ runtime_lock.py           单机单实例锁（launch.py 自动使用）
 ├─ deployment.py             服务组合校验
 ├─ models/                   人脸模型（两边同一版本）
 ├─ notify/ registry/ agent_tools/   后台依赖
@@ -195,7 +197,7 @@ bash deploy/pi/stop_all.sh    # 停止
 bash deploy/pi/wake.sh        # 清除崩溃熔断并重启
 ```
 
-云端机建议用 systemd 或容器守护。纯云端不要用 `launch.py` 交给 systemd：它起完后台会主动退出，会被 systemd 当作崩溃反复重启。直接托管 Web 后台：
+云端机建议用 systemd 或容器守护。纯云端直接托管 Web 后台最干净；`launch.py` 现在也会守着后台不退出，但多一层父进程没有额外收益：
 
 ```ini
 [Service]
@@ -206,7 +208,7 @@ ExecStart=/opt/CaosBioGuard/.venv/bin/python -m web_admin.app
 Restart=always
 ```
 
-`services=cloud` 时 `launch.py` 起完后台就返回，适合前台试跑；长期运行请用上面的 systemd 直接托管 `web_admin.app`。`services=cloud,edge` 时父进程会一直守着 UI。
+`services=cloud` 时 `launch.py` 会一直守着后台进程，直到你按 Ctrl+C 或结束它；前台试跑可以这样用。长期运行仍建议用上面的 systemd 直接托管 `web_admin.app`。`services=cloud,edge` 时父进程守着 UI 和后台。
 
 ---
 

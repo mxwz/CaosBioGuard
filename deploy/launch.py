@@ -33,6 +33,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from runtime_lock import InstanceLock  # noqa: E402
+
 LOG_DIR = ROOT / 'logs'
 
 # 崩溃重启策略：退避 + 熔断，避免“一崩就重启”空转把 CPU 吃满
@@ -197,12 +199,32 @@ def main() -> int:
     print(f'[launch] root={ROOT} services={",".join(sorted(services))} '
           f'ui={kind} port={port} autostart={args.autostart}', flush=True)
 
+    lock = InstanceLock(ROOT / 'dd' / 'instance.lock')
+    device_id = _value(config, 'Sync', 'device_id', '')
+    lock_meta = ','.join(sorted(services)) + (f';device={device_id}' if device_id else '')
+    if not lock.acquire(lock_meta):
+        print(f'[launch] 本机已有 CaosBioGuard 实例在运行：{lock.describe()}', flush=True)
+        print('[launch] 一台机器只允许一个实例；先 stop_all/wake，或结束旧进程再启动。', flush=True)
+        return 3
+    os.environ['CAOS_INSTANCE_LOCKED'] = '1'
+
     # 云端服务需要后台；边缘服务需要本地后台（除非明确 --no-web）。
     need_web = has_cloud or (has_edge and not args.no_web)
     web_proc = start_web_admin(port) if need_web else None
     if kind == 'web':
         print('[launch] 仅云端服务：后台已启动，无终端 UI', flush=True)
-        return 0
+        rc = 0
+        try:
+            if web_proc is not None:
+                while web_proc.poll() is None:
+                    time.sleep(1.0)
+                rc = web_proc.returncode or 1
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop_web_admin(web_proc)
+            lock.release()
+        return rc
 
     holder = {'proc': web_proc}
     stop = threading.Event()
@@ -235,6 +257,7 @@ def main() -> int:
     finally:
         stop.set()
         stop_web_admin(holder.get('proc'))
+        lock.release()
 
 
 if __name__ == '__main__':

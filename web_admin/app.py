@@ -457,13 +457,15 @@ app.permanent_session_lifetime = timedelta(days=1)
 def health():
     """给端侧/外部探活用的极轻接口：不登录也能访问，只回服务是否在。"""
     services = []
+    cloud_id = ''
     try:
         services = sorted(config_manager.get_services())
+        cloud_id = str((config_manager.get_section('Deployment') or {}).get('cloud_id') or '')
     except Exception:
         pass
     return jsonify({'ok': True, 'service': 'caos-web-admin',
                     'time': time.time(), 'version': os.environ.get('CAOS_VERSION', ''),
-                    'services': services})
+                    'services': services, 'cloud_id': cloud_id})
 
 
 @app.route('/api/system/status')

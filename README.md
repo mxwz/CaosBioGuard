@@ -80,7 +80,8 @@ python deployment.py
 
 四种场景（仅云端、仅边缘、同机、混合多边缘）的完整步骤见
 [从零部署与使用指南](docs/小白部署与使用指南.md)，文件边界见
-[部署服务与文件结构](docs/deployment-modes.md)。
+[部署服务与文件结构](docs/deployment-modes.md)，AI/Agent 部署见
+[Agent 部署与运维手册](docs/agent-deployment.md)。
 
 ## 4. 硬件联动
 
