@@ -10,16 +10,22 @@
     python -m x2000 --port COM3 list
     python -m x2000 --port COM3 delete --user-id 1
     python -m x2000 --port COM3 capture --number 0
+    python -m x2000 --port COM3 doctor
+    python -m x2000 --port COM3 watch --seconds 30
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+import time
 
 from . import constants as C
 from .client import X2000Client, parse_face_state
+from .config import X2000Settings
 from .errors import X2000Error
+from .events import EVENT_FACE_STATE
+from .service import X2000Service
 
 
 def _print_note(nid, payload):
@@ -109,6 +115,75 @@ def _cmd_capture(client, args):
     print('已保存图片: %s (%d 字节)' % (out, len(data)))
 
 
+# ----------------------------------------------------------------------
+# 常驻模块命令：doctor / watch
+# ----------------------------------------------------------------------
+def _settings_from_args(args) -> X2000Settings:
+    return X2000Settings.from_section({
+        'port': args.port,
+        'baudrate': args.baudrate,
+        'encoding': args.encoding,
+    })
+
+
+def _run_module_command(args) -> int:
+    service = X2000Service(_settings_from_args(args))
+    try:
+        service.start(wait_ready=True, timeout=service.settings.ready_timeout + 2.0)
+        if not service.connected:
+            print('串口连接失败: %s' % service.device.last_error, file=sys.stderr)
+            return 1
+        if args.command == 'doctor':
+            return _cmd_doctor(service, args)
+        return _cmd_watch(service, args)
+    except X2000Error as exc:
+        print('错误: %s' % exc, file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        service.stop()
+
+
+def _cmd_doctor(service: X2000Service, args) -> int:
+    health = service.health(probe=True)
+    print('串口:', health.get('port'), '@', health.get('baudrate'))
+    print('连接:', '已连接' if health.get('connected') else '未连接',
+          '| READY:', '是' if health.get('ready') else '否')
+    print('模块状态:', health.get('status_text', health.get('status_error', '未知')))
+    print('软件版本:', health.get('version', health.get('version_error', '未知')))
+    print('已注册用户数:', health.get('users', health.get('users_error', '未知')))
+    if health.get('last_error'):
+        print('最近错误:', health['last_error'])
+    return 0
+
+
+def _cmd_watch(service: X2000Service, args) -> int:
+    def on_event(event):
+        if event.kind == EVENT_FACE_STATE:
+            data = event.data
+            print('[人脸] %s left=%s top=%s right=%s bottom=%s yaw=%s pitch=%s roll=%s'
+                  % (data.get('state_name'), data.get('left'), data.get('top'),
+                     data.get('right'), data.get('bottom'), data.get('yaw'),
+                     data.get('pitch'), data.get('roll')), flush=True)
+            return
+        if event.kind.startswith('device.') and event.kind not in (
+                'device.note', 'device.reply', 'device.image'):
+            print('[设备] %s %s' % (event.kind, event.data), flush=True)
+
+    service.add_listener(on_event)
+    seconds = float(getattr(args, 'seconds', 0) or 0)
+    print('开始监听（Ctrl+C 退出）...' if seconds <= 0 else '监听 %.0f 秒...' % seconds, flush=True)
+    deadline = time.monotonic() + seconds if seconds > 0 else None
+    try:
+        while deadline is None or time.monotonic() < deadline:
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        pass
+    service.remove_listener(on_event)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='X2000 模组串口调试工具')
     parser.add_argument('--port', '-p', required=True, help='串口设备，如 COM3 / /dev/ttyUSB0')
@@ -155,12 +230,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--output', '-o', default='')
     p.set_defaults(func=_cmd_capture)
 
+    sub.add_parser('doctor', help='自检串口 / 状态 / 版本 / 用户数').set_defaults(func=None)
+
+    p = sub.add_parser('watch', help='常驻监听设备事件（人脸状态 / 连接状态）')
+    p.add_argument('--seconds', type=float, default=0, help='监听时长，0 表示一直监听')
+    p.set_defaults(func=None)
+
     return parser
 
 
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command in ('doctor', 'watch'):
+        return _run_module_command(args)
+
     client = X2000Client(args.port, baudrate=args.baudrate, name_encoding=args.encoding)
     try:
         client.connect(wait_ready=False)

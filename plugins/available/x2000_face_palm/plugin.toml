@@ -1,0 +1,12 @@
+schema_version = "1.0"
+plugin_id = "xitu3d.x2000.facepalm"
+name = "X2000 人脸 / 掌静脉识别模组"
+version = "1.0.0"
+vendor = "xitu3d"
+modalities = ["face", "palmprint"]
+platforms = ["windows-x64", "linux-x64", "linux-arm64"]
+adapter_class = "adapter.Plugin"
+capabilities = ["detect", "identify", "user_manage"]
+permissions = ["serial"]
+min_app_version = "0.4.35"
+enabled_by_default = false

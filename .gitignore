@@ -68,6 +68,8 @@ docs/*
 !docs/environment-setup.md
 !docs/capture-versioning.md
 !docs/consent-and-pia.md
+!docs/x2000_开发需求文档.md
+!docs/x2000-module.md
 !docs/baidu-face-sdk-integration.md
 !docs/aliyun-integration.md
 !docs/hardware-apk-deployment.md
