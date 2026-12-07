@@ -80,6 +80,7 @@ class EdgeCameraTests(unittest.TestCase):
         self.assertEqual(len(data['cameras']), 1)
         self.assertTrue(data['cameras'][0]['active'])
         self.assertTrue(data['cameras'][0]['inferred'])
+        self.assertFalse(data['ipc'])
 
     def test_list_marks_probed_active(self):
         options = [
@@ -186,6 +187,23 @@ class EdgeCameraTests(unittest.TestCase):
         self.assertFalse(data['pending'])
         self.assertEqual(applied, [{'backend': 'usb', 'index': 2}])
         self.assertEqual(self.app.extensions['caos_test_cfg'].written, {})
+
+    def test_list_reports_ipc_transport_when_terminal_alive(self):
+        """终端起了 IPC 时，机位列表会带 ipc=true，界面据此显示"本机直连"。"""
+        from sideUI.terminal import ipc as terminal_ipc
+        live = self.tmp / 'dd' / 'live'
+        live.mkdir(parents=True, exist_ok=True)
+        server = terminal_ipc.CameraIpcServer(lambda payload: {'ok': True})
+        with patch.object(terminal_ipc, 'IPC_PATH', live / 'ipc.json'), \
+                patch('sideUI.terminal.camera.probe_camera_options', return_value=[]):
+            server.start()
+            try:
+                with self._auth_env():
+                    data = self.client.get('/api/edge/cameras',
+                                           headers=_sign(self.secret)).get_json()
+            finally:
+                server.stop()
+        self.assertTrue(data['ipc'])
 
 
 if __name__ == '__main__':

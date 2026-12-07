@@ -332,10 +332,12 @@ function detectCameras(refresh) {
                 opt.dataset.key = key;
                 sel.add(opt);
             });
+            var transport = data.ipc ? '本机直连终端 IPC' : '命令文件通道（终端未起 IPC）';
             if (data.probing) {
-                st.textContent = '仍在探测中，稍后点「重新检测」可刷新结果';
+                st.textContent = '仍在探测中，稍后点「重新检测」可刷新结果 · ' + transport;
             } else {
-                st.textContent = '检测到 ' + (data.cameras || []).length + ' 台 · 当前机位 ' + activeKey;
+                st.textContent = '检测到 ' + (data.cameras || []).length + ' 台 · 当前机位 '
+                                + activeKey + ' · ' + transport;
             }
             var pick = sel.querySelector('option[data-key="' + activeKey + '"]');
             if (pick) { pick.selected = true; }
@@ -395,7 +397,9 @@ function applyCamera() {
         .then(r => r.json())
         .then(function (data) {
             if (data.ok) {
-                st.textContent = '已切换：' + (data.message || key);
+                var how = data.transport === 'ipc' ? '本机直连（终端已回报执）'
+                        : (data.pending ? '文件通道（终端未回执，已写入配置）' : '文件通道');
+                st.textContent = '已切换：' + (data.message || key) + ' · ' + how;
                 stopCameraPoll();
                 detectCameras(false);
             } else {

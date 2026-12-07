@@ -178,6 +178,7 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
             'ok': True,
             'probing': pending,
             'error': error,
+            'ipc': _ipc_available(),
             'active': {'backend': backend, 'index': index},
             'live': {'ts': meta.get('ts', 0), 'describe': meta.get('describe', ''),
                      'available': bool(meta)},
@@ -267,6 +268,16 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         except Exception:
             return {}
         return data if isinstance(data, dict) else {}
+
+    def _ipc_available() -> bool:
+        """终端是否开了本机 IPC（决定「应用」走直连还是文件降级）。"""
+        try:
+            info = json.loads((live_dir / 'ipc.json').read_text(encoding='utf-8'))
+            return (int(info.get('port') or 0) > 0
+                    and bool(info.get('token'))
+                    and time.time() - float(info.get('ts', 0)) <= 120)
+        except (TypeError, ValueError, OSError):
+            return False
 
     def _ipc_apply(backend: str, index: int) -> Optional[Dict[str, Any]]:
         """优先走终端本机 IPC：一次请求拿到确定回执，且由终端独占写 config.ini。
