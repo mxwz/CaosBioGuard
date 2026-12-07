@@ -717,16 +717,12 @@ class AdminConsole(QWidget):
         grid.addWidget(QLabel('同一人重复识别冷却'), 3, 0)
         grid.addWidget(self.cooldown_spin, 3, 1)
 
-        self.camera_spin = QSpinBox()
-        self.camera_spin.setRange(0, 8)
-        self.camera_spin.setValue(self.config.get_int('Kiosk', 'camera_index', 0))
-        grid.addWidget(QLabel('摄像头索引（重启生效）'), 4, 0)
-        grid.addWidget(self.camera_spin, 4, 1)
-
+        # 摄像头序号不再手填：下面「摄像头机位」卡片负责检测、预览与切换，
+        # 手填编号既不直观，也容易和 [Camera] index 打架。
         self.mirror_check = QCheckBox('前置摄像头镜像画面')
         self.mirror_check.setChecked(self.config.get_bool('Terminal', 'mirror', False))
-        grid.addWidget(QLabel('画面方向'), 5, 0)
-        grid.addWidget(self.mirror_check, 5, 1)
+        grid.addWidget(QLabel('画面方向'), 4, 0)
+        grid.addWidget(self.mirror_check, 4, 1)
         layout.addLayout(grid)
         self.param_pill = StatusPill('参数未修改', 'idle')
         layout.addWidget(self.param_pill, alignment=Qt.AlignLeft)
@@ -913,11 +909,14 @@ class AdminConsole(QWidget):
         self._cam_preview.start()
 
     def _on_camera_frame(self, frame) -> None:
-        if self._cam_preview_active:
+        # 切机位时旧线程可能还有排队帧：只认当前预览线程，别让旧机位画面冒出来
+        if self._cam_preview_active or self.sender() is not self._cam_preview:
             return
         self.cam_preview.set_frame(frame)
 
     def _on_camera_preview_status(self, text: str, ok: bool) -> None:
+        if self.sender() is not self._cam_preview:
+            return
         self.camera_preview_pill.set_state('ok' if ok else 'warn',
                                            '预览在线' if ok else '预览异常')
         self.camera_hint.setText(text)
@@ -943,6 +942,9 @@ class AdminConsole(QWidget):
             self.message.emit('当前没有可应用的摄像头', 'warn')
             return
         self._stop_camera_preview()
+        # 换机位后旧帧已经属于上一台设备，先清掉，等新机位的帧进来
+        self._frame = None
+        self.cam_preview.clear()
         self.config.set('Camera', 'backend', option.backend)
         self.config.set('Camera', 'index', str(int(option.index)))
         self.config.set('Kiosk', 'camera_index', str(int(option.index)))
@@ -1380,10 +1382,9 @@ class AdminConsole(QWidget):
         self.config.set('Kiosk', 'liveness_threshold',
                         f'{self.live_threshold.value() / 100:.2f}')
         self.config.set('Kiosk', 'cooldown', f'{self.cooldown_spin.value():.1f}')
-        self.config.set('Kiosk', 'camera_index', str(self.camera_spin.value()))
         self.config.set('Terminal', 'mirror', '1' if self.mirror_check.isChecked() else '0')
         self.param_pill.set_state('ok', '已保存')
-        self.message.emit('识别参数已保存（摄像头索引重启后生效）', 'ok')
+        self.message.emit('识别参数已保存并生效', 'ok')
         self.subjectsChanged.emit()
 
     def _save_pin(self) -> None:
