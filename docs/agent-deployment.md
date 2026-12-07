@@ -118,6 +118,20 @@ cat dd/instance.lock    # 仅用于确认字节锁；Windows 下被锁时读不�
 
 锁由操作系统维护：进程退出后锁自动释放；`instance.lock` 文件会保留，`instance.json` 在正常退出时删除（被 kill/断电可能残留，下一次启动会覆盖）。不要因为锁文件存在就判定“还在跑”，先看 `instance.json` 的 PID 是否存活。
 
+### 2.4 平台适配：看能力，不看机器名
+
+树莓派不是独立代码分支，只是 arm64 + Linux 的一个部署目标。Agent 不要假设“树莓派 = 必然 CSI”或“Linux = 必然有桌面”：
+
+| 维度 | 实际判断 |
+|---|---|
+| OS / 架构 | `platform_utils.OS_FAMILY` / `ARCH_FAMILY`（windows/linux，x86_64/arm64） |
+| 摄像头 | `[Camera] backend=auto` 探测 `picamera2` 和真实 V4L2 节点；CSI → USB → CSI 回退 |
+| 显示 | 有 `DISPLAY` 才起 Qt；无头服务器只跑后台 |
+| 依赖 | aarch64 可能用系统 PySide6；x86_64 用 pip |
+| 启动包装 | 树莓派用 `deploy/pi/`；普通 Linux/Windows 用 `deploy/start.py` |
+
+业务层（`web_admin/`、`managers.py`、`biometrics/`、同步协议）完全共用。`services` 决定角色，与操作系统无关。
+
 ---
 
 ## 3. 角色选择决策树
