@@ -162,6 +162,29 @@ python deploy/launch.py --ui web
 python deploy/launch.py --no-web
 ```
 
+### 3.1 怎么确认当前机器在跑什么
+
+```bash
+# 1. 静态配置：读 config.ini 的 [Deployment] services
+python deployment.py
+
+# 2. 运行态：后台自报 services
+curl -s http://127.0.0.1:6100/api/health
+# {"ok":true,"service":"caos-web-admin","version":"...","services":["cloud","edge"]}
+
+# 3. 启动器日志
+grep '\[launch\]' logs/launcher.log | tail -1
+# [launch] root=... services=cloud,edge ui=terminal port=6100
+```
+
+三者一致才是真的在跑对应角色。`deployment.py` 只看配置，`/api/health` 看实际进程。
+
+本机开到哪个 UI：
+
+- `ui=terminal`：生产终端，A + B；
+- `ui=kiosk`：演示壳，A + B；
+- 日志里没有 `ui=`：没有起 UI，只有后台 B。
+
 边缘机：
 
 ```bash

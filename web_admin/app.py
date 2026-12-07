@@ -449,8 +449,14 @@ app.permanent_session_lifetime = timedelta(days=1)
 @app.route('/api/health')
 def health():
     """给端侧/外部探活用的极轻接口：不登录也能访问，只回服务是否在。"""
+    services = []
+    try:
+        services = config_manager.get_services()
+    except Exception:
+        pass
     return jsonify({'ok': True, 'service': 'caos-web-admin',
-                    'time': time.time(), 'version': os.environ.get('CAOS_VERSION', '')})
+                    'time': time.time(), 'version': os.environ.get('CAOS_VERSION', ''),
+                    'services': services})
 
 
 @app.route('/api/system/status')
