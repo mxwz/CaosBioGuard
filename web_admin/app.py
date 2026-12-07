@@ -451,7 +451,7 @@ def health():
     """给端侧/外部探活用的极轻接口：不登录也能访问，只回服务是否在。"""
     services = []
     try:
-        services = config_manager.get_services()
+        services = sorted(config_manager.get_services())
     except Exception:
         pass
     return jsonify({'ok': True, 'service': 'caos-web-admin',
