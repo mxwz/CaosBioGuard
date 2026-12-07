@@ -89,6 +89,10 @@ def mkdir_if_not_exists(path):
 
 class ConfigManager:
     def __init__(self, config_path="config.ini"):
+        # Docker 用 CAOS_CONFIG_PATH 把可写配置放到持久化卷；源码部署不设置时保持原路径。
+        env_config_path = os.environ.get('CAOS_CONFIG_PATH', '').strip()
+        if env_config_path:
+            config_path = env_config_path
         # Use absolute path relative to the script
         base_dir = os.path.dirname(os.path.abspath(__file__))
         self.config_path = os.path.join(base_dir, config_path)

@@ -166,16 +166,28 @@ Inno Setup 安装包：
 容器部署：
 
 ```bash
-docker compose --env-file deploy/docker.env -f deploy/docker-compose.yml up -d
+cp .env.example .env
+# 填好密钥、MySQL 密码和 CAOS_CLOUD_ID
+docker compose up -d --build web
 ```
+
+首次登录密码：
+
+```bash
+docker compose logs web | grep "WEB ADMIN INITIAL PASSWORD" | tail -1
+```
+
+云端容器是主路径；边缘容器需要摄像头、X11/Wayland 和串口，生产环境优先原生部署。详见 [docs/docker-cicd.md](docs/docker-cicd.md)。
 
 相关文件：
 
 - `packaging/edge_kiosk.spec`
 - `packaging/windows_installer.iss`
-- `deploy/Dockerfile`
-- `deploy/docker-compose.yml`
-- `deploy/deployment.md`
+- `deploy/Dockerfile.web`
+- `deploy/Dockerfile.edge`
+- `docker-compose.yml`
+- `.github/workflows/ci.yml`
+- `.github/workflows/deploy.yml`
 
 ## 7. 文档导航
 

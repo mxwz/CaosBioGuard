@@ -158,10 +158,12 @@ python deployment.py --validate
 Copy-Item .env.example .env
 # 编辑 .env，填入强密码、Token 和 Fernet key
 docker compose config
-docker compose up -d
+docker compose up -d --build web
 ```
 
 Docker 模式下 MySQL 不向宿主机发布 3306，Web 默认只绑定 `127.0.0.1:6100`。需要局域网访问时，将 `.env` 中的 `WEB_BIND_ADDRESS` 改为 `0.0.0.0`，并确认防火墙策略。
+
+容器首次启动会在 `caos_config` 卷生成 `/data/config.ini`；管理员初始密码用 `docker compose logs web | grep "WEB ADMIN INITIAL PASSWORD"` 查。完整说明和 CI/CD 见 [docker-cicd.md](docker-cicd.md)。
 
 ## 6. HTTPS 与反向代理
 

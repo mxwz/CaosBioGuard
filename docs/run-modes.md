@@ -223,10 +223,14 @@ secret=long-hmac-secret
 ## 4. Docker 运行
 
 ```bash
-docker compose --env-file deploy/docker.env -f deploy/docker-compose.yml up -d
+cp .env.example .env
+# 填 MySQL 密码、Fernet key、Token、HMAC secret、CAOS_CLOUD_ID
+docker compose up -d --build web
 ```
 
-配置文件从 `deploy/config.docker.ini.example` 复制，按上述模式修改后挂载。Docker 适合中心 Web 服务；真实电锁和摄像头通常仍在边缘终端侧接入。
+容器首次启动会在 `caos_config` 卷生成 `/data/config.ini`，不需要手工复制模板；`.env` 里的 MySQL、S3、WebAdmin 和 Sync 配置会写入第一次生成的配置。Docker 适合中心 Web 服务；真实电锁和摄像头通常仍在边缘终端侧原生接入。
+
+完整命令、CI/CD 和排障见 [docker-cicd.md](docker-cicd.md)。
 
 ## 5. Windows 打包
 

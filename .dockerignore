@@ -11,6 +11,11 @@ __pycache__
 .pytest_cache
 dist
 build
+.env
+.env.*
+tests
+logs
+migrations
 dd
 sideUI/dd
 sideUI/face_images

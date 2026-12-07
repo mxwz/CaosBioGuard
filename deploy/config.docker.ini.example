@@ -3,7 +3,7 @@
 [General]
 mode=standalone
 ; offline/online；离线时本地识别并写入 outbox，恢复网络后同步
-networkmode=offline
+networkmode=online
 startmode=manual
 syncinterval=30
 configupdatedat=
@@ -19,9 +19,11 @@ lastenabled=false
 
 [Deployment]
 ; operation_mode: offline/online；network_scope: lan/public；topology: integrated/separated
-operation_mode=offline
+operation_mode=online
 network_scope=lan
 topology=integrated
+services=cloud
+cloud_id=caos-cloud-01
 public_base_url=
 
 [BiometricBackends]

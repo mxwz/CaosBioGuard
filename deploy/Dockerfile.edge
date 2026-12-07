@@ -3,7 +3,8 @@ FROM python:3.13-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     QT_QPA_PLATFORM=xcb \
-    TZ=Asia/Shanghai
+    TZ=Asia/Shanghai \
+    CAOS_CONFIG_PATH=/data/config.ini
 
 WORKDIR /app
 
@@ -18,6 +19,7 @@ COPY requirements/requirements-edge.txt requirements/requirements-edge.txt
 RUN pip install --no-cache-dir -r requirements/requirements-edge.txt
 
 COPY . .
-RUN mkdir -p sideUI/dd sideUI/face_images
+RUN mkdir -p /data sideUI/dd sideUI/face_images
 
+ENTRYPOINT ["python", "deploy/docker_entrypoint.py"]
 CMD ["python", "-m", "sideUI.kiosk.app"]

@@ -1,10 +1,27 @@
+# 云端 Web 后台镜像：不包含桌面 UI / 摄像头依赖。
+# 边缘终端仍建议原生部署；容器内接摄像头和 X11 会引入额外硬件耦合。
+FROM python:3.13-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential gcc g++ cmake libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+COPY requirements/requirements-web.txt requirements/requirements-web.txt
+RUN pip wheel --no-cache-dir --wheel-dir /wheels -r requirements/requirements-web.txt
+
 FROM python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     FLASK_ENV=production \
     FLASK_PORT=6100 \
-    TZ=Asia/Shanghai
+    TZ=Asia/Shanghai \
+    CAOS_CONFIG_PATH=/data/config.ini
 
 WORKDIR /app
 
@@ -12,15 +29,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 libgomp1 curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements/requirements-web.txt requirements/requirements-web.txt
-RUN pip install --no-cache-dir -r requirements/requirements-web.txt
+COPY --from=builder /wheels /wheels
+RUN pip install --no-cache-dir /wheels/* && rm -rf /wheels
 
 COPY . .
-RUN mkdir -p sideUI/dd sideUI/face_images web_admin/uploads
+RUN mkdir -p /data dd sideUI/dd sideUI/face_images web_admin/uploads logs
+
+ARG CAOS_VERSION=dev
+ENV CAOS_VERSION=${CAOS_VERSION}
 
 EXPOSE 6100
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:6100/login >/dev/null || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=5 \
+    CMD curl -fsS http://127.0.0.1:6100/api/health >/dev/null || exit 1
 
-CMD ["python", "web_admin/app.py"]
+ENTRYPOINT ["python", "deploy/docker_entrypoint.py"]
+CMD ["python", "-m", "web_admin.app"]

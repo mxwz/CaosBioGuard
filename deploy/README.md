@@ -1,52 +1,49 @@
 # Docker / Compose 部署
 
-## 1. 准备配置
+完整说明见 [docs/docker-cicd.md](../docs/docker-cicd.md)。这里只保留最短入口。
+
+## 云端 Web
 
 ```bash
-cp deploy/config.docker.ini.example config.ini
-# 修改 [WebAdmin] token、[Security] encryptionkey、[Kiosk] admin_pin
-```
-
-- `[Cloud] enabled=false`：Web 用本地 SQLite + 目录，最简启动。
-- 改为 `true` 并填 `[MySQL]`/`[S3]`：Web 用 MySQL + R2；compose 已带 MySQL。
-- `[MySQL] host=mysql` 是容器内服务名，不要写 127.0.0.1。
-
-## 2. 启动 Web + MySQL
-
-```bash
+cp .env.example .env
+# 编辑 .env：MySQL 密码、Fernet key、Token、HMAC secret、cloud_id
 docker compose up -d --build web
-# 访问 http://localhost:5000
-# 手机 PWA: http://localhost:5000/m/
-# Web 镜像已包含 InsightFace CPU 依赖，模型通过 ~/.insightface 挂载
+
+# 首次登录密码
+docker compose logs web | grep "WEB ADMIN INITIAL PASSWORD" | tail -1
 ```
 
-## 3. 启用边缘端（需要 X11 与摄像头）
+默认访问 `http://127.0.0.1:6100/`。需要局域网/外部访问，把 `.env` 的
+`WEB_BIND_ADDRESS` 改成 `0.0.0.0`，并只放行必要来源；公网加 HTTPS 反向代理。
+
+容器内配置在 `/data/config.ini`，持久化在 `caos_config` 卷；已有配置不会被
+环境变量覆盖。`dd/`、人脸图片、上传文件和日志仍 bind mount 到宿主机。
+
+## 边缘端（实验性）
 
 ```bash
 export DISPLAY=:0
+xhost +local:docker
 docker compose --profile edge up -d --build edge
 ```
 
-Linux 主机先允许容器访问 X11：
+真实摄像头、电锁、X11/Wayland 桌面终端优先原生部署，不要依赖 Docker Desktop
+透传。生产边缘用 `deploy/pi/run_all.sh` 或 PyInstaller 包。
 
-```bash
-xhost +local:docker
-```
-
-边缘端需要 `/dev/video0` 与 `~/.insightface` 模型；Windows/macOS 的 Docker Desktop 不支持直接透传摄像头，GUI 边缘端建议原生 PyInstaller 包。
-
-## 4. 常用命令
+## 常用命令
 
 ```bash
 docker compose logs -f web
-docker compose exec web python -c "import flask; print(flask.__version__)"
-docker compose down          # 保留 mysql_data / dd 数据
-docker compose down -v       # 连数据库一起删除（谨慎）
+docker compose exec web sed -n '1,120p' /data/config.ini
+docker compose down          # 保留 mysql_data / caos_config / dd
+docker compose down -v       # 连数据库和配置卷一起删除（谨慎）
 ```
 
-## 5. 生产建议
+## CI/CD
 
-- 前面加 Nginx/Caddy 做 TLS；小程序要求 HTTPS 域名。
-- `config.ini` 只读挂载，密钥用 Docker secret 或环境变量注入。
-- MySQL 备份：`docker compose exec mysql mysqldump -u root -p caos_bioguard > backup.sql`
-- 边缘端与 Web 分机部署时，把 `[WebAdmin] host` 指向 Web、`[Sync] endpoint` 指向同步接口。
+- `.github/workflows/ci.yml`：单测 + 构建云端镜像 + 推送 GHCR；
+- `.github/workflows/deploy.yml`：手动触发 SSH 更新服务器；
+- `deploy/docker-update.sh`：服务器端 pull + up。
+
+服务器拉 GHCR 镜像前先登录一次，并在 `.env` 设置
+`CAOS_WEB_IMAGE=ghcr.io/<owner>/<repo>/caos-web:<tag>`。
