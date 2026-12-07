@@ -484,7 +484,8 @@ def api_system_status():
         except Exception:
             blocked = {'reason': '熔断标记存在（内容无法解析）'}
     return jsonify({'ok': True, 'blocked': blocked,
-                    'can_wake': os.path.exists(os.path.join(root, 'deploy', 'pi', 'wake.sh')),
+                    'can_wake': sys.platform.startswith('linux')
+                    and os.path.exists(os.path.join(root, 'deploy', 'pi', 'wake.sh')),
                     'platform': sys.platform})
 
 

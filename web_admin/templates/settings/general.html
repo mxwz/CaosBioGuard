@@ -79,7 +79,7 @@
             </div>
             <div class="card-body">
                 <div class="mb-2" id="sys_status">正在检查...</div>
-                <button class="btn btn-outline-danger" type="button" onclick="wakeStack(this)">
+                <button class="btn btn-outline-danger" type="button" onclick="wakeStack(this)" id="wake_btn" disabled>
                     <i class="fas fa-power-off me-2"></i> 一键唤醒（清熔断并重启）
                 </button>
                 <div class="form-text mt-2">
@@ -135,6 +135,17 @@ async function loadSystemStatus() {
     } else {
         el.className = 'mb-2 text-success';
         el.textContent = '运行正常，未触发熔断';
+    }
+    const wakeBtn = document.getElementById('wake_btn');
+    const wakeMsg = document.getElementById('wake_msg');
+    if (data.can_wake) {
+        wakeBtn.disabled = false;
+    } else {
+        wakeBtn.disabled = true;
+        wakeBtn.textContent = '一键唤醒（当前环境不支持）';
+        wakeMsg.textContent = data.platform === 'win32'
+            ? 'Windows 请关闭启动窗口后重新运行 python deploy\\start.py。'
+            : '当前环境没有 deploy/pi/wake.sh，请手动重启。';
     }
 }
 async function wakeStack(btn) {

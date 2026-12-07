@@ -227,6 +227,8 @@ protocol = http
 
 改完必须重新跑 `deployment.py`。不要改 `dd/` 里的数据库来“修配置”。
 
+**运行中不能热切 `services`。** 边缘/云端后台没有角色切换接口；后台“云边同步”只能改 endpoint/device_id/secret，且同步客户端通常要重启才生效。切换 `cloud`/`edge`/`cloud,edge` 必须改配置并重启进程，再核对 `/api/health` 的 `services`。
+
 ### Step 4：启动
 
 单机/边缘：

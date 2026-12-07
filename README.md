@@ -51,12 +51,14 @@ CaosBioGuard 是一套覆盖边缘终端、Web 管理端、PWA/手机端和微�
 |---|---|
 | `biometrics/` | 9 模态识别、融合、活体、模板存储、同步 outbox |
 | `sideUI/kiosk/` | PySide6 高科技 Kiosk、Tab 页面、线程池和数据层 |
+| `sideUI/terminal/` | 生产端一体机终端界面（默认 UI） |
 | `web_admin/` | Flask Web 后台、多模态 API、移动端 API |
 | `mobile/` | PWA 与微信小程序 |
 | `hardware/` | 门锁、继电器、门磁、出门按钮、报警器硬件抽象 |
-| `deployment.py` | 离线/在线、局域网/公网、集成/分离模式校验 |
+| `deployment.py` | 离线/在线、局域网/公网、`services` 服务组合校验 |
+| `runtime_lock.py` | 单机单实例锁，防止同机重复启动 |
 | `packaging/` | PyInstaller 打包配置 |
-| `deploy/` | Dockerfile、Compose、配置模板和部署说明 |
+| `deploy/` | 统一启动器、预检脚本、Dockerfile、配置模板和部署说明 |
 
 ## 3. 部署模式
 
@@ -110,23 +112,31 @@ unlock_duration=3
 
 ## 5. 快速开始
 
+Windows PowerShell：
+
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-pip install -r requirements/requirements-edge.txt
-python -m pytest -q
-python -m sideUI.kiosk.app
+python deploy\install.py --install-deps
+python deploy\start.py --check
+python deploy\start.py
 ```
 
-Web 服务：
+Linux / 树莓派：
 
-```powershell
-pip install -r requirements/requirements-web.txt
-python -m web_admin.app
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python deploy/install.py --install-deps
+python deploy/start.py --check
+python deploy/start.py
 ```
 
-默认配置适合本地开发。生产环境必须替换默认 token、HMAC secret、管理员 PIN，并在公网模式下启用 HTTPS。
+默认配置是 `services=cloud,edge`（同机兼任云端和边缘）。只做云端后台时把 `config.ini` 改成 `services=cloud`；只做门禁边缘时改成 `services=edge`，再重启。
+
+生产环境必须替换默认 token、HMAC secret、管理员 PIN，并在公网模式下启用 HTTPS。
 
 ## 6. 打包与 Docker
 
