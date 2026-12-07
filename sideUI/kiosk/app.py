@@ -346,6 +346,7 @@ class KioskWindow(QMainWindow):
         self.admin.subjectsChanged.connect(self._after_subjects_changed)
         self.admin.lockRequested.connect(self._lock_admin)
         self.admin.syncRequested.connect(lambda: self.toast_message('云边同步模块将在本批次后续接入', 'info'))
+        self.admin.cameraSelected.connect(self._switch_camera_runtime)
 
         self.toast = Toast(central)
         # 角落里的强制退出热区：极小圆点、无文字，按住 10 秒才退出。
@@ -448,6 +449,41 @@ class KioskWindow(QMainWindow):
         self._camera.start()
         self._demo_waits = 0
         self._demo_fallback.start(1400)
+
+    def _switch_camera_runtime(self, backend: str, index: int) -> None:
+        """演示页的「仅本次运行」换机位：重启本进程采集线程，**不写 config.ini**。
+
+        长期生效的机位由终端管理台写入 `[Camera]`，这里刻意不落盘：重启程序就回到
+        配置里那台，演示完不会把现场配置改歪。
+        """
+        if getattr(self, '_shutting_down', False):
+            return
+        self._stop_demo()
+        old, self._camera = getattr(self, '_camera', None), None
+        if old is not None:
+            try:
+                old.frameReady.disconnect()
+                old.statusChanged.disconnect()
+            except Exception:
+                pass
+            try:
+                old.stop()
+                if not old.wait(3000):
+                    old.terminate()
+                    old.wait(1000)
+            except Exception:
+                pass
+            old.deleteLater()
+        self._camera_frames = 0
+        self._set_camera_state(False)
+        worker = CameraWorker(int(index), config=self.config, backend=backend, parent=self)
+        worker.frameReady.connect(self._on_frame)
+        worker.statusChanged.connect(self._on_camera_status)
+        self._camera = worker
+        worker.start()
+        self._demo_waits = 0
+        self._demo_fallback.start(1600)
+        self.toast_message(f'本次运行已切换到 {backend or "auto"} #{index}（未写入配置）', 'info')
 
     def _start_demo(self, interim: bool = False) -> None:
         """起内置演示画面。

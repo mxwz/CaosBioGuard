@@ -47,12 +47,13 @@ class CameraWorker(QThread):
     statusChanged = Signal(str, bool)
 
     def __init__(self, index: int = 0, width: int = 1280, height: int = 720,
-                 config: Any = None, parent=None):
+                 config: Any = None, parent=None, backend: str = ''):
         super().__init__(parent)
         self.config = config
         self.index = int(index)
         self.width = width
         self.height = height
+        self.backend = (backend or '').strip()  # 非空 = 本次运行临时指定，优先于配置
         self._running = False
         self.info = None
 
@@ -72,6 +73,10 @@ class CameraWorker(QThread):
         opts['color'] = cfg.get('Camera', 'color', 'auto').strip() or 'auto'
         opts['fourcc'] = cfg.get('Camera', 'fourcc', 'MJPG').strip() or 'MJPG'
         opts['pipeline'] = cfg.get('Camera', 'pipeline', '').strip()
+        if self.backend:
+            # 演示页“仅本次运行”的临时切换：backend/index 都以此为准，不动配置文件
+            opts['backend'] = self.backend
+            opts['index'] = self.index
         return opts
 
     def stop(self) -> None:

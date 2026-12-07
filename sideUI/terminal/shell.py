@@ -33,6 +33,7 @@ from .attendance import AttendanceService
 from .auth import AdminAuth, check_liveness, face_template
 from .config import TerminalConfig
 from .edition import current_edition, is_pure_edition
+from .livefeed import LiveSnapshot
 from .tokens import (LAYOUTS, TerminalTheme, admin_metrics, metrics_for, safe_layout)
 from .tracking import TrackingWorker
 from .view import build_view
@@ -72,6 +73,10 @@ class TerminalWindow(QMainWindow):
         self._camera: Optional[CameraWorker] = None
         self._demo: Optional[DemoStreamWorker] = None
         self._inference: Optional[InferenceWorker] = None
+        # 低帧率快照：只给同机 Web 后台/云端只读核对机位，不影响识别主链路
+        self._live_feed: Optional[LiveSnapshot] = None
+        if not self.preview:
+            self._live_feed = LiveSnapshot(interval=0.8, width=480)
         self._face_engine_obj = None
         self.hardware: Optional[HardwareManager] = None
         self._last_frame: Optional[np.ndarray] = None
@@ -431,6 +436,11 @@ class TerminalWindow(QMainWindow):
         self._camera.frameReady.connect(self._on_frame)
         self._camera.statusChanged.connect(self._on_camera_status)
         self._camera.start()
+        if self._live_feed is not None:
+            backend = (self.config.get('Camera', 'backend', 'auto') or 'auto').strip().lower()
+            index = self.config.get_int('Camera', 'index',
+                                        self.config.get_int('Kiosk', 'camera_index', 0))
+            self._live_feed.set_camera('csi' if backend == 'csi' else 'usb', index)
         self._demo_waits = 0
         self._demo_fallback.start(1600)
         self._start_sync()
@@ -563,6 +573,8 @@ class TerminalWindow(QMainWindow):
         self._demo_waits = 0
         self.view.reset_result()
         self.view.set_detection(None)
+        if self._live_feed is not None:
+            self._live_feed.set_camera('csi' if backend == 'csi' else 'usb', int(index))
         print(f'[camera] 管理台切换机位 backend={backend} index={index}，重启采集线程', flush=True)
         self._camera = CameraWorker(int(index), config=self.config)
         self._camera.frameReady.connect(self._on_frame)
@@ -633,6 +645,8 @@ class TerminalWindow(QMainWindow):
         seq = self._seq
         self._last_frame = frame
         self.view.set_frame(frame)
+        if self._live_feed is not None:
+            self._live_feed.publish(frame)
         # 跟踪在独立线程：这里只投最新帧，不等它算完，重绘不会被模板匹配拖住
         if not self._suspended:
             self._tracker.push(frame, seq, time.time())
@@ -866,6 +880,8 @@ class TerminalWindow(QMainWindow):
         self._suspended = True
         self._sync_stop.set()
         self._tracker.stop()
+        if self._live_feed is not None:
+            self._live_feed.clear()
         for timer in (getattr(self, '_demo_fallback', None), getattr(self, '_demo_kick', None),
                       getattr(self, '_stats_timer', None), getattr(self, '_fps_timer', None),
                       getattr(self, '_clock', None), getattr(self, '_cloud_timer', None)):

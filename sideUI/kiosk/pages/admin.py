@@ -28,6 +28,7 @@ class AdminPage(QWidget):
     themeRequested = Signal(str)
     syncRequested = Signal()
     lockRequested = Signal()
+    cameraSelected = Signal(str, int)
 
     def __init__(self, config: KioskConfig, repo: SubjectRepository, parent=None):
         super().__init__(parent)
@@ -168,11 +169,26 @@ class AdminPage(QWidget):
         grid.addWidget(QLabel('同一人重复识别冷却'), 3, 0)
         grid.addWidget(self.cooldown_spin, 3, 1)
 
+        self.camera_combo = QComboBox()
+        for i in range(8):
+            self.camera_combo.addItem(f'USB #{i}', i)
+        self.camera_combo.setMinimumWidth(120)
+        self.camera_switch_btn = QPushButton('切换（仅本次运行）')
+        self.camera_switch_btn.setProperty('class', 'ghost')
+        self.camera_switch_btn.setMinimumHeight(32)
+        self.camera_switch_btn.clicked.connect(self._request_camera_switch)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(self.camera_combo)
+        row.addWidget(self.camera_switch_btn)
+        grid.addWidget(QLabel('摄像头机位'), 4, 0)
+        grid.addLayout(row, 4, 1)
         self.camera_label = QLabel(self._camera_summary())
         self.camera_label.setProperty('class', 'cap')
         self.camera_label.setWordWrap(True)
-        grid.addWidget(QLabel('摄像头机位'), 4, 0)
-        grid.addWidget(self.camera_label, 4, 1)
+        grid.addWidget(self.camera_label, 5, 0, 1, 2)
+        self._sync_camera_combo(self.config.get_int('Camera', 'index',
+                                                    self.config.get_int('Kiosk', 'camera_index', 0)))
         layout.addLayout(grid)
         self.param_status = StatusPill('参数未修改', 'idle')
         layout.addWidget(self.param_status, alignment=Qt.AlignLeft)
@@ -392,6 +408,23 @@ class AdminPage(QWidget):
         self.message.emit(f'已删除 {len(names)} 个主体及其模板', 'ok')
         self.refresh()
         self.subjectsChanged.emit()
+
+    def _sync_camera_combo(self, index: int) -> None:
+        idx = self.camera_combo.findData(int(index))
+        if idx >= 0:
+            self.camera_combo.setCurrentIndex(idx)
+
+    def _request_camera_switch(self) -> None:
+        """演示场景的临时换机位：只切本进程采集线程，**不写 config.ini**。
+
+        这样既满足“演示时想换一台”的需求，又不会和 terminal 的单一写入口打架：
+        重启程序后仍回到配置里那台，长期切换必须去终端管理台。
+        """
+        index = int(self.camera_combo.currentData() or 0)
+        self.cameraSelected.emit('usb', index)
+        self.camera_label.setText(
+            f'本次运行已切到 USB #{index} · 未写入配置，重启后回到 '
+            f'{self._camera_summary()}')
 
     def _camera_summary(self) -> str:
         """只读展示当前生效机位：[Camera] 优先，缺省沿用旧键 [Kiosk] camera_index。"""

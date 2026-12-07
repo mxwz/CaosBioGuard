@@ -100,6 +100,7 @@
                     <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#hardware">硬件规格</a></li>
                     <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#status">运行状态</a></li>
                     <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#software">软件信息</a></li>
+                    <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#camera">摄像头（只读）</a></li>
                 </ul>
                 <div class="tab-content p-3" id="detailsContent">
                     <!-- Populated by JS -->
@@ -260,8 +261,122 @@ function renderDetails(d) {
         });
         contentHtml += `</table></div>`;
     }
-    
+    contentHtml += cameraHtml();
+
     document.getElementById('detailsContent').innerHTML = contentHtml;
+    currentCameraDevice = d.device_id;
+    resetCameraPane();
 }
+
+// ---------------------------------------------------------------- 摄像头（只读）
+var currentCameraDevice = '';
+var cameraTimer = null;
+
+function resetCameraPane() {
+    stopCameraPoll();
+    var sel = document.getElementById('cameraSelect');
+    if (sel) { sel.innerHTML = '<option value="">未检测</option>'; }
+    var shot = document.getElementById('cameraShot');
+    if (shot) { shot.style.display = 'none'; shot.src = ''; }
+    var ph = document.getElementById('cameraPlaceholder');
+    if (ph) { ph.style.display = 'block'; ph.textContent = '点「检测机位」后选择一台查看快照'; }
+    var st = document.getElementById('cameraStatus');
+    if (st) { st.textContent = '未检测'; }
+}
+
+function cameraHtml() {
+    return `<div class="tab-pane fade" id="camera">
+        <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+            <button class="btn btn-sm btn-outline-primary" onclick="detectCameras(false)">检测机位</button>
+            <button class="btn btn-sm btn-outline-secondary" onclick="detectCameras(true)">重新检测</button>
+            <select id="cameraSelect" class="form-select form-select-sm" style="max-width:320px" onchange="onCameraPick()">
+                <option value="">未检测</option>
+            </select>
+            <span id="cameraStatus" class="small text-muted">未检测</span>
+        </div>
+        <div class="rounded p-2 text-center" style="background:#0f172a;min-height:240px">
+            <img id="cameraShot" style="max-width:100%;max-height:260px;display:none">
+            <div id="cameraPlaceholder" class="small text-muted py-5">点「检测机位」后选择一台查看快照</div>
+        </div>
+        <div class="form-text mt-2">
+            远程预览是 1–2 fps 的低帧率快照，只用于核对该设备接的是哪台摄像头；
+            <b>切换机位请到该设备现场的终端管理台「参数」页</b>，云端不写设备参数。
+        </div>
+    </div>`;
+}
+
+function detectCameras(refresh) {
+    if (!currentCameraDevice) { return; }
+    var st = document.getElementById('cameraStatus');
+    var sel = document.getElementById('cameraSelect');
+    if (st) { st.textContent = '检测中…（边缘端逐台试帧，约需数秒）'; }
+    fetch('/api/device_cameras/' + currentCameraDevice + (refresh ? '?refresh=1' : ''))
+        .then(r => r.json())
+        .then(data => {
+            if (!data.ok) {
+                if (st) { st.textContent = data.message || '检测失败'; }
+                return;
+            }
+            var active = data.active || {};
+            var activeKey = (active.backend || 'usb') + ':' + (active.index || 0);
+            sel.innerHTML = '';
+            (data.cameras || []).forEach(function (c) {
+                var key = c.backend + ':' + c.index;
+                var label = c.label + (c.active ? ' · 使用中' : '') + (c.inferred ? '（由终端采集）' : '');
+                var opt = new Option(label, key);
+                opt.dataset.key = key;
+                sel.add(opt);
+            });
+            if (data.probing) {
+                st.textContent = '仍在探测中，稍后点「重新检测」可刷新结果';
+            } else {
+                st.textContent = '检测到 ' + (data.cameras || []).length + ' 台 · 当前机位 ' + activeKey;
+            }
+            var pick = sel.querySelector('option[data-key="' + activeKey + '"]');
+            if (pick) { pick.selected = true; }
+            onCameraPick();
+        })
+        .catch(function (err) {
+            if (st) { st.textContent = '不可达：' + err; }
+        });
+}
+
+function onCameraPick() {
+    stopCameraPoll();
+    var sel = document.getElementById('cameraSelect');
+    var key = sel ? sel.value : '';
+    var shot = document.getElementById('cameraShot');
+    var ph = document.getElementById('cameraPlaceholder');
+    if (!key || !currentCameraDevice) { return; }
+    if (ph) { ph.style.display = 'none'; }
+    if (shot) { shot.style.display = 'block'; }
+    pollSnapshot(key);
+    cameraTimer = setInterval(function () { pollSnapshot(key); }, 900);
+}
+
+function pollSnapshot(key) {
+    var shot = document.getElementById('cameraShot');
+    if (!shot || !currentCameraDevice) { return; }
+    shot.src = '/api/device_camera_snapshot/' + currentCameraDevice +
+               '?key=' + encodeURIComponent(key) + '&t=' + Date.now();
+    shot.onerror = function () {
+        var st = document.getElementById('cameraStatus');
+        if (st) { st.textContent = '这台机位当前没有画面（终端未运行或设备被占用）'; }
+    };
+}
+
+function stopCameraPoll() {
+    if (cameraTimer) { clearInterval(cameraTimer); cameraTimer = null; }
+}
+
+document.addEventListener('DOMContentLoaded', function () {
+    var modal = document.getElementById('detailsModal');
+    if (modal) {
+        modal.addEventListener('hidden.bs.modal', stopCameraPoll);
+        modal.addEventListener('shown.bs.modal', function () {
+            if (document.querySelector('#detailsContent #camera')) { /* pane 已渲染 */ }
+        });
+    }
+});
 </script>
 {% endblock %}

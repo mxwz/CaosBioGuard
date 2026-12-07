@@ -64,6 +64,20 @@ endpoint = https://guard.example.com/api/sync/events
 - 低延迟：WebRTC，边缘作为发起方，云端作为接收方。
 - 所有方式都走边缘出站连接，NAT 后可用；云端不开放入站到边缘。
 
+当前实现的「云端看边缘摄像头」是第一档，且只读（2026-12-07）：
+
+- 边缘单元（与终端 UI 同机运行的 Web 后台）提供 `GET /api/edge/cameras`（异步逐台试帧，
+  返回机位列表与当前在用机位）和 `GET /api/edge/cameras/snapshot`（一张 JPEG）；
+  鉴权复用云边同步的 `X-Sync-Timestamp` / `X-Sync-Signature` HMAC。
+- 云端设备详情页的「摄像头（只读）」页签按设备 `ip_address` + `WebAdmin.port`
+  代理这两个接口，1–2 fps 轮询快照；离线或不可达时直接给出原因。
+- **正在使用的那台机位绝不被二次打开**：终端 UI 以 0.8s 间隔把主视频流缩到 480px
+  写入 `dd/live/active.jpg`（原子替换），边缘后台只读这个文件；只有空闲机位才允许
+  临时打开取一帧。否则远程预览会抢掉识别正在用的设备。
+- 云端不做写入：切换机位仍在边缘终端管理台的「参数」页（`[Camera] backend/index`
+  单一写入口）。远程「应用切换」属下一批，需要二次确认与"识别瞬断 1–2 秒"提示。
+- 云端与边缘之间要求能互相访问（边缘 IP 可达）；纯 NAT 场景下改走边缘主动推帧。
+
 
 
 ### 1.4 两种部署的实际差异
@@ -104,7 +118,9 @@ DISPLAY=:0 XAUTHORITY=/home/hakan/.Xauthority \
 
 - 路径：`sideUI/kiosk/`
 - 定位：早期树莓派门禁 Demo，带 PIN 解锁、布局选择、多模态工作台交互。
-- 摄像头配置仍是旧的 `[Kiosk] camera_index = 0/1/2`，只认序号，改完需重启。
+- 摄像头：参数页只读展示当前机位（`[Camera] backend/index`，缺省回退旧键），
+  另给一个「切换（仅本次运行）」下拉——只重启本进程采集线程、**不写 config.ini**，
+  演示完重启即回到配置那台。长期切换一律在 `terminal` 管理台完成。
 - 现状：**兼容保留，不再新增功能**。新功能只做在 `terminal`，避免两套界面继续漂移。
 
 临时启动：

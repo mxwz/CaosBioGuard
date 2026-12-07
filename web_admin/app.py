@@ -113,6 +113,9 @@ from web_admin.biometric_api import create_biometric_blueprint
 app.register_blueprint(create_biometric_blueprint(config_manager, BASE_DIR))
 from web_admin.mobile_api import create_mobile_blueprint
 app.register_blueprint(create_mobile_blueprint(config_manager, db_manager, BASE_DIR))
+# 边缘机位只读服务：云端远程「检测机位 + 看快照」的数据来源，由边缘单元提供
+from web_admin.edge_camera import create_edge_camera_blueprint
+app.register_blueprint(create_edge_camera_blueprint(config_manager, BASE_DIR))
 
 # 注册中心：统一登记并管理三类注册器（通知渠道 / 人脸存储后端 / Agent 工具）
 _notify_registry = init_notify_center(config_manager, db_manager)
@@ -807,6 +810,79 @@ def device_details(device_id):
     if details:
         return jsonify({'success': True, 'data': details})
     return jsonify({'success': False, 'message': 'Device not found'})
+
+# ----------------------------------------------------------------------------
+# 云端 → 边缘：摄像头只读检测与快照（不提供写入，机位切换仍在边缘终端管理台）
+# ----------------------------------------------------------------------------
+def _edge_base_url(device_id):
+    """边缘单元的访问地址：优先用设备上报 IP，端口/协议跟 WebAdmin 配置一致。"""
+    details = db_manager.get_device_details(device_id) or {}
+    host = str(details.get('ip_address') or '').strip()
+    if not host:
+        raise ValueError('该设备还没有上报 IP 地址，云端不知道去哪里连它')
+    if host.startswith('http://') or host.startswith('https://'):
+        return host.rstrip('/')
+    web_cfg = config_manager.get_web_admin_config() or {}
+    scheme = str(os.environ.get('CAOS_EDGE_SCHEME')
+                 or web_cfg.get('protocol') or 'http').strip().lower()
+    port = str(os.environ.get('CAOS_EDGE_PORT') or web_cfg.get('port') or '6100').strip()
+    return f'{scheme}://{host}:{port}'
+
+
+def _edge_headers(body=b''):
+    """云边同一套 HMAC：边缘端 edge_camera 蓝图按 X-Sync-* 校验。"""
+    ts = str(int(time.time()))
+    headers = {'X-Sync-Timestamp': ts}
+    secret = _sync_hmac_secret()
+    if secret:
+        payload = ts.encode('utf-8') + b'.' + body
+        headers['X-Sync-Signature'] = hmac.new(
+            secret.encode('utf-8'), payload, hashlib.sha256).hexdigest()
+    else:
+        token = _expected_token('sync')
+        if token:
+            headers['Authorization'] = f'Bearer {token}'
+    return headers
+
+
+@app.route('/api/device_cameras/<device_id>')
+def api_device_cameras(device_id):
+    """代理边缘端的机位枚举；只读，失败时把原因原样带回来。"""
+    if 'user' not in session:
+        return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
+    import urllib.request
+    try:
+        url = _edge_base_url(device_id) + '/api/edge/cameras'
+        if request.args.get('refresh'):
+            url += '?refresh=1'
+        req = urllib.request.Request(url, headers=_edge_headers())
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            payload = resp.read()
+        return Response(payload, status=200, mimetype='application/json')
+    except Exception as exc:
+        return jsonify({'ok': False,
+                        'message': f'边缘端不可达或未启用机位服务：{exc}'}), 502
+
+
+@app.route('/api/device_camera_snapshot/<device_id>')
+def api_device_camera_snapshot(device_id):
+    """代理一张边缘快照（1–2 fps 轮询即可，不做流式转发）。"""
+    if 'user' not in session:
+        return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
+    import urllib.request
+    import urllib.parse
+    key = request.args.get('key', '')
+    try:
+        url = (_edge_base_url(device_id) + '/api/edge/cameras/snapshot?key='
+               + urllib.parse.quote(key, safe=':'))
+        req = urllib.request.Request(url, headers=_edge_headers())
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = resp.read()
+        response = Response(payload, status=200, mimetype='image/jpeg')
+        response.headers['Cache-Control'] = 'no-store, max-age=0'
+        return response
+    except Exception as exc:
+        return jsonify({'ok': False, 'message': f'取画面失败：{exc}'}), 502
 
 @app.route('/run_logs')
 def run_logs():

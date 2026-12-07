@@ -102,6 +102,20 @@ class KioskUiTests(unittest.TestCase):
         try:
             self.assertFalse(hasattr(page, 'camera_spin'))
             self.assertIn('USB #1', page.camera_label.text())
+            self.assertEqual(page.camera_combo.count(), 8)
+            self.assertEqual(page.camera_combo.currentData(), 1)
+
+            # 演示页允许“仅本次运行”换机位：只发信号，绝不落盘
+            emitted = []
+            page.cameraSelected.connect(lambda b, i: emitted.append((b, i)))
+            page.camera_combo.setCurrentIndex(2)
+            page._request_camera_switch()
+            self.assertEqual(emitted, [('usb', 2)])
+            cfg.reload()
+            self.assertEqual(cfg.get('Camera', 'index'), '1')
+            self.assertEqual(cfg.get('Kiosk', 'camera_index'), '3')
+            self.assertIn('未写入配置', page.camera_label.text())
+
             page._save_params()
             cfg.reload()
             self.assertEqual(cfg.get('Kiosk', 'camera_index'), '3')  # 旧键不再被覆盖

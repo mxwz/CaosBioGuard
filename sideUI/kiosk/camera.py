@@ -487,11 +487,14 @@ def open_camera(backend: str = 'auto', index: int = 0, width: int = 1280, height
     return source
 
 
-def probe_cameras(max_index: int = 4) -> list:
+def probe_cameras(max_index: int = 4, skip: tuple = ()) -> list:
     """快速探测可用设备，供部署脚本/诊断页使用；不抛异常。
 
     Linux 只遍历真实节点（树莓派 ISP/解码器虚拟节点会被排除），
     一个都没有时再单独试 CSI，返回 ``('csi', ...)``。
+
+    ``skip`` 用于跳过正在被别的采集线程占用的序号：远程预览/后台探测
+    不能去抢识别正在用的那台设备。
     """
     found = []
     if IS_LINUX:
@@ -499,6 +502,8 @@ def probe_cameras(max_index: int = 4) -> list:
     else:
         candidates = list(range(max_index))
     for index in candidates:
+        if index in skip:
+            continue
         try:
             src = CVSource(index, 1280, 720, color='auto')
         except Exception:

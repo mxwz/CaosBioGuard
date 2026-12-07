@@ -42,14 +42,14 @@ class CameraOption:
 
 
 def probe_camera_options(max_index: int = 4, width: int = 1280,
-                         height: int = 720) -> List[CameraOption]:
+                         height: int = 720, skip: tuple = ()) -> List[CameraOption]:
     """枚举可用摄像头；任何异常都收敛成空列表，不打断管理台。"""
     try:
         from sideUI.kiosk.camera import probe_cameras
     except Exception:
         return []
     try:
-        found = probe_cameras(max_index=max_index)
+        found = probe_cameras(max_index=max_index, skip=tuple(skip))
     except Exception:
         return []
     options: List[CameraOption] = []
