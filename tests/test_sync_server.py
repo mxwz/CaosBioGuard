@@ -30,6 +30,7 @@ class SyncReceiverTest(unittest.TestCase):
         self.cfg = FakeConfig({'secret': 's3cret', 'endpoint': 'http://127.0.0.1:6100/api/sync/events',
                                'device_id': 'edge-1'})
         self.app = Flask(__name__)
+        self.app.secret_key = 'test-secret'
         self.inbox = init_sync_receiver(self.app, self.cfg, os.path.join(self.tmp, 'inbox.db'))
         self.client = self.app.test_client()
 
@@ -75,6 +76,36 @@ class SyncReceiverTest(unittest.TestCase):
         self.assertTrue(data['has_secret'])
         self.assertEqual(data['endpoint'], 'http://127.0.0.1:6100/api/sync/events')
         self.assertTrue(self.cfg.section['secret'])
+
+    def _post_conflict(self, payload, secret='s3cret', ts=None):
+        body = canonical_json(payload)
+        ts = int(ts if ts is not None else time.time())
+        headers = {'Content-Type': 'application/json',
+                   'X-Caos-Timestamp': str(ts),
+                   'X-Caos-Signature': sign_payload(secret, ts, body)}
+        return self.client.post('/api/sync/conflicts', data=body.encode('utf-8'), headers=headers)
+
+    def test_conflict_record_is_deduped(self):
+        payload = {'object_key': '张三\x00admin', 'kind': 'both_modified',
+                   'local': {'groups': 'vip'}, 'remote': {'groups': 'all'}, 'device_id': 'edge-1'}
+        first = self._post_conflict(payload)
+        self.assertEqual(first.status_code, 200)
+        second = self._post_conflict(payload)
+        self.assertEqual(second.get_json()['id'], first.get_json()['id'])
+        self.assertEqual(len(self.inbox.list_conflicts()), 1)
+
+    def test_conflict_rejects_bad_signature(self):
+        resp = self._post_conflict({'object_key': 'x', 'kind': 'both_modified',
+                                    'local': {}, 'remote': {}}, secret='wrong')
+        self.assertEqual(resp.status_code, 401)
+
+    def test_conflict_list_requires_login(self):
+        self.assertEqual(self.client.get('/api/sync/conflicts').status_code, 401)
+        with self.client.session_transaction() as sess:
+            sess['user'] = 'admin'
+        resp = self.client.get('/api/sync/conflicts')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()['data'], [])
 
 
 if __name__ == '__main__':

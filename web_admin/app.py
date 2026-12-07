@@ -429,7 +429,7 @@ def api_system_wake():
 def check_auth():
     """Check authentication before request"""
     # Allow API endpoints to bypass session auth (they should use tokens if needed, but for now we open them for client sync)
-    allowed_endpoints = ['login', 'static', 'face_image', 'sync_config', 'api_face_sync_push', 'api_face_sync_all', 'api_face_delete', 'sync_now', 'mobile_app', 'health', 'api_sync_events', 'api_sync_stats']
+    allowed_endpoints = ['login', 'static', 'face_image', 'sync_config', 'api_face_sync_push', 'api_face_sync_all', 'api_face_delete', 'sync_now', 'mobile_app', 'health', 'api_sync_events', 'api_sync_stats', 'api_sync_conflicts']
     
     # We must explicitly allow the delete method, since the endpoint name might be generated differently
     if request.path.startswith('/api/face/') and request.method == 'DELETE':
@@ -1544,6 +1544,14 @@ def settings_enums():
 
     enums = config_manager.get_enums()
     return render_template('settings/enums.html', enums=enums)
+
+@app.route('/settings/conflicts')
+def settings_conflicts():
+    """云边冲突工作台：并排对比本地/云端版本并逐条裁决。"""
+    if 'user' not in session:
+        return redirect(url_for('login'))
+    return render_template('settings/conflicts.html')
+
 
 @app.route('/settings/database', methods=['GET', 'POST'])
 def settings_database():

@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -33,6 +35,20 @@ CREATE TABLE IF NOT EXISTS sync_inbox (
     received_at REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_sync_inbox_device ON sync_inbox(device_id, received_at);
+CREATE TABLE IF NOT EXISTS conflict_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    object_key TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT '',
+    local_payload TEXT NOT NULL DEFAULT '{}',
+    remote_payload TEXT NOT NULL DEFAULT '{}',
+    base_payload TEXT NOT NULL DEFAULT '{}',
+    device_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at REAL NOT NULL DEFAULT 0,
+    resolved_at REAL NOT NULL DEFAULT 0,
+    resolution TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_conflict_status ON conflict_audit(status, created_at);
 '''
 
 
@@ -90,6 +106,60 @@ class SyncInbox:
         return {'total': int(total),
                 'recent': [dict(r) for r in last]}
 
+    def record_conflict(self, object_key: str, kind: str, local: Any, remote: Any,
+                        base: Any = None, device_id: str = '') -> int:
+        """记一条待裁决冲突；同一对象已有 pending 记录时复用，避免每次对账刷屏。"""
+        local_text = json.dumps(local or {}, ensure_ascii=False, sort_keys=True)
+        remote_text = json.dumps(remote or {}, ensure_ascii=False, sort_keys=True)
+        base_text = json.dumps(base or {}, ensure_ascii=False, sort_keys=True)
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT id FROM conflict_audit WHERE object_key=? AND status='pending'"
+                ' ORDER BY id DESC LIMIT 1', (object_key,)
+            ).fetchone()
+            if row:
+                conn.execute(
+                    'UPDATE conflict_audit SET kind=?, local_payload=?, remote_payload=?, base_payload=?'
+                    ' WHERE id=?',
+                    (kind, local_text, remote_text, base_text, row['id']))
+                return int(row['id'])
+            cur = conn.execute(
+                'INSERT INTO conflict_audit'
+                '(object_key, kind, local_payload, remote_payload, base_payload, device_id,'
+                ' status, created_at) VALUES(?,?,?,?,?,?,?,?)',
+                (object_key, kind, local_text, remote_text, base_text, device_id,
+                 'pending', time.time()))
+            return int(cur.lastrowid)
+
+    def list_conflicts(self, status: str = 'pending', limit: int = 100) -> List[Dict[str, Any]]:
+        sql = 'SELECT * FROM conflict_audit'
+        args: List[Any] = []
+        if status:
+            sql += ' WHERE status=?'
+            args.append(status)
+        sql += ' ORDER BY created_at DESC LIMIT ?'
+        args.append(int(limit))
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, args).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            for key in ('local_payload', 'remote_payload', 'base_payload'):
+                try:
+                    item[key] = json.loads(item.get(key) or '{}')
+                except Exception:
+                    item[key] = {}
+            out.append(item)
+        return out
+
+    def resolve_conflict(self, conflict_id: int, resolution: str) -> bool:
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE conflict_audit SET status='resolved', resolved_at=?, resolution=?"
+                ' WHERE id=? AND status=\'pending\'',
+                (time.time(), resolution, int(conflict_id)))
+        return bool(cur.rowcount)
+
 
 def _server_secret(config_manager: Any) -> str:
     secret = os.environ.get('CAOS_SYNC_SECRET', '').strip()
@@ -135,6 +205,72 @@ def init_sync_receiver(app, config_manager, db_path: str,
     def api_sync_stats():
         return jsonify(store.stats())
 
+    @app.route('/api/sync/conflicts', methods=['GET', 'POST'])
+    def api_sync_conflicts():
+        """POST：端侧上报一条冲突（签名）；GET：后台查看待裁决列表（需登录）。"""
+        if request.method == 'GET':
+            from flask import session
+            if 'user' not in session:
+                return jsonify({'message': 'Unauthorized'}), 401
+            status = str(request.args.get('status') or 'pending')
+            rows = store.list_conflicts(status=status,
+                                        limit=int(request.args.get('limit') or 100))
+            return jsonify({'status': 'ok', 'data': rows})
+
+        raw = request.get_data(as_text=True)
+        try:
+            timestamp = int(request.headers.get('X-Caos-Timestamp')
+                            or request.headers.get('X-Sync-Timestamp') or 0)
+        except ValueError:
+            timestamp = 0
+        secret = _server_secret(config_manager)
+        if not secret:
+            return jsonify({'message': '服务端未配置 [Sync] secret'}), 503
+        signature = (request.headers.get('X-Caos-Signature')
+                     or request.headers.get('X-Sync-Signature') or '')
+        # 端侧 send_signed_request 用的是 [Sync] hmac_secret 且时间戳为浮点字符串；
+        # 事件上报用 [Sync] secret 且时间戳为整数。两种都要能验。
+        candidates = [secret]
+        try:
+            alt = str((config_manager.get_section('Sync') or {}).get('hmac_secret') or '')
+            if alt and alt not in candidates:
+                candidates.append(alt)
+        except Exception:
+            pass
+        if request.headers.get('X-Sync-Signature'):
+            ts_raw = request.headers.get('X-Sync-Timestamp') or ''
+            try:
+                fresh = abs(time.time() - float(ts_raw)) <= 300
+            except ValueError:
+                fresh = False
+            ok = fresh and any(
+                hmac.compare_digest(
+                    hmac.new(
+                        s.encode('utf-8'), ts_raw.encode('utf-8') + b'.' + raw.encode('utf-8'),
+                        hashlib.sha256).hexdigest(), signature)
+                for s in candidates)
+        else:
+            ok = any(verify_signature(s, timestamp, raw, signature) for s in candidates)
+        if not ok:
+            return jsonify({'message': '签名校验失败'}), 401
+        body = json.loads(raw or '{}')
+        key = str(body.get('object_key') or '').strip()
+        if not key:
+            return jsonify({'message': 'object_key 不能为空'}), 400
+        cid = store.record_conflict(
+            key, str(body.get('kind') or ''), body.get('local'), body.get('remote'),
+            body.get('base'), str(body.get('device_id') or ''))
+        return jsonify({'status': 'ok', 'id': cid})
+
+    @app.route('/api/sync/conflicts/<int:conflict_id>/resolve', methods=['POST'])
+    def api_sync_conflict_resolve(conflict_id: int):
+        from flask import session
+        if 'user' not in session:
+            return jsonify({'message': 'Unauthorized'}), 401
+        data = request.get_json(silent=True) or {}
+        ok = store.resolve_conflict(conflict_id, str(data.get('resolution') or ''))
+        return jsonify({'status': 'ok' if ok else 'ignored'})
+
     @app.route('/api/sync/settings', methods=['GET', 'POST'])
     def api_sync_settings():
         """首次登录后的云边配置：读写 config.ini [Sync]，密钥只回显是否已配置。"""
@@ -161,3 +297,4 @@ def init_sync_receiver(app, config_manager, db_path: str,
         })
 
     return store
+

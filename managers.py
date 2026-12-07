@@ -360,7 +360,9 @@ def _sync_hmac(cm):
     return (os.environ.get('CAOS_SYNC_HMAC_SECRET')
             or os.environ.get('CAOS_HMAC_SECRET')
             or str((cm.get_section('Sync') or {}).get('hmac_secret') or '')
-            or str((cm.get_section('Security') or {}).get('sync_hmac_secret') or ''))
+            or str((cm.get_section('Security') or {}).get('sync_hmac_secret') or '')
+            # 统一用配对密钥签名，避免“事件上报有签名、业务请求裸奔”
+            or str((cm.get_section('Sync') or {}).get('secret') or ''))
 
 
 def send_signed_request(method: str, url: str, cm, **kwargs):
@@ -692,16 +694,17 @@ class LocalFaceStore(FaceStore):
             cursor = conn.cursor()
             if device_id:
                 cursor.execute(
-                    "SELECT user_name, device_id, updated_at FROM faces WHERE sync_status != 'pending_delete' AND (device_id = ? OR device_id = 'admin')",
+                    "SELECT user_name, device_id, updated_at, sync_status FROM faces WHERE sync_status != 'pending_delete' AND (device_id = ? OR device_id = 'admin')",
                     (device_id,)
                 )
             else:
-                cursor.execute("SELECT user_name, device_id, updated_at FROM faces WHERE sync_status != 'pending_delete'")
+                cursor.execute("SELECT user_name, device_id, updated_at, sync_status FROM faces WHERE sync_status != 'pending_delete'")
             for row in cursor.fetchall():
                 meta.append({
                     'name': row[0],
                     'device_id': row[1] if row[1] else 'admin',
-                    'updated_at': row[2] if row[2] else None
+                    'updated_at': row[2] if row[2] else None,
+                    'sync_status': row[3] if len(row) > 3 and row[3] else 'synced'
                 })
             conn.close()
         except Exception as e:
@@ -3338,8 +3341,29 @@ install_path: ""
             logger.error(f"Pull single face error for {name}: {e}")
             return False
 
+    def _report_face_conflict(self, key, kind, local, remote, base=None):
+        """把一条无法自动裁决的人脸差异登记到云端 conflict_audit（签名请求）。"""
+        try:
+            resp = send_signed_request(
+                'POST',
+                f"{self._cloud_endpoint()}/api/sync/conflicts",
+                self.config_manager,
+                json={'object_key': key, 'kind': kind, 'local': local,
+                      'remote': remote, 'base': base or {},
+                      'device_id': getattr(self, 'device_id', '') or ''},
+                timeout=10,
+            )
+            return resp.status_code == 200
+        except Exception as e:
+            logger.warning(f"Report conflict failed for {key}: {e}")
+            return False
+
     def reconcile_faces_from_cloud(self):
-        """对账：拉云端元数据清单 → 本地 diff → 差异拉取/删除（仅云边分离模式）。"""
+        """对账：拉云端元数据清单 → 本地 diff → 差异拉取/删除（仅云边分离模式）。
+
+        离线保护：本地 ``sync_status='pending'`` 表示有尚未上云的改动，
+        此时即使云端版本不同也不覆盖、不删除，登记冲突交给后台裁决。
+        """
         if not self._should_proxy_to_cloud():
             return True, "单机模式无需对账"
         device_id = getattr(self, 'device_id', None)
@@ -3359,7 +3383,7 @@ install_path: ""
 
         local_meta = {f"{m['name']}\x00{m['device_id']}": m for m in self.get_face_meta(device_id)}
         remote_keys = set()
-        added = updated = deleted = 0
+        added = updated = deleted = conflicts = 0
 
         for r in remote_meta:
             key = f"{r['name']}\x00{r['device_id']}"
@@ -3367,20 +3391,33 @@ install_path: ""
             if key not in local_meta:
                 if self._pull_single_face(r['name'], r['device_id']):
                     added += 1
-            else:
-                l = local_meta[key]
-                if (r.get('updated_at') or '') != (l.get('updated_at') or ''):
-                    if self._pull_single_face(r['name'], r['device_id']):
-                        updated += 1
+                continue
 
-        # 本地有、云端无 → 删除本地缓存
+            l = local_meta[key]
+            if (r.get('updated_at') or '') == (l.get('updated_at') or ''):
+                continue
+            if (l.get('sync_status') or 'synced') == 'pending':
+                # 本地有未上云的改动：不覆盖，登记「双方都改」
+                if self._report_face_conflict(key, 'both_modified', l, r):
+                    conflicts += 1
+                continue
+            if self._pull_single_face(r['name'], r['device_id']):
+                updated += 1
+
+        # 本地有、云端无：已同步过的按云端删除处理；本地 pending 的不能删，登记冲突
         for key, l in local_meta.items():
-            if key not in remote_keys:
-                self._delete_face_local_cache(l['name'], l['device_id'])
-                deleted += 1
+            if key in remote_keys:
+                continue
+            if (l.get('sync_status') or 'synced') == 'pending':
+                if self._report_face_conflict(key, 'local_added_remote_missing', l, {}):
+                    conflicts += 1
+                continue
+            self._delete_face_local_cache(l['name'], l['device_id'])
+            deleted += 1
 
-        logger.info(f"Reconcile complete: {added} added, {updated} updated, {deleted} deleted")
-        return True, f"对账完成: 新增 {added}, 更新 {updated}, 删除 {deleted}"
+        logger.info(f"Reconcile complete: {added} added, {updated} updated, "
+                    f"{deleted} deleted, {conflicts} conflicts")
+        return True, f"对账完成: 新增 {added}, 更新 {updated}, 删除 {deleted}, 冲突 {conflicts}"
 
     def reconcile_faces_async(self):
         """后台异步对账（线程池执行，不阻塞调用方）"""

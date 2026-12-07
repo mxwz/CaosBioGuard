@@ -1,0 +1,80 @@
+{% extends "layout.html" %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+    <h3>云边冲突</h3>
+    <button class="btn btn-outline-secondary btn-sm" onclick="loadConflicts()">
+        <i class="fas fa-sync me-1"></i> 刷新
+    </button>
+</div>
+
+<div class="alert alert-info">
+    离线期间两边都改过的对象会出现在这里，<strong>不会自动覆盖</strong>。
+    并排对比后，到「人脸库」按裁决结果调整，再回来标记已处理。
+</div>
+
+<div id="conflict_list" class="text-muted">加载中...</div>
+
+<script>
+const KIND_LABEL = {
+    'both_modified': '双方都修改',
+    'local_added_remote_missing': '本地新增 / 云端不存在',
+    'delete_vs_edit': '云端删除 / 本地修改'
+};
+
+function esc(value) {
+    return String(value === null || value === undefined ? '' : value)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function renderRow(key, local, remote) {
+    const lv = JSON.stringify(local[key] ?? '');
+    const rv = JSON.stringify(remote[key] ?? '');
+    const diff = lv !== rv ? ' class="table-warning"' : '';
+    return `<tr${diff}><td class="text-muted">${esc(key)}</td>
+        <td><code>${esc(lv || '—')}</code></td>
+        <td><code>${esc(rv || '—')}</code></td></tr>`;
+}
+
+async function loadConflicts() {
+    const resp = await fetch('/api/sync/conflicts?status=pending');
+    const box = document.getElementById('conflict_list');
+    if (!resp.ok) { box.textContent = '需要登录后查看'; return; }
+    const data = await resp.json();
+    const rows = data.data || [];
+    if (!rows.length) { box.innerHTML = '<div class="text-success">没有待处理冲突</div>'; return; }
+    box.innerHTML = rows.map(item => {
+        const local = item.local_payload || {};
+        const remote = item.remote_payload || {};
+        const keys = Array.from(new Set([...Object.keys(local), ...Object.keys(remote)]));
+        const name = (item.object_key || '').split('\u0000')[0];
+        const device = (item.object_key || '').split('\u0000')[1] || '';
+        return `<div class="card mb-3">
+            <div class="card-header d-flex justify-content-between">
+                <span><strong>${esc(name)}</strong>
+                    <span class="text-muted ms-2">${esc(device)}</span>
+                    <span class="badge bg-warning text-dark ms-2">${esc(KIND_LABEL[item.kind] || item.kind)}</span></span>
+                <span class="text-muted small">${new Date(item.created_at * 1000).toLocaleString()}</span>
+            </div>
+            <div class="card-body">
+                <table class="table table-sm mb-3">
+                    <thead><tr><th style="width:22%">字段</th><th>本地版本</th><th>云端版本</th></tr></thead>
+                    <tbody>${keys.map(k => renderRow(k, local, remote)).join('')}</tbody>
+                </table>
+                <button class="btn btn-sm btn-outline-primary" onclick="resolveConflict(${item.id}, 'keep_local_manual')">保留本地（标记已处理）</button>
+                <button class="btn btn-sm btn-outline-secondary ms-2" onclick="resolveConflict(${item.id}, 'use_remote_manual')">采用云端（标记已处理）</button>
+            </div>
+        </div>`;
+    }).join('');
+}
+
+async function resolveConflict(id, resolution) {
+    const resp = await fetch(`/api/sync/conflicts/${id}/resolve`, {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({resolution})
+    });
+    if (resp.ok) loadConflicts();
+}
+loadConflicts();
+</script>
+{% endblock %}
