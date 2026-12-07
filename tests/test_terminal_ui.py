@@ -266,7 +266,43 @@ class TerminalUiTests(unittest.TestCase):
         self.assertEqual(console.people_table.rowCount(), len(window.repo.names()))
         self.assertTrue(console.sys_labels['版本'].text().startswith('v'))
 
+    def test_camera_switch_preview_and_apply(self):
+        """多机位切换：下拉框列出探测结果，切到非当前机位不动设备，应用后落盘并发信号。"""
+        from sideUI.terminal.camera import CameraOption
+
+        window = self._window('stage', 'hidden')
+        console = window.console
+        # --preview 下没有真实采集线程，管理台也不该去抢设备
+        self.assertFalse(console._hardware_live)
+        console._show_page(3)
+        self.app.processEvents()
+
+        options = [CameraOption('usb', 0, 'USB #0', 'index 0 · 1280x720'),
+                   CameraOption('usb', 1, 'USB #1', 'index 1 · 640x480')]
+        console._on_cameras_probed(options)
+        self.assertEqual(console.camera_combo.count(), 2)
+        self.assertIn('使用中', console.camera_combo.itemText(0))
+        self.assertIsNone(console._cam_preview)
+
+        console.camera_combo.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertIsNone(console._cam_preview, '演示模式不应打开真实设备')
+
+        applied = []
+        console.cameraChanged.connect(lambda backend, index: applied.append((backend, index)))
+        console._apply_camera()
+        self.assertEqual(applied, [('usb', 1)])
+        self.assertEqual(window.config.get('Camera', 'backend'), 'usb')
+        self.assertEqual(window.config.get('Camera', 'index'), '1')
+        self.assertEqual(window.config.get('Kiosk', 'camera_index'), '1')
+        self.assertIn('使用中', console.camera_combo.itemText(1))
+
+        console._show_page(0)
+        self.app.processEvents()
+        self.assertIsNone(console._cam_preview)
+
     def test_entry_anchor_inside_view(self):
+        for layout in ('stage', 'portrait', 'compact', 'minimal'):
             window = self._window(layout, 'hidden')
             window.resize(1024, 600)
             self.app.processEvents()

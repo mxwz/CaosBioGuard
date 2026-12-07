@@ -531,6 +531,10 @@ class TerminalWindow(QMainWindow):
         """
         if self._shutting_down:
             return
+        if self.preview:
+            # --preview 演示模式本来就不跑采集线程，切机位只落配置，别把真设备拉起来
+            print(f'[camera] 预览模式：仅写入配置 backend={backend} index={index}', flush=True)
+            return
         demo = self._demo
         if demo is not None:
             self._demo = None
@@ -553,7 +557,9 @@ class TerminalWindow(QMainWindow):
             old.wait(900)
         self._last_frame = None
         self._frame_count = 0
+        self._last_fps_count = 0
         self._last_box = None
+        self._last_box_seq = -1
         self._demo_waits = 0
         self.view.reset_result()
         self.view.set_detection(None)
@@ -562,9 +568,8 @@ class TerminalWindow(QMainWindow):
         self._camera.frameReady.connect(self._on_frame)
         self._camera.statusChanged.connect(self._on_camera_status)
         self._camera.start()
-        # 新机位打开失败时靠 statusChanged → _demo_kick 回落到演示流；
-        # 这里只多给一轮宽限，不重复 arm 兜底定时器（旧帧会让兜底直接 return）。
-        self._demo_fallback.start(2200)
+        # 不重新 arm 兜底定时器：CSI 首帧可能要 2s+，按时间判死会误杀刚接上的机位。
+        # 真打开失败时 CameraWorker 会发「摄像头不可用/中断」，_on_camera_status 里有 _demo_kick。
 
     def _start_demo(self) -> None:
         if self._demo is not None:
