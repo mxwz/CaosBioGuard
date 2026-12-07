@@ -3,7 +3,8 @@
 为什么要它：开机自启、现场一键启动、以及“关掉 UI 就把后台一起收掉”这三件事，
 如果各写一套 .bat/.sh/systemd 就会分叉。这里只保留一份 Python 实现：
 
-- ``[UI] app``：``terminal``（生产端一体机）或 ``kiosk``（演示/多模态工作台）；
+- ``[UI] app``：``terminal``（生产端一体机，默认）或 ``kiosk``（演示/兼容形态，
+  只为旧机器和演示保留，不再新增功能；设备类参数统一在 terminal 管理台写入）；
 - ``[WebAdmin] port``：后台端口，默认 6100，监听 0.0.0.0（非回环）；
 - ``--ui web``：只起后台，用于纯服务器部署；
 - 退出 UI 时自动结束后台子进程，避免残留占端口。
@@ -11,7 +12,7 @@
 用法::
 
     python deploy/launch.py                # 按 config.ini 起 UI + 后台
-    python deploy/launch.py --ui kiosk     # 临时切回 Kiosk
+    python deploy/launch.py --ui kiosk     # 临时切回 Kiosk（演示/兼容，功能冻结）
     python deploy/launch.py --ui web       # 只起后台
     python deploy/launch.py --no-web       # 只起 UI
 """

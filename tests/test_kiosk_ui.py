@@ -73,6 +73,43 @@ class KioskUiTests(unittest.TestCase):
         self.assertEqual(page._current, 'palmprint')
         self.assertFalse(page.enroll_btn.isEnabled())
 
+    def test_admin_camera_is_read_only(self):
+        """旧 kiosk 界面不再提供机位写入口：只读展示 [Camera]，且保存不回写旧键。"""
+        import tempfile
+        from pathlib import Path
+
+        from sideUI.kiosk.data import KioskConfig
+        from sideUI.kiosk.pages.admin import AdminPage
+
+        cfg = KioskConfig(Path(tempfile.mkdtemp()) / 'config.ini')
+        cfg.set('Kiosk', 'camera_index', '3')
+        cfg.set('Camera', 'backend', 'usb')
+        cfg.set('Camera', 'index', '1')
+
+        class _Repo:
+            bio_store = None
+
+            def names(self):
+                return []
+
+            def bio_summary(self):
+                return {}
+
+            def embedding(self, name):
+                return None
+
+        page = AdminPage(cfg, _Repo())
+        try:
+            self.assertFalse(hasattr(page, 'camera_spin'))
+            self.assertIn('USB #1', page.camera_label.text())
+            page._save_params()
+            cfg.reload()
+            self.assertEqual(cfg.get('Kiosk', 'camera_index'), '3')  # 旧键不再被覆盖
+            self.assertEqual(cfg.get('Camera', 'index'), '1')
+        finally:
+            page.deleteLater()
+            self.app.processEvents()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

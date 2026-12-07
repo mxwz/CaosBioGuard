@@ -1,6 +1,10 @@
 """管理员页：人员、识别参数、外观、同步、系统诊断。
 
 所有设置集中在这里，未解锁时导航项不可见；识别主页不再暴露任何配置项。
+
+注意：本界面已定位为「演示 / 兼容」形态，不再新增功能页。设备类参数（例如
+摄像头机位）只在终端管理台（sideUI/terminal）写入，本页只做只读展示，避免
+同一份配置出现两个写入口互相覆盖。
 """
 
 from __future__ import annotations
@@ -37,6 +41,10 @@ class AdminPage(QWidget):
         head.setSpacing(12)
         head.addWidget(SectionHeader('管理中心', '仅管理员可见 · 所有配置集中于此'))
         head.addStretch(1)
+        self.mode_pill = StatusPill('演示 / 兼容 · 不再加新功能', 'warn')
+        self.mode_pill.setToolTip('生产环境请用终端界面（sideUI.terminal）；'
+                                  '本界面只作为演示与旧机器兼容保留')
+        head.addWidget(self.mode_pill)
         self.lock_btn = QPushButton('锁定管理')
         self.lock_btn.setProperty('class', 'ghost')
         head.addWidget(self.lock_btn)
@@ -160,11 +168,11 @@ class AdminPage(QWidget):
         grid.addWidget(QLabel('同一人重复识别冷却'), 3, 0)
         grid.addWidget(self.cooldown_spin, 3, 1)
 
-        self.camera_spin = QSpinBox()
-        self.camera_spin.setRange(0, 8)
-        self.camera_spin.setValue(self.config.get_int('Kiosk', 'camera_index', 0))
-        grid.addWidget(QLabel('摄像头索引（重启生效）'), 4, 0)
-        grid.addWidget(self.camera_spin, 4, 1)
+        self.camera_label = QLabel(self._camera_summary())
+        self.camera_label.setProperty('class', 'cap')
+        self.camera_label.setWordWrap(True)
+        grid.addWidget(QLabel('摄像头机位'), 4, 0)
+        grid.addWidget(self.camera_label, 4, 1)
         layout.addLayout(grid)
         self.param_status = StatusPill('参数未修改', 'idle')
         layout.addWidget(self.param_status, alignment=Qt.AlignLeft)
@@ -385,14 +393,27 @@ class AdminPage(QWidget):
         self.refresh()
         self.subjectsChanged.emit()
 
+    def _camera_summary(self) -> str:
+        """只读展示当前生效机位：[Camera] 优先，缺省沿用旧键 [Kiosk] camera_index。"""
+        backend = (self.config.get('Camera', 'backend', 'auto') or 'auto').strip().lower()
+        index = self.config.get_int('Camera', 'index',
+                                    self.config.get_int('Kiosk', 'camera_index', 0))
+        if backend == 'csi':
+            return 'CSI 摄像头 · 只读（切换/预览请用终端管理台的「参数」页）'
+        if backend in ('gstreamer',):
+            return 'GStreamer 管线 · 只读（切换/预览请用终端管理台的「参数」页）'
+        return (f'USB #{int(index)} · 只读 · 切换与预览请到终端管理台「参数」页的'
+                '「摄像头机位」卡片')
+
     def _save_params(self) -> None:
         self.config.set('Kiosk', 'threshold', f'{self.threshold_slider.value() / 100:.2f}')
         self.config.set('Kiosk', 'liveness_mode', self.live_combo.currentText())
         self.config.set('Kiosk', 'liveness_threshold', f'{self.live_threshold.value() / 100:.2f}')
         self.config.set('Kiosk', 'cooldown', f'{self.cooldown_spin.value():.1f}')
-        self.config.set('Kiosk', 'camera_index', str(self.camera_spin.value()))
+        # 不再写 [Kiosk] camera_index：机位单一真源是 [Camera] backend/index（终端管理台写入）
+        self.camera_label.setText(self._camera_summary())
         self.param_status.set_state('ok', '已保存')
-        self.message.emit('识别参数已保存（摄像头索引重启后生效）', 'ok')
+        self.message.emit('识别参数已保存并生效（机位请到终端管理台切换）', 'ok')
 
     def _apply_theme(self) -> None:
         key = self.theme_combo.currentData()
