@@ -132,17 +132,18 @@ CaosBioGuard/
 └─ docs/ tests/              可按需不带
 ```
 
-### 2.1 各场景需要拉什么
+### 2.1 各场景怎么拉代码
 
-| 场景 | 必须拉取 | 可以不拉 | 说明 |
-|---|---|---|---|
-| 仅云端 | `web_admin/`、`biometrics/`、`managers.py`、`deployment.py`、`models/`、`notify/`、`registry/`、`agent_tools/`、`deploy/launch.py`、`requirements/` | `sideUI/`、`deploy/pi/`、`hardware/`、`mobile/`、`x2000/` | 云端摄像头页只代理到边缘 `/api/edge/cameras/*`，不在云端打开本地相机，因此不需要 `sideUI/`；相机探测与切机位由边缘执行 |
-| 仅边缘 | `sideUI/`、`web_admin/`、`biometrics/`、`managers.py`、`deployment.py`、`models/`、`notify/`、`registry/`、`agent_tools/`、`deploy/pi/`、`requirements/` | `deploy/Dockerfile.web`、云端部署文档 | 边缘必须带 `web_admin/`，否则本地后台起不来，无法离线增删改查人脸库 |
-| 边缘+云端同机 | 完整仓库 | 无 | 一套进程树、一套库 |
-| 混合的主机器 | 完整仓库 | 无 | 同时承担两个服务 |
-| 混合的额外边缘 | 同“仅边缘” | 云端部署文件 | endpoint 指向主机器 |
+**默认全量 clone**，不要按角色手工挑文件。所有机器用同一套源码，靠 `[Deployment] services` 控制进程；少一个模板或模块，通常要等到运行时才报错。
 
-**建议**：除非镜像体积是硬约束，否则所有机器都放完整仓库，用 `services` 控制进程。这样不会出现“云端少一个模块、运行时才报错”的问题。
+```bash
+git clone <仓库地址> CaosBioGuard
+cd CaosBioGuard
+bash deploy/install.sh --deps    # Debian/Ubuntu 一条龙；其他发行版见指南 3.4
+python deploy/start.py --check
+```
+
+只有做容器镜像、且体积是硬约束时，才考虑裁剪；裁剪边界以 `deploy/Dockerfile.web` 和 `deploy/Dockerfile.edge` 为准，不要手工从完整仓库里删目录。
 
 ### 2.2 绝不能共享的东西
 

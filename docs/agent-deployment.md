@@ -160,6 +160,19 @@ python -c "import flask, cv2, PySide6; print('deps ok')"
 .venv/bin/python --version
 ```
 
+首次部署在 Debian/Ubuntu 上可以交给仓库脚本：
+
+```bash
+bash deploy/install.sh --deps
+```
+
+其他发行版先按指南 3.1 装系统库，再：
+
+```bash
+python3 -m venv .venv
+.venv/bin/python deploy/install.py --install-deps
+```
+
 ### Step 2：预检
 
 ```bash
@@ -408,8 +421,11 @@ python deploy/start.py           # 预检 + 启动
 | 平台 | 一键启动 | 停止 |
 |---|---|---|
 | Windows 开发/单机 | `python deploy\start.py` | 关窗口 / `stop_all` |
-| Linux 边缘 | `bash deploy/pi/run_all.sh` | `bash deploy/pi/stop_all.sh` |
-| Linux 云端 | `sudo systemctl start caos-cloud` | `sudo systemctl stop caos-cloud` |
+| Linux 通用（Ubuntu/Debian 等） | `python deploy/start.py` | `Ctrl+C` 或结束 `launch.py` |
+| Linux 云端长期运行 | `sudo systemctl start caos-cloud` | `sudo systemctl stop caos-cloud` |
+| 树莓派边缘 | `bash deploy/pi/run_all.sh` | `bash deploy/pi/stop_all.sh` |
+
+Linux 通用部署不要照抄树莓派路径：树莓派只是 Linux 的一个特例，`run_all.sh` 额外处理了 `DISPLAY`、fcitx 和 libcamera；普通服务器/小主机直接用 `deploy/start.py` 或 systemd。
 
 ### 6.3 不建议的“一键”
 
