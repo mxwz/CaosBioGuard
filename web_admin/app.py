@@ -926,11 +926,16 @@ def api_device_camera_snapshot(device_id):
 
 @app.route('/api/device_camera_apply/<device_id>', methods=['POST'])
 def api_device_camera_apply(device_id):
-    """把机位切换请求转给边缘：写配置 + 终端热重启采集，等回执。"""
+    """把机位切换请求转给边缘：由端侧热重启采集，等确定回执。
+
+    边缘在端侧界面不在线时会回 409 并拒绝改配置；这里原样透传状态和消息，
+    云端界面据此提示“双方都在线才能切换”。
+    """
     if 'user' not in session:
         return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
     import json as _json
     import urllib.request
+    from urllib.error import HTTPError
     payload = request.get_json(silent=True) or {}
     body = _json.dumps({'backend': payload.get('backend'),
                         'index': payload.get('index')}).encode('utf-8')
@@ -942,9 +947,19 @@ def api_device_camera_apply(device_id):
         with urllib.request.urlopen(req, timeout=14) as resp:
             data = resp.read()
         return Response(data, status=200, mimetype='application/json')
+    except HTTPError as exc:
+        try:
+            data = exc.read()
+        except Exception:
+            data = b''
+        if not data:
+            data = _json.dumps({'ok': False,
+                                'message': f'边缘拒绝切换（HTTP {exc.code}）'}).encode('utf-8')
+        return Response(data, status=exc.code if 400 <= exc.code < 600 else 502,
+                        mimetype='application/json')
     except Exception as exc:
         return jsonify({'ok': False,
-                        'message': f'切换请求失败（边缘端不可达或拒绝）：{exc}'}), 502
+                        'message': f'切换请求失败（边缘端不可达）：{exc}'}), 502
 
 @app.route('/run_logs')
 def run_logs():

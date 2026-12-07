@@ -1,16 +1,18 @@
-"""边缘机位服务：给云端提供「检测有几台摄像头 + 只读看画面」的最小接口。
+"""边缘机位服务：给云端提供「检测有几台摄像头 + 只读看画面 + 应用机位」的接口。
 
 云端不能自己枚举/打开边缘的摄像头（设备在边缘那台机器上），所以由边缘单元
-（和终端 UI 同机运行的那个 Web 后台）提供两个只读接口：
+（和端侧 UI 同机运行的那个 Web 后台）提供三个接口：
 
 1. ``GET /api/edge/cameras``           —— 异步逐台试帧，返回机位列表与当前在用机位；
-2. ``GET /api/edge/cameras/snapshot``  —— 返回一张 JPEG 快照。
+2. ``GET /api/edge/cameras/snapshot``  —— 返回一张 JPEG 快照；
+3. ``POST /api/edge/cameras/apply``    —— 让端侧 UI 热重启采集（必须拿到本机 IPC 才执行）。
 
-关键的取舍：**正在使用的那台机位绝不二次打开。** 终端 UI 已经独占着它跑识别，
-后台再开一路会抢掉视频流、现场识别当场中断。所以终端按低帧率把快照写到
+关键的取舍：**正在使用的那台机位绝不二次打开。** 端侧 UI 已经独占着它跑识别，
+后台再开一路会抢掉视频流、现场识别当场中断。所以端侧按低帧率把快照写到
 ``dd/live/active.jpg``，这里只读文件；其他空闲机位才允许临时打开取一帧。
 
-接口只做只读：写配置、热重启采集都留在终端管理台（单一写入口）。
+应用机位没有离线降级：端侧界面不在线（没有 ``dd/live/ipc.json``）时直接返回 409，
+配置一个字节都不改，避免“云端以为切了、现场其实没变”。
 鉴权复用云边同步那套 HMAC（``X-Sync-Timestamp`` / ``X-Sync-Signature``），
 没配密钥时退化为 Bearer token（与 ``/api/sync`` 的宽松度保持一致）。
 """
@@ -262,21 +264,8 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         return resp
 
     # ------------------------------------------------------- 远程「应用机位」
-    def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
-        live_dir.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + '.tmp')
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
-        os.replace(tmp, path)
-
-    def _read_ack() -> Dict[str, Any]:
-        try:
-            data = json.loads((live_dir / 'camera_ack.json').read_text(encoding='utf-8'))
-        except Exception:
-            return {}
-        return data if isinstance(data, dict) else {}
-
     def _ipc_available() -> bool:
-        """终端是否开了本机 IPC（决定「应用」走直连还是文件降级）。"""
+        """端侧界面是否在跑本机 IPC：这是「能不能远程应用」的唯一开关。"""
         try:
             info = json.loads((live_dir / 'ipc.json').read_text(encoding='utf-8'))
             return (int(info.get('port') or 0) > 0
@@ -286,10 +275,10 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
             return False
 
     def _ipc_apply(backend: str, index: int) -> Optional[Dict[str, Any]]:
-        """优先走终端本机 IPC：一次请求拿到确定回执，且由终端独占写 config.ini。
+        """走端侧本机 IPC：一次请求拿到确定回执，由端侧独占写 config.ini。
 
-        返回 None 表示「这台机器没起 IPC」（终端没跑/是 --preview），调用方再退回
-        命令文件通道；返回 dict 则是终端的真实结果，不再落配置、不再等 ack。
+        返回 None 表示端侧界面没起 IPC（没运行/是 --preview）。此时**不降级**：
+        调用方直接拒绝应用，配置一个字节都不改。
         """
         try:
             info = json.loads((live_dir / 'ipc.json').read_text(encoding='utf-8'))
@@ -317,10 +306,11 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
 
     @bp.route('/api/edge/cameras/apply', methods=['POST'])
     def edge_apply():
-        """写入 [Camera] 并让终端 UI 热重启采集线程（同参数幂等，不重复重启）。
+        """让端侧 UI 热重启采集（同参数幂等，不重复重启）。
 
-        终端 UI 和本后台是两个进程：这里只负责"落配置 + 写命令"，真正停/起
-        采集线程由终端轮询 ``dd/live/camera_command.json`` 完成，再写回执。
+        **必须双方都在线**：只有拿到端侧本机 IPC 才执行，且由端侧独占写 config.ini。
+        端侧界面没起 IPC（没运行/`--preview`）时直接拒绝，不再降级为“写配置 + 命令文件”
+        ——那样配置会被改掉却没人执行，现场看到的和云端以为的不一致。
         """
         if not _authorized():
             return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
@@ -342,44 +332,14 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
 
         camera = {'backend': backend, 'index': index}
         ipc = _ipc_apply(backend, index)
-        if ipc is not None:
-            ok = bool(ipc.get('ok'))
-            return jsonify({'ok': ok, 'applied': bool(ipc.get('applied')),
-                            'pending': False, 'transport': 'ipc',
-                            'message': ipc.get('message') or ('已切换' if ok else '端侧界面拒绝了切换'),
-                            'camera': camera})
-
-        try:
-            config_manager.set_section('Camera', {'backend': backend, 'index': str(index)})
-            # 旧键只做兼容镜像：老版本程序仍能读到同一台，不算独立写入口
-            config_manager.set_section('Kiosk', {'camera_index': str(index)})
-        except Exception as exc:
-            return jsonify({'ok': False, 'message': f'写配置失败：{exc}'}), 500
-
-        cmd = {'id': f'{int(time.time() * 1000)}-{os.getpid()}',
-               'backend': backend, 'index': index, 'ts': time.time()}
-        try:
-            _write_json_atomic(live_dir / 'camera_command.json', cmd)
-        except Exception as exc:
-            return jsonify({'ok': False, 'message': f'下发命令失败：{exc}'}), 500
-
-        ack: Dict[str, Any] = {}
-        deadline = time.time() + 6.0
-        while time.time() < deadline:
-            got = _read_ack()
-            if str(got.get('id')) == cmd['id']:
-                ack = got
-                break
-            time.sleep(0.2)
-        if not ack:
-            return jsonify({'ok': True, 'applied': None, 'pending': True,
-                            'transport': 'file',
-                            'message': '配置已写入并下发，端侧界面尚未回执（可能正在重启采集）',
-                            'camera': {'backend': backend, 'index': index}})
-        ok = bool(ack.get('ok'))
-        return jsonify({'ok': ok, 'applied': ok, 'pending': False,
-                        'transport': 'file',
-                        'message': ack.get('message') or ('已切换' if ok else '切换失败'),
-                        'camera': {'backend': backend, 'index': index}})
+        if ipc is None:
+            return jsonify({'ok': False, 'applied': False, 'pending': False,
+                            'transport': 'none', 'camera': camera,
+                            'message': '端侧界面未在线（没有发布 ipc.json）：已拒绝切换，配置未改动'}), 409
+        return jsonify({'ok': bool(ipc.get('ok')), 'applied': bool(ipc.get('applied')),
+                        'pending': False, 'transport': 'ipc',
+                        'message': ipc.get('message') or ('已切换' if ipc.get('ok')
+                                                           else '端侧界面拒绝了切换'),
+                        'camera': camera})
 
     return bp

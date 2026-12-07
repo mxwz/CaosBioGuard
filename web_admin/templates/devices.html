@@ -304,8 +304,9 @@ function cameraHtml() {
         </div>
         <div class="form-text mt-2">
             远程预览是 1–2 fps 的低帧率快照，只用于核对该设备接的是哪台摄像头；
-            「应用此机位」会让边缘端热重启采集（识别中断约 1–2 秒），本机长期配置仍以
-            终端管理台「参数」页为唯一写入口。
+            「应用此机位」会让边缘端热重启采集（识别中断约 1–2 秒）。
+            切换要求云端与端侧界面都在线：端侧界面没运行时直接拒绝，配置不会改动；
+            配置由端侧进程落盘，云端后台不直接写。
         </div>
     </div>`;
 }
@@ -332,7 +333,8 @@ function detectCameras(refresh) {
                 opt.dataset.key = key;
                 sel.add(opt);
             });
-            var transport = data.ipc ? '本机直连端侧 IPC' : '命令文件通道（端侧未起 IPC）';
+            var transport = data.ipc ? '本机直连端侧 IPC'
+                                     : '端侧界面未在线（只能只读预览，应用会被拒绝）';
             var modeNote = data.demo ? ' · 演示模式（内置动画，无真实摄像头）' : '';
             if (data.probing) {
                 st.textContent = '仍在探测中，稍后点「重新检测」可刷新结果 · ' + transport + modeNote;
@@ -405,13 +407,12 @@ function applyCamera() {
         .then(r => r.json())
         .then(function (data) {
             if (data.ok) {
-                var how = data.transport === 'ipc' ? '本机直连（端侧已回报执）'
-                        : (data.pending ? '文件通道（端侧未回执，已写入配置）' : '文件通道');
+                var how = '本机直连（端侧已回报执）';
                 st.textContent = '已切换：' + (data.message || key) + ' · ' + how;
                 stopCameraPoll();
                 detectCameras(false);
             } else {
-                st.textContent = '切换未完成：' + (data.message || '未知原因');
+                st.textContent = '切换被拒绝：' + (data.message || '端侧界面不在线');
             }
         })
         .catch(function (err) { if (st) { st.textContent = '切换请求失败：' + err; } });

@@ -609,10 +609,10 @@ class TerminalWindow(QMainWindow):
                 'camera': camera}
 
     def _poll_remote_camera_cmd(self) -> None:
-        """执行云端下发的「应用机位」：读命令文件 → 热重启采集 → 写回执。
+        """旧版降级通道的残留读取：新版边缘不再写命令文件，这里只防旧文件遗留。
 
-        后台只写配置和命令，设备句柄只归终端所有，所以真正停/起线程必须在这里做。
-        命令带 id 且只认一次，重复轮询不会重复重启。
+        云端「应用机位」现在要求双方在线、只走本机 IPC；文件通道已停用，
+        不会再出现“写了配置却没人执行”的情况。
         """
         if self._shutting_down or self.preview:
             return

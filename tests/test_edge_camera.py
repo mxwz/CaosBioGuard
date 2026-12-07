@@ -151,34 +151,19 @@ class EdgeCameraTests(unittest.TestCase):
         self.assertFalse(data['applied'])
         self.assertEqual(self.app.extensions['caos_test_cfg'].written, {})
 
-    def test_apply_writes_single_source_and_mirror_then_pends(self):
-        """终端不在线时：配置照样落盘、命令下发，但回执 pending（不假装成功）。"""
+    def test_apply_rejected_when_endpoint_offline(self):
+        """端侧界面不在线：直接拒绝，配置一个字节都不改，也不再下发命令文件。"""
         with self._auth_env():
             resp = self._apply({'backend': 'usb', 'index': 0})
         data = resp.get_json()
-        self.assertEqual(resp.status_code, 200)
-        self.assertTrue(data['ok'])
-        self.assertIsNone(data['applied'])
-        self.assertTrue(data['pending'])
+        self.assertEqual(resp.status_code, 409)
+        self.assertFalse(data['ok'])
+        self.assertFalse(data['pending'])
+        self.assertEqual(data['transport'], 'none')
         cfg = self.app.extensions['caos_test_cfg']
-        self.assertEqual(cfg.written.get('Camera'), {'backend': 'usb', 'index': '0'})
-        self.assertEqual(cfg.written.get('Kiosk'), {'camera_index': '0'})
-        cmd = json.loads((self.tmp / 'dd' / 'live' / 'camera_command.json').read_text('utf-8'))
-        self.assertEqual(cmd['backend'], 'usb')
-        self.assertEqual(cmd['index'], 0)
-
-    def test_apply_reports_terminal_ack(self):
-        with self._auth_env():
-            # 先下发，拿到命令 id
-            self._apply({'backend': 'usb', 'index': 0})
-            live = self.tmp / 'dd' / 'live'
-            cmd = json.loads((live / 'camera_command.json').read_text('utf-8'))
-            (live / 'camera_ack.json').write_text(json.dumps(
-                {'id': cmd['id'], 'ok': True, 'message': '已切换',
-                 'backend': 'usb', 'index': 0}), encoding='utf-8')
-            resp = self._apply({'backend': 'usb', 'index': 2})
-        # 新命令 id 与旧回执不匹配 → 仍按 pending，不会把旧回执当成这次成功
-        self.assertTrue(resp.get_json()['pending'])
+        self.assertEqual(cfg.written, {})
+        live = self.tmp / 'dd' / 'live'
+        self.assertFalse((live / 'camera_command.json').exists())
 
     def test_apply_prefers_terminal_ipc_without_writing_config(self):
         """终端起了本机 IPC 时：一次请求拿到确定回执，配置由终端写，后台不再落盘。"""

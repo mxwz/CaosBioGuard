@@ -658,7 +658,10 @@ class KioskWindow(QMainWindow):
                 'message': f'已切换到 {backend} #{index}，采集线程重启中'}
 
     def _poll_remote_camera_cmd(self) -> None:
-        """IPC 起不来时的降级通道：轮询命令文件 → 执行 → 写回执。"""
+        """旧版降级通道的残留读取：边缘不再写命令文件，只防旧文件遗留。
+
+        云端切换现在要求双方在线，只走本机 IPC；文件通道已停用。
+        """
         if getattr(self, '_shutting_down', False):
             return
         try:
