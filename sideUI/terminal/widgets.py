@@ -1319,6 +1319,14 @@ class CameraPreview(QWidget):
         self._pixmap = QPixmap.fromImage(image)
         self.update()
 
+    def clear(self) -> None:
+        """丢掉上一路画面。切换机位时不清屏，旧帧会冒充成新机位的预览。"""
+        if self._pixmap is None and self._bbox is None:
+            return
+        self._pixmap = None
+        self._bbox = None
+        self.update()
+
     def set_bbox(self, bbox: Optional[Sequence[float]]) -> None:
         self._bbox = list(bbox) if bbox is not None and len(bbox) >= 4 else None
         self.update()

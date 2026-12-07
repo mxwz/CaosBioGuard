@@ -208,6 +208,7 @@ class TerminalWindow(QMainWindow):
                                         self.auth, self, attendance=self.attendance)
             self.console.lockRequested.connect(self.leave_admin)
             self.console.themeRequested.connect(self._apply_theme)
+            self.console.cameraChanged.connect(self._restart_camera)
             self.console.purposeChanged.connect(self.set_purpose)
             self.console.subjectsChanged.connect(self._on_subjects_changed)
             self.console.message.connect(self.toast_message)
@@ -521,6 +522,49 @@ class TerminalWindow(QMainWindow):
         if camera is not None:
             camera.stop()
         self._start_demo()
+
+    def _restart_camera(self, backend: str, index: int) -> None:
+        """管理台切换机位后热重启主采集线程：停旧线程 → 让位演示流 → 起新线程。
+
+        预览线程已经在管理台里先 ``stop()`` 放掉设备，这里再停主线程，
+        保证同一台设备任何时刻只有一个采集者。
+        """
+        if self._shutting_down:
+            return
+        demo = self._demo
+        if demo is not None:
+            self._demo = None
+            try:
+                demo.frameReady.disconnect()
+                demo.statusChanged.disconnect()
+            except Exception:
+                pass
+            demo.stop()
+            demo.wait(600)
+        old = self._camera
+        self._camera = None
+        if old is not None:
+            try:
+                old.frameReady.disconnect()
+                old.statusChanged.disconnect()
+            except Exception:
+                pass
+            old.stop()
+            old.wait(900)
+        self._last_frame = None
+        self._frame_count = 0
+        self._last_box = None
+        self._demo_waits = 0
+        self.view.reset_result()
+        self.view.set_detection(None)
+        print(f'[camera] 管理台切换机位 backend={backend} index={index}，重启采集线程', flush=True)
+        self._camera = CameraWorker(int(index), config=self.config)
+        self._camera.frameReady.connect(self._on_frame)
+        self._camera.statusChanged.connect(self._on_camera_status)
+        self._camera.start()
+        # 新机位打开失败时靠 statusChanged → _demo_kick 回落到演示流；
+        # 这里只多给一轮宽限，不重复 arm 兜底定时器（旧帧会让兜底直接 return）。
+        self._demo_fallback.start(2200)
 
     def _start_demo(self) -> None:
         if self._demo is not None:

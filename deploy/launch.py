@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import socket
 import subprocess
@@ -32,6 +33,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 LOG_DIR = ROOT / 'logs'
+
+# 崩溃重启策略：退避 + 熔断，避免“一崩就重启”空转把 CPU 吃满
+FAIL_WINDOW = 600          # 统计窗口：10 分钟
+WEB_MAX_FAILS = 5          # 后台窗口内最多重启 5 次
+UI_MAX_FAILS = 6           # 终端窗口内最多重启 6 次
+BACKOFF = (3, 5, 10, 20, 40, 60)
 
 
 def _port_open(port: int, host: str = '127.0.0.1', timeout: float = 0.4) -> bool:
@@ -101,20 +108,40 @@ def stop_web_admin(proc: subprocess.Popen | None) -> None:
 
 
 def _watch_web_admin(port: int, holder: dict, stop: "threading.Event") -> None:
-    """后台进程掉了就自动拉起，终端不受影响；退出时停止重启。"""
+    """后台进程掉了就自动拉起；连续崩溃时退避并熔断，避免空转吃 CPU。"""
+    fails: list[float] = []
     while not stop.wait(3.0):
         proc = holder.get('proc')
         if proc is None:
             continue
         if proc.poll() is None:
             continue
-        print('[launch] Web 后台进程已退出，3 秒后自动重启', flush=True)
-        stop.wait(3.0)
+        now = time.time()
+        fails = [t for t in fails if now - t < FAIL_WINDOW]
+        fails.append(now)
+        if len(fails) >= WEB_MAX_FAILS:
+            _write_block(f'Web 后台 {int(FAIL_WINDOW / 60)} 分钟内连续崩溃 {len(fails)} 次，已停止自动重启')
+            print('[launch] Web 后台反复崩溃，已停止自动重启（修复后执行 deploy/pi/wake.sh）',
+                  flush=True)
+            return
+        delay = BACKOFF[min(len(fails) - 1, len(BACKOFF) - 1)]
+        print(f'[launch] Web 后台进程已退出，{delay}s 后自动重启（本轮第 {len(fails)} 次）', flush=True)
+        stop.wait(delay)
         if stop.is_set():
             return
         holder['proc'] = start_web_admin(port)
         print('[launch] Web 后台重启完成' if holder['proc'] else
               '[launch] Web 后台重启失败，下轮再试', flush=True)
+
+
+def _write_block(reason: str) -> None:
+    try:
+        (ROOT / 'dd').mkdir(parents=True, exist_ok=True)
+        (ROOT / 'dd' / 'launcher_blocked.json').write_text(
+            json.dumps({'reason': reason, 'blocked_at': time.time()}, ensure_ascii=False),
+            encoding='utf-8')
+    except Exception:
+        pass
 
 
 def run_ui(kind: str, skip_layout_chooser: bool = False) -> int:
@@ -163,21 +190,28 @@ def main() -> int:
         threading.Thread(target=_watch_web_admin, args=(port, holder, stop),
                          name='web-watchdog', daemon=True).start()
     try:
-        # 终端异常退出（崩溃/被杀）自动拉起；正常退出（返回 0）就真的退出
-        attempts = 0
+        # 终端异常退出（崩溃/被杀）自动拉起；正常退出（返回 0）就真的退出。
+        # 连续崩溃走退避，窗口内超限直接熔断，避免无限重启占满 CPU。
+        fails: list[float] = []
         while True:
             try:
                 code = run_ui(kind, skip_layout_chooser=bool(args.autostart))
             except Exception as exc:  # noqa: BLE001 - 现场兜底，不能让整栈一起死
-                print(f'[launch] UI 异常退出：{exc!r}，3 秒后重启', flush=True)
+                print(f'[launch] UI 异常退出：{exc!r}', flush=True)
                 code = 1
             if code == 0:
                 return 0
-            attempts += 1
-            if attempts > 20:
-                print('[launch] UI 连续异常退出 20 次，停止重启', flush=True)
+            now = time.time()
+            fails = [t for t in fails if now - t < FAIL_WINDOW]
+            fails.append(now)
+            if len(fails) >= UI_MAX_FAILS:
+                _write_block(f'终端 {int(FAIL_WINDOW / 60)} 分钟内连续崩溃 {len(fails)} 次，已停止自动重启')
+                print('[launch] 终端反复崩溃，已停止自动重启（修复后执行 deploy/pi/wake.sh）',
+                      flush=True)
                 return code
-            time.sleep(3.0)
+            delay = BACKOFF[min(len(fails) - 1, len(BACKOFF) - 1)]
+            print(f'[launch] UI 异常退出，{delay}s 后重启（本轮第 {len(fails)} 次）', flush=True)
+            time.sleep(delay)
     finally:
         stop.set()
         stop_web_admin(holder.get('proc'))

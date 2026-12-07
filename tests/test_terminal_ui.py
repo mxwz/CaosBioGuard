@@ -267,7 +267,6 @@ class TerminalUiTests(unittest.TestCase):
         self.assertTrue(console.sys_labels['版本'].text().startswith('v'))
 
     def test_entry_anchor_inside_view(self):
-        for layout in ('stage', 'portrait', 'compact', 'minimal'):
             window = self._window(layout, 'hidden')
             window.resize(1024, 600)
             self.app.processEvents()

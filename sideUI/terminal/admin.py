@@ -28,6 +28,7 @@ from ui_kit import (THEMES, THEME_MANAGER, Card, MetricTile, SectionHeader, Stat
 from version import CURRENT_VERSION
 
 from .auth import AdminAuth, AdminSession, face_template
+from .camera import CameraOption, CameraPreviewWorker, CameraProbeWorker
 from .tokens import LAYOUT_LABELS, EXPOSURE_LABELS, admin_metrics
 from .widgets import CameraPreview, RailButton, _c, _font, _rgba
 
@@ -103,6 +104,8 @@ class AdminConsole(QWidget):
     subjectsChanged = Signal()
     purposeChanged = Signal(str)
     message = Signal(str, str)
+    # 摄像头机位切换：backend（usb/csi）+ index；由 shell 热重启主采集线程
+    cameraChanged = Signal(str, int)
 
     def __init__(self, config, repo, events, auth: AdminAuth,
                  parent: Optional[QWidget] = None, attendance=None) -> None:
@@ -118,6 +121,14 @@ class AdminConsole(QWidget):
         self._engine = None
         self.model_provider = None
         self.pool = None
+        # 摄像头切换：探测结果、探测线程、预览线程与「预览是否就是主视频流」
+        self._camera_options: List[CameraOption] = []
+        self._camera_scanned = False
+        self._probe: Optional[CameraProbeWorker] = None
+        self._cam_preview: Optional[CameraPreviewWorker] = None
+        self._cam_preview_active = False
+        # --preview 演示模式没有真实采集线程，管理台也不该去抢设备
+        self._hardware_live = not bool(getattr(parent, 'preview', True))
         self._nav_buttons: List[QPushButton] = []
         self.setAttribute(Qt.WA_StyledBackground, False)
         self._build()
@@ -730,12 +741,216 @@ class AdminConsole(QWidget):
         layout.addLayout(row3)
         layout.addStretch(1)
         box.addWidget(card)
+        box.addWidget(self._build_camera_card())
         box.addStretch(1)
         self.threshold_slider.valueChanged.connect(
             lambda v: self.threshold_value.setText(f'{v / 100:.2f}'))
         self.live_threshold.valueChanged.connect(
             lambda v: self.live_value.setText(f'{v / 100:.2f}'))
         return page
+
+    # ------------------------------------------------------------------
+    # 参数页 · 摄像头机位
+    # ------------------------------------------------------------------
+    def _build_camera_card(self) -> QWidget:
+        """多机位现场的「选一台 → 看画面 → 应用」卡片。
+
+        下拉框里的设备是**真的打开过**的（枚举时逐个试帧），不是按序号猜的：
+        插拔后编号漂移、树莓派 ISP 虚拟节点这些坑都在 kiosk.camera 里过滤掉了。
+        """
+        card = Card()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(10)
+        bar.addWidget(SectionHeader('摄像头机位', '检测到多台时可切换并预览，应用后主视频流自动重启'))
+        bar.addStretch(1)
+        self.camera_combo = QComboBox()
+        self.camera_combo.setMinimumWidth(230)
+        self.camera_combo.addItem('检测中…', None)
+        self.camera_combo.currentIndexChanged.connect(self._on_camera_selected)
+        bar.addWidget(self.camera_combo)
+        self.camera_scan_btn = QPushButton('重新检测')
+        self.camera_scan_btn.setProperty('class', 'ghost')
+        self.camera_scan_btn.setMinimumHeight(32)
+        self.camera_scan_btn.clicked.connect(lambda: self._scan_cameras(force=True))
+        bar.addWidget(self.camera_scan_btn)
+        layout.addLayout(bar)
+
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        self.cam_preview = CameraPreview()
+        self.cam_preview.setMinimumSize(280, 180)
+        self.cam_preview.set_caption('CAMERA')
+        row.addWidget(self.cam_preview, 2)
+
+        side = QVBoxLayout()
+        side.setSpacing(10)
+        self.camera_preview_pill = StatusPill('未检测', 'idle')
+        side.addWidget(self.camera_preview_pill, 0, Qt.AlignLeft)
+        self.camera_hint = QLabel('进入本页会自动检测一次本机摄像头。')
+        self.camera_hint.setProperty('class', 'cap')
+        self.camera_hint.setWordWrap(True)
+        side.addWidget(self.camera_hint)
+        side.addStretch(1)
+        self.camera_apply_btn = QPushButton('应用此摄像头')
+        self.camera_apply_btn.setProperty('class', 'primary')
+        self.camera_apply_btn.setMinimumHeight(36)
+        self.camera_apply_btn.clicked.connect(self._apply_camera)
+        side.addWidget(self.camera_apply_btn)
+        row.addLayout(side, 1)
+        layout.addLayout(row)
+        layout.addStretch(1)
+        return card
+
+    def _active_camera_key(self) -> Optional[tuple]:
+        """配置里当前机位的等价键；backend=auto 时按 USB 序号理解。"""
+        backend = (self.config.get('Camera', 'backend', 'auto') or 'auto').strip().lower()
+        index = self.config.get_int('Camera', 'index',
+                                    self.config.get_int('Kiosk', 'camera_index', 0))
+        if backend == 'csi':
+            return ('csi', 0)
+        if backend in ('usb', 'gstreamer', 'auto', ''):
+            return ('usb', int(index))
+        return None
+
+    def _scan_cameras(self, force: bool = False) -> None:
+        """异步枚举；只在进入参数页时自动跑一次，之后靠「重新检测」手动触发。"""
+        if not self._hardware_live:
+            self._camera_options = []
+            self._camera_scanned = False
+            self.camera_combo.blockSignals(True)
+            self.camera_combo.clear()
+            self.camera_combo.addItem('演示模式：未接入摄像头', None)
+            self.camera_combo.blockSignals(False)
+            self.camera_preview_pill.set_state('idle', '演示模式')
+            self.camera_hint.setText(
+                '当前是 --preview 预览模式，不占用真实摄像头；真机启动后会列出全部可用机位。')
+            self.camera_apply_btn.setEnabled(False)
+            return
+        if self._probe is not None and self._probe.isRunning():
+            return
+        if self._camera_scanned and not force:
+            return
+        self.camera_apply_btn.setEnabled(True)
+        self.camera_scan_btn.setEnabled(False)
+        self._stop_camera_preview()
+        self.camera_combo.blockSignals(True)
+        self.camera_combo.clear()
+        self.camera_combo.addItem('检测中…（逐台试帧，约数秒）', None)
+        self.camera_combo.blockSignals(False)
+        self.camera_preview_pill.set_state('idle', '检测中')
+        self.camera_hint.setText('正在逐台打开摄像头确认可用性，识别画面不受影响。')
+        self._probe = CameraProbeWorker(max_index=4, parent=self)
+        self._probe.probed.connect(self._on_cameras_probed)
+        self._probe.start()
+
+    def _on_cameras_probed(self, options) -> None:
+        self._probe = None
+        self._camera_scanned = True
+        self.camera_scan_btn.setEnabled(True)
+        self._camera_options = list(options or [])
+        self._populate_camera_combo()
+        count = len(self._camera_options)
+        if count:
+            self.camera_hint.setText(
+                f'检测到 {count} 台设备：下拉框可直接切换并预览；确认画面无误后点「应用此摄像头」，'
+                '主视频流会立刻换成这台，无需重启程序。')
+        else:
+            self.camera_preview_pill.set_state('warn', '未检测到')
+            self.camera_hint.setText(
+                '没有可用摄像头：检查 USB 连接/CSI 排线，或看「系统」页的摄像头诊断；'
+                '也可以先点「重新检测」。')
+
+    def _populate_camera_combo(self, prefer: Optional[tuple] = None) -> None:
+        active = self._active_camera_key()
+        self.camera_combo.blockSignals(True)
+        self.camera_combo.clear()
+        select = 0
+        for item_index, option in enumerate(self._camera_options):
+            mark = ' · 使用中' if option.key == active else ''
+            self.camera_combo.addItem(f'{option.label}{mark}', option)
+            if prefer is not None and option.key == prefer:
+                select = item_index
+            elif prefer is None and option.key == active:
+                select = item_index
+        if not self._camera_options:
+            self.camera_combo.addItem('未检测到摄像头', None)
+        self.camera_combo.setCurrentIndex(max(0, select))
+        self.camera_combo.blockSignals(False)
+        self._on_camera_selected(self.camera_combo.currentIndex())
+
+    def _on_camera_selected(self, index: int) -> None:
+        option = self.camera_combo.itemData(index)
+        self._stop_camera_preview()
+        if option is None:
+            self._cam_preview_active = False
+            self.cam_preview.clear()
+            self.cam_preview.set_caption('CAMERA')
+            return
+        if option.key == self._active_camera_key():
+            # 主视频流已经占着这台设备：直接借它的帧，另开一路必然打不开
+            self._cam_preview_active = True
+            self.cam_preview.set_caption(f'{option.label} · 主视频流')
+            self.camera_preview_pill.set_state('ok', '当前机位（实时流）')
+            self.camera_hint.setText('这就是正在使用的机位，画面直接取自识别相机。')
+            if self._frame is not None:
+                self.cam_preview.set_frame(self._frame)
+            return
+        if not self._hardware_live:
+            self.camera_preview_pill.set_state('idle', '演示模式')
+            return
+        self._cam_preview_active = False
+        self.cam_preview.clear()
+        self.cam_preview.set_caption(f'{option.label} · 预览')
+        self._cam_preview = CameraPreviewWorker(option, 640, 480, parent=self)
+        self._cam_preview.frameReady.connect(self._on_camera_frame)
+        self._cam_preview.statusChanged.connect(self._on_camera_preview_status)
+        self.camera_preview_pill.set_state('idle', '正在打开…')
+        self.camera_hint.setText(f'正在打开 {option.describe()}，首帧通常需要 1–2 秒。')
+        self._cam_preview.start()
+
+    def _on_camera_frame(self, frame) -> None:
+        if self._cam_preview_active:
+            return
+        self.cam_preview.set_frame(frame)
+
+    def _on_camera_preview_status(self, text: str, ok: bool) -> None:
+        self.camera_preview_pill.set_state('ok' if ok else 'warn',
+                                           '预览在线' if ok else '预览异常')
+        self.camera_hint.setText(text)
+
+    def _stop_camera_preview(self) -> None:
+        """放掉预览独占的设备句柄；应用/离开本页/退出管理台都要先走这里。"""
+        worker = self._cam_preview
+        self._cam_preview = None
+        self._cam_preview_active = False
+        if worker is None:
+            return
+        try:
+            worker.frameReady.disconnect()
+            worker.statusChanged.disconnect()
+        except Exception:
+            pass
+        worker.stop()
+        worker.wait(1200)
+
+    def _apply_camera(self) -> None:
+        option = self.camera_combo.currentData()
+        if option is None:
+            self.message.emit('当前没有可应用的摄像头', 'warn')
+            return
+        self._stop_camera_preview()
+        self.config.set('Camera', 'backend', option.backend)
+        self.config.set('Camera', 'index', str(int(option.index)))
+        self.config.set('Kiosk', 'camera_index', str(int(option.index)))
+        self._populate_camera_combo(prefer=option.key)
+        self.cameraChanged.emit(option.backend, int(option.index))
+        self.param_pill.set_state('ok', '机位已切换')
+        self.message.emit(f'已切换摄像头：{option.label}，主视频流重启中', 'ok')
+        self.refresh()
 
     # ------------------------------------------------------------------
     # 外观
@@ -921,6 +1136,16 @@ class AdminConsole(QWidget):
 
     def deactivate(self) -> None:
         self._session_timer.stop()
+        # 退出管理台必须释放预览设备，否则识别主视频流开同一台会失败
+        self._stop_camera_preview()
+        probe = self._probe
+        self._probe = None
+        if probe is not None:
+            try:
+                probe.probed.disconnect()
+            except Exception:
+                pass
+            probe.wait(500)
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
@@ -947,6 +1172,16 @@ class AdminConsole(QWidget):
         self.pages.setCurrentIndex(index)
         titles = ('概览', '人员与模板', '考勤规则', '识别参数', '外观主题', '系统与安全')
         self.title.setText(titles[index] if 0 <= index < len(titles) else '管理中心')
+        # 预览要独占设备：只在「参数」页开，切到别的页立刻放掉
+        if index == 3:
+            if not self._hardware_live:
+                self._scan_cameras()
+            elif self._camera_scanned:
+                self._on_camera_selected(self.camera_combo.currentIndex())
+            else:
+                self._scan_cameras()
+        else:
+            self._stop_camera_preview()
         if self._session is not None:
             self._session.touch()
 
@@ -955,8 +1190,12 @@ class AdminConsole(QWidget):
     # ------------------------------------------------------------------
     def set_frame(self, frame) -> None:
         self._frame = frame
-        if frame is not None:
-            self.preview.set_frame(frame)
+        if frame is None:
+            return
+        self.preview.set_frame(frame)
+        # 选中「当前机位」时预览直接复用主视频流的帧，避免两台线程抢同一个设备
+        if getattr(self, '_cam_preview_active', False) and getattr(self, 'cam_preview', None):
+            self.cam_preview.set_frame(frame)
 
     def set_camera_status(self, text: str, ok: bool) -> None:
         self.camera_pill.set_state('ok' if ok else 'warn', '视频流在线' if ok else '视频流异常')
