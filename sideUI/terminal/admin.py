@@ -5,7 +5,7 @@
 - **不在识别页里塞设置**：管理台是一整套独立界面，退出后回到纯识别；
 - **整屏三栏**：左侧图标导航、顶部状态与自动锁定、右侧内容滚动区；
 - **小屏可用**：1024×600 下导航收窄为 84px，内容全部放进 QScrollArea；
-- **所有操作可回退**：参数保存后立即生效，人脸录入三帧取均值，删除需选中行。
+- **所有操作可回退**：参数保存后立即生效，人脸录入单帧采集并自动保存，删除需选中行。
 """
 
 from __future__ import annotations
@@ -359,7 +359,7 @@ class AdminConsole(QWidget):
             header.setSectionResizeMode(i, QHeaderView.ResizeToContents)
         layout.addWidget(self.people_table, 1)
 
-        self.people_empty = QLabel('还没有录入人员。点击「录入人脸」开始，采集 3 帧可提升质量。')
+        self.people_empty = QLabel('还没有录入人员。点击「录入人脸」开始，单帧采集即可保存。')
         self.people_empty.setProperty('class', 'cap')
         self.people_empty.setAlignment(Qt.AlignCenter)
         layout.addWidget(self.people_empty)
@@ -1193,7 +1193,13 @@ class AdminConsole(QWidget):
     def set_frame(self, frame) -> None:
         self._frame = frame
         if frame is None:
+            # 进入管理台/退出识别后主摄像头已释放，清掉旧帧，避免把最后一帧当成实时画面
+            self.preview.clear()
+            self.preview.set_caption('IDLE · 摄像头待命')
+            if getattr(self, 'cam_preview', None):
+                self.cam_preview.clear()
             return
+        self.preview.set_caption('PREVIEW')
         self.preview.set_frame(frame)
         # 选中「当前机位」时预览直接复用主视频流的帧，避免两台线程抢同一个设备
         if getattr(self, '_cam_preview_active', False) and getattr(self, 'cam_preview', None):
@@ -1439,11 +1445,21 @@ class AdminConsole(QWidget):
         self.themeRequested.emit(key)
 
     def _open_enroll(self, admin_face: bool = False) -> None:
-        if self._frame is None:
-            self.message.emit('视频流未就绪，暂时无法录入', 'warn')
+        if not self._hardware_live:
+            self.message.emit('演示模式没有可用摄像头，无法录入', 'warn')
             return
+        # 参数页可能正开着预览线程；录入弹窗要独占设备，先释放它。
+        self._stop_camera_preview()
+        # 弹窗是应用级模态：暂停自动锁定，否则后台会在采集途中被会话计时器踢回识别页。
+        self._session_timer.stop()
         dialog = EnrollDialog(self, admin_face=admin_face, parent=self)
-        if dialog.exec() == QDialog.Accepted:
+        try:
+            accepted = dialog.exec() == QDialog.Accepted
+        finally:
+            if self._session is not None:
+                self._session.touch()
+            self._session_timer.start()
+        if accepted:
             self.refresh()
             self.subjectsChanged.emit()
 
@@ -1490,25 +1506,28 @@ class AdminConsole(QWidget):
 
 
 class EnrollDialog(QDialog):
-    """三帧采集录入。``admin_face=True`` 时写入管理员人脸，而不是通行人员库。"""
+    """单帧采集并自动保存。``admin_face=True`` 时写入管理员人脸，而不是通行人员库。
+
+    摄像头由弹窗自己持有：进入管理台时 shell 已经释放识别主摄像头，避免
+    “后台还在检测、弹窗却打不开设备”的黑屏。采集成功直接落库并关闭，
+    不再要求先采三帧、再点一次保存。
+    """
 
     def __init__(self, console: AdminConsole, admin_face: bool = False,
                  parent: Optional[QWidget] = None) -> None:
         super().__init__(parent or console)
         self.console = console
         self.admin_face = admin_face
-        self._embeddings: List[np.ndarray] = []
-        self._crops: List[np.ndarray] = []
-        self._qualities: List[float] = []
+        self._camera = None
+        self._camera_started = False
+        self._latest_frame: Optional[np.ndarray] = None
         self._busy = False
+        self._closed = False
         self.setWindowTitle('录入管理员人脸' if admin_face else '录入人员人脸')
         self.setModal(True)
+        self.setWindowModality(Qt.WindowModal)
         self.setMinimumWidth(560)
         self._build()
-        self._tick_preview = QTimer(self)
-        self._tick_preview.setInterval(120)
-        self._tick_preview.timeout.connect(self._pull_frame)
-        self._tick_preview.start()
 
     def _build(self) -> None:
         box = QVBoxLayout(self)
@@ -1517,9 +1536,9 @@ class EnrollDialog(QDialog):
         title = QLabel('录入管理员人脸' if self.admin_face else '录入人员人脸')
         title.setProperty('class', 'h1')
         box.addWidget(title)
-        hint = QLabel('正对摄像头，采集 3 帧取平均特征；管理员人脸不会进入通行库。'
+        hint = QLabel('正对摄像头，点「采集并保存」；单帧合格即写入，管理员人脸不会进入通行库。'
                       if self.admin_face else
-                      '输入姓名后正对摄像头，采集 3 帧取平均特征，质量越好识别越稳。')
+                      '输入姓名后正对摄像头，点「采集并保存」；单帧合格即写入，不需要再手动保存。')
         hint.setProperty('class', 'cap')
         hint.setWordWrap(True)
         box.addWidget(hint)
@@ -1534,7 +1553,7 @@ class EnrollDialog(QDialog):
         self.preview.set_caption('CAPTURE')
         box.addWidget(self.preview, 1)
 
-        self.progress = QLabel('已采集 0 / 3')
+        self.progress = QLabel('摄像头启动中…')
         self.progress.setProperty('class', 'cap')
         self.progress.setAlignment(Qt.AlignCenter)
         box.addWidget(self.progress)
@@ -1545,28 +1564,57 @@ class EnrollDialog(QDialog):
 
         row = QHBoxLayout()
         row.setSpacing(10)
-        self.capture_btn = QPushButton('采集一帧')
+        self.capture_btn = QPushButton('采集并保存')
         self.capture_btn.setProperty('class', 'primary')
         self.capture_btn.setMinimumHeight(40)
+        self.capture_btn.setEnabled(False)
         self.capture_btn.clicked.connect(self._capture)
-        self.finish_btn = QPushButton('保存')
-        self.finish_btn.setMinimumHeight(40)
-        self.finish_btn.setEnabled(False)
-        self.finish_btn.clicked.connect(self._finish)
         cancel = QPushButton('取消')
         cancel.setProperty('class', 'ghost')
         cancel.setMinimumHeight(40)
         cancel.clicked.connect(self.reject)
         row.addWidget(self.capture_btn)
-        row.addWidget(self.finish_btn)
         row.addStretch(1)
         row.addWidget(cancel)
         box.addLayout(row)
 
-    def _pull_frame(self) -> None:
-        frame = self.console.current_frame()
-        if frame is not None:
-            self.preview.set_frame(frame)
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._camera_started:
+            self._start_camera()
+
+    def _start_camera(self) -> None:
+        """录入弹窗独占摄像头；主采集线程已在 enter_admin 时释放。"""
+        self._camera_started = True
+        try:
+            from sideUI.kiosk.workers import CameraWorker
+            worker = CameraWorker(config=self.console.config, parent=self)
+            worker.frameReady.connect(self._on_camera_frame)
+            worker.statusChanged.connect(self._on_camera_status)
+            self._camera = worker
+            worker.start()
+        except Exception as exc:
+            self._camera = None
+            self._set_status(f'摄像头启动失败：{exc}', True)
+
+    def _on_camera_frame(self, frame) -> None:
+        if self._closed or frame is None or getattr(frame, 'size', 0) == 0:
+            return
+        self._latest_frame = frame.copy()
+        self.preview.set_frame(frame)
+        if not self._busy:
+            self.capture_btn.setEnabled(True)
+        if self.progress.text().startswith('摄像头启动中'):
+            self.progress.setText('画面已就绪 · 点「采集并保存」')
+
+    def _on_camera_status(self, text: str, ok: bool) -> None:
+        if self._closed:
+            return
+        if not ok:
+            self.capture_btn.setEnabled(False)
+            self._set_status(text, True)
+        else:
+            self._set_status(text)
 
     def _set_status(self, text: str, error: bool = False) -> None:
         color = THEME_MANAGER.current.danger if error else THEME_MANAGER.current.text_muted
@@ -1580,13 +1628,13 @@ class EnrollDialog(QDialog):
             self._set_status('请先填写姓名', True)
             self.name_edit.setFocus()
             return
-        frame = self.console.current_frame()
+        frame = self._latest_frame
         if frame is None:
-            self._set_status('视频流未就绪，请稍后重试', True)
+            self._set_status('摄像头还在启动，请稍候再试', True)
             return
         self._busy = True
         self.capture_btn.setEnabled(False)
-        self._set_status('正在提取特征…')
+        self._set_status('正在提取特征并保存…')
         from sideUI.kiosk.workers import run_task
 
         def job():
@@ -1595,23 +1643,33 @@ class EnrollDialog(QDialog):
 
         def done(result: Dict[str, Any]) -> None:
             self._busy = False
-            self.capture_btn.setEnabled(True)
             quality = float(result.get('quality', 0))
             if quality < 0.40:
+                self.capture_btn.setEnabled(True)
                 self._set_status(f'质量不足（{quality:.2f}），请正对光源重试', True)
                 return
-            self._embeddings.append(np.asarray(result['embedding'], dtype=np.float32))
-            self._crops.append(result['crop'])
-            self._qualities.append(quality)
-            self.progress.setText(f'已采集 {len(self._embeddings)} / 3')
-            self.finish_btn.setEnabled(True)
-            self._set_status(f'第 {len(self._embeddings)} 帧已采集 · 质量 {quality:.2f}')
-            if len(self._embeddings) >= 3:
-                self._set_status('已采集 3 帧，可以保存', False)
+            try:
+                embedding = np.asarray(result['embedding'], dtype=np.float32)
+                embedding /= (np.linalg.norm(embedding) or 1.0)
+                crop = result.get('crop')
+                if self.admin_face:
+                    self.console.auth.save_face(embedding, quality)
+                    self.console.message.emit('管理员人脸已更新，可在隐藏入口直接刷脸进入', 'ok')
+                else:
+                    name = self.name_edit.text().strip()
+                    self.console.repo.add_face(name, embedding, crop, quality=quality)
+                    self.console.message.emit(f'{name} 已录入人脸模板', 'ok')
+            except Exception as exc:
+                self.capture_btn.setEnabled(True)
+                self._set_status(f'保存失败：{exc}', True)
+                return
+            self.progress.setText(f'已保存 · 质量 {quality:.2f}')
+            self._set_status('已保存，正在返回…')
+            QTimer.singleShot(250, self.accept)
 
         def failed(text: str) -> None:
             self._busy = False
-            self.capture_btn.setEnabled(True)
+            self.capture_btn.setEnabled(self._latest_frame is not None)
             self._set_status(text, True)
 
         pool = self.console.pool
@@ -1623,26 +1681,35 @@ class EnrollDialog(QDialog):
             return
         run_task(pool, job, done, failed)
 
-    def _finish(self) -> None:
-        if not self._embeddings:
+    def _stop_camera(self) -> None:
+        worker = self._camera
+        self._camera = None
+        self._camera_started = False
+        if worker is None:
             return
-        matrix = np.stack(self._embeddings).astype(np.float32)
-        embedding = matrix.mean(axis=0)
-        embedding /= (np.linalg.norm(embedding) or 1.0)
-        quality = float(np.mean(self._qualities)) if self._qualities else 0.0
         try:
-            if self.admin_face:
-                self.console.auth.save_face(embedding, quality)
-                self.console.message.emit('管理员人脸已更新，可在隐藏入口直接刷脸进入', 'ok')
-            else:
-                name = self.name_edit.text().strip()
-                self.console.repo.add_face(name, embedding, self._crops[-1], quality=quality)
-                self.console.message.emit(f'{name} 已录入人脸模板', 'ok')
-        except Exception as exc:
-            self._set_status(f'保存失败：{exc}', True)
+            worker.frameReady.disconnect()
+            worker.statusChanged.disconnect()
+        except Exception:
+            pass
+        worker.stop()
+        if not worker.wait(3000):
+            print('[camera] 录入弹窗摄像头释放超时', flush=True)
+
+    def accept(self) -> None:
+        if self._closed:
             return
-        self.accept()
+        self._closed = True
+        self._stop_camera()
+        super().accept()
 
     def reject(self) -> None:
-        self._tick_preview.stop()
+        if self._closed:
+            return
+        self._closed = True
+        self._stop_camera()
         super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._stop_camera()
+        super().closeEvent(event)

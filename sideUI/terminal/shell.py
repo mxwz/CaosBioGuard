@@ -92,6 +92,8 @@ class TerminalWindow(QMainWindow):
         self._last_fps_count = 0
         self._last_emit: Dict[str, float] = {}
         self._suspended = False
+        # 进入管理台时主摄像头会被释放；记录恢复方式，避免退出后台后错误地拉起演示流
+        self._admin_camera_mode = 'camera'
         self._shutting_down = False
         # 云边同步：本地 outbox + 后台定时 flush（不阻塞 UI）
         self._outbox = None
@@ -375,11 +377,13 @@ class TerminalWindow(QMainWindow):
         self._tracker.clear()
         self._last_box = None
         self.view.reset_result()
+        # 管理台不再借用识别主摄像头的帧：先真正释放设备，录入弹窗才能独占打开。
+        self._admin_camera_mode = self._stop_camera_for_admin()
         self.console.pool = self._pool
         self.console.activate()
-        self.console.set_frame(self._last_frame)
+        self.console.set_frame(None)
         self.stack.setCurrentWidget(self.console)
-        self.toast_message('管理员模式 · 无操作将自动锁定', 'info')
+        self.toast_message('管理员模式 · 摄像头已交给录入弹窗，后台检测已停止', 'info')
 
     def leave_admin(self) -> None:
         if self.console is None:
@@ -388,8 +392,57 @@ class TerminalWindow(QMainWindow):
         self.stack.setCurrentWidget(self.view)
         self._suspended = False
         self.view.reset_result()
+        self._resume_camera_after_admin()
         self._refresh_stats()
         self.toast_message('已锁定，返回识别界面', 'info')
+
+    def _stop_camera_for_admin(self) -> str:
+        """释放识别摄像头/演示流，返回退出管理台后应恢复的模式。
+
+        管理台录入人脸必须独占摄像头：如果这里还留着主采集线程，弹窗再开一路
+        只会拿到黑帧或直接打开失败。停止后 ``_suspended`` 会拦掉残留帧，
+        后台不会再继续画检测框。
+        """
+        mode = 'demo' if self._demo is not None else 'camera'
+        self._demo_kick.stop()
+        self._demo_fallback.stop()
+        demo = self._demo
+        self._demo = None
+        if demo is not None:
+            try:
+                demo.frameReady.disconnect()
+                demo.statusChanged.disconnect()
+            except Exception:
+                pass
+            demo.stop()
+            demo.wait(900)
+        camera = self._camera
+        self._camera = None
+        if camera is not None:
+            try:
+                camera.frameReady.disconnect()
+                camera.statusChanged.disconnect()
+            except Exception:
+                pass
+            camera.stop()
+            if not camera.wait(3000):
+                print('[camera] 管理台释放摄像头超时，录入弹窗可能打不开设备', flush=True)
+        self._last_frame = None
+        self._frame_count = 0
+        self._last_fps_count = 0
+        self._last_box = None
+        self._last_box_seq = -1
+        if self._live_feed is not None:
+            self._live_feed.clear()
+        return mode
+
+    def _resume_camera_after_admin(self) -> None:
+        if self.preview:
+            return
+        if self._admin_camera_mode == 'demo':
+            self._start_demo()
+        else:
+            self._restart_camera(*self._camera_key)
 
     def _verify_admin_face(self) -> None:
         if self.sheet is None:
@@ -653,6 +706,12 @@ class TerminalWindow(QMainWindow):
         """
         if self._shutting_down:
             return
+        if self._suspended:
+            # 管理台里主摄像头已经是释放状态，换机位只记下来；退出后台再启动。
+            self._camera_key = ('csi', 0) if backend == 'csi' else ('usb', int(index))
+            self._admin_camera_mode = 'camera'
+            print(f'[camera] 管理台模式：记录机位 backend={backend} index={index}，暂不启动', flush=True)
+            return
         if self.preview:
             # --preview 演示模式本来就不跑采集线程，切机位只落配置，别把真设备拉起来
             print(f'[camera] 预览模式：仅写入配置 backend={backend} index={index}', flush=True)
@@ -729,6 +788,9 @@ class TerminalWindow(QMainWindow):
         self._start_demo()
 
     def _on_camera_status(self, text: str, ok: bool) -> None:
+        if self._suspended:
+            # 管理台已经主动释放摄像头，停止/中断信号不应再触发演示流兜底
+            return
         sender = self.sender()
         if sender is self._camera and self._demo is not None and not ok and '停止' in text:
             return
@@ -750,7 +812,8 @@ class TerminalWindow(QMainWindow):
             self._set_loading_status('人脸引擎就绪，正在等待画面…')
 
     def _on_frame(self, frame: np.ndarray) -> None:
-        if self._shutting_down:
+        if self._shutting_down or self._suspended:
+            # 管理台/录入弹窗期间主采集线程已经释放；残留的排队帧也不能再画检测界面
             return
         first = self._frame_count == 0
         self._frame_count += 1
