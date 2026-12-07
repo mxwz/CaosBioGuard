@@ -67,6 +67,16 @@ class KioskConfig:
             if k not in self._parser[section]:
                 self._parser[section][k] = v
 
+    def reload(self) -> None:
+        """从磁盘重读 config.ini（后台改完配置后，端侧无需重启即可生效）。"""
+        import configparser
+        parser = configparser.ConfigParser()
+        if self.path.exists():
+            parser.read(self.path, encoding='utf-8')
+        with self._lock:
+            self._parser = parser
+            self._defaults()
+
     def get(self, section: str, key: str, fallback: str = '') -> str:
         with self._lock:
             return self._parser.get(section, key, fallback=fallback)

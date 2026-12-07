@@ -92,6 +92,7 @@ class TerminalWindow(QMainWindow):
         self._sync = None
         self._sync_stop = threading.Event()
         self._sync_enqueued = 0
+        self._sync_sig = None
 
         self.setWindowTitle('Caos BioGuard · 端侧终端')
         self._build()
@@ -436,19 +437,31 @@ class TerminalWindow(QMainWindow):
     # ------------------------------------------------------------------
     # 云边同步：事件先入 outbox，后台线程批量推到 [Sync] endpoint
     # ------------------------------------------------------------------
-    def _start_sync(self) -> None:
-        try:
-            from biometrics.sync import SyncClient, SyncConfig, SyncOutbox
-            device = self.config.get('Kiosk', 'device_id', '') or 'caos-terminal'
-            cfg = SyncConfig.from_config(self.config, device)
-            if not cfg.endpoint:
+    def _apply_sync_config(self, log: bool = False) -> None:
+        """按当前 config.ini 重建同步客户端；后台改完 endpoint/密钥后自动生效。"""
+        from biometrics.sync import SyncClient, SyncConfig, SyncOutbox
+        device = self.config.get('Kiosk', 'device_id', '') or 'caos-terminal'
+        cfg = SyncConfig.from_config(self.config, device)
+        sig = (cfg.endpoint, cfg.secret, cfg.device_id)
+        if sig == getattr(self, '_sync_sig', None):
+            return
+        self._sync_sig = sig
+        if not cfg.endpoint:
+            self._outbox = None
+            self._sync = None
+            if log:
                 print('[sync] 未配置 [Sync] endpoint，跳过', flush=True)
-                return
+            return
+        if self._outbox is None:
             self._outbox = SyncOutbox(os.path.join('dd', 'sync_outbox.db'))
-            if cfg.secret:
-                self._sync = SyncClient(cfg, self._outbox)
+        self._sync = SyncClient(cfg, self._outbox) if cfg.secret else None
+        if log:
             print(f'[sync] 已启用 endpoint={cfg.endpoint} device={cfg.device_id} '
                   f'secret={"已配置" if cfg.secret else "缺失（仅入队）"}', flush=True)
+
+    def _start_sync(self) -> None:
+        try:
+            self._apply_sync_config(log=True)
             threading.Thread(target=self._sync_loop, name='sync-flush', daemon=True).start()
         except Exception as exc:
             print(f'[sync] 初始化失败：{exc}', flush=True)
@@ -456,7 +469,15 @@ class TerminalWindow(QMainWindow):
             self._sync = None
 
     def _sync_loop(self) -> None:
+        ticks = 0
         while not self._sync_stop.wait(10.0):
+            ticks += 1
+            if ticks % 3 == 0:  # 每 30 秒重读一次配置，后台改完不用重启终端
+                try:
+                    self.config.reload()
+                    self._apply_sync_config(log=True)
+                except Exception as exc:
+                    print(f'[sync] 热加载配置失败：{exc}', flush=True)
             if self._sync is None:
                 continue
             try:

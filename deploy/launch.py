@@ -23,6 +23,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -99,6 +100,23 @@ def stop_web_admin(proc: subprocess.Popen | None) -> None:
             pass
 
 
+def _watch_web_admin(port: int, holder: dict, stop: "threading.Event") -> None:
+    """后台进程掉了就自动拉起，终端不受影响；退出时停止重启。"""
+    while not stop.wait(3.0):
+        proc = holder.get('proc')
+        if proc is None:
+            continue
+        if proc.poll() is None:
+            continue
+        print('[launch] Web 后台进程已退出，3 秒后自动重启', flush=True)
+        stop.wait(3.0)
+        if stop.is_set():
+            return
+        holder['proc'] = start_web_admin(port)
+        print('[launch] Web 后台重启完成' if holder['proc'] else
+              '[launch] Web 后台重启失败，下轮再试', flush=True)
+
+
 def run_ui(kind: str, skip_layout_chooser: bool = False) -> int:
     # 只有开机自启（无人值守）才跳过“首次布局选择”；手动/部署启动保留首启向导，
     # 否则新设备第一次上电永远见不到布局选择页。
@@ -139,10 +157,30 @@ def main() -> int:
         start_web_admin(port)  # 前台语义：只起后台，等它结束
         return 0
 
+    holder = {'proc': web_proc}
+    stop = threading.Event()
+    if web_proc is not None:
+        threading.Thread(target=_watch_web_admin, args=(port, holder, stop),
+                         name='web-watchdog', daemon=True).start()
     try:
-        return run_ui(kind, skip_layout_chooser=bool(args.autostart))
+        # 终端异常退出（崩溃/被杀）自动拉起；正常退出（返回 0）就真的退出
+        attempts = 0
+        while True:
+            try:
+                code = run_ui(kind, skip_layout_chooser=bool(args.autostart))
+            except Exception as exc:  # noqa: BLE001 - 现场兜底，不能让整栈一起死
+                print(f'[launch] UI 异常退出：{exc!r}，3 秒后重启', flush=True)
+                code = 1
+            if code == 0:
+                return 0
+            attempts += 1
+            if attempts > 20:
+                print('[launch] UI 连续异常退出 20 次，停止重启', flush=True)
+                return code
+            time.sleep(3.0)
     finally:
-        stop_web_admin(web_proc)
+        stop.set()
+        stop_web_admin(holder.get('proc'))
 
 
 if __name__ == '__main__':
