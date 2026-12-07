@@ -26,6 +26,7 @@ from agent_tools import build_agent_system, create_agent_v2_blueprint
 from notify import init_notify_center, get_notify_center, Event
 from registry import init_registry_center, get_registry_center
 from biometrics import BioTemplate, CaptureRepository
+from biometrics.sync_server import init_sync_receiver
 
 config_manager = ConfigManager()
 app = Flask(__name__)
@@ -53,6 +54,10 @@ DB_PATH = os.path.join(BASE_DIR, "sideUI", "dd", "face_database.pkl")
 SQLITE_PATH = os.path.join(BASE_DIR, "sideUI", "dd", "records.db")
 FACE_IMAGES_DIR = os.path.join(BASE_DIR, "sideUI", "face_images")
 UPLOAD_FOLDER = os.path.join(BASE_DIR, "web_admin", "uploads")
+
+# 云边同步接收端：边缘端 POST /api/sync/events（HMAC + 幂等），落在本地 SQLite
+SYNC_INBOX_PATH = os.path.join(BASE_DIR, "dd", "sync_inbox.db")
+sync_inbox = init_sync_receiver(app, config_manager, SYNC_INBOX_PATH)
 
 # 云端→单机模式切换检测：enabled 从 True 变为 False 时，自动反向迁移（MySQL+R2 → 本地 SQLite+目录）
 # 必须在 face_store / db_manager 构造前执行，确保后续用本地后端加载到迁移后的数据
@@ -385,7 +390,7 @@ def health():
 def check_auth():
     """Check authentication before request"""
     # Allow API endpoints to bypass session auth (they should use tokens if needed, but for now we open them for client sync)
-    allowed_endpoints = ['login', 'static', 'face_image', 'sync_config', 'api_face_sync_push', 'api_face_sync_all', 'api_face_delete', 'sync_now', 'mobile_app', 'health']
+    allowed_endpoints = ['login', 'static', 'face_image', 'sync_config', 'api_face_sync_push', 'api_face_sync_all', 'api_face_delete', 'sync_now', 'mobile_app', 'health', 'api_sync_events', 'api_sync_stats']
     
     # We must explicitly allow the delete method, since the endpoint name might be generated differently
     if request.path.startswith('/api/face/') and request.method == 'DELETE':

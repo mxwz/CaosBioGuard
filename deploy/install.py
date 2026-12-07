@@ -136,6 +136,11 @@ def ensure_config() -> None:
         parser.set('Security', 'flask_secret_key', secrets.token_hex(32))
         changed = True
 
+    if parser.has_section('Sync') and not parser.get('Sync', 'secret', fallback=''):
+        # 云边同机：服务端与端侧共用同一份 secret，首次安装生成并持久化
+        parser.set('Sync', 'secret', secrets.token_hex(24))
+        changed = True
+
     if changed:
         with open(path, 'w', encoding='utf-8') as fh:
             parser.write(fh)

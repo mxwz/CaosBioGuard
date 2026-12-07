@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 from typing import Dict, Optional
 
@@ -86,6 +87,11 @@ class TerminalWindow(QMainWindow):
         self._last_emit: Dict[str, float] = {}
         self._suspended = False
         self._shutting_down = False
+        # 云边同步：本地 outbox + 后台定时 flush（不阻塞 UI）
+        self._outbox = None
+        self._sync = None
+        self._sync_stop = threading.Event()
+        self._sync_enqueued = 0
 
         self.setWindowTitle('Caos BioGuard · 端侧终端')
         self._build()
@@ -425,6 +431,61 @@ class TerminalWindow(QMainWindow):
         self._camera.start()
         self._demo_waits = 0
         self._demo_fallback.start(1600)
+        self._start_sync()
+
+    # ------------------------------------------------------------------
+    # 云边同步：事件先入 outbox，后台线程批量推到 [Sync] endpoint
+    # ------------------------------------------------------------------
+    def _start_sync(self) -> None:
+        try:
+            from biometrics.sync import SyncClient, SyncConfig, SyncOutbox
+            device = self.config.get('Kiosk', 'device_id', '') or 'caos-terminal'
+            cfg = SyncConfig.from_config(self.config, device)
+            if not cfg.endpoint:
+                print('[sync] 未配置 [Sync] endpoint，跳过', flush=True)
+                return
+            self._outbox = SyncOutbox(os.path.join('dd', 'sync_outbox.db'))
+            if cfg.secret:
+                self._sync = SyncClient(cfg, self._outbox)
+            print(f'[sync] 已启用 endpoint={cfg.endpoint} device={cfg.device_id} '
+                  f'secret={"已配置" if cfg.secret else "缺失（仅入队）"}', flush=True)
+            threading.Thread(target=self._sync_loop, name='sync-flush', daemon=True).start()
+        except Exception as exc:
+            print(f'[sync] 初始化失败：{exc}', flush=True)
+            self._outbox = None
+            self._sync = None
+
+    def _sync_loop(self) -> None:
+        while not self._sync_stop.wait(10.0):
+            if self._sync is None:
+                continue
+            try:
+                result = self._sync.flush()
+            except Exception as exc:
+                print(f'[sync] flush 异常：{exc}', flush=True)
+                continue
+            if result.get('sent') or result.get('error'):
+                print(f'[sync] {result}', flush=True)
+
+    def _record_event(self, event) -> None:
+        """本地事件入库 + 同步入队；同步失败不影响本地记录。"""
+        self.events.add(event)
+        if self._outbox is None:
+            return
+        try:
+            payload = {
+                'ts': event.ts, 'subject': event.subject, 'modality': event.modality,
+                'score': event.score, 'liveness': event.liveness, 'passed': event.passed,
+                'device_id': event.device_id, 'detail': event.detail,
+                'purpose': self.purpose,
+            }
+            key = (f'{event.device_id or "edge"}:{int(event.ts * 1000)}:'
+                   f'{event.subject}:{event.modality}:{int(bool(event.passed))}')
+            self._outbox.enqueue('attendance' if self.purpose == 'attendance' else 'access',
+                                 payload, key)
+            self._sync_enqueued += 1
+        except Exception as exc:
+            print(f'[sync] 入队失败：{exc}', flush=True)
 
     def _fallback_demo(self) -> None:
         """等不到画面才切演示流；CSI 初始化要 2s+，不能 1.6s 就判死。"""
@@ -612,7 +673,7 @@ class TerminalWindow(QMainWindow):
             self.view.show_attendance(result.name, punch)
             if punch.kind != 'too_early':
                 from sideUI.kiosk.data import EdgeEvent
-                self.events.add(EdgeEvent(
+                self._record_event(EdgeEvent(
                     ts=now, subject=result.name, modality='face',
                     score=result.score, liveness=result.liveness, passed=True,
                     device_id=self.config.get('Kiosk', 'device_id', ''),
@@ -629,7 +690,7 @@ class TerminalWindow(QMainWindow):
                              result.liveness, result.latency_ms, result.reason)
         if shown and (result.passed or result.name or result.liveness < 0.55):
             from sideUI.kiosk.data import EdgeEvent
-            self.events.add(EdgeEvent(
+            self._record_event(EdgeEvent(
                 ts=now, subject=result.name or '未注册人员', modality='face',
                 score=result.score, liveness=result.liveness, passed=result.passed,
                 device_id=self.config.get('Kiosk', 'device_id', ''),
@@ -733,6 +794,7 @@ class TerminalWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._shutting_down = True
         self._suspended = True
+        self._sync_stop.set()
         self._tracker.stop()
         for timer in (getattr(self, '_demo_fallback', None), getattr(self, '_demo_kick', None),
                       getattr(self, '_stats_timer', None), getattr(self, '_fps_timer', None),

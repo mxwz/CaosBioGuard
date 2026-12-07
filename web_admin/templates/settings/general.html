@@ -30,6 +30,79 @@
                 </form>
             </div>
         </div>
+
+        <div class="card mt-4">
+            <div class="card-header">
+                <i class="fas fa-cloud-upload-alt me-2"></i> 云边同步
+            </div>
+            <div class="card-body">
+                <div class="mb-3">
+                    <label class="form-label fw-bold" for="sync_endpoint">边缘端上报地址</label>
+                    <input type="text" class="form-control" id="sync_endpoint"
+                           placeholder="http://127.0.0.1:6100/api/sync/events">
+                    <div class="form-text">
+                        一体化部署填本机回环 <code>http://127.0.0.1:6100/api/sync/events</code>；
+                        管理服务监听 0.0.0.0，外部设备用本机局域网地址访问。
+                    </div>
+                </div>
+                <div class="row">
+                    <div class="col-md-6 mb-3">
+                        <label class="form-label fw-bold" for="sync_device">设备 ID</label>
+                        <input type="text" class="form-control" id="sync_device" placeholder="caos-terminal-01">
+                    </div>
+                    <div class="col-md-6 mb-3">
+                        <label class="form-label fw-bold" for="sync_secret">HMAC 密钥</label>
+                        <input type="password" class="form-control" id="sync_secret"
+                               placeholder="留空表示不修改">
+                    </div>
+                </div>
+                <div class="form-check mb-3">
+                    <input class="form-check-input" type="checkbox" id="sync_generate">
+                    <label class="form-check-label" for="sync_generate">
+                        重新生成密钥（端侧需重启后生效）
+                    </label>
+                </div>
+                <button class="btn btn-primary" type="button" onclick="saveSyncSettings()">
+                    <i class="fas fa-save me-2"></i> 保存云边配置
+                </button>
+                <span id="sync_state" class="ms-3 text-muted"></span>
+                <div class="form-text mt-2" id="sync_stats"></div>
+            </div>
+        </div>
     </div>
 </div>
+
+<script>
+async function loadSyncSettings() {
+    const resp = await fetch('/api/sync/settings');
+    if (!resp.ok) return;
+    const data = await resp.json();
+    document.getElementById('sync_endpoint').value = data.endpoint || '';
+    document.getElementById('sync_device').value = data.device_id || '';
+    document.getElementById('sync_state').textContent =
+        data.has_secret ? ('密钥已配置 ' + (data.secret_hint || '')) : '尚未配置密钥';
+    const inbox = data.inbox || {};
+    document.getElementById('sync_stats').textContent = '已接收事件：' + (inbox.total || 0);
+}
+async function saveSyncSettings() {
+    const payload = {
+        endpoint: document.getElementById('sync_endpoint').value.trim(),
+        device_id: document.getElementById('sync_device').value.trim(),
+        generate_secret: document.getElementById('sync_generate').checked,
+    };
+    const secret = document.getElementById('sync_secret').value.trim();
+    if (secret) payload.secret = secret;
+    const resp = await fetch('/api/sync/settings', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload)
+    });
+    const data = await resp.json();
+    document.getElementById('sync_state').textContent =
+        resp.ok ? ('已保存，' + (data.has_secret ? '密钥已配置' : '缺少密钥')) : '保存失败';
+    document.getElementById('sync_secret').value = '';
+    document.getElementById('sync_generate').checked = false;
+    loadSyncSettings();
+}
+loadSyncSettings();
+</script>
 {% endblock %}

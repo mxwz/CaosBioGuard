@@ -104,3 +104,10 @@
 - 「边」= 端侧 terminal，按 `[Sync] endpoint = http://127.0.0.1:6100/api/sync/events` 走**回环**访问本机服务，不绕交换机。
 - 探活：`GET /api/health`（免登录，返回 `{"ok": true}`）。端侧状态栏第三颗灯每 60 秒探一次，绿灯=本机服务可达。
 - 待补齐：`POST /api/sync/events` 接收端（HMAC 校验 + 幂等入库）与端侧 `SyncOutbox` 接线，当前仓库只有客户端代码 `biometrics/sync.py`。
+
+## 7. 实现状态（v0.4.16-dev）
+
+- 接收端：`biometrics/sync_server.py` 已实现 `POST /api/sync/events`（HMAC 校验、按 `idempotency_key` 幂等入库）、`GET /api/sync/stats`（总量与最近事件）、`GET/POST /api/sync/settings`（登录后读写 `[Sync]`，可一键生成密钥，密钥只回显是否已配置和前缀）。
+- 存储：`dd/sync_inbox.db`（WAL），字段 `idempotency_key / device_id / event_type / payload / created_at / received_at`。
+- 端侧：terminal 把每条门禁/考勤事件同时写入本地事件库与 `dd/sync_outbox.db`，后台线程每 10 秒 `flush()` 一次；断网只累积，不阻塞 UI。
+- 密钥：`[Sync] secret` 由 `deploy/install.py` 首次安装生成；端侧与服务端同机共读一份 `config.ini`，不额外分发。
