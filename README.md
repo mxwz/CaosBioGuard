@@ -60,28 +60,17 @@ CaosBioGuard 是一套覆盖边缘终端、Web 管理端、PWA/手机端和微�
 
 ## 3. 部署模式
 
-系统使用三个正交维度描述部署：
-
-- `operation_mode`：`offline` / `online`
-- `network_scope`：`lan` / `public`
-- `topology`：`integrated` / `separated`
+部署只由本机启用的服务决定，不再区分“一体化 / 分离式”两套代码：
 
 ```ini
 [Deployment]
-operation_mode=offline
-network_scope=lan
-topology=integrated
-public_base_url=
+services = cloud,edge
 ```
 
-典型模式：
-
-| 场景 | 推荐配置 |
-|---|---|
-| 单机无网门禁 | 离线 + 局域网 + 集成 |
-| 多边缘终端、中心统一审计 | 在线/可离线降级 + 局域网 + 分离 |
-| 手机端或小程序公网访问 | 在线 + 公网 + 分离，HTTPS 反向代理 |
-| 演示或开发 | 仿真硬件 + 离线集成 |
+- `cloud`：全局后台、主库、同步接收，不带终端 UI；
+- `edge`：终端 UI + 本地后台 + 本地库，可离线自治；
+- `cloud,edge`：同一台机器兼任两者；
+- 全局云端始终只有一个，可以接多个边缘。
 
 配置校验：
 
@@ -89,7 +78,9 @@ public_base_url=
 python deployment.py
 ```
 
-详见 [部署模式说明](docs/deployment-modes.md)。
+四种场景（仅云端、仅边缘、同机、混合多边缘）的完整步骤见
+[从零部署与使用指南](docs/小白部署与使用指南.md)，文件边界见
+[部署服务与文件结构](docs/deployment-modes.md)。
 
 ## 4. 硬件联动
 

@@ -322,6 +322,23 @@ class ConfigManager:
         self.config.read(self.config_path, encoding='utf-8')
         return self.config.getboolean('Cloud', 'Enabled', fallback=False)
 
+    def use_cloud_face_store(self):
+        """是否使用云端 MySQL 人脸库。
+
+        ``[Cloud] enabled`` 同时被用来表示“连接远端云端”。边缘端也会打开它，
+        但边缘没有 MySQL，不能因此把本地 SQLite 换掉。只有显式配置了 MySQL
+        密码，或 ``[Cloud] face_store=cloud``，才使用 CloudFaceStore。
+        """
+        if not self.get_cloud_enabled():
+            return False
+        self.config.read(self.config_path, encoding='utf-8')
+        mode = str(self.config.get('Cloud', 'FaceStore', fallback='auto')).strip().lower()
+        if mode == 'local':
+            return False
+        if mode == 'cloud':
+            return True
+        return bool(str(self.config.get('MySQL', 'Password', fallback='')).strip())
+
     def get_cloud_enabled_last(self):
         """读取上次启动时的 Cloud.enabled 状态（用于检测云端→单机模式切换）。"""
         self.config.read(self.config_path, encoding='utf-8')
@@ -338,8 +355,15 @@ class ConfigManager:
             self.config.write(f)
 
     def get_cloud_endpoint(self):
-        """云端 Web 端地址（边缘端写代理/对账目标），形如 {protocol}://host:port"""
+        """云端 Web 端地址（边缘端写代理/对账目标），形如 {protocol}://host:port。
+
+        优先从 ``[Sync] endpoint`` 推导，保证“上报地址”和“写代理地址”是同一台
+        云端；没有 Sync.endpoint 时才退回 ``[Cloud] host`` / WebAdmin。
+        """
         self.config.read(self.config_path, encoding='utf-8')
+        sync_endpoint = str(self.config.get('Sync', 'endpoint', fallback='') or '').strip()
+        if sync_endpoint:
+            return sync_endpoint.split('/api/sync/')[0].rstrip('/')
         host = self.config.get('Cloud', 'host', fallback='') or ''
         if not host or host.strip().lower() in ('localhost', '127.0.0.1'):
             host = self.config.get('WebAdmin', 'Host', fallback='localhost')

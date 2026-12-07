@@ -99,6 +99,8 @@ secret = 同一把 HMAC 密钥
 - 全局云端只有一个；不要在多台机器上都写 `services=cloud`。
 - 额外边缘的 `device_id` 必须唯一。
 
+额外边缘的 `[Cloud] enabled=true` 只表示“连远端云端”，不会自动切 MySQL：没有 `[MySQL] Password` 时仍用本地 SQLite。纯云端要使用 MySQL 大库，才配置 `[MySQL]` 密码；也可以用 `[Cloud] FaceStore=local|cloud` 强制指定。边缘的写代理和对账地址优先从 `[Sync] endpoint` 推导，所以只要 endpoint 指向主机器，就不需要再单独填 `[Cloud] host`。
+
 ---
 
 ## 2. 文件结构
@@ -193,15 +195,18 @@ bash deploy/pi/stop_all.sh    # 停止
 bash deploy/pi/wake.sh        # 清除崩溃熔断并重启
 ```
 
-云端机建议用 systemd 或容器守护：
+云端机建议用 systemd 或容器守护。纯云端不要用 `launch.py` 交给 systemd：它起完后台会主动退出，会被 systemd 当作崩溃反复重启。直接托管 Web 后台：
 
 ```ini
 [Service]
-ExecStart=/opt/CaosBioGuard/.venv/bin/python deploy/launch.py
+WorkingDirectory=/opt/CaosBioGuard
+Environment=FLASK_ENV=production
+Environment=FLASK_PORT=6100
+ExecStart=/opt/CaosBioGuard/.venv/bin/python -m web_admin.app
 Restart=always
 ```
 
-`services=cloud` 时 `launch.py` 起完后台就返回，适合交给 systemd 托管；`services=cloud,edge` 时父进程会一直守着 UI。
+`services=cloud` 时 `launch.py` 起完后台就返回，适合前台试跑；长期运行请用上面的 systemd 直接托管 `web_admin.app`。`services=cloud,edge` 时父进程会一直守着 UI。
 
 ---
 

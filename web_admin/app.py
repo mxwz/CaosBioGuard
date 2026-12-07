@@ -76,15 +76,18 @@ else:
     # 非切换场景：仅同步记录本次状态，避免重复触发
     config_manager.set_cloud_enabled_last(current_enabled)
 
-# 根据 [Cloud] enabled 选择人脸存储后端：本地 SQLite / 云端 MySQL+R2
-if config_manager.get_cloud_enabled():
+# 根据 [Cloud] enabled 选择人脸存储后端：本地 SQLite / 云端 MySQL+R2。
+# 边缘端也会把 [Cloud] enabled 打开表示“连远端云端”，但边缘没有 MySQL，
+# 此时必须继续用本地 SQLite；只有配了 MySQL 才切 CloudFaceStore。
+use_cloud_store = config_manager.use_cloud_face_store()
+if use_cloud_store:
     face_store = CloudFaceStore(config_manager)
 else:
     face_store = LocalFaceStore(config_manager, SQLITE_PATH, FACE_IMAGES_DIR, DB_PATH)
 
 # 云边分离模式下：云端人脸库为空时，自动把本地 SQLite + 图片目录迁移到云端 MySQL + R2（无需手动操作）
 # 必须在 db_manager 创建前执行，确保内存人脸库加载到迁移后的数据
-if config_manager.get_cloud_enabled():
+if use_cloud_store:
     try:
         auto_migrate_local_faces_to_cloud(
             config_manager, face_store, SQLITE_PATH, FACE_IMAGES_DIR, DB_PATH
@@ -162,7 +165,7 @@ def _edge_command_loop() -> None:
             continue
 
 
-if config_manager.get_cloud_enabled() and not isinstance(face_store, CloudFaceStore):
+if config_manager.get_cloud_enabled() and not use_cloud_store:
     import threading as _threading
     _threading.Thread(target=_edge_command_loop, name='sync-commands', daemon=True).start()
 
@@ -430,7 +433,11 @@ def setup_auth():
             print(f"WEB ADMIN INITIAL PASSWORD: {plain_password}")
             print(f"SALT: {salt}")
             print("="*50 + "\n")
-            logger.info(f"Generated new admin token hash.")
+        else:
+            # Waitress 下没有 Werkzeug 子进程，首次生成的密码必须落到日志，
+            # 否则新机器没有任何入口可以登录后台。
+            print(f"WEB ADMIN INITIAL PASSWORD: {plain_password}", flush=True)
+        logger.warning("Generated new admin token hash; initial password is in web_admin.log")
     else:
         app.config['ADMIN_TOKEN'] = token
         app.config['ADMIN_SALT'] = salt
