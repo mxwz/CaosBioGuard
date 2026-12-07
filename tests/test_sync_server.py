@@ -107,6 +107,32 @@ class SyncReceiverTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()['data'], [])
 
+    def test_resolve_queues_command_and_ack_closes_conflict(self):
+        cid = self.inbox.record_conflict('张三\x00admin', 'both_modified',
+                                         {'groups': 'vip'}, {'groups': 'all'},
+                                         device_id='edge-1')
+        with self.client.session_transaction() as sess:
+            sess['user'] = 'admin'
+        resp = self.client.post(f'/api/sync/conflicts/{cid}/resolve',
+                                json={'resolution': 'keep_local'})
+        self.assertEqual(resp.get_json()['status'], 'queued')
+        self.assertEqual(self.inbox.get_conflict(cid)['status'], 'pending')
+
+        cmds = self.inbox.take_commands('edge-1')
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0]['payload']['conflict_id'], cid)
+        self.inbox.ack_command(cmds[0]['id'], True, 'ok')
+        self.assertEqual(self.inbox.get_conflict(cid)['status'], 'resolved')
+
+    def test_manual_resolution_closes_without_command(self):
+        cid = self.inbox.record_conflict('李四\x00admin', 'both_modified', {}, {})
+        with self.client.session_transaction() as sess:
+            sess['user'] = 'admin'
+        resp = self.client.post(f'/api/sync/conflicts/{cid}/resolve',
+                                json={'resolution': 'manual'})
+        self.assertEqual(resp.get_json()['status'], 'ok')
+        self.assertEqual(self.inbox.get_conflict(cid)['status'], 'resolved')
+
 
 if __name__ == '__main__':
     unittest.main()

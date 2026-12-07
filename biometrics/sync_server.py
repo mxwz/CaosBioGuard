@@ -49,6 +49,18 @@ CREATE TABLE IF NOT EXISTS conflict_audit (
     resolution TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_conflict_status ON conflict_audit(status, created_at);
+CREATE TABLE IF NOT EXISTS sync_commands (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id TEXT NOT NULL DEFAULT '',
+    type TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    result TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0,
+    delivered_at REAL NOT NULL DEFAULT 0,
+    acked_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_command_device ON sync_commands(device_id, status, created_at);
 '''
 
 
@@ -160,6 +172,66 @@ class SyncInbox:
                 (time.time(), resolution, int(conflict_id)))
         return bool(cur.rowcount)
 
+    def get_conflict(self, conflict_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM conflict_audit WHERE id=?',
+                               (int(conflict_id),)).fetchone()
+        return dict(row) if row else None
+
+    def enqueue_command(self, device_id: str, cmd_type: str, payload: Dict[str, Any]) -> int:
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                'INSERT INTO sync_commands(device_id, type, payload, status, created_at)'
+                ' VALUES(?,?,?,?,?)',
+                (device_id or '', cmd_type, json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                 'pending', time.time()))
+            return int(cur.lastrowid)
+
+    def take_commands(self, device_id: str, limit: int = 20) -> List[Dict[str, Any]]:
+        now = time.time()
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM sync_commands WHERE device_id=? AND status IN ('pending','delivered')"
+                ' ORDER BY id ASC LIMIT ?', (device_id, int(limit))).fetchall()
+            ids = [r['id'] for r in rows]
+            if ids:
+                conn.executemany(
+                    "UPDATE sync_commands SET status='delivered', delivered_at=?"
+                    " WHERE id=? AND status='pending'",
+                    [(now, i) for i in ids])
+        out = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item['payload'] = json.loads(item.get('payload') or '{}')
+            except Exception:
+                item['payload'] = {}
+            out.append(item)
+        return out
+
+    def ack_command(self, command_id: int, ok: bool, message: str = '') -> bool:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM sync_commands WHERE id=?',
+                               (int(command_id),)).fetchone()
+            if not row:
+                return False
+            status = 'acked' if ok else 'failed'
+            conn.execute(
+                'UPDATE sync_commands SET status=?, result=?, acked_at=? WHERE id=?',
+                (status, message[:2000], time.time(), int(command_id)))
+            if ok:
+                try:
+                    payload = json.loads(row['payload'] or '{}')
+                except Exception:
+                    payload = {}
+                cid = payload.get('conflict_id')
+                if cid:
+                    conn.execute(
+                        "UPDATE conflict_audit SET status='resolved', resolved_at=?, resolution=?"
+                        " WHERE id=? AND status='pending'",
+                        (time.time(), payload.get('resolution') or 'command', int(cid)))
+        return True
+
 
 def _server_secret(config_manager: Any) -> str:
     secret = os.environ.get('CAOS_SYNC_SECRET', '').strip()
@@ -169,6 +241,43 @@ def _server_secret(config_manager: Any) -> str:
         return str((config_manager.get_section('Sync') or {}).get('secret') or '').strip()
     except Exception:
         return ''
+
+
+def _signed_ok(config_manager: Any, raw: str) -> bool:
+    """兼容两套签名：事件用 X-Caos + 整数时间戳，业务请求用 X-Sync + 浮点时间戳。"""
+    secret = _server_secret(config_manager)
+    if not secret:
+        return False
+    candidates = [secret]
+    try:
+        alt = str((config_manager.get_section('Sync') or {}).get('hmac_secret') or '')
+        if alt and alt not in candidates:
+            candidates.append(alt)
+    except Exception:
+        pass
+
+    sync_sig = request.headers.get('X-Sync-Signature')
+    if sync_sig:
+        ts_raw = request.headers.get('X-Sync-Timestamp') or ''
+        try:
+            if abs(time.time() - float(ts_raw)) > 300:
+                return False
+        except ValueError:
+            return False
+        for s in candidates:
+            expected = hmac.new(
+                s.encode('utf-8'), ts_raw.encode('utf-8') + b'.' + raw.encode('utf-8'),
+                hashlib.sha256).hexdigest()
+            if hmac.compare_digest(expected, sync_sig):
+                return True
+        return False
+
+    try:
+        ts = int(request.headers.get('X-Caos-Timestamp') or 0)
+    except ValueError:
+        ts = 0
+    return any(verify_signature(s, ts, raw, request.headers.get('X-Caos-Signature') or '')
+               for s in candidates)
 
 
 def init_sync_receiver(app, config_manager, db_path: str,
@@ -218,40 +327,9 @@ def init_sync_receiver(app, config_manager, db_path: str,
             return jsonify({'status': 'ok', 'data': rows})
 
         raw = request.get_data(as_text=True)
-        try:
-            timestamp = int(request.headers.get('X-Caos-Timestamp')
-                            or request.headers.get('X-Sync-Timestamp') or 0)
-        except ValueError:
-            timestamp = 0
-        secret = _server_secret(config_manager)
-        if not secret:
+        if not _server_secret(config_manager):
             return jsonify({'message': '服务端未配置 [Sync] secret'}), 503
-        signature = (request.headers.get('X-Caos-Signature')
-                     or request.headers.get('X-Sync-Signature') or '')
-        # 端侧 send_signed_request 用的是 [Sync] hmac_secret 且时间戳为浮点字符串；
-        # 事件上报用 [Sync] secret 且时间戳为整数。两种都要能验。
-        candidates = [secret]
-        try:
-            alt = str((config_manager.get_section('Sync') or {}).get('hmac_secret') or '')
-            if alt and alt not in candidates:
-                candidates.append(alt)
-        except Exception:
-            pass
-        if request.headers.get('X-Sync-Signature'):
-            ts_raw = request.headers.get('X-Sync-Timestamp') or ''
-            try:
-                fresh = abs(time.time() - float(ts_raw)) <= 300
-            except ValueError:
-                fresh = False
-            ok = fresh and any(
-                hmac.compare_digest(
-                    hmac.new(
-                        s.encode('utf-8'), ts_raw.encode('utf-8') + b'.' + raw.encode('utf-8'),
-                        hashlib.sha256).hexdigest(), signature)
-                for s in candidates)
-        else:
-            ok = any(verify_signature(s, timestamp, raw, signature) for s in candidates)
-        if not ok:
+        if not _signed_ok(config_manager, raw):
             return jsonify({'message': '签名校验失败'}), 401
         body = json.loads(raw or '{}')
         key = str(body.get('object_key') or '').strip()
@@ -268,8 +346,44 @@ def init_sync_receiver(app, config_manager, db_path: str,
         if 'user' not in session:
             return jsonify({'message': 'Unauthorized'}), 401
         data = request.get_json(silent=True) or {}
-        ok = store.resolve_conflict(conflict_id, str(data.get('resolution') or ''))
+        resolution = str(data.get('resolution') or '')
+        row = store.get_conflict(conflict_id)
+        if not row:
+            return jsonify({'message': '冲突不存在'}), 404
+        # 真正要改数据的裁决，下发给边缘执行；执行 ack 后才标 resolved。
+        if resolution in ('keep_local', 'use_remote') and row.get('device_id'):
+            cmd_id = store.enqueue_command(
+                row['device_id'], 'face_conflict_resolve',
+                {'conflict_id': int(conflict_id), 'object_key': row['object_key'],
+                 'resolution': resolution})
+            return jsonify({'status': 'queued', 'command_id': cmd_id})
+        ok = store.resolve_conflict(conflict_id, resolution)
         return jsonify({'status': 'ok' if ok else 'ignored'})
+
+    @app.route('/api/sync/commands', methods=['GET'])
+    def api_sync_commands():
+        """边缘轮询待执行命令（签名）。"""
+        raw = request.get_data(as_text=True)
+        if not _server_secret(config_manager):
+            return jsonify({'message': '服务端未配置 [Sync] secret'}), 503
+        if not _signed_ok(config_manager, raw):
+            return jsonify({'message': '签名校验失败'}), 401
+        device_id = str(request.args.get('device_id') or '').strip()
+        if not device_id:
+            return jsonify({'message': 'device_id 不能为空'}), 400
+        return jsonify({'status': 'ok', 'data': store.take_commands(device_id)})
+
+    @app.route('/api/sync/commands/<int:command_id>/ack', methods=['POST'])
+    def api_sync_command_ack(command_id: int):
+        raw = request.get_data(as_text=True)
+        if not _server_secret(config_manager):
+            return jsonify({'message': '服务端未配置 [Sync] secret'}), 503
+        if not _signed_ok(config_manager, raw):
+            return jsonify({'message': '签名校验失败'}), 401
+        body = json.loads(raw or '{}')
+        ok = store.ack_command(command_id, bool(body.get('ok')),
+                               str(body.get('message') or ''))
+        return jsonify({'status': 'ok' if ok else 'not_found'})
 
     @app.route('/api/sync/settings', methods=['GET', 'POST'])
     def api_sync_settings():

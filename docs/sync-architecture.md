@@ -84,7 +84,7 @@ deleted      墓碑标记（软删除，不物理删）
 - 端侧每 30 秒重读 `config.ini`：后台改完 `[Sync]` 地址/密钥/设备号，终端无需重启即可切换同步目标。
 - 分离部署时云端建议用 systemd `Restart=always` 守护 `web_admin`；边缘端用同一套 launch 看门狗。
 
-## 9. 冲突裁决的执行边界（待实现）
+## 9. 冲突裁决的执行链路（v0.4.24 已实现）
 
 当前 `/api/sync/conflicts` 只记录“本地版本 / 云端版本 / 类型”，`resolve` 只改状态，不直接改库。原因：
 
@@ -100,4 +100,6 @@ deleted      墓碑标记（软删除，不物理删）
 4. 执行结果 `POST /api/sync/commands/<id>/ack`，云端写审计；失败带原因重试。
 5. 只有 ack 成功后才把冲突标为 resolved，避免“页面点了、数据没动”。
 
-在 `sync_commands` 落地前，冲突页面的按钮只做“标记已处理”，不能宣称已自动改库。
+目前 `keep_local` / `use_remote` 会下发 `sync_commands`，边缘 10 秒轮询执行并 ack；ack 成功后冲突才变 resolved。手动“标记已处理”仍保留，用于不需要改库的场景。
+
+

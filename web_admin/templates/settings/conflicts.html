@@ -61,8 +61,9 @@ async function loadConflicts() {
                     <thead><tr><th style="width:22%">字段</th><th>本地版本</th><th>云端版本</th></tr></thead>
                     <tbody>${keys.map(k => renderRow(k, local, remote)).join('')}</tbody>
                 </table>
-                <button class="btn btn-sm btn-outline-primary" onclick="resolveConflict(${item.id}, 'keep_local_manual')">保留本地（标记已处理）</button>
-                <button class="btn btn-sm btn-outline-secondary ms-2" onclick="resolveConflict(${item.id}, 'use_remote_manual')">采用云端（标记已处理）</button>
+                <button class="btn btn-sm btn-outline-primary" onclick="resolveConflict(${item.id}, 'keep_local')">保留本地（下发边缘执行）</button>
+                <button class="btn btn-sm btn-outline-secondary ms-2" onclick="resolveConflict(${item.id}, 'use_remote')">采用云端（下发边缘执行）</button>
+                <div class="form-text mt-2" id="msg_${item.id}"></div>
             </div>
         </div>`;
     }).join('');
@@ -73,7 +74,14 @@ async function resolveConflict(id, resolution) {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({resolution})
     });
-    if (resp.ok) loadConflicts();
+    const data = await resp.json();
+    const box = document.getElementById(`msg_${id}`);
+    if (resp.ok && data.status === 'queued') {
+        box.textContent = '已下发命令，等待边缘执行；执行成功后此条才会消失。';
+        return;
+    }
+    if (resp.ok) { loadConflicts(); }
+    else if (box) { box.textContent = data.message || '操作失败'; }
 }
 loadConflicts();
 </script>
