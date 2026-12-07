@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QTime, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
-from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QComboBox, QDialog,
+from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QComboBox,
                                QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QPushButton, QScrollArea,
                                QSizePolicy, QSlider, QSpinBox, QStackedWidget,
@@ -129,6 +129,8 @@ class AdminConsole(QWidget):
         self._cam_preview_active = False
         # --preview 演示模式没有真实采集线程，管理台也不该去抢设备
         self._hardware_live = not bool(getattr(parent, 'preview', True))
+        self._enroll_host: Optional[QWidget] = None
+        self._enroll_panel: Optional['EnrollPanel'] = None
         self._nav_buttons: List[QPushButton] = []
         self.setAttribute(Qt.WA_StyledBackground, False)
         self._build()
@@ -1138,6 +1140,16 @@ class AdminConsole(QWidget):
 
     def deactivate(self) -> None:
         self._session_timer.stop()
+        # 如果管理台被强制锁定，内部录入层也要一起关掉并释放摄像头
+        panel = self._enroll_panel
+        host = self._enroll_host
+        self._enroll_panel = None
+        self._enroll_host = None
+        if panel is not None:
+            panel.shutdown()
+        if host is not None:
+            host.hide()
+            host.deleteLater()
         # 退出管理台必须释放预览设备，否则识别主视频流开同一台会失败
         self._stop_camera_preview()
         probe = self._probe
@@ -1448,20 +1460,53 @@ class AdminConsole(QWidget):
         if not self._hardware_live:
             self.message.emit('演示模式没有可用摄像头，无法录入', 'warn')
             return
-        # 参数页可能正开着预览线程；录入弹窗要独占设备，先释放它。
+        if self._enroll_host is not None:
+            return
+        # 参数页可能正开着预览线程；录入面板要独占设备，先释放它。
         self._stop_camera_preview()
-        # 弹窗是应用级模态：暂停自动锁定，否则后台会在采集途中被会话计时器踢回识别页。
+        # 录入面板是管理台内部的模态层，不另开系统窗口；暂停自动锁定，避免
+        # 后台在采集途中被会话计时器切回识别页。
         self._session_timer.stop()
-        dialog = EnrollDialog(self, admin_face=admin_face, parent=self)
-        try:
-            accepted = dialog.exec() == QDialog.Accepted
-        finally:
-            if self._session is not None:
-                self._session.touch()
-            self._session_timer.start()
+        host = AdminModalHost(self)
+        host.setGeometry(self.rect())
+        host.setStyleSheet('QWidget#AdminModalHost { background: rgba(0, 0, 0, 115); }')
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(32, 32, 32, 32)
+        layout.addStretch(1)
+        panel = EnrollPanel(self, admin_face=admin_face, parent=host)
+        layout.addWidget(panel, 0, Qt.AlignCenter)
+        layout.addStretch(1)
+        self._enroll_host = host
+        self._enroll_panel = panel
+        panel.accepted.connect(lambda: self._finish_enroll(True))
+        panel.rejected.connect(lambda: self._finish_enroll(False))
+        host.show()
+        host.raise_()
+        panel.start()
+
+    def _finish_enroll(self, accepted: bool) -> None:
+        panel = self._enroll_panel
+        host = self._enroll_host
+        self._enroll_panel = None
+        self._enroll_host = None
+        if panel is not None:
+            panel.shutdown()
+        if host is not None:
+            host.hide()
+            host.deleteLater()
+        if self._session is not None:
+            self._session.touch()
+        self._session_timer.start()
         if accepted:
             self.refresh()
             self.subjectsChanged.emit()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.backdrop.setGeometry(self.rect())
+        self._apply_responsive(self.width())
+        if self._enroll_host is not None:
+            self._enroll_host.setGeometry(self.rect())
 
     # ------------------------------------------------------------------
     def _apply_responsive(self, width: int) -> None:
@@ -1494,28 +1539,46 @@ class AdminConsole(QWidget):
                 else QBoxLayout.Direction.LeftToRight)
         self.updateGeometry()
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self.backdrop.setGeometry(self.rect())
-        self._apply_responsive(self.width())
-
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self.backdrop.setGeometry(self.rect())
         self._apply_responsive(self.width())
 
 
-class EnrollDialog(QDialog):
-    """单帧采集并自动保存。``admin_face=True`` 时写入管理员人脸，而不是通行人员库。
+class AdminModalHost(QWidget):
+    """管理台内部的模态遮罩，不是另开的系统窗口。
 
-    摄像头由弹窗自己持有：进入管理台时 shell 已经释放识别主摄像头，避免
-    “后台还在检测、弹窗却打不开设备”的黑屏。采集成功直接落库并关闭，
-    不再要求先采三帧、再点一次保存。
+    所有录入界面都覆盖在管理台画布上，避免任何情况下把识别页露在弹窗后面。
     """
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setObjectName('AdminModalHost')
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def mousePressEvent(self, event) -> None:
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        event.accept()
+
+    def wheelEvent(self, event) -> None:
+        event.accept()
+
+
+class EnrollPanel(QFrame):
+    """管理台内部的人脸录入面板：单帧采集并自动保存。"""
+
+    accepted = Signal()
+    rejected = Signal()
 
     def __init__(self, console: AdminConsole, admin_face: bool = False,
                  parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent or console)
+        super().__init__(parent)
         self.console = console
         self.admin_face = admin_face
         self._camera = None
@@ -1523,10 +1586,14 @@ class EnrollDialog(QDialog):
         self._latest_frame: Optional[np.ndarray] = None
         self._busy = False
         self._closed = False
-        self.setWindowTitle('录入管理员人脸' if admin_face else '录入人员人脸')
-        self.setModal(True)
-        self.setWindowModality(Qt.WindowModal)
-        self.setMinimumWidth(560)
+        self.setObjectName('AdminEnrollPanel')
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        theme = THEME_MANAGER.current
+        self.setStyleSheet(
+            f'QFrame#AdminEnrollPanel {{ background:{theme.bg}; '
+            f'border:1px solid {theme.border}; border-radius:18px; }}')
+        self.setMinimumWidth(520)
+        self.setMaximumWidth(640)
         self._build()
 
     def _build(self) -> None:
@@ -1572,19 +1639,23 @@ class EnrollDialog(QDialog):
         cancel = QPushButton('取消')
         cancel.setProperty('class', 'ghost')
         cancel.setMinimumHeight(40)
-        cancel.clicked.connect(self.reject)
+        cancel.clicked.connect(self._reject)
         row.addWidget(self.capture_btn)
         row.addStretch(1)
         row.addWidget(cancel)
         box.addLayout(row)
 
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
+    def start(self) -> None:
+        self.setFocus(Qt.OtherFocusReason)
+        if self.admin_face:
+            self.capture_btn.setFocus(Qt.OtherFocusReason)
+        else:
+            self.name_edit.setFocus(Qt.OtherFocusReason)
         if not self._camera_started:
             self._start_camera()
 
     def _start_camera(self) -> None:
-        """录入弹窗独占摄像头；主采集线程已在 enter_admin 时释放。"""
+        """录入面板独占摄像头；主采集线程已在 enter_admin 时释放。"""
         self._camera_started = True
         try:
             from sideUI.kiosk.workers import CameraWorker
@@ -1665,7 +1736,7 @@ class EnrollDialog(QDialog):
                 return
             self.progress.setText(f'已保存 · 质量 {quality:.2f}')
             self._set_status('已保存，正在返回…')
-            QTimer.singleShot(250, self.accept)
+            QTimer.singleShot(250, self._accept)
 
         def failed(text: str) -> None:
             self._busy = False
@@ -1694,22 +1765,29 @@ class EnrollDialog(QDialog):
             pass
         worker.stop()
         if not worker.wait(3000):
-            print('[camera] 录入弹窗摄像头释放超时', flush=True)
+            print('[camera] 录入面板摄像头释放超时', flush=True)
 
-    def accept(self) -> None:
+    def shutdown(self) -> None:
+        self._closed = True
+        self._stop_camera()
+
+    def _accept(self) -> None:
         if self._closed:
             return
         self._closed = True
         self._stop_camera()
-        super().accept()
+        self.accepted.emit()
 
-    def reject(self) -> None:
+    def _reject(self) -> None:
         if self._closed:
             return
         self._closed = True
         self._stop_camera()
-        super().reject()
+        self.rejected.emit()
 
-    def closeEvent(self, event) -> None:
-        self._stop_camera()
-        super().closeEvent(event)
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key_Escape:
+            self._reject()
+            event.accept()
+            return
+        super().keyPressEvent(event)
