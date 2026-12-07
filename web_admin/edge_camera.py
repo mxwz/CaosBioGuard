@@ -172,7 +172,7 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         if not any(c['active'] for c in cameras):
             # 正在用的那台可能因为被终端独占而探测失败：补一条，别让云端以为丢了
             cameras.append({'backend': backend, 'index': index,
-                            'label': f'{backend.upper()} #{index}', 'detail': '由终端采集',
+                            'label': f'{backend.upper()} #{index}', 'detail': '由端侧采集',
                             'active': True, 'inferred': True})
         return jsonify({
             'ok': True,
@@ -244,7 +244,7 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
             jpeg = _active_shot()
             if jpeg is None:
                 return jsonify({'ok': False,
-                                'message': '终端尚未推送快照（确认端侧 UI 在运行）'}), 503
+                                'message': '端侧界面尚未推送快照（确认界面在运行，演示版同样支持）'}), 503
             resp = _encode(jpeg)
             resp.headers['X-Camera-Source'] = 'live'
             return resp
@@ -340,7 +340,7 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
             ok = bool(ipc.get('ok'))
             return jsonify({'ok': ok, 'applied': bool(ipc.get('applied')),
                             'pending': False, 'transport': 'ipc',
-                            'message': ipc.get('message') or ('已切换' if ok else '终端拒绝了切换'),
+                            'message': ipc.get('message') or ('已切换' if ok else '端侧界面拒绝了切换'),
                             'camera': camera})
 
         try:
@@ -368,7 +368,7 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         if not ack:
             return jsonify({'ok': True, 'applied': None, 'pending': True,
                             'transport': 'file',
-                            'message': '配置已写入并下发，终端尚未回执（可能正在重启采集）',
+                            'message': '配置已写入并下发，端侧界面尚未回执（可能正在重启采集）',
                             'camera': {'backend': backend, 'index': index}})
         ok = bool(ack.get('ok'))
         return jsonify({'ok': ok, 'applied': ok, 'pending': False,

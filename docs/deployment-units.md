@@ -31,6 +31,9 @@ DISPLAY=:0 XAUTHORITY=/home/hakan/.Xauthority \
 - 摄像头：参数页只读展示当前机位（`[Camera] backend/index`，缺省回退旧键），
   另给一个「切换（仅本次运行）」下拉——只重启本进程采集线程、**不写 config.ini**，
   演示完重启即回到配置那台。长期切换一律在 `terminal` 管理台完成。
+- 对外通道与 `terminal` 相同：启动后也发 `dd/live/active.jpg`（云端只读预览）并起
+  `dd/live/ipc.json` 的本机 IPC。所以云端「应用机位」对两版都生效、都有确定回执；
+  区别只在语义——本地按钮“仅本次运行”，云端下发视为**持久意图**（写 `[Camera]` + 立即切换）。
 - 现状：**兼容保留，不再新增功能**。新功能只做在 `terminal`，避免两套界面继续漂移。
 
 临时启动：

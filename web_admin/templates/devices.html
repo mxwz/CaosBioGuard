@@ -327,12 +327,12 @@ function detectCameras(refresh) {
             sel.innerHTML = '';
             (data.cameras || []).forEach(function (c) {
                 var key = c.backend + ':' + c.index;
-                var label = c.label + (c.active ? ' · 使用中' : '') + (c.inferred ? '（由终端采集）' : '');
+                var label = c.label + (c.active ? ' · 使用中' : '') + (c.inferred ? '（由端侧采集）' : '');
                 var opt = new Option(label, key);
                 opt.dataset.key = key;
                 sel.add(opt);
             });
-            var transport = data.ipc ? '本机直连终端 IPC' : '命令文件通道（终端未起 IPC）';
+            var transport = data.ipc ? '本机直连端侧 IPC' : '命令文件通道（端侧未起 IPC）';
             if (data.probing) {
                 st.textContent = '仍在探测中，稍后点「重新检测」可刷新结果 · ' + transport;
             } else {
@@ -368,7 +368,7 @@ function pollSnapshot(key) {
                '?key=' + encodeURIComponent(key) + '&t=' + Date.now();
     shot.onerror = function () {
         var st = document.getElementById('cameraStatus');
-        if (st) { st.textContent = '这台机位当前没有画面（终端未运行或设备被占用）'; }
+        if (st) { st.textContent = '这台机位当前没有画面（端侧界面未运行或设备被占用）'; }
     };
 }
 
@@ -397,8 +397,8 @@ function applyCamera() {
         .then(r => r.json())
         .then(function (data) {
             if (data.ok) {
-                var how = data.transport === 'ipc' ? '本机直连（终端已回报执）'
-                        : (data.pending ? '文件通道（终端未回执，已写入配置）' : '文件通道');
+                var how = data.transport === 'ipc' ? '本机直连（端侧已回报执）'
+                        : (data.pending ? '文件通道（端侧未回执，已写入配置）' : '文件通道');
                 st.textContent = '已切换：' + (data.message || key) + ' · ' + how;
                 stopCameraPoll();
                 detectCameras(false);

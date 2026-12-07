@@ -73,6 +73,74 @@ class KioskUiTests(unittest.TestCase):
         self.assertEqual(page._current, 'palmprint')
         self.assertFalse(page.enroll_btn.isEnabled())
 
+    def test_remote_camera_apply_persists_and_switches(self):
+        """云端下发「应用机位」在演示版同样生效：写配置 + 立即切换 + 确定结果。"""
+        from unittest import mock
+
+        from PySide6.QtCore import QObject, Signal
+
+        class _FakeCamera(QObject):
+            frameReady = Signal(object)
+            statusChanged = Signal(str, bool)
+
+            def __init__(self, index=0, config=None, backend='', parent=None):
+                super().__init__(parent)
+                self.index = int(index)
+                self.backend = backend
+
+            def start(self):
+                return None
+
+            def isRunning(self):
+                return True
+
+            def stop(self):
+                return None
+
+            def wait(self, timeout=0):
+                return True
+
+        class _StubConfig:
+            def __init__(self):
+                self.data = {('Camera', 'backend'): 'usb', ('Camera', 'index'): '0',
+                             ('Kiosk', 'camera_index'): '0'}
+
+            def get(self, section, key, default=''):
+                return self.data.get((section, key), default)
+
+            def get_int(self, section, key, default=0):
+                try:
+                    return int(self.data.get((section, key), default))
+                except (TypeError, ValueError):
+                    return default
+
+            def set(self, section, key, value):
+                self.data[(section, key)] = str(value)
+
+        win = _HeadlessWindow()
+        win.show()
+        win.config = _StubConfig()
+        win._camera = _FakeCamera(0, backend='usb')
+        win._camera_key = ('usb', 0)
+        try:
+            with mock.patch('sideUI.kiosk.app.CameraWorker', _FakeCamera):
+                first = win._apply_camera_command({'backend': 'usb', 'index': 1})
+                self.assertTrue(first['ok'])
+                self.assertTrue(first.get('applied'))
+                self.assertEqual(win._camera_key, ('usb', 1))
+                self.assertEqual(win.config.data[('Camera', 'index')], '1')
+
+                again = win._apply_camera_command({'backend': 'usb', 'index': 1})
+                self.assertTrue(again['ok'])
+                self.assertFalse(again.get('applied'))  # 幂等：不重复重启
+
+            bad = win._apply_camera_command({'backend': 'v4l', 'index': 0})
+            self.assertFalse(bad['ok'])
+        finally:
+            win.close()
+            win.deleteLater()
+            self.app.processEvents()
+
     def test_admin_camera_is_read_only(self):
         """旧 kiosk 界面不再提供机位写入口：只读展示 [Camera]，且保存不回写旧键。"""
         import tempfile

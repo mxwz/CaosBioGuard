@@ -9,10 +9,11 @@ import sys
 import hashlib
 import hmac
 import secrets
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -190,6 +191,15 @@ class KioskWindow(QMainWindow):
         self._demo_kick = QTimer(self)
         self._demo_kick.setSingleShot(True)
         self._demo_kick.timeout.connect(self._start_demo)
+        # 边缘机位对外可见的三件事：运行中的键、低帧率快照、云端「应用机位」通道。
+        # 演示版与终端版走同一套，云端/后台不需要区分界面形态。
+        self._camera_key: Optional[Tuple[str, int]] = None
+        self._live_feed = None
+        self._ipc_server = None
+        self._remote_cmd_last_id = ''
+        self._remote_cmd_timer = QTimer(self)
+        self._remote_cmd_timer.setInterval(1200)
+        self._remote_cmd_timer.timeout.connect(self._poll_remote_camera_cmd)
 
         self.setWindowTitle('Caos BioGuard · 多模态门禁终端')
         self.resize(1440, 900)
@@ -447,14 +457,60 @@ class KioskWindow(QMainWindow):
         self._camera.frameReady.connect(self._on_frame)
         self._camera.statusChanged.connect(self._on_camera_status)
         self._camera.start()
+        self._camera_key = self._resolve_camera_key(self._camera)
+        self._start_edge_camera_io()
         self._demo_waits = 0
         self._demo_fallback.start(1400)
 
-    def _switch_camera_runtime(self, backend: str, index: int) -> None:
-        """演示页的「仅本次运行」换机位：重启本进程采集线程，**不写 config.ini**。
+    # ------------------------------------------------------------------
+    # 边缘机位对外通道：快照 + 本机 IPC（演示版与终端版共用同一套）
+    # ------------------------------------------------------------------
+    def _resolve_camera_key(self, worker: Optional[CameraWorker]) -> Tuple[str, int]:
+        """把配置里的 auto/空 backend 归一到实际枚举用的名字，供云端认机位。"""
+        raw = ''
+        if worker is not None:
+            raw = str(getattr(worker, 'backend', '') or '').strip().lower()
+        if not raw:
+            raw = str(self.config.get('Camera', 'backend', 'auto') or 'auto').strip().lower()
+        if raw in ('', 'auto'):
+            raw = 'usb'
+        index = int(getattr(worker, 'index', 0) or 0)
+        return raw, 0 if raw == 'csi' else index
 
-        长期生效的机位由终端管理台写入 `[Camera]`，这里刻意不落盘：重启程序就回到
-        配置里那台，演示完不会把现场配置改歪。
+    def _start_edge_camera_io(self) -> None:
+        """发布会话快照 + 开本机 IPC：云端预览不再去抢设备，「应用」有确定回执。"""
+        try:
+            from sideUI.terminal.livefeed import LiveSnapshot
+            backend, index = self._camera_key or ('usb', 0)
+            self._live_feed = LiveSnapshot(backend=backend, index=index,
+                                           interval=0.8, width=480)
+        except Exception as exc:
+            self._live_feed = None
+            print(f'[kiosk] 快照发布不可用，云端预览会退回临时取帧：{exc}', flush=True)
+        try:
+            from sideUI.terminal.ipc import CameraIpcServer
+            self._ipc_server = CameraIpcServer(self._ipc_camera_apply)
+            self._ipc_server.start()
+        except Exception as exc:
+            self._ipc_server = None
+            print(f'[kiosk] 本机机位通道启动失败，云端只能走命令文件：{exc}', flush=True)
+        self._remote_cmd_timer.start()
+
+    def _persist_camera(self, backend: str, index: int) -> None:
+        """云端下发视为持久意图：写 [Camera]，并保留旧键镜像供回退版本读取。"""
+        try:
+            self.config.set('Camera', 'backend', backend)
+            self.config.set('Camera', 'index', str(int(index)))
+            self.config.set('Kiosk', 'camera_index', str(int(index)))
+        except Exception as exc:
+            print(f'[kiosk] 机位配置写入失败：{exc}', flush=True)
+
+    def _switch_camera_runtime(self, backend: str, index: int,
+                               persist: bool = False) -> None:
+        """换机位：重启本进程采集线程。
+
+        本地按钮传 ``persist=False``（仅本次运行，演示完不污染现场配置）；
+        云端「应用机位」传 ``persist=True``——云端点了应用，现场就该是最终状态。
         """
         if getattr(self, '_shutting_down', False):
             return
@@ -481,9 +537,85 @@ class KioskWindow(QMainWindow):
         worker.statusChanged.connect(self._on_camera_status)
         self._camera = worker
         worker.start()
+        self._camera_key = self._resolve_camera_key(worker)
+        if self._live_feed is not None:
+            self._live_feed.set_camera(*self._camera_key)
+        if persist:
+            self._persist_camera(self._camera_key[0], self._camera_key[1])
         self._demo_waits = 0
         self._demo_fallback.start(1600)
-        self.toast_message(f'本次运行已切换到 {backend or "auto"} #{index}（未写入配置）', 'info')
+        if persist:
+            self.toast_message(f'云端已应用机位 {self._camera_key[0]} #{self._camera_key[1]}'
+                               '（已写入配置）', 'info')
+        else:
+            self.toast_message(f'本次运行已切换到 {backend or "auto"} #{index}（未写入配置）',
+                               'info')
+
+    def _ipc_camera_apply(self, cmd: Dict) -> Dict:
+        """本机 IPC 入口（跑在 IPC 线程）：派回 UI 线程执行，等结果再回复。"""
+        done = threading.Event()
+        box: Dict = {}
+
+        def run() -> None:
+            try:
+                box['result'] = self._apply_camera_command(cmd)
+            except Exception as exc:
+                box['result'] = {'ok': False, 'message': f'执行失败：{exc}'}
+            finally:
+                done.set()
+
+        QTimer.singleShot(0, self, run)
+        if not done.wait(timeout=5.0):
+            return {'ok': False, 'message': '演示版忙，5 秒内没完成切换'}
+        return box.get('result') or {'ok': False, 'message': '没有拿到执行结果'}
+
+    def _apply_camera_command(self, cmd: Dict) -> Dict:
+        """在 UI 线程执行云端命令：校验 → 写配置 → 热切换；同机位不重复重启。"""
+        backend = str(cmd.get('backend') or 'usb').strip().lower()
+        if backend not in ('usb', 'csi', 'gstreamer'):
+            return {'ok': False, 'message': f'不支持的 backend: {backend}'}
+        try:
+            index = int(cmd.get('index') or 0)
+        except (TypeError, ValueError):
+            return {'ok': False, 'message': 'index 必须是整数'}
+        if backend == 'csi':
+            index = 0
+        if getattr(self, '_shutting_down', False):
+            return {'ok': False, 'message': '演示版正在退出，未执行切换'}
+        camera = {'backend': backend, 'index': index}
+        running = self._camera is not None and self._camera.isRunning()
+        if (backend, index) == self._camera_key and running:
+            self._persist_camera(backend, index)
+            return {'ok': True, 'applied': False, 'camera': camera,
+                    'message': f'已经是当前机位（{backend} #{index}），未重启采集'}
+        self._switch_camera_runtime(backend, index, persist=True)
+        return {'ok': True, 'applied': True, 'camera': camera,
+                'message': f'已切换到 {backend} #{index}，采集线程重启中'}
+
+    def _poll_remote_camera_cmd(self) -> None:
+        """IPC 起不来时的降级通道：轮询命令文件 → 执行 → 写回执。"""
+        if getattr(self, '_shutting_down', False):
+            return
+        try:
+            from sideUI.terminal.livefeed import poll_command, write_ack
+        except Exception:
+            return
+        try:
+            cmd = poll_command(self._remote_cmd_last_id)
+        except Exception:
+            return
+        if not cmd:
+            return
+        cmd_id = str(cmd.get('id') or '')
+        self._remote_cmd_last_id = cmd_id
+        result = self._apply_camera_command(cmd)
+        try:
+            write_ack(cmd_id, bool(result.get('ok')),
+                      str(result.get('message') or ''),
+                      str(result.get('camera', {}).get('backend') or cmd.get('backend') or ''),
+                      int(result.get('camera', {}).get('index', cmd.get('index', 0)) or 0))
+        except Exception:
+            pass
 
     def _start_demo(self, interim: bool = False) -> None:
         """起内置演示画面。
@@ -597,6 +729,8 @@ class KioskWindow(QMainWindow):
         if self._demo is not None:
             self._stop_demo()
             self._set_camera_state(True)
+        if self._live_feed is not None:
+            self._live_feed.publish(frame)
         self._frame_count += 1
         if self._frame_count % 2 == 0 and self._inference is not None:
             self._inference.submit(frame)
@@ -746,9 +880,21 @@ class KioskWindow(QMainWindow):
     def closeEvent(self, event):
         self._shutting_down = True
         for timer in (self._demo_fallback, self._demo_kick, self._result_clear_timer,
-                      self._stats_timer, self._fps_timer, self._clock):
+                      self._stats_timer, self._fps_timer, self._clock,
+                      getattr(self, '_remote_cmd_timer', None)):
             try:
                 timer.stop()
+            except Exception:
+                pass
+        if getattr(self, '_ipc_server', None) is not None:
+            try:
+                self._ipc_server.stop()
+            except Exception:
+                pass
+            self._ipc_server = None
+        if getattr(self, '_live_feed', None) is not None:
+            try:
+                self._live_feed.clear()
             except Exception:
                 pass
         for worker in (self._inference, self._camera, self._demo):
