@@ -173,16 +173,35 @@ def main() -> int:
     kind = (args.ui or _value(config, 'UI', 'app', 'terminal')).strip().lower()
     if kind not in ('terminal', 'kiosk', 'web'):
         kind = 'terminal'
+
+    raw_services = _value(config, 'Deployment', 'services', '').strip()
+    if raw_services:
+        services = {s.strip().lower() for s in raw_services.split(',') if s.strip()}
+    else:
+        # 旧配置没有 services：沿用“UI + 本地后台”的行为
+        services = {'cloud', 'edge'}
+    has_edge = 'edge' in services
+    has_cloud = 'cloud' in services
+    if args.ui == 'web':
+        has_edge, has_cloud = False, True
+    if not has_edge and not has_cloud:
+        print('[launch] [Deployment] services 为空或非法（cloud/edge）', flush=True)
+        return 2
+    if not has_edge:
+        kind = 'web'
     try:
         port = int(_value(config, 'WebAdmin', 'port', '6100'))
     except ValueError:
         port = 6100
 
-    print(f'[launch] root={ROOT} ui={kind} port={port} autostart={args.autostart}')
+    print(f'[launch] root={ROOT} services={",".join(sorted(services))} '
+          f'ui={kind} port={port} autostart={args.autostart}', flush=True)
 
-    web_proc = None if (args.no_web or kind == 'web') else start_web_admin(port)
+    # 云端服务需要后台；边缘服务需要本地后台（除非明确 --no-web）。
+    need_web = has_cloud or (has_edge and not args.no_web)
+    web_proc = start_web_admin(port) if need_web else None
     if kind == 'web':
-        start_web_admin(port)  # 前台语义：只起后台，等它结束
+        print('[launch] 仅云端服务：后台已启动，无终端 UI', flush=True)
         return 0
 
     holder = {'proc': web_proc}

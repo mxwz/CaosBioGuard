@@ -49,7 +49,7 @@ app = terminal
 [Deployment]
 operation_mode = online
 network_scope = lan
-topology = integrated
+services = cloud,edge
 
 [Camera]
 backend = auto
@@ -107,7 +107,7 @@ def ensure_config() -> None:
                    'color': 'auto', 'fourcc': 'MJPG'},
         'Startup': {'autostart': '0', 'force_fullscreen': '1'},
         'WebAdmin': {'host': '0.0.0.0', 'port': '6100', 'protocol': 'http'},
-        'Deployment': {'operation_mode': 'online', 'network_scope': 'lan', 'topology': 'integrated'},
+        'Deployment': {'operation_mode': 'online', 'network_scope': 'lan', 'services': 'cloud,edge'},
         # 云边一体：端侧默认走本机回环访问同机管理服务，管理服务监听 0.0.0.0 对外
         'Sync': {'endpoint': 'http://127.0.0.1:6100/api/sync/events',
                  'device_id': 'caos-terminal-01', 'secret': ''},
@@ -223,3 +223,4 @@ def main() -> int:
 
 if __name__ == '__main__':
     raise SystemExit(main())
+

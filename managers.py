@@ -160,6 +160,25 @@ class ConfigManager:
         with open(self.config_path, 'w', encoding='utf-8') as f:
             self.config.write(f)
 
+    def get_services(self):
+        """本机启用的部署服务：cloud / edge 的集合。缺省视为两者都开（兼容旧配置）。"""
+        self.config.read(self.config_path, encoding='utf-8')
+        raw = self.config.get('Deployment', 'services', fallback='')
+        if not raw.strip():
+            return {'cloud', 'edge'}
+        return {s.strip().lower() for s in raw.split(',') if s.strip()}
+
+    def has_service(self, name):
+        return name in self.get_services()
+
+    def set_services(self, services):
+        values = sorted({str(s).strip().lower() for s in services if str(s).strip()})
+        if 'Deployment' not in self.config:
+            self.config['Deployment'] = {}
+        self.config['Deployment']['services'] = ','.join(values)
+        with open(self.config_path, 'w', encoding='utf-8') as f:
+            self.config.write(f)
+
     def get_mode(self):
         self.config.read(self.config_path, encoding='utf-8')
         return self.config.get('General', 'Mode', fallback='Test')
