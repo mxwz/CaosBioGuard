@@ -325,6 +325,60 @@
     {% block content %}{% endblock %}
 </div>
 
+<!-- 首次登录引导：说明「这是什么/现在什么模式/要不要配云端」，可跳过，之后在常规设置里改 -->
+<div class="modal fade" id="caosOnboarding" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="fas fa-compass me-2"></i> 欢迎使用 Caos BioGuard 管理后台</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body">
+        <p class="mb-3">这个后台是<b>门禁终端的管理端</b>：看通行记录、管人脸库、改终端设置。终端和后台可以装在同一台机器（一体化），也可以分开部署（边缘端连云端）。</p>
+        <div class="row g-3">
+          <div class="col-md-4">
+            <div class="border rounded p-3 h-100">
+              <div class="fw-bold mb-1">① 单机模式（默认）</div>
+              <div class="small text-muted">终端 + 后台同机，数据只存本机 SQLite。不配任何数据库也能用，适合单点门禁。</div>
+            </div>
+          </div>
+          <div class="col-md-4">
+            <div class="border rounded p-3 h-100">
+              <div class="fw-bold mb-1">② 云边一体</div>
+              <div class="small text-muted">后台在本机对外提供服务，终端走 127.0.0.1 上报；外部电脑用本机局域网地址访问后台。</div>
+            </div>
+          </div>
+          <div class="col-md-4">
+            <div class="border rounded p-3 h-100">
+              <div class="fw-bold mb-1">③ 云边分离</div>
+              <div class="small text-muted">云端单独部署，多台终端连同一个云端；云端建议 MySQL，边缘端只存 SQLite 缓存与待同步队列。</div>
+            </div>
+          </div>
+        </div>
+        <div class="alert alert-secondary mt-3 mb-0 small">
+          暂时不配云端也没关系：系统会按单机模式运行，事件先入本机队列；等配好地址和密钥后再补传。
+          配置入口在「设置 → 常规设置 → 云边同步」，可随时修改或跳过。
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">先跳过，按单机模式用</button>
+        <a class="btn btn-primary" href="{{ url_for('settings_general') }}">去配置云边同步</a>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+  window.addEventListener('load', function () {
+    if (localStorage.getItem('caos_onboarding_v1')) return;
+    var el = document.getElementById('caosOnboarding');
+    if (!el || typeof bootstrap === 'undefined') return;
+    new bootstrap.Modal(el).show();
+    el.addEventListener('hidden.bs.modal', function () {
+      localStorage.setItem('caos_onboarding_v1', '1');
+    });
+  });
+</script>
+
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
 <script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>

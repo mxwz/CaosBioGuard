@@ -832,10 +832,13 @@ class StatusBar(QWidget):
                           max(40, self.width() * 0.62 - 14 - self._right_reserved),
                           self.height()),
                    Qt.AlignRight | Qt.AlignVCenter, self._right)
-        # 中间状态灯：引擎 / 相机 / 云边
+        # 中间状态灯：引擎 / 相机 / 云边（灯下各一个字，现场一眼对上）
         if self.width() > 520:
-            cx = self.width() * 0.5 - 22
-            cy = self.height() / 2
+            labels = {'engine': '脸', 'camera': '摄', 'cloud': '云'}
+            spacing = 26
+            cx = self.width() * 0.5 - spacing
+            cy = self.height() * 0.40
+            p.setFont(_font(max(7, m.tiny - 2), QFont.Weight.Normal, 0.2))
             for key in ('engine', 'camera', 'cloud'):
                 state = self._dots_state.get(key, 'idle')
                 color = getattr(theme, STATUS_COLORS.get(state, 'text_faint'))
@@ -844,7 +847,10 @@ class StatusBar(QWidget):
                 p.drawEllipse(QRectF(cx - 4, cy - 4, 8, 8))
                 p.setBrush(_c(color, 230))
                 p.drawEllipse(QRectF(cx - 2.2, cy - 2.2, 4.4, 4.4))
-                cx += 22
+                p.setPen(_c(theme.text_faint, 215))
+                p.drawText(QRectF(cx - 12, cy + 5, 24, max(1, self.height() - cy - 6)),
+                           Qt.AlignHCenter | Qt.AlignTop, labels[key])
+                cx += spacing
         p.end()
 
 
