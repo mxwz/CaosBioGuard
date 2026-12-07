@@ -628,6 +628,20 @@ curl -s http://127.0.0.1:6100/api/sync/stats
 - 云端必须能路由到边缘 6100；
 - 跨 NAT/公网通常不可用，需要 VPN/专线或命令队列方案。
 
+### 9.4 迁移
+
+源码不是数据。迁移按三层做：
+
+1. 源码：新机 `git clone` + `git lfs pull`，不复制 `.venv`（OS/架构不通用）；
+2. 配置：复制 `config.ini` 后改 `services`/`cloud_id`/`device_id`/endpoint，保留 `[Security] encryptionkey`；
+3. 数据：停机后整体迁 `dd/`、`sideUI/face_images/`、`web_admin/uploads/`；不能停机用 `sqlite3 .backup`，不要只拷主 `.db`。
+
+云端：备份 `dd/` + MySQL（`mysqldump --single-transaction`）+ R2/S3；新云端 `services=cloud`、唯一 `cloud_id`、沿用 secret；所有边缘改 endpoint 后再下线旧云端。
+
+边缘：换硬件保留身份就沿用 `device_id`，并先清空/迁移 `sync_outbox.db`；新身份就换 `device_id`。同一 `device_id` 不要两台同时在线。
+
+不要迁 `dd/instance.lock`、`dd/instance.json`、`dd/launcher_blocked.json`。不要用边缘的 `dd/records.db` 覆盖云端 MySQL。
+
 ---
 
 ## 10. Agent 输出模板

@@ -72,24 +72,6 @@
                 </a>
             </div>
         </div>
-
-        <div class="card mt-4">
-            <div class="card-header">
-                <i class="fas fa-heartbeat me-2"></i> 服务运维
-            </div>
-            <div class="card-body">
-                <div class="mb-2" id="sys_status">正在检查...</div>
-                <button class="btn btn-outline-danger" type="button" onclick="wakeStack(this)" id="wake_btn" disabled>
-                    <i class="fas fa-power-off me-2"></i> 一键唤醒（清熔断并重启）
-                </button>
-                <div class="form-text mt-2">
-                    适用于终端或后台反复崩溃被熔断、自动重启已停止的情况。
-                    若整个服务都打不开，后台按钮也失效，只能 SSH 执行
-                    <code>bash deploy/pi/wake.sh</code>。
-                </div>
-                <div class="form-text" id="wake_msg"></div>
-            </div>
-        </div>
     </div>
 </div>
 
@@ -124,40 +106,6 @@ async function saveSyncSettings() {
     document.getElementById('sync_generate').checked = false;
     loadSyncSettings();
 }
-async function loadSystemStatus() {
-    const resp = await fetch('/api/system/status');
-    if (!resp.ok) return;
-    const data = await resp.json();
-    const el = document.getElementById('sys_status');
-    if (data.blocked) {
-        el.className = 'mb-2 text-danger';
-        el.textContent = '已熔断：' + (data.blocked.reason || '未知原因') + '（自动重启已停止）';
-    } else {
-        el.className = 'mb-2 text-success';
-        el.textContent = '运行正常，未触发熔断';
-    }
-    const wakeBtn = document.getElementById('wake_btn');
-    const wakeMsg = document.getElementById('wake_msg');
-    if (data.can_wake) {
-        wakeBtn.disabled = false;
-    } else {
-        wakeBtn.disabled = true;
-        wakeBtn.textContent = '一键唤醒（当前环境不支持）';
-        wakeMsg.textContent = data.platform === 'win32'
-            ? 'Windows 请关闭启动窗口后重新运行 python deploy\\start.py。'
-            : '当前环境没有 deploy/pi/wake.sh，请手动重启。';
-    }
-}
-async function wakeStack(btn) {
-    btn.disabled = true;
-    document.getElementById('wake_msg').textContent = '正在下发唤醒指令...';
-    const resp = await fetch('/api/system/wake', {method: 'POST'});
-    const data = await resp.json();
-    document.getElementById('wake_msg').textContent = data.message || '已下发';
-    if (resp.ok) setTimeout(() => location.reload(), 12000);
-    else btn.disabled = false;
-}
-loadSystemStatus();
 loadSyncSettings();
 </script>
 {% endblock %}

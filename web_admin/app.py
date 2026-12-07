@@ -468,46 +468,6 @@ def health():
                     'services': services, 'cloud_id': cloud_id})
 
 
-@app.route('/api/system/status')
-def api_system_status():
-    """运维状态：是否被崩溃熔断、后台是否在跑。需登录。"""
-    if 'user' not in session:
-        return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    block_path = os.path.join(root, 'dd', 'launcher_blocked.json')
-    blocked = None
-    if os.path.exists(block_path):
-        try:
-            import json as _json
-            with open(block_path, encoding='utf-8') as fh:
-                blocked = _json.load(fh)
-        except Exception:
-            blocked = {'reason': '熔断标记存在（内容无法解析）'}
-    return jsonify({'ok': True, 'blocked': blocked,
-                    'can_wake': sys.platform.startswith('linux')
-                    and os.path.exists(os.path.join(root, 'deploy', 'pi', 'wake.sh')),
-                    'platform': sys.platform})
-
-
-@app.route('/api/system/wake', methods=['POST'])
-def api_system_wake():
-    """后台一键唤醒：清熔断 + 重启整栈。延迟 1 秒执行，先把响应返回给浏览器。"""
-    if 'user' not in session:
-        return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    script = os.path.join(root, 'deploy', 'pi', 'wake.sh')
-    if not os.path.exists(script):
-        return jsonify({'ok': False, 'message': '当前环境没有 wake.sh（分离部署请在边缘端执行）'}), 400
-    import subprocess
-    try:
-        subprocess.Popen(['bash', '-c', f'sleep 1; bash "{script}"'],
-                         cwd=root, start_new_session=True,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception as exc:
-        return jsonify({'ok': False, 'message': f'启动失败：{exc}'}), 500
-    return jsonify({'ok': True, 'message': '已下发唤醒指令，约 10 秒后刷新页面'})
-
-
 @app.before_request
 def check_auth():
     """Check authentication before request"""
