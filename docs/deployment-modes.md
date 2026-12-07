@@ -132,7 +132,7 @@ CaosBioGuard/
 
 | 场景 | 必须拉取 | 可以不拉 | 说明 |
 |---|---|---|---|
-| 仅云端 | `web_admin/`、`biometrics/`、`managers.py`、`deployment.py`、`models/`、`notify/`、`registry/`、`agent_tools/`、`deploy/launch.py`、`requirements/` | `sideUI/`、`deploy/pi/`、`hardware/`、`mobile/`、`x2000/` | 当前 `web_admin/edge_camera.py` 会延迟导入 `sideUI.terminal.camera`，若云端也要用相机页，必须带 `sideUI/terminal/camera.py`；彻底解耦后可去掉 |
+| 仅云端 | `web_admin/`、`biometrics/`、`managers.py`、`deployment.py`、`models/`、`notify/`、`registry/`、`agent_tools/`、`deploy/launch.py`、`requirements/` | `sideUI/`、`deploy/pi/`、`hardware/`、`mobile/`、`x2000/` | 云端摄像头页只代理到边缘 `/api/edge/cameras/*`，不在云端打开本地相机，因此不需要 `sideUI/`；相机探测与切机位由边缘执行 |
 | 仅边缘 | `sideUI/`、`web_admin/`、`biometrics/`、`managers.py`、`deployment.py`、`models/`、`notify/`、`registry/`、`agent_tools/`、`deploy/pi/`、`requirements/` | `deploy/Dockerfile.web`、云端部署文档 | 边缘必须带 `web_admin/`，否则本地后台起不来，无法离线增删改查人脸库 |
 | 边缘+云端同机 | 完整仓库 | 无 | 一套进程树、一套库 |
 | 混合的主机器 | 完整仓库 | 无 | 同时承担两个服务 |
@@ -217,3 +217,4 @@ python deployment.py
 ```
 
 输出会显示 `services`、能力、警告和错误；退出码 0 表示无阻断错误。
+
