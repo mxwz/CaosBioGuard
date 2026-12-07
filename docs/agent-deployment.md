@@ -271,6 +271,16 @@ tail -50 logs/web_admin.log
 - 边缘 outbox 是否在补传；
 - 云端是否收到事件。
 
+初始管理员密码：只在 `[WebAdmin] Token/Salt` 为空、首次启动时随机生成，日志行是 `WEB ADMIN INITIAL PASSWORD:`。让用户在**云端机器**执行（不要把密码回显到聊天）：
+
+```bash
+grep -n "WEB ADMIN INITIAL PASSWORD" logs/web_admin.log | tail -1
+# systemd：sudo journalctl -u caos-cloud --no-pager | grep "WEB ADMIN INITIAL PASSWORD" | tail -1
+# Docker：docker logs <容器名> 2>&1 | grep "WEB ADMIN INITIAL PASSWORD" | tail -1
+```
+
+如果日志没有这行，说明已有 `Token/Salt`（迁移沿用旧密码）或日志被清空；不要反复重启，按小白指南 5.3 重置。只有浏览器、没有机器访问权限时，当前版本无法查初始密码。
+
 ### Step 6：报告
 
 按第 10 节模板输出，不要只说“已完成”。
