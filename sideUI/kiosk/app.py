@@ -200,6 +200,10 @@ class KioskWindow(QMainWindow):
         self._remote_cmd_timer = QTimer(self)
         self._remote_cmd_timer.setInterval(1200)
         self._remote_cmd_timer.timeout.connect(self._poll_remote_camera_cmd)
+        # 演示模式下没有真实画面：只把“当前是演示”写进 active.json，不发假快照
+        self._demo_announce_timer = QTimer(self)
+        self._demo_announce_timer.setInterval(2000)
+        self._demo_announce_timer.timeout.connect(self._announce_demo_mode)
 
         self.setWindowTitle('Caos BioGuard · 多模态门禁终端')
         self.resize(1440, 900)
@@ -452,6 +456,16 @@ class KioskWindow(QMainWindow):
         self._inference.statusChanged.connect(self._on_engine_status)
         self._inference.start()
 
+        if self._camera_mode() == 'demo':
+            # 默认形态：没有真实摄像头，直接播内置动画。不去试探设备，
+            # 免得开机就为"可能不存在的 USB 摄像头"等 1.4 秒再回退。
+            self._camera = None
+            self._camera_key = ('demo', 0)
+            self._start_edge_camera_io()
+            self._start_demo()
+            self._set_camera_state(False)
+            return
+
         self._camera = CameraWorker(self.config.get_int('Kiosk', 'camera_index', 0),
                                     config=self.config)
         self._camera.frameReady.connect(self._on_frame)
@@ -461,6 +475,20 @@ class KioskWindow(QMainWindow):
         self._start_edge_camera_io()
         self._demo_waits = 0
         self._demo_fallback.start(1400)
+
+    def _camera_mode(self) -> str:
+        """演示版默认走内置动画；只有显式配成 live 或云端应用过真实机位才开设备。"""
+        mode = str(self.config.get('Kiosk', 'camera_mode', 'demo') or 'demo').strip().lower()
+        return 'live' if mode == 'live' else 'demo'
+
+    def _announce_demo_mode(self) -> None:
+        """演示模式也对外声明状态：云端据此显示"演示中"，而不是以为有台相机在用。"""
+        if self._live_feed is None:
+            return
+        try:
+            self._live_feed.announce()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # 边缘机位对外通道：快照 + 本机 IPC（演示版与终端版共用同一套）
@@ -482,8 +510,12 @@ class KioskWindow(QMainWindow):
         try:
             from sideUI.terminal.livefeed import LiveSnapshot
             backend, index = self._camera_key or ('usb', 0)
-            self._live_feed = LiveSnapshot(backend=backend, index=index,
+            mode = 'demo' if backend == 'demo' else 'live'
+            self._live_feed = LiveSnapshot(backend=backend, index=index, mode=mode,
                                            interval=0.8, width=480)
+            if mode == 'demo':
+                self._live_feed.announce()
+                self._demo_announce_timer.start()
         except Exception as exc:
             self._live_feed = None
             print(f'[kiosk] 快照发布不可用，云端预览会退回临时取帧：{exc}', flush=True)
@@ -497,41 +529,72 @@ class KioskWindow(QMainWindow):
         self._remote_cmd_timer.start()
 
     def _persist_camera(self, backend: str, index: int) -> None:
-        """云端下发视为持久意图：写 [Camera]，并保留旧键镜像供回退版本读取。"""
+        """云端下发视为持久意图：写 [Camera] / [Kiosk] camera_mode。
+
+        切回演示时只改 camera_mode，保留 [Camera] 里最后一台真实机位，
+        下次从演示切回真实时还有目标可选。
+        """
         try:
+            if backend == 'demo':
+                self.config.set('Kiosk', 'camera_mode', 'demo')
+                return
+            self.config.set('Kiosk', 'camera_mode', 'live')
             self.config.set('Camera', 'backend', backend)
             self.config.set('Camera', 'index', str(int(index)))
             self.config.set('Kiosk', 'camera_index', str(int(index)))
         except Exception as exc:
             print(f'[kiosk] 机位配置写入失败：{exc}', flush=True)
 
+    def _stop_camera_worker(self) -> None:
+        """停掉当前采集线程（设备句柄只归本进程，必须先 join 再回收）。"""
+        old, self._camera = getattr(self, '_camera', None), None
+        if old is None:
+            return
+        try:
+            old.frameReady.disconnect()
+            old.statusChanged.disconnect()
+        except Exception:
+            pass
+        try:
+            old.stop()
+            if not old.wait(3000):
+                old.terminate()
+                old.wait(1000)
+        except Exception:
+            pass
+        old.deleteLater()
+
     def _switch_camera_runtime(self, backend: str, index: int,
                                persist: bool = False) -> None:
-        """换机位：重启本进程采集线程。
+        """换机位：``demo`` 走内置动画，其它值重启采集线程。
 
         本地按钮传 ``persist=False``（仅本次运行，演示完不污染现场配置）；
         云端「应用机位」传 ``persist=True``——云端点了应用，现场就该是最终状态。
         """
         if getattr(self, '_shutting_down', False):
             return
+        backend = (backend or '').strip().lower()
+        self._stop_camera_worker()
         self._stop_demo()
-        old, self._camera = getattr(self, '_camera', None), None
-        if old is not None:
-            try:
-                old.frameReady.disconnect()
-                old.statusChanged.disconnect()
-            except Exception:
-                pass
-            try:
-                old.stop()
-                if not old.wait(3000):
-                    old.terminate()
-                    old.wait(1000)
-            except Exception:
-                pass
-            old.deleteLater()
         self._camera_frames = 0
         self._set_camera_state(False)
+
+        if backend == 'demo':
+            self._camera_key = ('demo', 0)
+            if self._live_feed is not None:
+                self._live_feed.set_camera('demo', 0)
+                self._live_feed.set_mode('demo')
+                self._live_feed.announce()
+            self._demo_announce_timer.start()
+            self._start_demo()
+            if persist:
+                self._persist_camera('demo', 0)
+            self.toast_message('当前为演示模式（内置动画，无真实摄像头）', 'info')
+            return
+
+        if self._live_feed is not None:
+            self._live_feed.set_mode('live')
+        self._demo_announce_timer.stop()
         worker = CameraWorker(int(index), config=self.config, backend=backend, parent=self)
         worker.frameReady.connect(self._on_frame)
         worker.statusChanged.connect(self._on_camera_status)
@@ -572,18 +635,20 @@ class KioskWindow(QMainWindow):
     def _apply_camera_command(self, cmd: Dict) -> Dict:
         """在 UI 线程执行云端命令：校验 → 写配置 → 热切换；同机位不重复重启。"""
         backend = str(cmd.get('backend') or 'usb').strip().lower()
-        if backend not in ('usb', 'csi', 'gstreamer'):
+        if backend not in ('usb', 'csi', 'gstreamer', 'demo'):
             return {'ok': False, 'message': f'不支持的 backend: {backend}'}
         try:
             index = int(cmd.get('index') or 0)
         except (TypeError, ValueError):
             return {'ok': False, 'message': 'index 必须是整数'}
-        if backend == 'csi':
+        if backend in ('csi', 'demo'):
             index = 0
         if getattr(self, '_shutting_down', False):
             return {'ok': False, 'message': '演示版正在退出，未执行切换'}
         camera = {'backend': backend, 'index': index}
         running = self._camera is not None and self._camera.isRunning()
+        if backend == 'demo':
+            running = running or self._demo is not None
         if (backend, index) == self._camera_key and running:
             self._persist_camera(backend, index)
             return {'ok': True, 'applied': False, 'camera': camera,
@@ -881,7 +946,8 @@ class KioskWindow(QMainWindow):
         self._shutting_down = True
         for timer in (self._demo_fallback, self._demo_kick, self._result_clear_timer,
                       self._stats_timer, self._fps_timer, self._clock,
-                      getattr(self, '_remote_cmd_timer', None)):
+                      getattr(self, '_remote_cmd_timer', None),
+                      getattr(self, '_demo_announce_timer', None)):
             try:
                 timer.stop()
             except Exception:

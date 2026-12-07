@@ -116,6 +116,25 @@ class EdgeCameraTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 503)
         self.assertEqual(resp.get_json()['ok'], False)
 
+    def test_demo_mode_reported_and_has_no_snapshot(self):
+        """演示版默认播内置动画：云端要知道"这是演示"，不能补一条假的"使用中"。"""
+        live = self.tmp / 'dd' / 'live'
+        live.mkdir(parents=True, exist_ok=True)
+        (live / 'active.json').write_text(json.dumps(
+            {'backend': 'demo', 'index': 0, 'mode': 'demo', 'ts': time.time()}),
+            encoding='utf-8')
+        with self._auth_env(), patch(
+                'sideUI.terminal.camera.probe_camera_options', return_value=[]):
+            resp = self.client.get('/api/edge/cameras', headers=_sign(self.secret))
+            shot = self.client.get('/api/edge/cameras/snapshot?key=demo:0',
+                                   headers=_sign(self.secret))
+        data = resp.get_json()
+        self.assertEqual(data['mode'], 'demo')
+        self.assertTrue(data['demo'])
+        self.assertEqual(data['active'], {'backend': 'demo', 'index': 0})
+        self.assertEqual(data['cameras'], [])
+        self.assertEqual(shot.status_code, 503)
+
     # ------------------------------------------------------------ 远程应用机位
     def _apply(self, payload: dict, secret: str = None):
         body = json.dumps(payload).encode('utf-8')

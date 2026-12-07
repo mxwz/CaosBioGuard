@@ -30,9 +30,11 @@ class LiveSnapshot:
     """低帧率快照发生器；异常一律吞掉，绝不影响识别主链路。"""
 
     def __init__(self, backend: str = 'usb', index: int = 0,
-                 interval: float = 0.8, width: int = 480) -> None:
+                 interval: float = 0.8, width: int = 480,
+                 mode: str = 'live') -> None:
         self.backend = (backend or 'usb').lower()
         self.index = int(index)
+        self.mode = 'demo' if mode == 'demo' else 'live'
         self.interval = float(interval)
         self.width = int(width)
         self._last = 0.0
@@ -44,12 +46,41 @@ class LiveSnapshot:
         self.index = int(index)
         self._last = 0.0
 
+    def set_mode(self, mode: str) -> None:
+        """切到演示模式时把上一张真实画面删掉，免得云端拿旧图当"正在采集"。"""
+        new = 'demo' if str(mode) == 'demo' else 'live'
+        if new == 'demo' and self.mode != 'demo':
+            try:
+                SHOT_PATH.unlink(missing_ok=True)
+            except Exception:
+                pass
+        self.mode = new
+
+    def _write_meta(self, now: float, width: int = 0) -> None:
+        LIVE_DIR.mkdir(parents=True, exist_ok=True)
+        self._write_atomic(META_PATH, json.dumps({
+            'backend': self.backend, 'index': self.index, 'mode': self.mode,
+            'width': int(width), 'frames': self._frames,
+            'ts': round(now, 3),
+            'describe': ('演示动画' if self.mode == 'demo'
+                         else f'{self.backend.upper()} #{self.index}'),
+        }, ensure_ascii=False).encode('utf-8'))
+
+    def announce(self) -> None:
+        """只写状态不写图：演示模式没有真实画面，但云端需要知道"现在是演示"。"""
+        try:
+            self._write_meta(time.time())
+        except Exception:
+            pass
+
     def _write_atomic(self, path: Path, data: bytes) -> None:
         tmp = path.with_suffix(path.suffix + '.tmp')
         tmp.write_bytes(data)
         os.replace(tmp, path)
 
     def publish(self, frame: Any) -> None:
+        if self.mode == 'demo':
+            return
         now = time.time()
         if now - self._last < self.interval:
             return
@@ -71,12 +102,7 @@ class LiveSnapshot:
             LIVE_DIR.mkdir(parents=True, exist_ok=True)
             self._write_atomic(SHOT_PATH, buf.tobytes())
             self._frames += 1
-            self._write_atomic(META_PATH, json.dumps({
-                'backend': self.backend, 'index': self.index,
-                'width': int(frame.shape[1]), 'frames': self._frames,
-                'ts': round(now, 3),
-                'describe': f'{self.backend.upper()} #{self.index}',
-            }, ensure_ascii=False).encode('utf-8'))
+            self._write_meta(now, int(frame.shape[1]))
         except Exception:
             pass
 

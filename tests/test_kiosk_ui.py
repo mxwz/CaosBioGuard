@@ -136,6 +136,13 @@ class KioskUiTests(unittest.TestCase):
 
             bad = win._apply_camera_command({'backend': 'v4l', 'index': 0})
             self.assertFalse(bad['ok'])
+
+            # 云端也可以把演示机切回内置动画（无真实摄像头）
+            with mock.patch('sideUI.kiosk.app.DemoStreamWorker', _FakeCamera):
+                back_to_demo = win._apply_camera_command({'backend': 'demo', 'index': 0})
+            self.assertTrue(back_to_demo['ok'])
+            self.assertEqual(win._camera_key, ('demo', 0))
+            self.assertEqual(win.config.data[('Kiosk', 'camera_mode')], 'demo')
         finally:
             win.close()
             win.deleteLater()
@@ -169,20 +176,28 @@ class KioskUiTests(unittest.TestCase):
         page = AdminPage(cfg, _Repo())
         try:
             self.assertFalse(hasattr(page, 'camera_spin'))
-            self.assertIn('USB #1', page.camera_label.text())
-            self.assertEqual(page.camera_combo.count(), 8)
-            self.assertEqual(page.camera_combo.currentData(), 1)
+            self.assertIn('演示模式', page.camera_label.text())
+            # 第一项固定是演示动画，其余是未探测的真实机位占位
+            self.assertEqual(page.camera_combo.count(), 9)
+            self.assertEqual(page.camera_combo.currentData(), 'demo')
+            self.assertEqual(page.camera_combo.itemData(1), 'usb:0')
 
             # 演示页允许“仅本次运行”换机位：只发信号，绝不落盘
             emitted = []
             page.cameraSelected.connect(lambda b, i: emitted.append((b, i)))
-            page.camera_combo.setCurrentIndex(2)
+            idx = page.camera_combo.findData('usb:2')
+            page.camera_combo.setCurrentIndex(idx)
             page._request_camera_switch()
             self.assertEqual(emitted, [('usb', 2)])
             cfg.reload()
             self.assertEqual(cfg.get('Camera', 'index'), '1')
             self.assertEqual(cfg.get('Kiosk', 'camera_index'), '3')
             self.assertIn('未写入配置', page.camera_label.text())
+
+            # 切回演示动画也是会话内行为
+            page.camera_combo.setCurrentIndex(0)
+            page._request_camera_switch()
+            self.assertEqual(emitted[-1], ('demo', 0))
 
             page._save_params()
             cfg.reload()

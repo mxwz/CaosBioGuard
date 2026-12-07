@@ -170,16 +170,22 @@ class AdminPage(QWidget):
         grid.addWidget(self.cooldown_spin, 3, 1)
 
         self.camera_combo = QComboBox()
-        for i in range(8):
-            self.camera_combo.addItem(f'USB #{i}', i)
-        self.camera_combo.setMinimumWidth(120)
+        self.camera_combo.setMinimumWidth(150)
+        self._camera_options: list = []
+        self._probe_worker = None
+        self.camera_detect_btn = QPushButton('检测机位')
+        self.camera_detect_btn.setProperty('class', 'ghost')
+        self.camera_detect_btn.setMinimumHeight(32)
+        self.camera_detect_btn.setToolTip('逐个打开摄像头枚举真实机位（演示模式下不占用设备）')
+        self.camera_detect_btn.clicked.connect(self._detect_cameras)
         self.camera_switch_btn = QPushButton('切换（仅本次运行）')
         self.camera_switch_btn.setProperty('class', 'ghost')
         self.camera_switch_btn.setMinimumHeight(32)
         self.camera_switch_btn.clicked.connect(self._request_camera_switch)
         row = QHBoxLayout()
         row.setSpacing(8)
-        row.addWidget(self.camera_combo)
+        row.addWidget(self.camera_combo, 1)
+        row.addWidget(self.camera_detect_btn)
         row.addWidget(self.camera_switch_btn)
         grid.addWidget(QLabel('摄像头机位'), 4, 0)
         grid.addLayout(row, 4, 1)
@@ -187,8 +193,7 @@ class AdminPage(QWidget):
         self.camera_label.setProperty('class', 'cap')
         self.camera_label.setWordWrap(True)
         grid.addWidget(self.camera_label, 5, 0, 1, 2)
-        self._sync_camera_combo(self.config.get_int('Camera', 'index',
-                                                    self.config.get_int('Kiosk', 'camera_index', 0)))
+        self._build_camera_combo(self._current_camera_key())
         layout.addLayout(grid)
         self.param_status = StatusPill('参数未修改', 'idle')
         layout.addWidget(self.param_status, alignment=Qt.AlignLeft)
@@ -409,10 +414,65 @@ class AdminPage(QWidget):
         self.refresh()
         self.subjectsChanged.emit()
 
-    def _sync_camera_combo(self, index: int) -> None:
-        idx = self.camera_combo.findData(int(index))
-        if idx >= 0:
-            self.camera_combo.setCurrentIndex(idx)
+    # ---------------------------------------------------------- 摄像头机位
+    def _current_camera_key(self) -> str:
+        """当前生效机位：演示模式固定 ``demo``，否则取 [Camera] backend:index。"""
+        mode = str(self.config.get('Kiosk', 'camera_mode', 'demo') or 'demo').strip().lower()
+        if mode != 'live':
+            return 'demo'
+        backend = (self.config.get('Camera', 'backend', 'auto') or 'auto').strip().lower()
+        backend = 'usb' if backend in ('', 'auto') else backend
+        index = self.config.get_int('Camera', 'index',
+                                    self.config.get_int('Kiosk', 'camera_index', 0))
+        return f'{backend}:{0 if backend == "csi" else int(index)}'
+
+    def _build_camera_combo(self, current: str = '') -> None:
+        """第一项永远是「演示（内置动画）」；真实机位来自探测，探测不到才列 USB 序号。"""
+        self.camera_combo.blockSignals(True)
+        self.camera_combo.clear()
+        self.camera_combo.addItem('演示（内置动画，无真实摄像头）', 'demo')
+        for opt in self._camera_options:
+            self.camera_combo.addItem(opt.describe(), f'{opt.backend}:{int(opt.index)}')
+        if not self._camera_options:
+            for i in range(8):
+                self.camera_combo.addItem(f'USB #{i}（未探测）', f'usb:{i}')
+        self.camera_combo.blockSignals(False)
+        self._sync_camera_combo(str(current or self._current_camera_key()))
+
+    def _sync_camera_combo(self, key: str) -> None:
+        idx = self.camera_combo.findData(str(key))
+        if idx < 0:
+            self.camera_combo.addItem(f'{key}（当前配置）', str(key))
+            idx = self.camera_combo.count() - 1
+        self.camera_combo.setCurrentIndex(idx)
+
+    def _detect_cameras(self) -> None:
+        """后台枚举真实机位；演示模式下设备是空闲的，不会抢采集。"""
+        if self._probe_worker is not None and self._probe_worker.isRunning():
+            return
+        try:
+            from sideUI.terminal.camera import CameraProbeWorker
+        except Exception as exc:
+            self.camera_label.setText(f'机位探测不可用：{exc}')
+            return
+        self.camera_detect_btn.setEnabled(False)
+        self.camera_label.setText('正在逐个打开摄像头枚举机位…')
+        worker = CameraProbeWorker(max_index=4, parent=self)
+        worker.probed.connect(self._on_cameras_probed)
+        worker.finished.connect(lambda: self.camera_detect_btn.setEnabled(True))
+        self._probe_worker = worker
+        worker.start()
+
+    def _on_cameras_probed(self, options) -> None:
+        self._camera_options = list(options or [])
+        current = self.camera_combo.currentData()
+        self._build_camera_combo(str(current or self._current_camera_key()))
+        if self._camera_options:
+            self.camera_label.setText(
+                f'探测到 {len(self._camera_options)} 台真实机位 · 默认仍是演示动画 · '
+                f'配置侧：{self._camera_summary()}')
+        else:
+            self.camera_label.setText('没探测到真实摄像头 · 当前为演示动画模式')
 
     def _request_camera_switch(self) -> None:
         """演示场景的临时换机位：只切本进程采集线程，**不写 config.ini**。
@@ -420,14 +480,28 @@ class AdminPage(QWidget):
         这样既满足“演示时想换一台”的需求，又不会和 terminal 的单一写入口打架：
         重启程序后仍回到配置里那台，长期切换必须去终端管理台。
         """
-        index = int(self.camera_combo.currentData() or 0)
-        self.cameraSelected.emit('usb', index)
+        key = str(self.camera_combo.currentData() or 'demo')
+        if key == 'demo':
+            self.cameraSelected.emit('demo', 0)
+            self.camera_label.setText('本次运行已切到演示动画（无真实摄像头）· 未写入配置')
+            return
+        backend, _, raw_index = key.partition(':')
+        try:
+            index = int(raw_index or 0)
+        except ValueError:
+            index = 0
+        self.cameraSelected.emit(backend or 'usb', index)
         self.camera_label.setText(
-            f'本次运行已切到 USB #{index} · 未写入配置，重启后回到 '
+            f'本次运行已切到 {backend or "usb"} #{index} · 未写入配置，重启后回到 '
             f'{self._camera_summary()}')
 
     def _camera_summary(self) -> str:
         """只读展示当前生效机位：[Camera] 优先，缺省沿用旧键 [Kiosk] camera_index。"""
+        if self._current_camera_key() == 'demo':
+            backend = (self.config.get('Camera', 'backend', 'auto') or 'auto').strip().lower()
+            index = self.config.get_int('Camera', 'index', 0)
+            return (f'演示模式（内置动画，无真实摄像头）· 配置机位 USB #{int(index)}'
+                    ' · 长期切换请到终端管理台「参数」页')
         backend = (self.config.get('Camera', 'backend', 'auto') or 'auto').strip().lower()
         index = self.config.get_int('Camera', 'index',
                                     self.config.get_int('Kiosk', 'camera_index', 0))

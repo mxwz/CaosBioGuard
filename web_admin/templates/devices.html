@@ -333,11 +333,19 @@ function detectCameras(refresh) {
                 sel.add(opt);
             });
             var transport = data.ipc ? '本机直连端侧 IPC' : '命令文件通道（端侧未起 IPC）';
+            var modeNote = data.demo ? ' · 演示模式（内置动画，无真实摄像头）' : '';
             if (data.probing) {
-                st.textContent = '仍在探测中，稍后点「重新检测」可刷新结果 · ' + transport;
+                st.textContent = '仍在探测中，稍后点「重新检测」可刷新结果 · ' + transport + modeNote;
             } else {
                 st.textContent = '检测到 ' + (data.cameras || []).length + ' 台 · 当前机位 '
-                                + activeKey + ' · ' + transport;
+                                + activeKey + ' · ' + transport + modeNote;
+            }
+            if (data.demo) {
+                var ph = document.getElementById('cameraPlaceholder');
+                if (ph) {
+                    ph.style.display = '';
+                    ph.textContent = '端侧当前是演示模式（内置动画）。选中一台真实机位再点「应用此机位」，即可切到真实摄像头。';
+                }
             }
             var pick = sel.querySelector('option[data-key="' + activeKey + '"]');
             if (pick) { pick.selected = true; }

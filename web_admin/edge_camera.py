@@ -165,12 +165,13 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
             error = probe_state.get('error', '')
         backend, index = _active_key()
         meta = _live_meta()
+        mode = 'demo' if str(meta.get('mode') or '') == 'demo' else 'live'
         cameras: List[Dict[str, Any]] = []
         for item in options:
             is_active = (item['backend'], int(item['index'])) == (backend, index)
             cameras.append(dict(item, active=is_active))
-        if not any(c['active'] for c in cameras):
-            # 正在用的那台可能因为被终端独占而探测失败：补一条，别让云端以为丢了
+        if backend != 'demo' and not any(c['active'] for c in cameras):
+            # 正在用的那台可能因为被端侧独占而探测失败：补一条，别让云端以为丢了
             cameras.append({'backend': backend, 'index': index,
                             'label': f'{backend.upper()} #{index}', 'detail': '由端侧采集',
                             'active': True, 'inferred': True})
@@ -179,6 +180,8 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
             'probing': pending,
             'error': error,
             'ipc': _ipc_available(),
+            'mode': mode,
+            'demo': mode == 'demo',
             'active': {'backend': backend, 'index': index},
             'live': {'ts': meta.get('ts', 0), 'describe': meta.get('describe', ''),
                      'available': bool(meta)},
@@ -240,6 +243,9 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         except ValueError:
             return jsonify({'ok': False, 'message': 'bad key'}), 400
         backend = (backend or 'usb').lower()
+        if backend == 'demo':
+            return jsonify({'ok': False,
+                            'message': '端侧当前是演示模式（内置动画，没有真实画面）'}), 503
         if (backend, index) == _active_key():
             jpeg = _active_shot()
             if jpeg is None:
