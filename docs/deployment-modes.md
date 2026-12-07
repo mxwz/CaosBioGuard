@@ -1,160 +1,219 @@
-# 部署模式说明
+# 部署服务与文件结构
 
-> 先读 [`deployment-units.md`](deployment-units.md)：本项目是“一套源码、两个部署单元（云端/边缘）”，`integrated` 只是两个单元同机部署，不是第三种形态。端侧 `terminal` 是生产版，`kiosk` 是演示版。
-
-CaosBioGuard 使用三个正交维度描述部署形态，避免把“有没有网、在哪个网络、服务是否拆开”混在一个开关里。
-
-## 1. 三个维度
-
-| 维度 | 取值 | 含义 |
-|---|---|---|
-| `operation_mode` | `offline` / `online` | 离线本地识别，或在线访问中心服务 |
-| `network_scope` | `lan` / `public` | 局域网内访问，或通过公网域名访问 |
-| `topology` | `integrated` / `separated` | 边缘终端集成 Web/存储，或边缘与中心服务分离 |
-
-配置入口：
+本文是部署的唯一入口说明。旧文档里的 `topology = integrated/separated` 已废弃，不再控制启动；现在只看：
 
 ```ini
 [Deployment]
-operation_mode=offline
-network_scope=lan
-topology=integrated
-public_base_url=
+services = cloud,edge
 ```
 
-没有 `[Deployment]` 段时，系统会从旧字段 `General.networkmode`、`WebAdmin.protocol`、`Cloud.enabled` 推导，保证旧配置可继续启动。
+- `cloud`：全局后台、主库、同步接收、审计，不带终端 UI。
+- `edge`：终端 UI + 本地后台 + 本地库 + 相机，可离线自治。
+- `cloud,edge`：同一台机器兼任两者。
+- 全局云端始终只有一个，可以接多个边缘。
 
-## 2. 推荐部署组合
+---
 
-### 2.1 离线局域网集成：单机门禁/考勤机
+## 1. 四种部署
+
+### 1.1 仅云端
 
 ```ini
-[General]
-networkmode=offline
-
 [Deployment]
-operation_mode=offline
-network_scope=lan
-topology=integrated
-
-[Cloud]
-enabled=false
+services = cloud
 ```
 
-- 权威数据：边缘机本地 SQLite、本地人脸/多模态文件。
-- 识别链路：摄像头/采集器 → 本地算法 → 本地模板库 → 继电器开门。
-- 网络要求：断网可用；管理后台仅在局域网内访问。
-- 同步策略：事件写入 outbox，恢复网络后再批量同步。
-- 适用：单门、单车间、社区单点位、临时工地。
+```bash
+python deploy/launch.py
+```
 
-### 2.2 离线局域网分离：边缘缓存 + 中心权威
+- 进程：只有 B（Web 后台），没有 Qt UI。
+- 能力：登录后台、看全局人脸库、收边缘事件、发命令、审计。
+- 不能：本地采集、识别、开门。
+- 数据：云端数据库/对象存储是全局视图；没有边缘时库是空的，除非导入。
+- 适用：机房服务器、云主机。
+
+### 1.2 仅边缘
 
 ```ini
-[General]
-networkmode=offline
-
 [Deployment]
-operation_mode=offline
-network_scope=lan
-topology=separated
+services = edge
 
 [Cloud]
-enabled=true
+enabled = false
 
 [Sync]
-endpoint=https://center.example.com/api/sync/events
-secret=long-hmac-secret
+endpoint =
 ```
 
-- 中心服务正常时负责权威库、管理和审计；边缘断网时使用本地缓存继续识别。
-- 离线期间的考勤、拒绝、开门、报警事件进入 outbox。
-- 网络恢复后按 HMAC 签名、幂等键和重试策略补传。
-- 适用：多门禁点、园区/工厂内网、中心机房统一管理。
+- 进程：A（终端 UI）+ B（本地后台）。
+- 能力：本地人脸库增删查改、识别、开门、考勤，断网可用。
+- 数据：本地 SQLite + 本地图片目录即权威。
+- 适用：单点门禁、临时工地、无外网场景。
 
-### 2.3 在线局域网集成
+如果 `[Cloud] enabled=true` 且配了 `[Sync] endpoint`，就是“边缘 + 远程云端”，断网时仍按本地库运行，事件进 outbox。
+
+### 1.3 边缘 + 云端（同机）
 
 ```ini
 [Deployment]
-operation_mode=online
-network_scope=lan
-topology=integrated
-```
-
-- 边缘机同时提供本地 Web 管理和识别服务。
-- 局域网内电脑、PWA 或内网手机可访问。
-- 不依赖公网域名和云端数据库。
-- 适合小规模、单点位或 PoC 验证。
-
-### 2.4 在线局域网分离
-
-```ini
-[Deployment]
-operation_mode=online
-network_scope=lan
-topology=separated
-```
-
-- 中心服务部署在局域网服务器，多个边缘终端通过内网同步。
-- 中心侧使用 MySQL、对象存储或兼容 S3 服务。
-- 适合多设备、多部门、多门禁点的生产内网。
-
-### 2.5 在线公网分离：手机端/小程序/多站点统一管理
-
-```ini
-[Deployment]
-operation_mode=online
-network_scope=public
-topology=separated
-public_base_url=https://guard.example.com
-
-[WebAdmin]
-protocol=https
-cors_origins=https://app.example.com
+services = cloud,edge
 
 [Cloud]
-enabled=true
+enabled = false
 
 [Sync]
-endpoint=https://guard.example.com/api/sync/events
-secret=long-hmac-secret
+endpoint = http://127.0.0.1:6100/api/sync/events
 ```
 
-- 公网 TLS 必须由 Nginx、Caddy、Traefik 或云负载均衡终止。
-- Flask/Waitress 不直接暴露公网，也不把 `0.0.0.0` 当作公网地址。
-- 小程序、PWA、Web 管理端通过 HTTPS 访问。
-- 边缘终端仍保留本地缓存，公网中断时可按配置降级离线识别。
+- 进程：A + B，只有一套库。
+- 云端角色就是本机 B，后台页面调用边缘能力走回环。
+- 不存在“云端在线、边缘离线”的半在线状态。
+- 适用：单机一体机、PoC、无独立服务器。
 
-## 3. 不推荐或禁止的组合
+### 1.4 边缘 + 云端 + 额外边缘（混合）
 
-| 组合 | 结论 | 原因 |
-|---|---|---|
-| `offline + public + any` | 禁止 | 公网服务需要在线监听；离线只能作为公网中断后的降级状态 |
-| `public + http` | 禁止 | 管理 token、人员信息和移动端流量不能明文传输 |
-| `separated + Cloud.enabled=false` | 禁止 | 分离模式没有中心权威存储，语义冲突 |
-| `integrated + Cloud.enabled=true` | 禁止 | 集成模式以本地为权威，同时启用云端会造成双权威 |
-| `public + separated + HTTP sync` | 禁止 | 同步载荷含考勤和设备事件，必须 HTTPS + HMAC |
+主机器：
 
-## 4. 配置校验
+```ini
+[Deployment]
+services = cloud,edge
+```
 
-运行：
+额外边缘（每台都这样）：
+
+```ini
+[Deployment]
+services = edge
+
+[Cloud]
+enabled = true
+
+[Sync]
+endpoint = https://guard.example.com/api/sync/events
+secret = 同一把 HMAC 密钥
+```
+
+- 主机器既是自己门口的边缘，也是全局云端。
+- 额外边缘各自有本地库，离线可开门，恢复后补传。
+- 全局云端只有一个；不要在多台机器上都写 `services=cloud`。
+- 额外边缘的 `device_id` 必须唯一。
+
+---
+
+## 2. 文件结构
+
+代码是一套，不按角色分叉。磁盘上建议放完整仓库：
+
+```text
+CaosBioGuard/
+├─ deploy/
+│  ├─ launch.py              所有角色共用入口
+│  ├─ pi/                    边缘启动/停止/唤醒脚本
+│  ├─ Dockerfile.web         云端容器
+│  └─ Dockerfile.edge        边缘容器
+├─ sideUI/
+│  ├─ terminal/              生产端 UI（仅 edge 使用）
+│  └─ kiosk/                 演示端 UI（仅 edge 使用，功能冻结）
+├─ web_admin/                云端后台 + 边缘本地后台（两者共用）
+├─ biometrics/               人脸/多模态、同步协议（两者共用）
+├─ managers.py               数据层、云边读写代理（两者共用）
+├─ deployment.py             服务组合校验
+├─ models/                   人脸模型（两边同一版本）
+├─ notify/ registry/ agent_tools/   后台依赖
+├─ requirements/             依赖清单
+├─ dd/                       运行时数据：每台机器独立
+├─ logs/                     运行时日志：每台机器独立
+├─ config.ini                运行时配置：每台机器独立
+└─ docs/ tests/              可按需不带
+```
+
+### 2.1 各场景需要拉什么
+
+| 场景 | 必须拉取 | 可以不拉 | 说明 |
+|---|---|---|---|
+| 仅云端 | `web_admin/`、`biometrics/`、`managers.py`、`deployment.py`、`models/`、`notify/`、`registry/`、`agent_tools/`、`deploy/launch.py`、`requirements/` | `sideUI/`、`deploy/pi/`、`hardware/`、`mobile/`、`x2000/` | 当前 `web_admin/edge_camera.py` 会延迟导入 `sideUI.terminal.camera`，若云端也要用相机页，必须带 `sideUI/terminal/camera.py`；彻底解耦后可去掉 |
+| 仅边缘 | `sideUI/`、`web_admin/`、`biometrics/`、`managers.py`、`deployment.py`、`models/`、`notify/`、`registry/`、`agent_tools/`、`deploy/pi/`、`requirements/` | `deploy/Dockerfile.web`、云端部署文档 | 边缘必须带 `web_admin/`，否则本地后台起不来，无法离线增删改查人脸库 |
+| 边缘+云端同机 | 完整仓库 | 无 | 一套进程树、一套库 |
+| 混合的主机器 | 完整仓库 | 无 | 同时承担两个服务 |
+| 混合的额外边缘 | 同“仅边缘” | 云端部署文件 | endpoint 指向主机器 |
+
+**建议**：除非镜像体积是硬约束，否则所有机器都放完整仓库，用 `services` 控制进程。这样不会出现“云端少一个模块、运行时才报错”的问题。
+
+### 2.2 绝不能共享的东西
+
+- `dd/`：每台机器独立的数据库、outbox、缓存。
+- `logs/`：各自写各自。
+- `config.ini`：每台机器自己的角色、endpoint、密钥、设备号。
+- `models/`：可以同版本复制，但不要用网络盘共享加载。
+
+---
+
+## 3. 启动与停止
+
+```bash
+# 按 services 启动（推荐）
+python deploy/launch.py
+
+# 强制只起后台（兼容旧脚本）
+python deploy/launch.py --ui web
+
+# 边缘无头诊断：只起 UI，不起后台
+python deploy/launch.py --no-web
+```
+
+边缘机：
+
+```bash
+bash deploy/pi/run_all.sh     # 启动
+bash deploy/pi/stop_all.sh    # 停止
+bash deploy/pi/wake.sh        # 清除崩溃熔断并重启
+```
+
+云端机建议用 systemd 或容器守护：
+
+```ini
+[Service]
+ExecStart=/opt/CaosBioGuard/.venv/bin/python deploy/launch.py
+Restart=always
+```
+
+`services=cloud` 时 `launch.py` 起完后台就返回，适合交给 systemd 托管；`services=cloud,edge` 时父进程会一直守着 UI。
+
+---
+
+## 4. 数据与存储边界
+
+- 云端：全局人员视图、事件汇总、冲突审计、对象存储凭证。
+- 边缘：本地人员库、模板、图片缓存、outbox。
+- 两边都可写；非冲突字段自动合并，同字段冲突进 `conflict_audit` 人工裁决。
+- 云端不直接改边缘文件；跨端动作走 `sync_commands`，边缘执行后 ack。
+- 人脸图片桶同一时间只有一个 active；换桶走“预配置 → 拷贝 → 校验 → 翻转”。
+
+---
+
+## 5. 旧配置迁移
+
+旧配置里的：
+
+```ini
+[Deployment]
+topology = integrated
+```
+
+不再生效。启动器只读 `services`；没有 `services` 时按“UI + 本地后台”兼容运行。
+
+建议手工补一行：
+
+```ini
+[Deployment]
+services = cloud,edge
+```
+
+然后运行校验：
 
 ```bash
 python deployment.py
 ```
 
-输出包含：
-
-- `storage`：当前权威存储语义；
-- `capabilities`：本地识别、离线缓存、HMAC 同步、TLS、公网 PWA 等能力；
-- `warnings`：可启动但需要关注的风险；
-- `errors`：阻断生产部署的配置错误。
-
-退出码为 `0` 表示无错误；存在错误时退出码为 `1`，可接入 CI/CD 或部署脚本。
-
-## 5. 降级与恢复原则
-
-1. 在线分离模式下，边缘终端必须保留本地模板和最近事件缓存。
-2. 网络中断时，根据 `Kiosk.liveness_mode` 与部署安全策略选择本地识别或只读告警。
-3. 离线期间所有事件写入本地 outbox，不覆盖中心权威库。
-4. 网络恢复后先做人员/模板版本对账，再补传事件。
-5. 公网模式必须启用 HTTPS、强 token、CORS 白名单、HMAC 密钥和最小权限账号。
+输出会显示 `services`、能力、警告和错误；退出码 0 表示无阻断错误。

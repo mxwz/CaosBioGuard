@@ -1,22 +1,24 @@
-"""部署模式解析与一致性校验。
+"""部署服务解析与一致性校验。
 
-统一描述三类正交维度：
-- operation_mode：offline（离线）/ online（在线）
-- network_scope：lan（局域网）/ public（公网）
-- topology：integrated（服务边缘集成）/ separated（服务边缘分离）
+不再用“一体化 / 分离式”描述部署，而用本机启用的服务组合：
 
-该模块只做配置解析和能力/风险校验，不直接启动数据库或网络连接，避免导入即产生副作用。
+- ``services = cloud``：只跑全局后台、主库、同步接收，没有终端 UI。
+- ``services = edge``：只跑终端 + 本地后台 + 本地库，可离线自治。
+- ``services = cloud,edge``：同一台机器兼任两者，云端调用走回环。
+- 混合：主机器 ``cloud,edge``，额外边缘机器 ``edge``；全局云端始终只有一个。
+
+``topology`` 仅作为旧配置的兼容字段保留，不再决定启动形态。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 TRUE_VALUES = {'1', 'true', 'yes', 'on'}
 OPERATION_MODES = {'offline', 'online'}
 NETWORK_SCOPES = {'lan', 'public'}
-TOPOLOGIES = {'integrated', 'separated'}
+SERVICES = {'cloud', 'edge'}
 
 
 def _value(section: Dict[str, Any], key: str, default: str = '') -> str:
@@ -27,11 +29,23 @@ def _as_bool(value: Any) -> bool:
     return str(value).strip().lower() in TRUE_VALUES
 
 
+def _parse_services(deployment: Dict[str, Any], cloud_enabled: bool,
+                    topology: str) -> List[str]:
+    raw = _value(deployment, 'services')
+    if raw:
+        return sorted({s.strip().lower() for s in raw.split(',') if s.strip()})
+    # 旧配置兼容：有云端开关/分离拓扑时按“边缘”理解；否则同机两者都开
+    if topology == 'separated' or cloud_enabled:
+        return ['edge']
+    return ['cloud', 'edge']
+
+
 @dataclass(frozen=True)
 class DeploymentProfile:
     operation_mode: str
     network_scope: str
-    topology: str
+    services: List[str]
+    topology: str  # 兼容字段：both/edge/cloud，不再驱动启动
     cloud_enabled: bool
     public_base_url: str
     sync_endpoint: str
@@ -44,11 +58,20 @@ class DeploymentProfile:
     def ok(self) -> bool:
         return not self.errors
 
+    @property
+    def has_cloud(self) -> bool:
+        return 'cloud' in self.services
+
+    @property
+    def has_edge(self) -> bool:
+        return 'edge' in self.services
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             'ok': self.ok,
             'operation_mode': self.operation_mode,
             'network_scope': self.network_scope,
+            'services': self.services,
             'topology': self.topology,
             'cloud_enabled': self.cloud_enabled,
             'public_base_url': self.public_base_url,
@@ -83,14 +106,21 @@ class DeploymentProfile:
         if network_scope not in NETWORK_SCOPES:
             errors.append(f'network_scope 只能是 lan/public，当前为 {network_scope}')
 
-        topology = _value(deployment, 'topology') or ('separated' if cloud_enabled else 'integrated')
-        topology = topology.lower()
-        if topology not in TOPOLOGIES:
-            errors.append(f'topology 只能是 integrated/separated，当前为 {topology}')
-        if topology == 'separated' and not cloud_enabled:
-            errors.append('服务边缘分离模式要求 [Cloud] enabled=true，由云端提供权威存储')
-        if topology == 'integrated' and cloud_enabled:
-            errors.append('服务边缘集成模式不应同时启用 [Cloud] enabled=true，避免存储语义冲突')
+        legacy_topology = _value(deployment, 'topology', '').lower()
+        services = _parse_services(deployment, cloud_enabled, legacy_topology)
+        if not services:
+            errors.append('[Deployment] services 不能为空，可选 cloud / edge / cloud,edge')
+        unknown = set(services) - SERVICES
+        if unknown:
+            errors.append(f'[Deployment] services 含未知服务：{",".join(sorted(unknown))}')
+        if 'cloud' in services and 'edge' in services:
+            topology = 'both'
+        elif 'cloud' in services:
+            topology = 'cloud'
+        elif 'edge' in services:
+            topology = 'edge'
+        else:
+            topology = ''
 
         public_base_url = _value(deployment, 'public_base_url') or _value(web, 'public_base_url')
         sync_endpoint = _value(sync, 'endpoint')
@@ -114,41 +144,44 @@ class DeploymentProfile:
         elif operation_mode == 'online' and protocol == 'https':
             warnings.append('局域网 HTTPS 需确保终端信任证书，否则移动端可能拦截请求')
 
-        if topology == 'separated':
+        # 只有“边缘服务”需要主动向云端同步；纯云端不要求配置 Sync.endpoint。
+        if 'edge' in services and cloud_enabled:
             if not sync_endpoint:
-                errors.append('服务边缘分离模式需要配置 [Sync] endpoint，离线时也应保留用于恢复后同步')
+                errors.append('边缘服务启用云端同步时需要配置 [Sync] endpoint')
             if not _value(sync, 'secret'):
-                errors.append('服务边缘分离模式需要配置 [Sync] secret 用于 HMAC 签名')
+                errors.append('边缘服务启用云端同步时需要配置 [Sync] secret 用于 HMAC 签名')
             if network_scope == 'public' and sync_endpoint.startswith('http://'):
-                errors.append('公网分离模式的 Sync.endpoint 必须使用 HTTPS')
-        elif operation_mode == 'online' and not sync_endpoint:
-            warnings.append('集成在线模式未配置同步端点；同机部署可忽略，跨机调用需补齐')
+                errors.append('公网同步的 Sync.endpoint 必须使用 HTTPS')
+        elif 'edge' in services and not sync_endpoint:
+            warnings.append('边缘服务未配置同步端点：按单机离线运行，事件只进本地 outbox')
+        if 'cloud' in services and 'edge' not in services:
+            warnings.append('纯云端服务没有本地采集和识别能力，需要至少一个边缘节点接入')
 
         if operation_mode == 'offline':
             warnings.append('离线模式依赖本地缓存和 outbox，恢复网络后需执行同步对账')
         if not cloud_enabled and token in {'change-me-to-a-long-random-token', 'change-me'}:
             warnings.append('当前仍使用默认管理 token，接入网络前应替换')
 
-        storage = (
-            '云端 MySQL + 对象存储为权威库，边缘 SQLite 为离线缓存'
-            if topology == 'separated'
-            else '本地 SQLite + 本地文件目录为权威库'
-        )
+        if 'cloud' in services:
+            storage = '云端数据库/对象存储为全局视图；边缘 SQLite 为本地权威'
+        else:
+            storage = '本地 SQLite + 本地文件目录为权威库'
         capabilities = ['local_quality_gate', 'encrypted_template_store', 'sync_outbox']
-        if operation_mode == 'offline':
-            capabilities += ['offline_identify', 'local_cache', 'recoverable_sync']
-        else:
-            capabilities += ['online_sync', 'mobile_access']
-        if topology == 'integrated':
-            capabilities.append('local_integrated_web')
-        else:
-            capabilities += ['cloud_authority', 'edge_cache', 'hmac_sync']
+        if 'edge' in services:
+            capabilities += ['local_ui', 'local_web', 'offline_identify', 'local_cache']
+            if cloud_enabled:
+                capabilities += ['recoverable_sync', 'edge_cache']
+        if 'cloud' in services:
+            capabilities += ['cloud_authority', 'hmac_sync', 'mobile_access']
+        if operation_mode == 'online':
+            capabilities += ['online_sync']
         if network_scope == 'public':
             capabilities += ['tls', 'public_pwa']
 
         return cls(
             operation_mode=operation_mode,
             network_scope=network_scope,
+            services=services,
             topology=topology,
             cloud_enabled=cloud_enabled,
             public_base_url=public_base_url,

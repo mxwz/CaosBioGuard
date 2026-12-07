@@ -180,6 +180,7 @@ sequenceDiagram
 
 - 运行模式：`offline`（离线）/ `online`（在线）。
 - 网络范围：`lan`（局域网）/ `public`（公网）。
-- 拓扑结构：`integrated`（服务边缘集成）/ `separated`（服务边缘分离）。
+- 部署结构：按 `[Deployment] services` 组合（cloud / edge / cloud,edge），全局云端只有一个。
 
 容器化部署通过 `docker-compose.yml` 与 `deploy/` 下的 Dockerfile 完成；桌面端通过 `packaging/` 生成可执行程序与安装包。
+

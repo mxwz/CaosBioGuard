@@ -79,7 +79,7 @@ python -m web_admin.app
 2. 在 `mobile/miniprogram/utils/api.js` 中配置 API 地址。
 3. 真机上线需要 AppID、HTTPS 域名和合法服务器域名。
 
-## 3. 不同部署模式运行流程
+## 3. 部署组合运行流程（按 [Deployment] services）
 
 ### 模式 A：离线 + 局域网 + 服务边缘集成
 
@@ -92,7 +92,7 @@ networkmode=offline
 [Deployment]
 operation_mode=offline
 network_scope=lan
-topology=integrated
+services=cloud,edge
 
 [Cloud]
 enabled=false
@@ -119,7 +119,7 @@ networkmode=offline
 [Deployment]
 operation_mode=offline
 network_scope=lan
-topology=separated
+services=edge
 
 [Cloud]
 enabled=true
@@ -146,7 +146,7 @@ networkmode=online
 [Deployment]
 operation_mode=online
 network_scope=lan
-topology=integrated
+services=cloud,edge
 
 [Cloud]
 enabled=false
@@ -170,7 +170,7 @@ networkmode=online
 [Deployment]
 operation_mode=online
 network_scope=lan
-topology=separated
+services=edge
 
 [Cloud]
 enabled=true
@@ -195,7 +195,7 @@ networkmode=online
 [Deployment]
 operation_mode=online
 network_scope=public
-topology=separated
+services=edge
 public_base_url=https://guard.example.com
 
 [WebAdmin]
@@ -314,3 +314,4 @@ pip check
 - SDK 不可用时是否允许模型回退；
 - 同步端点和 HMAC secret 是否一致；
 - 硬件是否处于 simulator/serial 正确模式。
+
