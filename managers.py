@@ -117,6 +117,18 @@ class ConfigManager:
         with open(self.config_path, 'w', encoding='utf-8') as f:
             self.config.write(f)
 
+    def get_onboarding_seen(self):
+        """首次登录引导是否已确认过（服务端持久化，换浏览器/换访问地址不再重复弹）。"""
+        self.config.read(self.config_path, encoding='utf-8')
+        return self.config.getboolean('General', 'OnboardingSeen', fallback=False)
+
+    def set_onboarding_seen(self, seen=True):
+        if 'General' not in self.config:
+            self.config['General'] = {}
+        self.config['General']['OnboardingSeen'] = '1' if seen else '0'
+        with open(self.config_path, 'w', encoding='utf-8') as f:
+            self.config.write(f)
+
     def get_templates(self):
         """Get parsed template definitions"""
         self.config.read(self.config_path, encoding='utf-8')

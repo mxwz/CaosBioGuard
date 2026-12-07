@@ -1679,6 +1679,17 @@ def settings_general():
     return render_template('settings/general.html', 
                            sync_interval=sync_interval)
 
+@app.route('/api/onboarding/dismiss', methods=['POST'])
+def api_onboarding_dismiss():
+    """标记首次登录引导已确认（写 [General] OnboardingSeen），跨浏览器/跨访问地址都只弹一次。"""
+    try:
+        config_manager.set_onboarding_seen(True)
+    except Exception as exc:
+        logger.error(f"保存引导标记失败: {exc}")
+        return jsonify({'ok': False, 'error': str(exc)}), 500
+    return jsonify({'ok': True})
+
+
 @app.route('/settings/enums', methods=['GET', 'POST'])
 def settings_enums():
     """Enum Settings Page"""
@@ -2279,6 +2290,16 @@ def inject_registry_nav():
     """为侧边栏提供注册中心各注册器导航。"""
     center = get_registry_center()
     return {'registry_nav': center.names() if center else []}
+
+
+@app.context_processor
+def inject_onboarding_flag():
+    """模板据此决定是否渲染首次登录引导弹窗。"""
+    try:
+        seen = config_manager.get_onboarding_seen()
+    except Exception:
+        seen = False
+    return {'onboarding_seen': seen}
 
 
 if __name__ == '__main__':
