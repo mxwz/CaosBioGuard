@@ -642,6 +642,24 @@ curl -s http://127.0.0.1:6100/api/sync/stats
 
 不要迁 `dd/instance.lock`、`dd/instance.json`、`dd/launcher_blocked.json`。不要用边缘的 `dd/records.db` 覆盖云端 MySQL。
 
+仓库提供 `deploy/migrate/` 一键工具，优先使用它，不要临时手写拷贝脚本：
+
+```bash
+python -m deploy.migrate backup
+python -m deploy.migrate inspect <包>
+python -m deploy.migrate restore <包> --yes
+python -m deploy.migrate push user@host --apply --target-dir /home/user/CaosBioGuard
+```
+
+约束：
+
+- `push` 先本地打包再 scp；SSH/SCP 失败时包仍保留在 `migrations/`，应把包路径和手动恢复命令返回给用户；
+- 恢复前检查目标机 `dd/instance.json`，有活 PID 默认拒绝，需先停服务；`--force` 只用于用户明确确认覆盖；
+- 默认先做目标机 rollback 包；默认恢复 `config.ini`，新设备新身份用 `--no-config`；
+- `config.ini` 含密钥，禁止把包内容或 secret 打进聊天/日志；
+- 目标机必须已有同版本 `deploy/migrate/`，否则先更新代码或让用户手动运行包内恢复流程；
+- MySQL 用 `mysqldump --single-transaction`、R2/S3 单独同步，本工具不替代它们。
+
 ---
 
 ## 10. Agent 输出模板

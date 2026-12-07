@@ -78,3 +78,6 @@ docs/*
 !docs/architecture-diagram.svg
 # 评估/审查报告类文件仅本地留存，不入库；统一放 docs/reports/ 并以日期命名
 docs/reports/
+
+# ===== 迁移包（运行时产物） =====
+migrations/

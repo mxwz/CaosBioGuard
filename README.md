@@ -138,6 +138,17 @@ python deploy/start.py
 
 生产环境必须替换默认 token、HMAC secret、管理员 PIN，并在公网模式下启用 HTTPS。
 
+### 5.1 迁移与备份
+
+迁移代码在 `deploy/migrate/`，默认把包写到 `migrations/`：
+
+```bash
+python -m deploy.migrate backup
+python -m deploy.migrate push user@host --apply --target-dir /home/user/CaosBioGuard
+```
+
+`push` 先打包再传输；SSH/SCP 不通时仍会保留本机迁移包。迁移范围是 `config.ini`、`dd/`、`sideUI/dd/`、`sideUI/face_images/`、`web_admin/uploads/`，不含源码和 `.venv/`。详见 [deploy/migrate/README.md](deploy/migrate/README.md)。
+
 ## 6. 打包与 Docker
 
 边缘端可执行文件：
