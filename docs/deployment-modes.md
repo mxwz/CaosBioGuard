@@ -1,5 +1,7 @@
 # 部署模式说明
 
+> 先读 [`deployment-units.md`](deployment-units.md)：本项目是“一套源码、两个部署单元（云端/边缘）”，`integrated` 只是两个单元同机部署，不是第三种形态。端侧 `terminal` 是生产版，`kiosk` 是演示版。
+
 CaosBioGuard 使用三个正交维度描述部署形态，避免把“有没有网、在哪个网络、服务是否拆开”混在一个开关里。
 
 ## 1. 三个维度
