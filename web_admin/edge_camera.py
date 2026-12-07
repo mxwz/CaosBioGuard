@@ -254,4 +254,73 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         resp.headers['X-Camera-Source'] = 'device'
         return resp
 
+    # ------------------------------------------------------- 远程「应用机位」
+    def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
+        live_dir.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + '.tmp')
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+        os.replace(tmp, path)
+
+    def _read_ack() -> Dict[str, Any]:
+        try:
+            data = json.loads((live_dir / 'camera_ack.json').read_text(encoding='utf-8'))
+        except Exception:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    @bp.route('/api/edge/cameras/apply', methods=['POST'])
+    def edge_apply():
+        """写入 [Camera] 并让终端 UI 热重启采集线程（同参数幂等，不重复重启）。
+
+        终端 UI 和本后台是两个进程：这里只负责"落配置 + 写命令"，真正停/起
+        采集线程由终端轮询 ``dd/live/camera_command.json`` 完成，再写回执。
+        """
+        if not _authorized():
+            return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
+        payload = request.get_json(silent=True) or {}
+        backend = str(payload.get('backend') or 'usb').strip().lower()
+        try:
+            index = int(payload.get('index') or 0)
+        except (TypeError, ValueError):
+            return jsonify({'ok': False, 'message': 'index 必须是整数'}), 400
+        if backend not in ('usb', 'csi', 'gstreamer'):
+            return jsonify({'ok': False, 'message': f'不支持的 backend: {backend}'}), 400
+        if backend == 'csi':
+            index = 0
+        current_backend, current_index = _active_key()
+        if (backend, index) == (current_backend, current_index):
+            return jsonify({'ok': True, 'applied': False,
+                            'message': f'{backend} #{index} 已经是当前机位，未重启采集',
+                            'camera': {'backend': backend, 'index': index}})
+        try:
+            config_manager.set_section('Camera', {'backend': backend, 'index': str(index)})
+            # 旧键只做兼容镜像：老版本程序仍能读到同一台，不算独立写入口
+            config_manager.set_section('Kiosk', {'camera_index': str(index)})
+        except Exception as exc:
+            return jsonify({'ok': False, 'message': f'写配置失败：{exc}'}), 500
+
+        cmd = {'id': f'{int(time.time() * 1000)}-{os.getpid()}',
+               'backend': backend, 'index': index, 'ts': time.time()}
+        try:
+            _write_json_atomic(live_dir / 'camera_command.json', cmd)
+        except Exception as exc:
+            return jsonify({'ok': False, 'message': f'下发命令失败：{exc}'}), 500
+
+        ack: Dict[str, Any] = {}
+        deadline = time.time() + 6.0
+        while time.time() < deadline:
+            got = _read_ack()
+            if str(got.get('id')) == cmd['id']:
+                ack = got
+                break
+            time.sleep(0.2)
+        if not ack:
+            return jsonify({'ok': True, 'applied': None, 'pending': True,
+                            'message': '配置已写入并下发，终端尚未回执（可能正在重启采集）',
+                            'camera': {'backend': backend, 'index': index}})
+        ok = bool(ack.get('ok'))
+        return jsonify({'ok': ok, 'applied': ok,
+                        'message': ack.get('message') or ('已切换' if ok else '切换失败'),
+                        'camera': {'backend': backend, 'index': index}})
+
     return bp

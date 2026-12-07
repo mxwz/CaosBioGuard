@@ -102,6 +102,70 @@ capture_repo = CaptureRepository(
     config_manager=config_manager,
 )
 
+
+def _edge_apply_conflict_command(command: dict) -> tuple[bool, str]:
+    """执行云端下发的冲突裁决：use_remote 删本地，keep_local 重新推云端。"""
+    from managers import send_signed_request  # 延迟导入，避免模块循环
+    payload = command.get('payload') or {}
+    object_key = str(payload.get('object_key') or '')
+    resolution = str(payload.get('resolution') or '')
+    if '\x00' not in object_key:
+        return False, 'object_key 格式错误'
+    name, device_id = object_key.split('\x00', 1)
+
+    if resolution == 'use_remote':
+        db_manager._delete_face_local_cache(name, device_id or None)
+        return True, '已按云端版本删除本地缓存'
+
+    if resolution == 'keep_local':
+        faces = db_manager.database.get(name) or []
+        target = next((f for f in faces if (f.get('device_id') or 'admin') == (device_id or 'admin')), None)
+        if target is None:
+            return False, '本地已找不到该人脸，无法保留'
+        image = db_manager.load_face_image(name, device_id or 'admin')
+        db_manager._push_face_to_cloud(
+            name, target['embedding'], image, target.get('groups', 'all'),
+            target.get('list_type', 'white'), target.get('metadata') or {}, device_id or 'admin')
+        db_manager.add_face_to_db(
+            name, target['embedding'], target.get('groups', 'all'),
+            target.get('list_type', 'white'), target.get('metadata') or {},
+            device_id or 'admin', sync_status='synced')
+        return True, '已把本地版本重新推送到云端'
+
+    return False, f'未知裁决：{resolution}'
+
+
+def _edge_command_loop() -> None:
+    """边缘轮询云端命令；只有分离部署（Cloud.enabled=true）才启用。"""
+    from managers import send_signed_request
+    import time as _time
+    device_id = (config_manager.get_section('Sync') or {}).get('device_id') or 'caos-terminal'
+    endpoint = str((config_manager.get_section('Sync') or {}).get('endpoint') or '')
+    if not endpoint:
+        return
+    base = endpoint.split('/api/sync/')[0].rstrip('/')
+    while True:
+        _time.sleep(10)
+        try:
+            resp = send_signed_request('GET', f'{base}/api/sync/commands',
+                                       config_manager, params={'device_id': device_id}, timeout=10)
+            if resp.status_code != 200:
+                continue
+            for cmd in resp.json().get('data') or []:
+                try:
+                    ok, message = _edge_apply_conflict_command(cmd)
+                except Exception as exc:  # noqa: BLE001
+                    ok, message = False, f'执行异常：{exc}'
+                send_signed_request('POST', f"{base}/api/sync/commands/{cmd['id']}/ack",
+                                    config_manager, json={'ok': ok, 'message': message}, timeout=10)
+        except Exception:
+            continue
+
+
+if config_manager.get_cloud_enabled() and not isinstance(face_store, CloudFaceStore):
+    import threading as _threading
+    _threading.Thread(target=_edge_command_loop, name='sync-commands', daemon=True).start()
+
 # Agent 工具层：复用云端单例，作为独立 Blueprint 注册
 init_agent_tools(db_manager, config_manager, face_store)
 app.register_blueprint(agent_bp)
@@ -432,7 +496,7 @@ def api_system_wake():
 def check_auth():
     """Check authentication before request"""
     # Allow API endpoints to bypass session auth (they should use tokens if needed, but for now we open them for client sync)
-    allowed_endpoints = ['login', 'static', 'face_image', 'sync_config', 'api_face_sync_push', 'api_face_sync_all', 'api_face_delete', 'sync_now', 'mobile_app', 'health', 'api_sync_events', 'api_sync_stats', 'api_sync_conflicts']
+    allowed_endpoints = ['login', 'static', 'face_image', 'sync_config', 'api_face_sync_push', 'api_face_sync_all', 'api_face_delete', 'sync_now', 'mobile_app', 'health', 'api_sync_events', 'api_sync_stats', 'api_sync_conflicts', 'api_sync_commands', 'api_sync_command_ack']
     
     # We must explicitly allow the delete method, since the endpoint name might be generated differently
     if request.path.startswith('/api/face/') and request.method == 'DELETE':
@@ -883,6 +947,28 @@ def api_device_camera_snapshot(device_id):
         return response
     except Exception as exc:
         return jsonify({'ok': False, 'message': f'取画面失败：{exc}'}), 502
+
+@app.route('/api/device_camera_apply/<device_id>', methods=['POST'])
+def api_device_camera_apply(device_id):
+    """把机位切换请求转给边缘：写配置 + 终端热重启采集，等回执。"""
+    if 'user' not in session:
+        return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
+    import json as _json
+    import urllib.request
+    payload = request.get_json(silent=True) or {}
+    body = _json.dumps({'backend': payload.get('backend'),
+                        'index': payload.get('index')}).encode('utf-8')
+    try:
+        headers = _edge_headers(body)
+        headers['Content-Type'] = 'application/json'
+        req = urllib.request.Request(_edge_base_url(device_id) + '/api/edge/cameras/apply',
+                                     data=body, headers=headers)
+        with urllib.request.urlopen(req, timeout=14) as resp:
+            data = resp.read()
+        return Response(data, status=200, mimetype='application/json')
+    except Exception as exc:
+        return jsonify({'ok': False,
+                        'message': f'切换请求失败（边缘端不可达或拒绝）：{exc}'}), 502
 
 @app.route('/run_logs')
 def run_logs():

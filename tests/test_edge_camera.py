@@ -22,11 +22,15 @@ from flask import Flask
 class _Cfg:
     def __init__(self, camera: dict):
         self._camera = camera
+        self.written: dict = {}
 
     def get_section(self, name):
         if name == 'Camera':
             return dict(self._camera)
         return {}
+
+    def set_section(self, name, values):
+        self.written[name] = dict(values)
 
     def get_web_admin_config(self):
         return {}
@@ -35,7 +39,9 @@ class _Cfg:
 def _make_app(base_dir: Path, camera: dict) -> Flask:
     from web_admin.edge_camera import create_edge_camera_blueprint
     app = Flask(__name__)
-    app.register_blueprint(create_edge_camera_blueprint(_Cfg(camera), base_dir))
+    cfg = _Cfg(camera)
+    app.register_blueprint(create_edge_camera_blueprint(cfg, base_dir))
+    app.extensions['caos_test_cfg'] = cfg
     return app
 
 
@@ -108,6 +114,51 @@ class EdgeCameraTests(unittest.TestCase):
                                    headers=_sign(self.secret))
         self.assertEqual(resp.status_code, 503)
         self.assertEqual(resp.get_json()['ok'], False)
+
+    # ------------------------------------------------------------ 远程应用机位
+    def _apply(self, payload: dict, secret: str = None):
+        body = json.dumps(payload).encode('utf-8')
+        return self.client.post('/api/edge/cameras/apply', data=body,
+                                content_type='application/json',
+                                headers=_sign(secret or self.secret, body))
+
+    def test_apply_same_camera_is_idempotent(self):
+        with self._auth_env():
+            resp = self._apply({'backend': 'usb', 'index': 1})
+        data = resp.get_json()
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(data['ok'])
+        self.assertFalse(data['applied'])
+        self.assertEqual(self.app.extensions['caos_test_cfg'].written, {})
+
+    def test_apply_writes_single_source_and_mirror_then_pends(self):
+        """终端不在线时：配置照样落盘、命令下发，但回执 pending（不假装成功）。"""
+        with self._auth_env():
+            resp = self._apply({'backend': 'usb', 'index': 0})
+        data = resp.get_json()
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(data['ok'])
+        self.assertIsNone(data['applied'])
+        self.assertTrue(data['pending'])
+        cfg = self.app.extensions['caos_test_cfg']
+        self.assertEqual(cfg.written.get('Camera'), {'backend': 'usb', 'index': '0'})
+        self.assertEqual(cfg.written.get('Kiosk'), {'camera_index': '0'})
+        cmd = json.loads((self.tmp / 'dd' / 'live' / 'camera_command.json').read_text('utf-8'))
+        self.assertEqual(cmd['backend'], 'usb')
+        self.assertEqual(cmd['index'], 0)
+
+    def test_apply_reports_terminal_ack(self):
+        with self._auth_env():
+            # 先下发，拿到命令 id
+            self._apply({'backend': 'usb', 'index': 0})
+            live = self.tmp / 'dd' / 'live'
+            cmd = json.loads((live / 'camera_command.json').read_text('utf-8'))
+            (live / 'camera_ack.json').write_text(json.dumps(
+                {'id': cmd['id'], 'ok': True, 'message': '已切换',
+                 'backend': 'usb', 'index': 0}), encoding='utf-8')
+            resp = self._apply({'backend': 'usb', 'index': 2})
+        # 新命令 id 与旧回执不匹配 → 仍按 pending，不会把旧回执当成这次成功
+        self.assertTrue(resp.get_json()['pending'])
 
 
 if __name__ == '__main__':

@@ -98,6 +98,12 @@ class TerminalWindow(QMainWindow):
         self._sync_stop = threading.Event()
         self._sync_enqueued = 0
         self._sync_sig = None
+        # 云端「应用机位」的进程间通道：Web 后台写文件，这里轮询执行并回执
+        self._camera_key = ('usb', 0)
+        self._remote_cmd_last_id = ''
+        self._remote_cmd_timer = QTimer(self)
+        self._remote_cmd_timer.setInterval(1200)
+        self._remote_cmd_timer.timeout.connect(self._poll_remote_camera_cmd)
 
         self.setWindowTitle('Caos BioGuard · 端侧终端')
         self._build()
@@ -441,6 +447,8 @@ class TerminalWindow(QMainWindow):
             index = self.config.get_int('Camera', 'index',
                                         self.config.get_int('Kiosk', 'camera_index', 0))
             self._live_feed.set_camera('csi' if backend == 'csi' else 'usb', index)
+            self._camera_key = ('csi' if backend == 'csi' else 'usb', int(index))
+        self._remote_cmd_timer.start()
         self._demo_waits = 0
         self._demo_fallback.start(1600)
         self._start_sync()
@@ -533,6 +541,43 @@ class TerminalWindow(QMainWindow):
             camera.stop()
         self._start_demo()
 
+    def _poll_remote_camera_cmd(self) -> None:
+        """执行云端下发的「应用机位」：读命令文件 → 热重启采集 → 写回执。
+
+        后台只写配置和命令，设备句柄只归终端所有，所以真正停/起线程必须在这里做。
+        命令带 id 且只认一次，重复轮询不会重复重启。
+        """
+        if self._shutting_down or self.preview:
+            return
+        from .livefeed import poll_command, write_ack
+        try:
+            cmd = poll_command(self._remote_cmd_last_id)
+        except Exception:
+            return
+        if not cmd:
+            return
+        cmd_id = str(cmd.get('id') or '')
+        self._remote_cmd_last_id = cmd_id
+        backend = str(cmd.get('backend') or 'usb').strip().lower()
+        try:
+            index = int(cmd.get('index') or 0)
+        except (TypeError, ValueError):
+            write_ack(cmd_id, False, '命令里的 index 不是整数')
+            return
+        key = ('csi', 0) if backend == 'csi' else ('usb', index)
+        running = self._camera is not None and self._camera.isRunning()
+        if key == self._camera_key and running:
+            write_ack(cmd_id, True, f'已经是当前机位（{backend} #{index}），未重启采集',
+                      *key)
+            return
+        try:
+            self.config.reload()
+            self._restart_camera(backend, index)
+            write_ack(cmd_id, True, f'已切换到 {backend} #{index}，采集线程重启中',
+                      *key)
+        except Exception as exc:
+            write_ack(cmd_id, False, f'切换失败：{exc}', *key)
+
     def _restart_camera(self, backend: str, index: int) -> None:
         """管理台切换机位后热重启主采集线程：停旧线程 → 让位演示流 → 起新线程。
 
@@ -575,6 +620,7 @@ class TerminalWindow(QMainWindow):
         self.view.set_detection(None)
         if self._live_feed is not None:
             self._live_feed.set_camera('csi' if backend == 'csi' else 'usb', int(index))
+        self._camera_key = ('csi' if backend == 'csi' else 'usb', int(index))
         print(f'[camera] 管理台切换机位 backend={backend} index={index}，重启采集线程', flush=True)
         self._camera = CameraWorker(int(index), config=self.config)
         self._camera.frameReady.connect(self._on_frame)
@@ -883,6 +929,7 @@ class TerminalWindow(QMainWindow):
         if self._live_feed is not None:
             self._live_feed.clear()
         for timer in (getattr(self, '_demo_fallback', None), getattr(self, '_demo_kick', None),
+                      getattr(self, '_remote_cmd_timer', None),
                       getattr(self, '_stats_timer', None), getattr(self, '_fps_timer', None),
                       getattr(self, '_clock', None), getattr(self, '_cloud_timer', None)):
             if timer is not None:

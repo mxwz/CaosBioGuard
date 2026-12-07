@@ -301,6 +301,35 @@ class TerminalUiTests(unittest.TestCase):
         self.app.processEvents()
         self.assertIsNone(console._cam_preview)
 
+    def test_remote_camera_command_applies_once(self):
+        """云端应用机位：命令只执行一次、必须回执，且回执内容带目标机位。"""
+        from unittest.mock import MagicMock
+        from sideUI.terminal import livefeed
+
+        window = self._window('stage', 'hidden')
+        window.preview = False  # 预览测试窗口默认不轮询命令，这里手动打开
+        window._camera = None
+        window._camera_key = ('usb', 0)
+        restart = MagicMock()
+        window._restart_camera = restart
+        window.config.reload = MagicMock()
+        acked = []
+
+        cmd = {'id': 'cmd-1', 'backend': 'usb', 'index': 2}
+        with patch.object(livefeed, 'poll_command',
+                          side_effect=lambda last_id='': (None if last_id else cmd)), \
+                patch.object(livefeed, 'write_ack',
+                             side_effect=lambda *a: acked.append(a)):
+            window._poll_remote_camera_cmd()
+            window._poll_remote_camera_cmd()  # 同一个 id 不应再执行
+
+        self.assertEqual(restart.call_count, 1)
+        restart.assert_called_once_with('usb', 2)
+        self.assertEqual(len(acked), 1)
+        self.assertEqual(acked[0][0], 'cmd-1')
+        self.assertTrue(acked[0][1])
+        self.assertEqual(window._remote_cmd_last_id, 'cmd-1')
+
     def test_entry_anchor_inside_view(self):
         for layout in ('stage', 'portrait', 'compact', 'minimal'):
             window = self._window(layout, 'hidden')

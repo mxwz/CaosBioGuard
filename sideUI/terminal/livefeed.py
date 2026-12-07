@@ -21,6 +21,9 @@ ROOT = Path(__file__).resolve().parents[2]
 LIVE_DIR = ROOT / 'dd' / 'live'
 SHOT_PATH = LIVE_DIR / 'active.jpg'
 META_PATH = LIVE_DIR / 'active.json'
+# 云端「应用机位」的进程间通道：Web 后台写命令 → 终端轮询执行 → 写回执
+CMD_PATH = LIVE_DIR / 'camera_command.json'
+ACK_PATH = LIVE_DIR / 'camera_ack.json'
 
 
 class LiveSnapshot:
@@ -89,6 +92,48 @@ class LiveSnapshot:
 def load_meta() -> Optional[dict]:
     try:
         data = json.loads(META_PATH.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def poll_command(last_id: str = '', max_age: float = 20.0) -> Optional[dict]:
+    """读云端下发的机位切换命令；过期或已执行过的直接丢掉。"""
+    try:
+        data = json.loads(CMD_PATH.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    cmd_id = str(data.get('id') or '')
+    if not cmd_id or cmd_id == last_id:
+        return None
+    try:
+        if time.time() - float(data.get('ts', 0)) > max_age:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return data
+
+
+def write_ack(cmd_id: str, ok: bool, message: str,
+              backend: str = '', index: int = 0) -> None:
+    """回执给 Web 后台；写失败也不影响终端本身。"""
+    try:
+        LIVE_DIR.mkdir(parents=True, exist_ok=True)
+        payload = {'id': str(cmd_id), 'ok': bool(ok), 'message': str(message),
+                   'backend': str(backend), 'index': int(index),
+                   'ts': round(time.time(), 3)}
+        tmp = ACK_PATH.with_name(ACK_PATH.name + '.tmp')
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+        os.replace(tmp, ACK_PATH)
+    except Exception:
+        pass
+
+
+def read_ack() -> Optional[dict]:
+    try:
+        data = json.loads(ACK_PATH.read_text(encoding='utf-8'))
     except Exception:
         return None
     return data if isinstance(data, dict) else None
