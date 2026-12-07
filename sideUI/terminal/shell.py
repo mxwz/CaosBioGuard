@@ -33,6 +33,7 @@ from .attendance import AttendanceService
 from .auth import AdminAuth, check_liveness, face_template
 from .config import TerminalConfig
 from .edition import current_edition, is_pure_edition
+from .ipc import CameraIpcServer
 from .livefeed import LiveSnapshot
 from .tokens import (LAYOUTS, TerminalTheme, admin_metrics, metrics_for, safe_layout)
 from .tracking import TrackingWorker
@@ -104,6 +105,8 @@ class TerminalWindow(QMainWindow):
         self._remote_cmd_timer = QTimer(self)
         self._remote_cmd_timer.setInterval(1200)
         self._remote_cmd_timer.timeout.connect(self._poll_remote_camera_cmd)
+        # 本机 IPC：同机 Web 后台可以直接调（有确定回执），命令文件只作降级
+        self._ipc_server: Optional[CameraIpcServer] = None
 
         self.setWindowTitle('Caos BioGuard · 端侧终端')
         self._build()
@@ -449,6 +452,13 @@ class TerminalWindow(QMainWindow):
             self._live_feed.set_camera('csi' if backend == 'csi' else 'usb', index)
             self._camera_key = ('csi' if backend == 'csi' else 'usb', int(index))
         self._remote_cmd_timer.start()
+        if not self.preview:
+            try:
+                self._ipc_server = CameraIpcServer(self._ipc_camera_apply)
+                self._ipc_server.start()
+            except Exception as exc:
+                self._ipc_server = None
+                print(f'[ipc] 本机机位通道启动失败，退回命令文件：{exc}', flush=True)
         self._demo_waits = 0
         self._demo_fallback.start(1600)
         self._start_sync()
@@ -540,6 +550,63 @@ class TerminalWindow(QMainWindow):
         if camera is not None:
             camera.stop()
         self._start_demo()
+
+    def _ipc_camera_apply(self, cmd: Dict) -> Dict:
+        """本机 IPC 入口（跑在 IPC 线程）：派回 UI 线程执行，等它有结果再回复。
+
+        设备句柄、QThread 都在 UI 线程手里，跨线程直接起线程不安全，所以这里
+        用 QTimer.singleShot 把活派过去，调用方最多等 5 秒——返回的就是确定结果，
+        不会出现"投递成功但不知道切没切"。
+        """
+        done = threading.Event()
+        box: Dict = {}
+
+        def run() -> None:
+            try:
+                box['result'] = self._apply_camera_command(cmd)
+            except Exception as exc:
+                box['result'] = {'ok': False, 'message': f'执行失败：{exc}'}
+            finally:
+                done.set()
+
+        QTimer.singleShot(0, self, run)
+        if not done.wait(timeout=5.0):
+            return {'ok': False, 'message': '终端忙，5 秒内没完成切换'}
+        return box.get('result') or {'ok': False, 'message': '没有拿到执行结果'}
+
+    def _write_camera_config(self, backend: str, index: int) -> None:
+        """机位配置的唯一写入者就是终端：IPC 成功时后台不再碰 config.ini。"""
+        self.config.set('Camera', 'backend', backend)
+        self.config.set('Camera', 'index', str(int(index)))
+        self.config.set('Kiosk', 'camera_index', str(int(index)))
+
+    def _apply_camera_command(self, cmd: Dict) -> Dict:
+        """在 UI 线程执行：校验 → 写配置 → 热重启；同机位直接返回"未重启"。"""
+        backend = str(cmd.get('backend') or 'usb').strip().lower()
+        if backend not in ('usb', 'csi', 'gstreamer'):
+            return {'ok': False, 'message': f'不支持的 backend: {backend}'}
+        try:
+            index = int(cmd.get('index') or 0)
+        except (TypeError, ValueError):
+            return {'ok': False, 'message': 'index 必须是整数'}
+        if backend == 'csi':
+            index = 0
+        if self._shutting_down:
+            return {'ok': False, 'message': '终端正在退出，未执行切换'}
+        if self.preview:
+            return {'ok': False, 'message': '终端处于 --preview 模式，不切换真实设备'}
+        key = ('csi', 0) if backend == 'csi' else ('usb', index)
+        running = self._camera is not None and self._camera.isRunning()
+        self._write_camera_config(backend, index)
+        camera = {'backend': backend, 'index': index}
+        if key == self._camera_key and running:
+            return {'ok': True, 'applied': False,
+                    'message': f'已经是当前机位（{backend} #{index}），未重启采集',
+                    'camera': camera}
+        self._restart_camera(backend, index)
+        return {'ok': True, 'applied': True,
+                'message': f'已切换到 {backend} #{index}，采集线程重启中',
+                'camera': camera}
 
     def _poll_remote_camera_cmd(self) -> None:
         """执行云端下发的「应用机位」：读命令文件 → 热重启采集 → 写回执。
@@ -926,6 +993,12 @@ class TerminalWindow(QMainWindow):
         self._suspended = True
         self._sync_stop.set()
         self._tracker.stop()
+        if self._ipc_server is not None:
+            try:
+                self._ipc_server.stop()
+            except Exception:
+                pass
+            self._ipc_server = None
         if self._live_feed is not None:
             self._live_feed.clear()
         for timer in (getattr(self, '_demo_fallback', None), getattr(self, '_demo_kick', None),

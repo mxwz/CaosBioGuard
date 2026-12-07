@@ -160,6 +160,33 @@ class EdgeCameraTests(unittest.TestCase):
         # 新命令 id 与旧回执不匹配 → 仍按 pending，不会把旧回执当成这次成功
         self.assertTrue(resp.get_json()['pending'])
 
+    def test_apply_prefers_terminal_ipc_without_writing_config(self):
+        """终端起了本机 IPC 时：一次请求拿到确定回执，配置由终端写，后台不再落盘。"""
+        from sideUI.terminal import ipc as terminal_ipc
+        live = self.tmp / 'dd' / 'live'
+        live.mkdir(parents=True, exist_ok=True)
+        applied = []
+
+        def handler(payload):
+            applied.append(payload)
+            return {'ok': True, 'applied': True, 'message': '已切换到 usb #2'}
+
+        server = terminal_ipc.CameraIpcServer(handler)
+        with patch.object(terminal_ipc, 'IPC_PATH', live / 'ipc.json'):
+            server.start()
+            try:
+                with self._auth_env():
+                    resp = self._apply({'backend': 'usb', 'index': 2})
+            finally:
+                server.stop()
+        data = resp.get_json()
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['transport'], 'ipc')
+        self.assertTrue(data['applied'])
+        self.assertFalse(data['pending'])
+        self.assertEqual(applied, [{'backend': 'usb', 'index': 2}])
+        self.assertEqual(self.app.extensions['caos_test_cfg'].written, {})
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

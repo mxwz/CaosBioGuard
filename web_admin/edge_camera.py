@@ -268,6 +268,36 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
             return {}
         return data if isinstance(data, dict) else {}
 
+    def _ipc_apply(backend: str, index: int) -> Optional[Dict[str, Any]]:
+        """优先走终端本机 IPC：一次请求拿到确定回执，且由终端独占写 config.ini。
+
+        返回 None 表示「这台机器没起 IPC」（终端没跑/是 --preview），调用方再退回
+        命令文件通道；返回 dict 则是终端的真实结果，不再落配置、不再等 ack。
+        """
+        try:
+            info = json.loads((live_dir / 'ipc.json').read_text(encoding='utf-8'))
+        except Exception:
+            return None
+        try:
+            port = int(info.get('port') or 0)
+            token = str(info.get('token') or '')
+            age = time.time() - float(info.get('ts', 0))
+        except (TypeError, ValueError):
+            return None
+        if port <= 0 or not token or age > 120:
+            return None
+        body = json.dumps({'backend': backend, 'index': index}).encode('utf-8')
+        try:
+            import urllib.request
+            req = urllib.request.Request(
+                f'http://127.0.0.1:{port}/camera/apply', data=body,
+                headers={'Content-Type': 'application/json', 'X-Caos-Ipc': token})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read() or b'{}')
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
     @bp.route('/api/edge/cameras/apply', methods=['POST'])
     def edge_apply():
         """写入 [Camera] 并让终端 UI 热重启采集线程（同参数幂等，不重复重启）。
@@ -292,6 +322,16 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
             return jsonify({'ok': True, 'applied': False,
                             'message': f'{backend} #{index} 已经是当前机位，未重启采集',
                             'camera': {'backend': backend, 'index': index}})
+
+        camera = {'backend': backend, 'index': index}
+        ipc = _ipc_apply(backend, index)
+        if ipc is not None:
+            ok = bool(ipc.get('ok'))
+            return jsonify({'ok': ok, 'applied': bool(ipc.get('applied')),
+                            'pending': False, 'transport': 'ipc',
+                            'message': ipc.get('message') or ('已切换' if ok else '终端拒绝了切换'),
+                            'camera': camera})
+
         try:
             config_manager.set_section('Camera', {'backend': backend, 'index': str(index)})
             # 旧键只做兼容镜像：老版本程序仍能读到同一台，不算独立写入口
@@ -316,10 +356,12 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
             time.sleep(0.2)
         if not ack:
             return jsonify({'ok': True, 'applied': None, 'pending': True,
+                            'transport': 'file',
                             'message': '配置已写入并下发，终端尚未回执（可能正在重启采集）',
                             'camera': {'backend': backend, 'index': index}})
         ok = bool(ack.get('ok'))
-        return jsonify({'ok': ok, 'applied': ok,
+        return jsonify({'ok': ok, 'applied': ok, 'pending': False,
+                        'transport': 'file',
                         'message': ack.get('message') or ('已切换' if ok else '切换失败'),
                         'camera': {'backend': backend, 'index': index}})
 

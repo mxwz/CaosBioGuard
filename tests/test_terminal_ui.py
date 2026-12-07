@@ -301,6 +301,36 @@ class TerminalUiTests(unittest.TestCase):
         self.app.processEvents()
         self.assertIsNone(console._cam_preview)
 
+    def test_ipc_camera_apply_returns_receipt(self):
+        """本机 IPC 调进来：派回 UI 线程执行后，调用方拿到确定回执。"""
+        import threading
+        import time as _time
+        from unittest.mock import MagicMock
+
+        window = self._window('stage', 'hidden')
+        window.preview = False
+        restart = MagicMock()
+        window._restart_camera = restart
+        window._camera = None
+        window._camera_key = ('usb', 0)
+        box = []
+
+        worker = threading.Thread(
+            target=lambda: box.append(window._ipc_camera_apply({'backend': 'usb', 'index': 2})))
+        worker.start()
+        deadline = _time.time() + 5
+        while worker.is_alive() and _time.time() < deadline:
+            self.app.processEvents()
+            _time.sleep(0.01)
+        worker.join(timeout=5)
+        self.assertTrue(box, 'IPC 调用没有返回')
+        result = box[0]
+        self.assertTrue(result['ok'])
+        self.assertTrue(result['applied'])
+        restart.assert_called_once_with('usb', 2)
+        # 终端成为唯一写配置的一方
+        self.assertEqual(window.config.get('Camera', 'index'), '2')
+
     def test_remote_camera_command_applies_once(self):
         """云端应用机位：命令只执行一次、必须回执，且回执内容带目标机位。"""
         from unittest.mock import MagicMock
