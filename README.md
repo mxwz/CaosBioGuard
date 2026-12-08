@@ -96,6 +96,8 @@ python deployment.py
 | 云端后台 | 2 核 / 4 GB / 40 GB | 4 核 / 8 GB / 100 GB SSD |
 | 同机 `cloud,edge` | 4 核 / 8 GB / 64 GB | 8 核 / 16 GB / 256 GB SSD |
 
+ARM64 单板机按文档第 4 节分 A–E 五档：2 GB 只适合演示或瘦客户端，4 GB 做标准边缘，8 GB 才建议 1080P 生产；树莓派 4B/5、香橙派 3B/5 都按这个档位选，其他板卡需自行验收。ESP32/STM32 等单片机不能运行本系统。
+
 软件基线：
 
 - **系统**：Windows 10 22H2 / 11 x64、Ubuntu 22.04/24.04 LTS、Debian 12、Raspberry Pi OS Bookworm 64-bit；
@@ -103,6 +105,7 @@ python deployment.py
 - **数据库**：边缘用 Python 自带 SQLite，云端用 MySQL 8.0；
 - **容器**：Docker 24+ 与 Compose v2，仅云端容器为生产主路径；
 - **浏览器**：Chrome / Edge 100+；公网访问必须 HTTPS + 域名；
+- **硬件平台**：x86_64 PC/服务器、树莓派 4B/5、香橙派 3B/5 等 ARM64 单板机（需 64 位系统，非树莓派机型需自行验收）；ESP32/STM32 等单片机不能运行本系统，只能作串口外设；
 - **其他**：系统时间需 NTP 同步；Linux 需 Qt/xcb 运行库和简体中文字体。
 
 > 2 核 2 GB 只能跑演示动画、仿真继电器和轻量后台，不建议用于真人脸识别生产。

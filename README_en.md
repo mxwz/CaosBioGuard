@@ -79,9 +79,12 @@ Deployment baselines (the authoritative list is in [`docs/deployment-requirement
 - **Python**: 3.10+ (3.13 recommended; CI and Docker images use 3.13).
 - **Database**: SQLite on the edge (bundled with Python); MySQL 8.0 for the cloud.
 - **Containers**: Docker 24+ with Compose v2; the cloud container is the production path, the edge container is experimental.
+- **Hardware platforms**: x86_64 PCs/servers, Raspberry Pi 4B/5, Orange Pi 3B/5 and other 64-bit ARM64 boards (non-Raspberry Pi boards need your own validation); ESP32/STM32-class MCUs cannot run this system and can only serve as serial peripherals.
 - **Browser**: Chrome / Edge 100+; public access requires HTTPS and a domain name.
 
 > 2 cores / 2 GB is only enough for demo animation, simulated relays and a light admin page — not for production face recognition.
+
+ARM64 boards (Raspberry Pi, Orange Pi, Banana Pi, Radxa, etc.) are tiered A–E in section 4 of the Chinese requirements doc: 2 GB for demo/thin client, 4 GB for standard edge, 8 GB for 1080P production. Boards other than Raspberry Pi must be validated on site.
 
 > 💡 **Edge Database Configuration Note**:
 > When configuring the MySQL connection on the Edge device (SideUI), **DO NOT use** `127.0.0.1` or `localhost` as the server address (this points to the edge device itself). You MUST use the server's actual **LAN IP** or **Public IP** so the edge device can correctly connect to the server's database across the network.
