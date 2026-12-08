@@ -20,10 +20,71 @@ import sqlite3
 import threading
 import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from flask import jsonify, request
 
 from biometrics.sync import verify_signature
+
+DEFAULT_SYNC_HOST = 'localhost'
+DEFAULT_SYNC_PORT = 6100
+SYNC_EVENTS_PATH = '/api/sync/events'
+
+
+def _sync_endpoint_parts(endpoint: str) -> Dict[str, Any]:
+    """把完整上报地址拆成后台可编辑的协议/主机/端口/路径。
+
+    未配置时返回 localhost:6100，和后端默认监听保持一致。
+    """
+    raw = str(endpoint or '').strip()
+    if not raw:
+        return {
+            'scheme': 'http',
+            'host': DEFAULT_SYNC_HOST,
+            'port': DEFAULT_SYNC_PORT,
+            'path': SYNC_EVENTS_PATH,
+        }
+    if '://' not in raw:
+        raw = 'http://' + raw
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or 'http').lower()
+    host = parsed.hostname or DEFAULT_SYNC_HOST
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if not port:
+        port = 443 if scheme == 'https' else 80
+    return {
+        'scheme': scheme,
+        'host': host,
+        'port': int(port),
+        'path': parsed.path or SYNC_EVENTS_PATH,
+    }
+
+
+def _build_sync_endpoint(scheme: str, host: str, port: Any,
+                         path: str = SYNC_EVENTS_PATH) -> str:
+    """由后台表单的协议、地址、端口生成完整 endpoint。"""
+    scheme = str(scheme or 'http').strip().lower()
+    if scheme not in ('http', 'https'):
+        raise ValueError('协议只支持 http 或 https')
+    host = str(host or '').strip().rstrip('/')
+    if not host:
+        raise ValueError('云端地址不能为空')
+    try:
+        port_num = int(port)
+    except (TypeError, ValueError):
+        raise ValueError('端口必须是数字')
+    if not 1 <= port_num <= 65535:
+        raise ValueError('端口范围必须是 1-65535')
+    path = str(path or SYNC_EVENTS_PATH).strip() or SYNC_EVENTS_PATH
+    if not path.startswith('/'):
+        path = '/' + path
+    # IPv6 地址需要方括号，避免拼成 host:port:port
+    if ':' in host and not host.startswith('['):
+        host = f'[{host}]'
+    return f'{scheme}://{host}:{port_num}{path}'
 
 _SCHEMA = '''
 CREATE TABLE IF NOT EXISTS sync_inbox (
@@ -391,7 +452,19 @@ def init_sync_receiver(app, config_manager, db_path: str,
         if request.method == 'POST':
             data = request.get_json(silent=True) or {}
             values = {}
-            for key in ('endpoint', 'device_id'):
+            if any(key in data for key in ('scheme', 'host', 'port')):
+                try:
+                    values['endpoint'] = _build_sync_endpoint(
+                        data.get('scheme') or 'http',
+                        data.get('host'),
+                        data.get('port'),
+                        data.get('path') or SYNC_EVENTS_PATH,
+                    )
+                except ValueError as exc:
+                    return jsonify({'message': str(exc)}), 400
+            elif data.get('endpoint'):
+                values['endpoint'] = str(data['endpoint']).strip()
+            for key in ('device_id',):
                 if key in data and str(data[key]).strip():
                     values[key] = str(data[key]).strip()
             if data.get('generate_secret'):
@@ -402,8 +475,17 @@ def init_sync_receiver(app, config_manager, db_path: str,
                 config_manager.set_section('Sync', values)
         section = config_manager.get_section('Sync') or {}
         secret = str(section.get('secret') or '')
+        endpoint = str(section.get('endpoint') or '').strip()
+        parts = _sync_endpoint_parts(endpoint)
+        if not endpoint:
+            endpoint = _build_sync_endpoint(
+                parts['scheme'], parts['host'], parts['port'], parts['path'])
         return jsonify({
-            'endpoint': section.get('endpoint') or '',
+            'endpoint': endpoint,
+            'scheme': parts['scheme'],
+            'host': parts['host'],
+            'port': parts['port'],
+            'path': parts['path'],
             'device_id': section.get('device_id') or '',
             'has_secret': bool(secret),
             'secret_hint': (secret[:6] + '…') if secret else '',

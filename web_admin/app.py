@@ -139,20 +139,22 @@ def _edge_apply_conflict_command(command: dict) -> tuple[bool, str]:
 
 
 def _edge_command_loop() -> None:
-    """边缘轮询云端命令；只有分离部署（Cloud.enabled=true）才启用。"""
+    """边缘轮询云端命令；每轮重读 [Sync] endpoint，后台改地址无需重启。"""
     from managers import send_signed_request
     import time as _time
-    device_id = (config_manager.get_section('Sync') or {}).get('device_id') or 'caos-terminal'
-    endpoint = str((config_manager.get_section('Sync') or {}).get('endpoint') or '')
-    if not endpoint:
-        return
-    base = endpoint.split('/api/sync/')[0].rstrip('/')
     while True:
-        _time.sleep(10)
+        section = config_manager.get_section('Sync') or {}
+        endpoint = str(section.get('endpoint') or '').strip()
+        device_id = str(section.get('device_id') or 'caos-terminal')
+        if not endpoint:
+            _time.sleep(10)
+            continue
+        base = endpoint.split('/api/sync/')[0].rstrip('/')
         try:
             resp = send_signed_request('GET', f'{base}/api/sync/commands',
                                        config_manager, params={'device_id': device_id}, timeout=10)
             if resp.status_code != 200:
+                _time.sleep(10)
                 continue
             for cmd in resp.json().get('data') or []:
                 try:
@@ -162,7 +164,8 @@ def _edge_command_loop() -> None:
                 send_signed_request('POST', f"{base}/api/sync/commands/{cmd['id']}/ack",
                                     config_manager, json={'ok': ok, 'message': message}, timeout=10)
         except Exception:
-            continue
+            pass
+        _time.sleep(10)
 
 
 if config_manager.get_cloud_enabled() and not use_cloud_store:

@@ -69,14 +69,31 @@
                 <i class="fas fa-cloud-upload-alt me-2"></i> 云边同步
             </div>
             <div class="card-body">
-                <div class="mb-3">
-                    <label class="form-label fw-bold" for="sync_endpoint">边缘端上报地址</label>
-                    <input type="text" class="form-control" id="sync_endpoint"
-                           placeholder="http://127.0.0.1:6100/api/sync/events">
-                    <div class="form-text">
-                        一体化部署填本机回环 <code>http://127.0.0.1:6100/api/sync/events</code>；
-                        管理服务监听 0.0.0.0，外部设备用本机局域网地址访问。
+                <div class="row">
+                    <div class="col-md-3 mb-3">
+                        <label class="form-label fw-bold" for="sync_scheme">协议</label>
+                        <select class="form-select" id="sync_scheme">
+                            <option value="http">http</option>
+                            <option value="https">https</option>
+                        </select>
                     </div>
+                    <div class="col-md-5 mb-3">
+                        <label class="form-label fw-bold" for="sync_host">云端地址</label>
+                        <input type="text" class="form-control" id="sync_host"
+                               placeholder="localhost">
+                        <div class="form-text">同机部署填 <code>localhost</code>；外部云端填公网 IP 或域名。</div>
+                    </div>
+                    <div class="col-md-4 mb-3">
+                        <label class="form-label fw-bold" for="sync_port">端口</label>
+                        <input type="number" class="form-control" id="sync_port"
+                               min="1" max="65535" value="6100" placeholder="6100">
+                        <div class="form-text">默认 <code>6100</code>；反向代理 HTTPS 通常是 <code>443</code>。</div>
+                    </div>
+                </div>
+                <div class="alert alert-light border py-2 small mb-3">
+                    边缘端通过这个地址连接云端后台：同机默认 <code>http://localhost:6100</code>；
+                    如果云端在另一台机器或公网，改成对应 IP/域名和端口，协议按实际填写。保存后地址会立即用于写代理，
+                    命令轮询线程也会在下一轮重新读取。
                 </div>
                 <div class="row">
                     <div class="col-md-6 mb-3">
@@ -178,7 +195,10 @@ async function loadSyncSettings() {
     const resp = await fetch('/api/sync/settings');
     if (!resp.ok) return;
     const data = await resp.json();
-    document.getElementById('sync_endpoint').value = data.endpoint || '';
+    document.getElementById('sync_scheme').value = data.scheme || 'http';
+    document.getElementById('sync_host').value = data.host || 'localhost';
+    document.getElementById('sync_port').value = data.port || 6100;
+    window.syncPath = data.path || '/api/sync/events';
     document.getElementById('sync_device').value = data.device_id || '';
     document.getElementById('sync_state').textContent =
         data.has_secret ? ('密钥已配置 ' + (data.secret_hint || '')) : '尚未配置密钥';
@@ -187,7 +207,10 @@ async function loadSyncSettings() {
 }
 async function saveSyncSettings() {
     const payload = {
-        endpoint: document.getElementById('sync_endpoint').value.trim(),
+        scheme: document.getElementById('sync_scheme').value,
+        host: document.getElementById('sync_host').value.trim(),
+        port: document.getElementById('sync_port').value,
+        path: window.syncPath || '/api/sync/events',
         device_id: document.getElementById('sync_device').value.trim(),
         generate_secret: document.getElementById('sync_generate').checked,
     };
@@ -199,9 +222,12 @@ async function saveSyncSettings() {
     });
     const data = await resp.json();
     document.getElementById('sync_state').textContent =
-        resp.ok ? ('已保存，' + (data.has_secret ? '密钥已配置' : '缺少密钥')) : '保存失败';
-    document.getElementById('sync_secret').value = '';
-    document.getElementById('sync_generate').checked = false;
+        resp.ok ? ('已保存，' + (data.has_secret ? '密钥已配置' : '缺少密钥'))
+                : ('保存失败：' + (data.message || resp.status));
+    if (resp.ok) {
+        document.getElementById('sync_secret').value = '';
+        document.getElementById('sync_generate').checked = false;
+    }
     loadSyncSettings();
 }
 loadSyncSettings();

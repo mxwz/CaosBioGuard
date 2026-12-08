@@ -77,6 +77,25 @@ class SyncReceiverTest(unittest.TestCase):
         self.assertEqual(data['endpoint'], 'http://127.0.0.1:6100/api/sync/events')
         self.assertTrue(self.cfg.section['secret'])
 
+    def test_settings_defaults_to_localhost_6100(self):
+        self.cfg.section['endpoint'] = ''
+        data = self.client.get('/api/sync/settings').get_json()
+        self.assertEqual(data['host'], 'localhost')
+        self.assertEqual(data['port'], 6100)
+        self.assertEqual(data['scheme'], 'http')
+        self.assertEqual(data['endpoint'], 'http://localhost:6100/api/sync/events')
+
+    def test_settings_host_port_roundtrip(self):
+        resp = self.client.post('/api/sync/settings', json={
+            'scheme': 'https', 'host': 'cloud.example.com', 'port': 443,
+            'device_id': 'edge-2',
+        })
+        data = resp.get_json()
+        self.assertEqual(data['endpoint'], 'https://cloud.example.com:443/api/sync/events')
+        self.assertEqual(data['host'], 'cloud.example.com')
+        self.assertEqual(data['port'], 443)
+        self.assertEqual(self.cfg.section['device_id'], 'edge-2')
+
     def _post_conflict(self, payload, secret='s3cret', ts=None):
         body = canonical_json(payload)
         ts = int(ts if ts is not None else time.time())
