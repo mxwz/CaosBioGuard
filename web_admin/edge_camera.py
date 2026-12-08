@@ -338,9 +338,12 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         if not _authorized():
             return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
         payload = request.get_json(silent=True) or {}
-        backend = str(payload.get('backend') or 'usb').strip().lower()
+        current_backend, current_index = _active_key()
+        # 不传机位就沿用当前机位：只改分辨率时绝不能悄悄切到 usb #0
+        backend = str(payload.get('backend') or current_backend).strip().lower()
+        raw_index = payload.get('index')
         try:
-            index = int(payload.get('index') or 0)
+            index = int(current_index if raw_index in (None, '') else raw_index)
         except (TypeError, ValueError):
             return jsonify({'ok': False, 'message': 'index 必须是整数'}), 400
         if backend not in ('usb', 'csi', 'gstreamer'):
@@ -348,7 +351,6 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         if backend == 'csi':
             index = 0
 
-        current_backend, current_index = _active_key()
         current_width, current_height = _config_resolution()
         try:
             width = int(payload.get('width') or current_width)

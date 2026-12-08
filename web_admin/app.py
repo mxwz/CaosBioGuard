@@ -869,6 +869,13 @@ def _edge_base_url(device_id):
     return f'{scheme}://{host}:{port}'
 
 
+def _local_edge_url(path: str) -> str:
+    """一体化部署：云端和边缘同进程同端口，走回环访问自己的 edge 蓝图。"""
+    web_cfg = config_manager.get_web_admin_config() or {}
+    port = str(os.environ.get('CAOS_EDGE_PORT') or web_cfg.get('port') or '6100').strip()
+    return f'http://127.0.0.1:{port}{path}'
+
+
 def _edge_headers(body=b''):
     """云边同一套 HMAC：边缘端 edge_camera 蓝图按 X-Sync-* 校验。"""
     ts = str(int(time.time()))
@@ -883,6 +890,48 @@ def _edge_headers(body=b''):
         if token:
             headers['Authorization'] = f'Bearer {token}'
     return headers
+
+
+@app.route('/api/local_camera_apply', methods=['POST'])
+def api_local_camera_apply():
+    """本机（一体化部署）改采集分辨率：直接打回环的 edge_camera，不依赖云端设备表。
+
+    单机模式没有注册设备，设备详情里的摄像头 tab 用不上，常规设置页走这里。
+    """
+    if 'user' not in session:
+        return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
+    import urllib.error
+    import urllib.request
+    body = request.get_data() or b'{}'
+    headers = _edge_headers(body)
+    headers['Content-Type'] = 'application/json'
+    req = urllib.request.Request(_local_edge_url('/api/edge/cameras/apply'),
+                                 data=body, headers=headers, method='POST')
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            return Response(resp.read(), status=resp.status, mimetype='application/json')
+    except urllib.error.HTTPError as exc:
+        # 400（分辨率不在白名单）/409（端侧终端不在线）要原样透传，界面才能提示原因
+        return Response(exc.read(), status=exc.code, mimetype='application/json')
+    except Exception as exc:
+        return jsonify({'ok': False, 'message': f'边缘机位服务不可达：{exc}'}), 502
+
+
+@app.route('/api/local_cameras')
+def api_local_cameras():
+    """本机摄像头枚举（含当前分辨率与可选档位），供「常规设置 → 摄像头采集」使用。"""
+    if 'user' not in session:
+        return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
+    import urllib.request
+    url = _local_edge_url('/api/edge/cameras')
+    if request.args.get('refresh'):
+        url += '?refresh=1'
+    try:
+        req = urllib.request.Request(url, headers=_edge_headers())
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return Response(resp.read(), status=200, mimetype='application/json')
+    except Exception as exc:
+        return jsonify({'ok': False, 'message': f'边缘机位服务不可达：{exc}'}), 502
 
 
 @app.route('/api/device_cameras/<device_id>')
