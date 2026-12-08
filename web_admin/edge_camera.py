@@ -82,6 +82,11 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         return hmac.compare_digest(auth[7:].strip(), token)
 
     # ------------------------------------------------------------ 当前机位
+    # 采集分辨率：默认沿用现场的 1280x720，只允许往下调（树莓派上 720p 长期占用
+    # 3 个多核，降一档能明显给 Web 后台腾 CPU）。分辨率变化同样要热重启采集。
+    RESOLUTIONS = ((1280, 720), (960, 540), (640, 480))
+    DEFAULT_RESOLUTION = (1280, 720)
+
     def _config_key() -> Tuple[str, int]:
         section = config_manager.get_section('Camera') or {}
         backend = str(section.get('backend', 'auto') or 'auto').strip().lower()
@@ -94,6 +99,20 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         if backend in ('', 'auto', 'usb'):
             return ('usb', index)
         return (backend, index)
+
+    def _config_resolution() -> Tuple[int, int]:
+        section = config_manager.get_section('Camera') or {}
+        try:
+            width = int(section.get('width', 0) or 0)
+            height = int(section.get('height', 0) or 0)
+        except (TypeError, ValueError):
+            return DEFAULT_RESOLUTION
+        # 配置里可能是手工填的其它合法尺寸：只要在合理范围内就按原值显示，
+        # 只有缺失/非法时才回落到默认 1280x720。
+        if 160 <= width <= 1920 and 120 <= height <= 1080:
+            return (width, height)
+        return DEFAULT_RESOLUTION
+
 
     def _live_meta() -> Dict[str, Any]:
         try:
@@ -166,6 +185,7 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
             pending = bool(probe_state['running'])
             error = probe_state.get('error', '')
         backend, index = _active_key()
+        width, height = _config_resolution()
         meta = _live_meta()
         mode = 'demo' if str(meta.get('mode') or '') == 'demo' else 'live'
         cameras: List[Dict[str, Any]] = []
@@ -185,6 +205,8 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
             'mode': mode,
             'demo': mode == 'demo',
             'active': {'backend': backend, 'index': index},
+            'resolution': {'width': width, 'height': height},
+            'resolutions': [{'width': w, 'height': h} for w, h in RESOLUTIONS],
             'live': {'ts': meta.get('ts', 0), 'describe': meta.get('describe', ''),
                      'available': bool(meta)},
             'cameras': cameras,
@@ -274,7 +296,7 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         except (TypeError, ValueError, OSError):
             return False
 
-    def _ipc_apply(backend: str, index: int) -> Optional[Dict[str, Any]]:
+    def _ipc_apply(backend: str, index: int, width: int, height: int) -> Optional[Dict[str, Any]]:
         """走端侧本机 IPC：一次请求拿到确定回执，由端侧独占写 config.ini。
 
         返回 None 表示端侧界面没起 IPC（没运行/是 --preview）。此时**不降级**：
@@ -292,7 +314,8 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
             return None
         if port <= 0 or not token or age > 120:
             return None
-        body = json.dumps({'backend': backend, 'index': index}).encode('utf-8')
+        body = json.dumps({'backend': backend, 'index': index,
+                           'width': int(width), 'height': int(height)}).encode('utf-8')
         try:
             import urllib.request
             req = urllib.request.Request(
@@ -324,14 +347,29 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
             return jsonify({'ok': False, 'message': f'不支持的 backend: {backend}'}), 400
         if backend == 'csi':
             index = 0
-        current_backend, current_index = _active_key()
-        if (backend, index) == (current_backend, current_index):
-            return jsonify({'ok': True, 'applied': False,
-                            'message': f'{backend} #{index} 已经是当前机位，未重启采集',
-                            'camera': {'backend': backend, 'index': index}})
 
-        camera = {'backend': backend, 'index': index}
-        ipc = _ipc_apply(backend, index)
+        current_backend, current_index = _active_key()
+        current_width, current_height = _config_resolution()
+        try:
+            width = int(payload.get('width') or current_width)
+            height = int(payload.get('height') or current_height)
+        except (TypeError, ValueError):
+            return jsonify({'ok': False, 'message': 'width/height 必须是整数'}), 400
+        if (width, height) not in RESOLUTIONS:
+            allowed = '、'.join(f'{w}x{h}' for w, h in RESOLUTIONS)
+            return jsonify({'ok': False, 'message': f'不支持的分辨率 {width}x{height}，可选：{allowed}'}), 400
+
+        same_camera = (backend, index) == (current_backend, current_index)
+        same_resolution = (width, height) == (current_width, current_height)
+        if same_camera and same_resolution:
+            return jsonify({'ok': True, 'applied': False,
+                            'message': f'{backend} #{index} · {width}x{height} 已经是当前配置，未重启采集',
+                            'camera': {'backend': backend, 'index': index,
+                                       'width': width, 'height': height}})
+
+        camera = {'backend': backend, 'index': index,
+                  'width': width, 'height': height}
+        ipc = _ipc_apply(backend, index, width, height)
         if ipc is None:
             return jsonify({'ok': False, 'applied': False, 'pending': False,
                             'transport': 'none', 'camera': camera,

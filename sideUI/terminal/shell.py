@@ -703,11 +703,16 @@ class TerminalWindow(QMainWindow):
             return {'ok': False, 'message': '终端忙，5 秒内没完成切换'}
         return box.get('result') or {'ok': False, 'message': '没有拿到执行结果'}
 
-    def _write_camera_config(self, backend: str, index: int) -> None:
+    def _write_camera_config(self, backend: str, index: int,
+                             width: Optional[int] = None, height: Optional[int] = None) -> None:
         """机位配置的唯一写入者就是终端：IPC 成功时后台不再碰 config.ini。"""
         self.config.set('Camera', 'backend', backend)
         self.config.set('Camera', 'index', str(int(index)))
         self.config.set('Kiosk', 'camera_index', str(int(index)))
+        if width is not None:
+            self.config.set('Camera', 'width', str(int(width)))
+        if height is not None:
+            self.config.set('Camera', 'height', str(int(height)))
 
     def _apply_camera_command(self, cmd: Dict) -> Dict:
         """在 UI 线程执行：校验 → 写配置 → 热重启；同机位直接返回"未重启"。"""
@@ -724,17 +729,31 @@ class TerminalWindow(QMainWindow):
             return {'ok': False, 'message': '终端正在退出，未执行切换'}
         if self.preview:
             return {'ok': False, 'message': '终端处于 --preview 模式，不切换真实设备'}
+        # 分辨率可选：默认沿用当前配置；只接受合理范围，避免写成 0 或离谱尺寸
+        try:
+            width = int(cmd.get('width') or self.config.get_int('Camera', 'width', 1280))
+            height = int(cmd.get('height') or self.config.get_int('Camera', 'height', 720))
+        except (TypeError, ValueError):
+            return {'ok': False, 'message': 'width/height 必须是整数'}
+        if not (160 <= width <= 1920 and 120 <= height <= 1080):
+            return {'ok': False, 'message': f'分辨率超出范围：{width}x{height}'}
+        current_width = self.config.get_int('Camera', 'width', 1280)
+        current_height = self.config.get_int('Camera', 'height', 720)
         key = ('csi', 0) if backend == 'csi' else ('usb', index)
         running = self._camera is not None and self._camera.isRunning()
-        self._write_camera_config(backend, index)
-        camera = {'backend': backend, 'index': index}
-        if key == self._camera_key and running:
+        same_target = (key == self._camera_key and running
+                       and (width, height) == (current_width, current_height))
+        self._write_camera_config(backend, index, width, height)
+        camera = {'backend': backend, 'index': index,
+                  'width': width, 'height': height}
+        if same_target:
             return {'ok': True, 'applied': False,
-                    'message': f'已经是当前机位（{backend} #{index}），未重启采集',
+                    'message': f'已经是当前机位与分辨率（{backend} #{index} · '
+                               f'{width}x{height}），未重启采集',
                     'camera': camera}
         self._restart_camera(backend, index)
         return {'ok': True, 'applied': True,
-                'message': f'已切换到 {backend} #{index}，采集线程重启中',
+                'message': f'已应用 {backend} #{index} · {width}x{height}，采集线程重启中',
                 'camera': camera}
 
     def _poll_remote_camera_cmd(self) -> None:

@@ -938,7 +938,9 @@ def api_device_camera_apply(device_id):
     from urllib.error import HTTPError
     payload = request.get_json(silent=True) or {}
     body = _json.dumps({'backend': payload.get('backend'),
-                        'index': payload.get('index')}).encode('utf-8')
+                        'index': payload.get('index'),
+                        'width': payload.get('width'),
+                        'height': payload.get('height')}).encode('utf-8')
     try:
         headers = _edge_headers(body)
         headers['Content-Type'] = 'application/json'

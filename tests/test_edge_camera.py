@@ -189,8 +189,53 @@ class EdgeCameraTests(unittest.TestCase):
         self.assertEqual(data['transport'], 'ipc')
         self.assertTrue(data['applied'])
         self.assertFalse(data['pending'])
-        self.assertEqual(applied, [{'backend': 'usb', 'index': 2}])
+        self.assertEqual(applied, [{'backend': 'usb', 'index': 2,
+                                    'width': 1280, 'height': 720}])
         self.assertEqual(self.app.extensions['caos_test_cfg'].written, {})
+
+    def test_apply_resolution_change_restarts_even_same_camera(self):
+        """只改分辨率也要让端侧重启采集；默认沿用当前 1280x720。"""
+        from sideUI.terminal import ipc as terminal_ipc
+        live = self.tmp / 'dd' / 'live'
+        live.mkdir(parents=True, exist_ok=True)
+        applied = []
+
+        def handler(payload):
+            applied.append(payload)
+            return {'ok': True, 'applied': True, 'message': '已应用 960x540'}
+
+        server = terminal_ipc.CameraIpcServer(handler)
+        with patch.object(terminal_ipc, 'IPC_PATH', live / 'ipc.json'):
+            server.start()
+            try:
+                with self._auth_env():
+                    resp = self._apply({'backend': 'usb', 'index': 1,
+                                        'width': 960, 'height': 540})
+            finally:
+                server.stop()
+        data = resp.get_json()
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(data['ok'])
+        self.assertTrue(data['applied'])
+        self.assertEqual(applied, [{'backend': 'usb', 'index': 1,
+                                    'width': 960, 'height': 540}])
+        self.assertEqual(data['camera']['width'], 960)
+        self.assertEqual(data['camera']['height'], 540)
+
+    def test_apply_rejects_unsupported_resolution(self):
+        with self._auth_env():
+            resp = self._apply({'backend': 'usb', 'index': 1,
+                                'width': 1024, 'height': 768})
+        self.assertEqual(resp.status_code, 400)
+        self.assertFalse(resp.get_json()['ok'])
+
+    def test_list_reports_resolution(self):
+        with self._auth_env(), patch(
+                'sideUI.terminal.camera.probe_camera_options', return_value=[]):
+            resp = self.client.get('/api/edge/cameras', headers=_sign(self.secret))
+        data = resp.get_json()
+        self.assertEqual(data['resolution'], {'width': 1280, 'height': 720})
+        self.assertIn({'width': 640, 'height': 480}, data['resolutions'])
 
     def test_list_reports_ipc_transport_when_terminal_alive(self):
         """终端起了 IPC 时，机位列表会带 ipc=true，界面据此显示"本机直连"。"""

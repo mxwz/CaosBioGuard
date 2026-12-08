@@ -276,6 +276,8 @@ function resetCameraPane() {
     stopCameraPoll();
     var sel = document.getElementById('cameraSelect');
     if (sel) { sel.innerHTML = '<option value="">未检测</option>'; }
+    var res = document.getElementById('cameraResolution');
+    if (res) { res.value = '1280x720'; }
     var shot = document.getElementById('cameraShot');
     if (shot) { shot.style.display = 'none'; shot.src = ''; }
     var ph = document.getElementById('cameraPlaceholder');
@@ -292,10 +294,15 @@ function cameraHtml() {
             <select id="cameraSelect" class="form-select form-select-sm" style="max-width:320px" onchange="onCameraPick()">
                 <option value="">未检测</option>
             </select>
+            <select id="cameraResolution" class="form-select form-select-sm" style="max-width:170px" title="采集分辨率（越低越省 CPU）">
+                <option value="1280x720">1280×720（默认）</option>
+                <option value="960x540">960×540</option>
+                <option value="640x480">640×480</option>
+            </select>
             <span id="cameraStatus" class="small text-muted">未检测</span>
         </div>
         <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
-            <button class="btn btn-sm btn-warning" onclick="applyCamera()">应用此机位（会短暂中断识别）</button>
+            <button class="btn btn-sm btn-warning" onclick="applyCamera()">应用机位 / 分辨率（会短暂中断识别）</button>
             <span class="small text-muted">切换后该设备摄像头线程重启，识别中断约 1–2 秒</span>
         </div>
         <div class="rounded p-2 text-center" style="background:#0f172a;min-height:240px">
@@ -304,7 +311,8 @@ function cameraHtml() {
         </div>
         <div class="form-text mt-2">
             远程预览是 1–2 fps 的低帧率快照，只用于核对该设备接的是哪台摄像头；
-            「应用此机位」会让边缘端热重启采集（识别中断约 1–2 秒）。
+            分辨率默认 1280×720，可选更低档位给端侧省 CPU（树莓派上 720p 常占满多核）。
+            「应用」会让边缘端热重启采集（识别中断约 1–2 秒），机位和分辨率一起下发。
             切换要求云端与端侧界面都在线：端侧界面没运行时直接拒绝，配置不会改动；
             配置由端侧进程落盘，云端后台不直接写。
         </div>
@@ -336,11 +344,12 @@ function detectCameras(refresh) {
             var transport = data.ipc ? '本机直连端侧 IPC'
                                      : '端侧界面未在线（只能只读预览，应用会被拒绝）';
             var modeNote = data.demo ? ' · 演示模式（内置动画，无真实摄像头）' : '';
+            var resText = data.resolution ? (' · ' + data.resolution.width + '×' + data.resolution.height) : '';
             if (data.probing) {
                 st.textContent = '仍在探测中，稍后点「重新检测」可刷新结果 · ' + transport + modeNote;
             } else {
                 st.textContent = '检测到 ' + (data.cameras || []).length + ' 台 · 当前机位 '
-                                + activeKey + ' · ' + transport + modeNote;
+                                + activeKey + resText + ' · ' + transport + modeNote;
             }
             if (data.demo) {
                 var ph = document.getElementById('cameraPlaceholder');
@@ -351,6 +360,7 @@ function detectCameras(refresh) {
             }
             var pick = sel.querySelector('option[data-key="' + activeKey + '"]');
             if (pick) { pick.selected = true; }
+            syncResolutionSelect(data.resolution, data.resolutions);
             onCameraPick();
         })
         .catch(function (err) {
@@ -358,8 +368,26 @@ function detectCameras(refresh) {
         });
 }
 
-function onCameraPick() {
-    stopCameraPoll();
+function syncResolutionSelect(resolution, resolutions) {
+    var sel = document.getElementById('cameraResolution');
+    if (!sel) { return; }
+    var list = resolutions && resolutions.length ? resolutions :
+        [{width: 1280, height: 720}, {width: 960, height: 540}, {width: 640, height: 480}];
+    var current = sel.value;
+    sel.innerHTML = list.map(function (r) {
+        var label = r.width + '×' + r.height + (r.width === 1280 && r.height === 720 ? '（默认）' : '');
+        return '<option value="' + r.width + 'x' + r.height + '">' + label + '</option>';
+    }).join('');
+    var res = resolution || {};
+    var want = (res.width || 1280) + 'x' + (res.height || 720);
+    if (sel.querySelector('option[value="' + want + '"]')) {
+        sel.value = want;
+    } else if (sel.querySelector('option[value="' + current + '"]')) {
+        sel.value = current;
+    }
+}
+
+function onCameraPick() {    stopCameraPoll();
     var sel = document.getElementById('cameraSelect');
     var key = sel ? sel.value : '';
     var shot = document.getElementById('cameraShot');
@@ -397,25 +425,30 @@ function applyCamera() {
     var parts = key.split(':');
     var backend = parts[0] || 'usb';
     var index = parseInt(parts[1] || '0', 10);
-    if (!confirm('切换机位会让该设备的人脸识别中断约 1–2 秒，确认切到 ' + key + ' ？')) { return; }
-    if (st) { st.textContent = '正在下发切换指令…'; }
+    var resSel = document.getElementById('cameraResolution');
+    var resParts = (resSel ? resSel.value : '1280x720').split('x');
+    var width = parseInt(resParts[0], 10) || 1280;
+    var height = parseInt(resParts[1], 10) || 720;
+    var target = key + ' · ' + width + '×' + height;
+    if (!confirm('应用会让该设备摄像头重启（识别中断约 1–2 秒），确认应用 ' + target + ' ？')) { return; }
+    if (st) { st.textContent = '正在下发应用指令…'; }
     fetch('/api/device_camera_apply/' + currentCameraDevice, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({backend: backend, index: index})
+        body: JSON.stringify({backend: backend, index: index, width: width, height: height})
     })
         .then(r => r.json())
         .then(function (data) {
             if (data.ok) {
                 var how = '本机直连（端侧已回报执）';
-                st.textContent = '已切换：' + (data.message || key) + ' · ' + how;
+                st.textContent = '已应用：' + (data.message || target) + ' · ' + how;
                 stopCameraPoll();
                 detectCameras(false);
             } else {
-                st.textContent = '切换被拒绝：' + (data.message || '端侧界面不在线');
+                st.textContent = '应用被拒绝：' + (data.message || '端侧界面不在线');
             }
         })
-        .catch(function (err) { if (st) { st.textContent = '切换请求失败：' + err; } });
+        .catch(function (err) { if (st) { st.textContent = '应用请求失败：' + err; } });
 }
 
 document.addEventListener('DOMContentLoaded', function () {
