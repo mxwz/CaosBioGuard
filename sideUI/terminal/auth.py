@@ -257,9 +257,10 @@ def check_liveness(frame: np.ndarray, bbox, mode: str = 'degraded',
     if mode == 'off':
         return True, 1.0, '已关闭活体'
     from biometrics import FaceLivenessDetector, LivenessPolicy
+    from biometrics.pad_iic import load_default_pad_model
 
     policy = LivenessPolicy(mode=mode, heuristic_threshold=threshold,
                             passive_threshold=max(0.6, threshold), consecutive=1)
-    report = FaceLivenessDetector(None, policy).evaluate(frame, bbox)
+    report = FaceLivenessDetector(load_default_pad_model(), policy).evaluate(frame, bbox)
     reason = '；'.join(report.reasons[:2]) if report.reasons else ''
     return bool(report.passed), float(report.score), reason

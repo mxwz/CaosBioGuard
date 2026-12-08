@@ -186,13 +186,15 @@ class InferenceWorker(QThread):
 
     def _build_gate(self) -> FacePadGate:
         mode = self.config.get('Kiosk', 'liveness_mode', 'strict')
-        # 现场没有 PAD 模型（_14_best.pth.tar）时，strict 会把每一张真人脸都拒掉。
-        # 这里显式降级为启发式强证据否决，并在状态栏/审计里标注，不静默。
+        # 仓库自带 iic/model.onnx（FLRGB）时直接启用模型；缺失才降级为启发式
+        # 强证据否决，并在状态栏/审计里标注，不静默。
+        pad_model = None
         try:
-            from biometrics.liveness import FaceLivenessDetector as _Det
-            has_model = _Det(None).has_model
-        except Exception:
-            has_model = False
+            from biometrics.pad_iic import load_default_pad_model
+            pad_model = load_default_pad_model()
+        except Exception as exc:
+            print(f'[kiosk] 活体模型加载失败：{exc}')
+        has_model = pad_model is not None
         if not has_model and mode != 'off':
             mode = 'degraded'
         policy = LivenessPolicy(mode=mode,
@@ -200,7 +202,7 @@ class InferenceWorker(QThread):
                                 heuristic_threshold=self.config.get_float(
                                     'Kiosk', 'liveness_heuristic_threshold', 0.40),
                                 consecutive=2, ema_alpha=0.55)
-        return FacePadGate(FaceLivenessDetector(None, policy), policy)
+        return FacePadGate(FaceLivenessDetector(pad_model, policy), policy)
 
     def _refresh(self) -> None:
         self._names, self._matrix = self.repo.gallery()
@@ -333,6 +335,11 @@ class InferenceWorker(QThread):
             reason = '未注册人员' if score < threshold else '相似度差距过小'
         elif not live.passed:
             reason = '活体校验未通过'
+            now = time.time()
+            if now - getattr(self, '_last_live_log', 0.0) > 2.0:
+                self._last_live_log = now
+                print(f'[liveness] 未通过 score={live.score:.3f} mode={live.mode} '
+                      f'bbox={[round(v) for v in bbox]} reasons={live.reasons}')
         return FaceResult(bbox=bbox, name=name if matched else '', score=score,
                           liveness=live.score, passed=passed, reason=reason,
                           faces=len(faces), crop=crop, embedding=emb)

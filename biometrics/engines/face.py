@@ -159,8 +159,9 @@ class FaceEngine(ImageEngine):
         face = max(faces, key=lambda f: float((f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])))
         if self._pad_gate is None:
             from ..liveness import FaceLivenessDetector, FacePadGate, LivenessPolicy
+            from ..pad_iic import load_default_pad_model
             self._pad_gate = FacePadGate(
-                FaceLivenessDetector(None),
+                FaceLivenessDetector(load_default_pad_model()),
                 LivenessPolicy(consecutive=1),
             )
         return self._pad_gate.check(img, face.bbox, face.kps)

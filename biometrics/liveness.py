@@ -118,9 +118,17 @@ class FaceLivenessDetector:
     def has_model(self) -> bool:
         return self.model is not None
 
-    def _model_score(self, patch: np.ndarray) -> Tuple[float, str]:
-        """兼容不同模型的输出：二分类 softmax / 单 logit。"""
-        label, prob = self.model.predict_frame(patch)
+    def _model_score(self, patch: np.ndarray, frame: Optional[np.ndarray] = None,
+                     bbox: Optional[Sequence[float]] = None) -> Tuple[float, str]:
+        """兼容不同模型的输出：二分类 softmax / 单 logit。
+
+        模型带 ``predict_face(frame, bbox)`` 时按原始人脸框裁剪（例如仓库自带的
+        FLRGB ONNX 模型需要按框外扩），否则退回「输入已裁人脸图」的旧接口。
+        """
+        if frame is not None and bbox is not None and hasattr(self.model, 'predict_face'):
+            label, prob = self.model.predict_face(frame, bbox)
+        else:
+            label, prob = self.model.predict_frame(patch)
         arr = np.asarray(prob).reshape(-1).astype(np.float32)
         if arr.size >= 2:
             # 约定 index=1 为真人；若标签与概率方向矛盾则按标签修正
@@ -199,7 +207,7 @@ class FaceLivenessDetector:
         patch = crop_face(frame, bbox, landmarks, margin=0.28, size=224)
         if self.model is not None:
             try:
-                score, label = self._model_score(patch)
+                score, label = self._model_score(patch, frame, bbox)
                 passed = score >= self.policy.passive_threshold
                 report = LivenessReport(
                     passed=passed, score=score, mode='model',
