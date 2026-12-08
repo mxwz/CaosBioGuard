@@ -87,7 +87,7 @@ Windows/macOS Docker Desktop 不支持直接透传摄像头和桌面会话，不
 
 ## 4. CI：GitHub Actions
 
-> 当前仓库的推送凭据缺少 GitHub `workflow` scope，真正的 `.github/workflows/` 还不能推。模板先放在 `deploy/ci/`，启用步骤见 `deploy/ci/README.md`。授权后再复制到 `.github/workflows/`，否则 Actions 不会运行。
+> 2026-12-08 已启用。`.github/workflows/ci.yml` 和 `.github/workflows/deploy.yml` 已提交并运行；`deploy/ci/` 保留模板副本，修改时两边同步。
 
 新增 `.github/workflows/ci.yml`：
 

@@ -1,28 +1,25 @@
-# CI/CD 工作流模板
+# CI/CD 工作流
 
-这两个文件是已经验证过 YAML 的 GitHub Actions 模板。GitHub 对“创建/更新 workflow 文件”的凭据额外要求 `workflow` scope；当前仓库用的 SSH/OAuth 凭据没有该 scope，直接推 `.github/workflows/` 会被整段拒绝。
+`.github/workflows/ci.yml` 和 `.github/workflows/deploy.yml` 已启用（2026-12-08）。`deploy/ci/` 下的同名文件是模板副本，修改工作流时两边要同步。
 
-## 启用方式
+## 修改后的启用方式
 
-先在仓库根目录让 `gh` 取得 `workflow` scope：
+如果以后重新签发凭据，仍需让 `gh` 具备 `workflow` scope：
 
 ```powershell
 gh auth refresh -h github.com -s workflow
 gh auth setup-git
 ```
 
-然后把模板复制到 GitHub 真正读取的位置：
+然后把模板同步到 GitHub 真正读取的位置：
 
 ```powershell
-New-Item -ItemType Directory -Force .github\workflows | Out-Null
 Copy-Item deploy\ci\ci.yml .github\workflows\ci.yml
 Copy-Item deploy\ci\deploy.yml .github\workflows\deploy.yml
-git add .github\workflows\ci.yml .github\workflows\deploy.yml
-git commit -m "ci: 启用云端镜像构建与手动部署"
-git push https://github.com/mxwz/CaosBioGuard.git main
+git add .github/workflows/ci.yml .github/workflows/deploy.yml
+git commit -m "ci: 更新云端镜像构建与手动部署"
+git push main main
 ```
-
-如果 HTTPS 被网络阻断，需要先让推送通道可用；SSH deploy key 通常没有 `workflow` scope，不能替代这一步。
 
 ## 工作流内容
 
