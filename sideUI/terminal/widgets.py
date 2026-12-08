@@ -862,8 +862,10 @@ class PortraitPanel(QWidget):
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
         self._metrics = Metrics()
         self._state = 'idle'
-        self._name = '请正对屏幕'
-        self._hint = '保持 0.5–1.2 米，正对摄像头'
+        self._idle_name = '请正对屏幕'
+        self._idle_hint = '保持 0.5–1.2 米，正对摄像头'
+        self._name = self._idle_name
+        self._hint = self._idle_hint
         self._score = 0.0
         self._liveness = 0.0
         self._latency = 0.0
@@ -893,10 +895,19 @@ class PortraitPanel(QWidget):
         self._stats_labels = labels or {}
         self.update()
 
+    def set_idle_text(self, name: str, hint: str) -> None:
+        """X2000 等非摄像头识别源的空闲文案。"""
+        self._idle_name = str(name or '请正对屏幕')
+        self._idle_hint = str(hint or '')
+        if self._state == 'idle':
+            self._name = self._idle_name
+            self._hint = self._idle_hint
+            self.update()
+
     def set_idle(self, hint: str = '') -> None:
         self._state = 'idle'
-        self._name = '请正对屏幕'
-        self._hint = hint or '保持 0.5–1.2 米，正对摄像头'
+        self._name = self._idle_name
+        self._hint = hint or self._idle_hint
         self._score = self._liveness = self._latency = 0.0
         self._columns = None
         self._animate()
@@ -949,7 +960,7 @@ class PortraitPanel(QWidget):
             p.drawText(QRectF(pad + w * 0.035, h * 0.05, w - pad * 2, h * 0.17),
                        Qt.AlignLeft | Qt.AlignVCenter, self._name)
 
-        word = '请正对屏幕' if idle else self._state_word()
+        word = self._idle_name if idle else self._state_word()
         p.setFont(_font(min(w * (0.12 if idle else 0.165), h * 0.235),
                         QFont.Weight.Bold, 0.6))
         p.setPen(_c(color, 245))

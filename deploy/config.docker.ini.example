@@ -109,6 +109,7 @@ reader_protocol=wiegand26
 lock_name=door-lock
 
 ; X2000 人脸/掌静脉模组（独立设备模块，UART 控制；猫眼 USB 为可选 UVC 视频）
+; 端侧终端改用模组识别：在端侧 config.ini 的 [Terminal] 设 recognize_source=x2000
 [X2000]
 enabled=false
 ; 树莓派板载 UART 用 /dev/serial0；USB 转 TTL 用 /dev/ttyUSB0；Windows 用 COM3

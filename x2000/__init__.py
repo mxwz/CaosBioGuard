@@ -60,7 +60,7 @@ from .events import (
 from .service import X2000Service, open_service
 from . import constants
 
-__version__ = '0.2.0'
+__version__ = '0.3.0'
 
 __all__ = [
     # 脚本式客户端

@@ -65,6 +65,12 @@ class TerminalWindow(QMainWindow):
         self.layout_fallback = None
         self.layout_key = self._resolve_layout(layout)
         self.purpose = self.config.purpose
+        # 识别源：camera=本地摄像头+InsightFace；x2000=模组内部采集/比对（无视频帧）
+        self.recognize_source = (self.config.get('Terminal', 'recognize_source', 'camera')
+                                 or 'camera').strip().lower()
+        if self.recognize_source not in ('camera', 'x2000'):
+            self.recognize_source = 'camera'
+        self._x2000: Optional['X2000SourceWorker'] = None
         self.repo = SubjectRepository(self.config)
         self.events = EventStore()
         self.attendance = AttendanceService(self.config)
@@ -403,6 +409,9 @@ class TerminalWindow(QMainWindow):
         只会拿到黑帧或直接打开失败。停止后 ``_suspended`` 会拦掉残留帧，
         后台不会再继续画检测框。
         """
+        if self.recognize_source == 'x2000':
+            # X2000 没有主机侧视频流；串口保持在线，管理台只改配置
+            return 'x2000'
         mode = 'demo' if self._demo is not None else 'camera'
         self._demo_kick.stop()
         self._demo_fallback.stop()
@@ -437,7 +446,7 @@ class TerminalWindow(QMainWindow):
         return mode
 
     def _resume_camera_after_admin(self) -> None:
-        if self.preview:
+        if self.preview or self.recognize_source == 'x2000':
             return
         if self._admin_camera_mode == 'demo':
             self._start_demo()
@@ -488,6 +497,9 @@ class TerminalWindow(QMainWindow):
     # 采集与推理
     # ------------------------------------------------------------------
     def _start_threads(self) -> None:
+        if self.recognize_source == 'x2000':
+            self._start_x2000()
+            return
         self._inference = InferenceWorker(self.repo, self.config)
         self._inference.resultReady.connect(self._on_result)
         self._inference.statusChanged.connect(self._on_engine_status)
@@ -515,6 +527,70 @@ class TerminalWindow(QMainWindow):
         self._demo_waits = 0
         self._demo_fallback.start(1600)
         self._start_sync()
+
+    # ------------------------------------------------------------------
+    # X2000 模组识别源：模组内部采集/比对，主机不抓帧
+    # ------------------------------------------------------------------
+    def _start_x2000(self) -> None:
+        from .x2000_source import X2000SourceWorker
+
+        self.view.set_idle_guide('请正对 X2000 模组 · 人脸 / 掌静脉')
+        self.view.set_idle_text('请正对模组', '人脸 35–100cm · 掌静脉 15–35cm')
+        self.view.set_offline_guide('X2000 模组未连接 · 检查串口与供电')
+        self.view.set_camera_status('正在连接 X2000 模组…', False)
+        self.view.set_engine_status('X2000 模组内置识别（主机不采集视频）', True)
+        self._set_loading_status('正在连接 X2000 模组…')
+
+        worker = X2000SourceWorker(self.config, self)
+        worker.guideChanged.connect(self._on_x2000_guide)
+        worker.statusChanged.connect(self._on_x2000_status)
+        worker.resultReady.connect(self._on_x2000_result)
+        self._x2000 = worker
+        worker.start()
+        # 模组连接可能要 1–3 秒；先兜底收加载层，连上后状态回调会再确认
+        QTimer.singleShot(2500, self._finish_loading)
+        self._start_sync()
+
+    def _on_x2000_status(self, text: str, ok: bool) -> None:
+        if self._shutting_down:
+            return
+        self.view.set_camera_status(text, ok)
+        if self.console is not None:
+            self.console.set_camera_status(text, ok)
+        self._set_loading_status(text)
+        if ok:
+            QTimer.singleShot(300, self._finish_loading)
+        else:
+            QTimer.singleShot(1200, self._finish_loading)
+
+    def _on_x2000_guide(self, text: str, tone: str) -> None:
+        if self._shutting_down or self._suspended:
+            return
+        if getattr(self.view, '_showing_result', False):
+            return
+        self.view.set_guide(text, tone)
+        try:
+            # 有人脸/手掌时让画面边框进入“跟踪”态，否则回空闲
+            self.view.camera.set_state('track' if tone == 'ok' else 'idle')
+        except Exception:
+            pass
+
+    def _on_x2000_result(self, result) -> None:
+        if self._shutting_down or self._suspended:
+            return
+        # 考勤、门禁、事件入库、开门、冷却全部复用摄像头结果链路
+        self._on_result(result)
+
+    def _stop_x2000(self) -> None:
+        worker, self._x2000 = self._x2000, None
+        if worker is None:
+            return
+        try:
+            worker.stop()
+            worker.wait(1500)
+        except Exception:
+            pass
+        print('[x2000] 识别源已停止', flush=True)
 
     # ------------------------------------------------------------------
     # 云边同步：事件先入 outbox，后台线程批量推到 [Sync] endpoint
@@ -705,6 +781,10 @@ class TerminalWindow(QMainWindow):
         保证同一台设备任何时刻只有一个采集者。
         """
         if self._shutting_down:
+            return
+        if self.recognize_source == 'x2000':
+            self.toast_message('X2000 模式不使用 USB/CSI 摄像头，机位设置已保存但不会启动', 'info')
+            print(f'[x2000] 忽略机位切换 backend={backend} index={index}', flush=True)
             return
         if self._suspended:
             # 管理台里主摄像头已经是释放状态，换机位只记下来；退出后台再启动。
@@ -934,7 +1014,7 @@ class TerminalWindow(QMainWindow):
             if punch.kind != 'too_early':
                 from sideUI.kiosk.data import EdgeEvent
                 self._record_event(EdgeEvent(
-                    ts=now, subject=result.name, modality='face',
+                    ts=now, subject=result.name, modality=getattr(result, 'modality', 'face'),
                     score=result.score, liveness=result.liveness, passed=True,
                     device_id=self.config.get('Kiosk', 'device_id', ''),
                     detail=f'考勤 {punch.title}：{punch.subtitle}'))
@@ -951,7 +1031,8 @@ class TerminalWindow(QMainWindow):
         if shown and (result.passed or result.name or result.liveness < 0.55):
             from sideUI.kiosk.data import EdgeEvent
             self._record_event(EdgeEvent(
-                ts=now, subject=result.name or '未注册人员', modality='face',
+                ts=now, subject=result.name or '未注册人员',
+                modality=getattr(result, 'modality', 'face'),
                 score=result.score, liveness=result.liveness, passed=result.passed,
                 device_id=self.config.get('Kiosk', 'device_id', ''),
                 detail=result.reason or f'活体 {result.liveness:.2f}'))
@@ -1054,6 +1135,7 @@ class TerminalWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._shutting_down = True
         self._suspended = True
+        self._stop_x2000()
         self._sync_stop.set()
         self._tracker.stop()
         if self._ipc_server is not None:

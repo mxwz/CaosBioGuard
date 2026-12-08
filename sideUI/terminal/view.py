@@ -46,6 +46,9 @@ class RecognitionView(QWidget):
         self._engine_ok = True
         self._camera_ok = True
         self._cloud_ok = False
+        # 识别源可能不是摄像头（X2000 模组内部采集），空闲/离线文案由外部覆盖
+        self._idle_guide_text = ''
+        self._offline_guide_text = '视频流未连接 · 请检查摄像头'
         self._metrics = Metrics()
         self._result_timer = QTimer(self)
         self._result_timer.setSingleShot(True)
@@ -100,7 +103,7 @@ class RecognitionView(QWidget):
         if getattr(self, 'bar', None) is not None:
             self.bar.set_dots(engine=self._engine_ok, camera=ok, cloud=None)
         if not ok and not self._showing_result:
-            self.set_guide('视频流未连接 · 请检查摄像头', 'warn')
+            self.set_guide(self._offline_guide_text, 'warn')
 
     def set_engine_status(self, text: str, ok: bool) -> None:
         self._engine_ok = bool(ok)
@@ -108,6 +111,24 @@ class RecognitionView(QWidget):
             self.bar.set_dots(engine=ok, camera=self._camera_ok, cloud=None)
         if not ok and not self._showing_result:
             self.set_guide('识别引擎降级 · 仍可维持本机记录', 'warn')
+
+    def set_idle_guide(self, text: str) -> None:
+        """覆盖空闲引导（X2000 没有视频流，仍要给距离/位置提示）。"""
+        self._idle_guide_text = str(text or '')
+        if not self._showing_result and self._camera_ok:
+            self.set_guide(self._idle_guide(), 'idle')
+
+    def set_idle_text(self, name: str, hint: str) -> None:
+        """竖屏下方大面板的空闲主文案（避免 X2000 模式仍写“摄像头”）。"""
+        panel = getattr(self, 'panel', None)
+        if panel is not None and hasattr(panel, 'set_idle_text'):
+            panel.set_idle_text(name, hint)
+
+    def set_offline_guide(self, text: str) -> None:
+        """覆盖离线文案：不要对 X2000 说“请检查摄像头”。"""
+        self._offline_guide_text = str(text or '') or '视频流未连接 · 请检查摄像头'
+        if not self._showing_result and not self._camera_ok:
+            self.set_guide(self._offline_guide_text, 'warn')
 
     def set_cloud_status(self, text: str, ok: bool) -> None:
         """云边同步那颗灯：只有真的启用并连得上才亮绿。"""
@@ -158,6 +179,8 @@ class RecognitionView(QWidget):
             self.set_guide(self._idle_guide())
 
     def _idle_guide(self) -> str:
+        if self._idle_guide_text:
+            return self._idle_guide_text
         if getattr(self, '_purpose', 'access') == 'attendance':
             return '请正对屏幕 · 刷脸打卡'
         return '请正对屏幕 · 保持 0.5–1.2 米'
@@ -170,7 +193,7 @@ class RecognitionView(QWidget):
         if self._camera_ok:
             self.set_guide(self._idle_guide())
         else:
-            self.set_guide('视频流未连接 · 请检查摄像头', 'warn')
+            self.set_guide(self._offline_guide_text, 'warn')
 
     def set_stats(self, stats: dict, labels: Optional[dict] = None) -> None:
         self.hud.stats.set_stats(stats, labels)
@@ -351,7 +374,7 @@ class PortraitView(RecognitionView):
         if self._camera_ok:
             self.set_guide(self._idle_guide())
         else:
-            self.set_guide('视频流未连接 · 请检查摄像头', 'warn')
+            self.set_guide(self._offline_guide_text, 'warn')
 
     def set_stats(self, stats: dict, labels: Optional[dict] = None) -> None:
         self.panel.set_stats(stats, labels)

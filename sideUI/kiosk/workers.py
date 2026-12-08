@@ -40,6 +40,8 @@ class FaceResult:
     latency_ms: float = 0.0
     seq: int = -1
     ts: float = field(default_factory=time.time)
+    # 识别模态：InsightFace 固定 face；X2000 可能是 face / palmprint
+    modality: str = 'face'
 
 
 class CameraWorker(QThread):

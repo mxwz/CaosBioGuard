@@ -35,12 +35,16 @@ x2000/
   events.py     # 事件与结果数据结构（X2000Event / VerifyOutcome / EnrollOutcome）
   device.py     # 常驻设备会话：收帧线程、NOTE/IMAGE 分发、命令串行、重连
   service.py    # 业务服务：鉴权、录入、用户管理、抓图、开门联动
+  ui_bridge.py  # 终端桥接：face_state→引导文案、VerifyOutcome→标准结果（无 Qt）
   adapter.py    # 插件适配器（VendorAdapter，能力 identify / user_manage）
   client.py     # 原有脚本式客户端，CLI 调试继续使用
   transport.py  # 串口帧收发
   frame.py      # 组包 / 拆包 / XOR 校验
   constants.py  # 协议常量
   __main__.py   # python -m x2000 调试工具
+
+sideUI/terminal/
+  x2000_source.py  # QThread 识别源：常驻 VERIFY，输出引导/状态/FaceResult
 
 plugins/available/x2000_face_palm/
   plugin.toml   # 插件清单：modalities=face,palmprint；permissions=serial
@@ -174,10 +178,51 @@ print(adapter.identify(timeout=10))
 
 - 两套识别可并行存在：摄像头链路负责持续视频与人脸框展示，X2000 负责硬件级
   人脸 / 掌静脉确认；
+- 终端默认仍是摄像头识别；把 `[Terminal] recognize_source` 设为 `x2000` 后，
+  终端改用模组做唯一识别源，不再启动 `CameraWorker` / `InferenceWorker`；
 - 如需双因子，可把 X2000 的 `user_name` 与摄像头识别结果做主体一致性校验，或使用
   `biometrics.fusion` 对两路结果做策略融合；
 - X2000 的 `user_id` 是模组内部编号，建议在业务侧建立「模组 user_id ↔ 项目 subject」
   映射表，不要直接当项目主键。
+
+### 5.5 终端 / Kiosk 界面（无视频帧）
+
+X2000 的采集与比对都在模组内部完成，**主机没有 BGR 帧**。终端为此增加了一个
+识别源开关，而不是硬把模组塞进 `CameraWorker`：
+
+```ini
+[Terminal]
+recognize_source = x2000   ; camera（默认）| x2000
+```
+
+```ini
+[X2000]
+enabled = true
+port = /dev/serial0
+verify_mode = 0            ; 0 人脸；1 掌静脉；8 人脸+掌静脉
+```
+
+启动后终端仍然是原来那套识别界面，只是：
+
+- 不再打开 USB/CSI 摄像头，也不会回退演示流；
+- 画面区域显示模组状态（未连接 / 在线）与距离/位置引导；
+- `device.face_state` 实时转成「请靠近一点」「掌静脉已就位」等提示；
+- `verify.result` 转成 `FaceResult`，复用现有的门禁/考勤、事件入库、开门与冷却；
+- 掌静脉成功时事件 `modality='palmprint'`，人脸成功时为 `face`；
+- 管理台仍可进入改配置，但「机位」页不会启动摄像头；X2000 录入请用
+  `python -m x2000 enroll-face/enroll-palm` 或管理台后续的模组页。
+
+实现位置：`sideUI/terminal/x2000_source.py`（QThread 识别源）与
+`x2000/ui_bridge.py`（纯数据/文案映射，可离线测试）。
+
+界面预览（无视频帧，模组在线 + 识别通过）：
+
+![X2000 终端空闲](screenshots/terminal/21-x2000-stage-idle.png)
+
+![X2000 终端识别通过](screenshots/terminal/22-x2000-stage-pass.png)
+
+注意：终端不会调用 `service.capture()` 去取模组抓拍图。猫眼 USB（UVC）未接入时
+没有视频流，界面上也不应出现「视频流未连接 · 请检查摄像头」这类误导文案。
 
 ## 6. 失败与降级
 
