@@ -1165,15 +1165,21 @@ class DatabaseManagerBase:
         self._mysql_backoff_until = 0.0
         # 后台重连探测间隔（秒）：期间内前台请求快速回退，由后台线程负责重试
         self._mysql_probe_interval = 15
+        # 云端存储未启用时完全跳过 MySQL；配置切回云端后由 get_mysql_connection 懒初始化
+        self._mysql_schema_ready = False
+        self._mysql_initializing = False
 
         # Initialize SQLite database
         self.init_sqlite_db()
-        
-        # Initialize MySQL database (if configured)
-        try:
-            self.init_mysql_db()
-        except Exception as e:
-            logger.error(f"MySQL initialization failed: {e}")
+
+        # 只有真正使用云端人脸库时才初始化 MySQL；单机/边缘本地模式不碰 MySQL
+        if self._mysql_should_connect():
+            try:
+                self.init_mysql_db()
+            except Exception as e:
+                logger.error(f"MySQL initialization failed: {e}")
+        else:
+            logger.info("云端存储未启用，跳过 MySQL 初始化")
 
         # 人脸持久化后端（默认本地 SQLite + 目录，保持单机模式兼容）
         if face_store is None:
@@ -1184,9 +1190,16 @@ class DatabaseManagerBase:
         self.cloud_enabled = self.config_manager.get_cloud_enabled()
         self._write_executor = concurrent.futures.ThreadPoolExecutor(max_workers=4)
 
-        # 启动后台 MySQL 重连探测线程：MySQL 暂不可达时，前台请求快速回退，
-        # 由该线程周期性重试，一旦连通自动清除退避，无需重启服务。
-        self._start_mysql_prober()
+        # 云端模式下才需要后台 MySQL 重连探测；单机模式不创建该线程
+        if self._mysql_should_connect():
+            self._start_mysql_prober()
+
+    def _mysql_should_connect(self):
+        """当前配置是否需要 MySQL；配置改回云端后仍然返回 True。"""
+        try:
+            return bool(self.config_manager.use_cloud_face_store())
+        except Exception:
+            return False
 
     def init_sqlite_db(self):
         """Initialize SQLite database tables and add new columns if missing"""
@@ -1477,15 +1490,26 @@ class DatabaseManagerBase:
             return None
 
     def init_mysql_db(self):
-        """Initialize MySQL database tables"""
+        """Initialize MySQL database tables（仅在云端存储启用时执行）。"""
+        if not self._mysql_should_connect():
+            logger.info("云端存储未启用，跳过 MySQL 初始化")
+            return False
+
+        if self._mysql_schema_ready:
+            return True
+
+        if self._mysql_initializing:
+            return False
+
         if not pymysql:
             logger.warning("pymysql not installed, skipping MySQL init")
-            return
+            return False
             
         if self.config_manager.get_network_mode() == 'Offline':
             logger.info("Network mode is Offline, skipping MySQL init")
-            return
+            return False
 
+        self._mysql_initializing = True
         config = self.config_manager.get_mysql_config()
         try:
             # Connect to MySQL Server (without DB first) to create DB
@@ -1657,12 +1681,20 @@ class DatabaseManagerBase:
 
             conn.commit()
             conn.close()
+            self._mysql_schema_ready = True
             logger.info("MySQL database initialized successfully")
+            return True
         except Exception as e:
             logger.error(f"Failed to initialize MySQL: {e}")
+            return False
+        finally:
+            self._mysql_initializing = False
 
     def _start_mysql_prober(self):
         """启动后台线程：周期探测 MySQL，可达时清除退避，实现无阻塞自动重连。"""
+        if not self._mysql_should_connect():
+            return
+
         def _probe_loop():
             while True:
                 time.sleep(self._mysql_probe_interval)
@@ -1680,6 +1712,8 @@ class DatabaseManagerBase:
     def _mysql_reachable(self):
         """后台探测：尝试建立一次 MySQL 连接，成功返回 True（连接随即关闭）。"""
         if not pymysql:
+            return False
+        if not self._mysql_should_connect():
             return False
         if self.config_manager.get_network_mode() == 'Offline':
             return False
@@ -1702,8 +1736,14 @@ class DatabaseManagerBase:
     def get_mysql_connection(self):
         if not pymysql:
             return None
+        if not self._mysql_should_connect():
+            return None
         if self.config_manager.get_network_mode() == 'Offline':
             return None
+
+        # 运行中把配置切到云端时，首次取连接主动补建表；单机模式不会走到这里
+        if not self._mysql_schema_ready and not self._mysql_initializing:
+            self.init_mysql_db()
 
         # 退避期内直接返回，避免 MySQL 不可达时每个页面请求都阻塞 3 秒重连
         if time.time() < self._mysql_backoff_until:
