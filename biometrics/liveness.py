@@ -102,10 +102,30 @@ def crop_face(frame: np.ndarray, bbox: Sequence[float],
         return patch[np.ix_(ys, xs)]
 
 
+def framing_hint(bbox: Sequence[float], frame_shape: Sequence[int],
+                 max_face_ratio: float = 0.78, edge_tol: float = 0.02) -> str:
+    """检查人脸是否完整落在取景框内，返回给现场看的提示（空串表示合格）。
+
+    人脸被裁掉额头/下巴时，PAD 模型只看得到半张脸，会把真人误判成假体
+    （实测裁掉上 13% 真人分就从 0.98 掉到 0.09）。这种情况应先提示后退，
+    而不是报“活体验证未通过”。
+    """
+    h, w = int(frame_shape[0]), int(frame_shape[1])
+    x1, y1, x2, y2 = (float(v) for v in bbox[:4])
+    fw, fh = x2 - x1, y2 - y1
+    if fh <= 0 or fw <= 0:
+        return '未检测到完整人脸，请正对镜头'
+    if (x1 < -edge_tol * w or y1 < -edge_tol * h
+            or x2 > (1 + edge_tol) * w or y2 > (1 + edge_tol) * h):
+        return '请后退一点，保持整张脸在画面内'
+    if fh > max_face_ratio * h or fw > max_face_ratio * w:
+        return '离镜头太近，请后退半步'
+    return ''
+
+
 # ---------------------------------------------------------------------------
 # 被动活体
 # ---------------------------------------------------------------------------
-
 
 class FaceLivenessDetector:
     """模型优先的被动活体检测器。"""

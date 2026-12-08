@@ -18,7 +18,7 @@ from .adapters import (AliyunAndroidAARAdapter, AliyunCloudAuthAdapter, AliyunFa
 from .base import ImageEngine, ModalityEngine, ScoreCalibrator, TemplateGallery, cosine_score, l2norm
 from .fusion import FusionPolicy, FusionResult, evaluate_thresholds, fuse
 from .liveness import (ActiveChallenge, FaceLivenessDetector, FacePadGate, LivenessPolicy,
-                       TemporalGuard, crop_face, liveness_compatibility)
+                       TemporalGuard, crop_face, framing_hint, liveness_compatibility)
 from .capture_store import CaptureRepository, CaptureVersion
 from .consent import ConsentRecord, ConsentRepository
 from .plugins import PluginManager, PluginManifest, import_template_package
@@ -43,6 +43,6 @@ __all__ = [
     'PluginManager', 'PluginManifest', 'import_template_package',
     'FusionPolicy', 'FusionResult', 'fuse', 'evaluate_thresholds',
     'LivenessPolicy', 'FaceLivenessDetector', 'FacePadGate', 'TemporalGuard',
-    'ActiveChallenge', 'crop_face', 'liveness_compatibility',
+    'ActiveChallenge', 'crop_face', 'framing_hint', 'liveness_compatibility',
     'cosine_score', 'l2norm',
 ]

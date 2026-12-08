@@ -8,7 +8,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from biometrics import FaceLivenessDetector, FacePadGate, LivenessPolicy, liveness_compatibility
+from biometrics import (FaceLivenessDetector, FacePadGate, LivenessPolicy, framing_hint,
+                        liveness_compatibility)
 from biometrics.pad_iic import DEFAULT_MODEL_REL, IicPadModel, load_default_pad_model, project_root
 
 
@@ -66,6 +67,18 @@ class PadModelTests(unittest.TestCase):
         model = load_default_pad_model()
         info = liveness_compatibility(model is not None, True)
         self.assertEqual(info['pad_model'], model is not None)
+
+
+class FramingHintTests(unittest.TestCase):
+    def test_out_of_frame_needs_back(self):
+        # 复现实测 bbox：脸部上方被裁掉 201px（720p 画面）
+        self.assertIn('后退', framing_hint([641, -201, 1120, 450], (720, 1280, 3)))
+
+    def test_too_close_needs_back(self):
+        self.assertIn('太近', framing_hint([300, 20, 1000, 700], (720, 1280, 3)))
+
+    def test_normal_face_passes(self):
+        self.assertEqual(framing_hint([480, 180, 800, 500], (720, 1280, 3)), '')
 
 
 if __name__ == '__main__':

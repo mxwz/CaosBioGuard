@@ -20,7 +20,7 @@ import cv2
 import numpy as np
 from PySide6.QtCore import QObject, QRunnable, QThread, QThreadPool, Signal, Slot
 
-from biometrics import FaceLivenessDetector, FacePadGate, LivenessPolicy
+from biometrics import FaceLivenessDetector, FacePadGate, LivenessPolicy, framing_hint
 from biometrics.base import cosine_similarity
 
 from .data import KioskConfig, SubjectRepository
@@ -326,10 +326,23 @@ class InferenceWorker(QThread):
         except Exception:
             pass
 
-        live = self._gate.check(frame, bbox, getattr(face, 'kps', None))
         name, score, margin = self._recognize(emb)
         threshold = self.config.get_float('Kiosk', 'threshold', 0.40)
         matched = bool(name) and score >= threshold and margin >= 0.04
+
+        # 人脸被取景框裁掉时，PAD 模型只看得到半张脸，会把真人误判成假体。
+        # 这种情况直接提示调整站位，比报“活体验证未通过”更准确。
+        hint = framing_hint(bbox, frame.shape)
+        if matched and hint:
+            now = time.time()
+            if now - getattr(self, '_last_frame_log', 0.0) > 2.0:
+                self._last_frame_log = now
+                print(f'[liveness] 取景不合格：{hint} bbox={[round(v) for v in bbox]}')
+            return FaceResult(bbox=bbox, name=name, score=score, liveness=0.0,
+                              passed=False, reason=hint, faces=len(faces),
+                              crop=crop, embedding=emb)
+
+        live = self._gate.check(frame, bbox, getattr(face, 'kps', None))
         passed = matched and live.passed
         # 先报“身份”结论，再报活体：没录入的人脸本来就会失败，报“活体失败”会误导现场
         reason = ''

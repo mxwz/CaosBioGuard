@@ -256,9 +256,12 @@ def check_liveness(frame: np.ndarray, bbox, mode: str = 'degraded',
     """单帧被动活体检查；``mode='off'`` 时直接通过。"""
     if mode == 'off':
         return True, 1.0, '已关闭活体'
-    from biometrics import FaceLivenessDetector, LivenessPolicy
+    from biometrics import FaceLivenessDetector, LivenessPolicy, framing_hint
     from biometrics.pad_iic import load_default_pad_model
 
+    hint = framing_hint(bbox, frame.shape)
+    if hint:
+        return False, 0.0, hint
     policy = LivenessPolicy(mode=mode, heuristic_threshold=threshold,
                             passive_threshold=max(0.6, threshold), consecutive=1)
     report = FaceLivenessDetector(load_default_pad_model(), policy).evaluate(frame, bbox)
