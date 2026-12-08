@@ -61,6 +61,15 @@ class IicPadModel:
         if x2 - x1 < 8 or y2 - y1 < 8:
             return None
         patch = frame[y1:y2, x1:x2]
+        # 贴边时裁剪结果不是正方形，直接 resize 会把脸压扁；按官方预处理补边成正方形
+        ph, pw = patch.shape[:2]
+        side_px = max(ph, pw)
+        top, bottom = (side_px - ph) // 2, side_px - ph - (side_px - ph) // 2
+        left, right = (side_px - pw) // 2, side_px - pw - (side_px - pw) // 2
+        if top or bottom or left or right:
+            import cv2
+
+            patch = cv2.copyMakeBorder(patch, top, bottom, left, right, cv2.BORDER_REPLICATE)
         patch = cv2_resize(patch, (128, 128))
         return patch[8:120, 8:120]
 

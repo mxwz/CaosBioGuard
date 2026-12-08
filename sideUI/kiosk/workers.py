@@ -14,6 +14,7 @@ import threading
 import time
 import traceback
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence
 
 import cv2
@@ -206,6 +207,22 @@ class InferenceWorker(QThread):
                                 consecutive=2, ema_alpha=0.55)
         return FacePadGate(FaceLivenessDetector(pad_model, policy), policy)
 
+    def _dump_live_fail(self, frame: np.ndarray, bbox: Sequence[float]) -> None:
+        """把失败帧和模型实际看到的裁剪块落盘，便于离线校准阈值。"""
+        try:
+            import cv2
+
+            live_dir = Path(__file__).resolve().parents[2] / 'dd' / 'live'
+            live_dir.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(live_dir / 'last_fail.jpg'), frame)
+            model = getattr(self._gate.detector, 'model', None)
+            crop = model._crop(frame, bbox) if model is not None and hasattr(model, '_crop') else None
+            if crop is not None:
+                crop = cv2.resize(crop, (224, 224), interpolation=cv2.INTER_NEAREST)
+                cv2.imwrite(str(live_dir / 'last_fail_crop.jpg'), crop)
+        except Exception as exc:
+            print(f'[liveness] 保存失败帧失败：{exc}')
+
     def _refresh(self) -> None:
         self._names, self._matrix = self.repo.gallery()
 
@@ -355,6 +372,7 @@ class InferenceWorker(QThread):
                 self._last_live_log = now
                 print(f'[liveness] 未通过 score={live.score:.3f} mode={live.mode} '
                       f'bbox={[round(v) for v in bbox]} reasons={live.reasons}')
+                self._dump_live_fail(frame, bbox)
         return FaceResult(bbox=bbox, name=name if matched else '', score=score,
                           liveness=live.score, passed=passed, reason=reason,
                           faces=len(faces), crop=crop, embedding=emb)
