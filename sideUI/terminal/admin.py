@@ -1471,7 +1471,7 @@ class AdminConsole(QWidget):
         host.setGeometry(self.rect())
         host.setStyleSheet('QWidget#AdminModalHost { background: rgba(0, 0, 0, 115); }')
         layout = QVBoxLayout(host)
-        layout.setContentsMargins(32, 32, 32, 32)
+        layout.setContentsMargins(16, 16, 16, 16)
         layout.addStretch(1)
         panel = EnrollPanel(self, admin_face=admin_face, parent=host)
         layout.addWidget(panel, 0, Qt.AlignCenter)
@@ -1616,9 +1616,9 @@ class EnrollPanel(QFrame):
         box.addWidget(self.name_edit)
 
         self.preview = CameraPreview()
-        self.preview.setMinimumHeight(260)
+        self.preview.setFixedSize(300, 300)
         self.preview.set_caption('CAPTURE')
-        box.addWidget(self.preview, 1)
+        box.addWidget(self.preview, 0, Qt.AlignHCenter)
 
         self.progress = QLabel('摄像头启动中…')
         self.progress.setProperty('class', 'cap')
