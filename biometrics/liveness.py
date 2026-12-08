@@ -293,7 +293,9 @@ class TemporalGuard:
             passed_now = bool(report.passed and self.streak >= self.policy.consecutive)
         else:
             gate = self.policy.passive_threshold
-            passed_now = bool(self.ema >= gate * 0.95 and self.streak >= self.policy.consecutive)
+            # 模型模式以“当前帧判定 + EMA”为准。人脸框抖动只说明人在动，
+            # 不应该把已经判定为真人的帧作废，否则现场永远过不去。
+            passed_now = bool(report.passed and self.ema >= gate * 0.95)
         smoothed = LivenessReport(
             passed=passed_now,
             score=float(self.ema),

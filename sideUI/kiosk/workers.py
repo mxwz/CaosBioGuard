@@ -201,7 +201,7 @@ class InferenceWorker(QThread):
         if not has_model and mode != 'off':
             mode = 'degraded'
         policy = LivenessPolicy(mode=mode,
-                                passive_threshold=self.config.get_float('Kiosk', 'liveness_threshold', 0.72),
+                                passive_threshold=self.config.get_float('Kiosk', 'liveness_threshold', 0.60),
                                 heuristic_threshold=self.config.get_float(
                                     'Kiosk', 'liveness_heuristic_threshold', 0.40),
                                 # 有模型时单帧置信度已经足够（实测真人 0.99）；再要求连续 2 帧

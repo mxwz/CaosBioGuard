@@ -152,7 +152,7 @@ class AdminPage(QWidget):
 
         self.live_threshold = QSlider(Qt.Horizontal)
         self.live_threshold.setRange(40, 95)
-        self.live_threshold.setValue(int(self.config.get_float('Kiosk', 'liveness_threshold', 0.72) * 100))
+        self.live_threshold.setValue(int(self.config.get_float('Kiosk', 'liveness_threshold', 0.60) * 100))
         self.live_value = QLabel(f'{self.live_threshold.value() / 100:.2f}')
         self.live_value.setProperty('class', 'mono')
         row2 = QHBoxLayout()
