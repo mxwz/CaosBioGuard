@@ -1,0 +1,2103 @@
+# CaosBioGuard Deployment and Usage Guide from Scratch (Beginner Edition)
+
+[**简体中文**](小白部署与使用指南.md) | [**English**](beginner-deployment-and-usage-guide_en.md)
+
+> Applies to: `v0.4.29-dev` and a period after it
+> Audience: people new to this project who only want to copy commands
+> Goal: follow it through and you can see the UI, log into the console, add people, recognise faces and pick the right one of the four deployment shapes
+> Companion docs: `docs/deployment-modes_en.md` (file boundaries), `docs/terminal-ui_en.md` (terminal UI details)
+> Deploying with AI/agents: `docs/agent-deployment_en.md`
+
+---
+
+## 0. Understand three things first
+
+### 0.1 What the system actually consists of
+
+Forget "integrated / split" for now and remember two roles:
+
+| Role | Think of it as | Process | Required? |
+|---|---|---|---|
+| **Edge A** | The face-recognition UI on the machine at the door | Qt/PySide6 UI | Required on machines that recognise |
+| **Edge B** | That same door machine's own admin backend | Web service, port `6100` by default | Present whenever there is an edge |
+| **Cloud B** | The central console on a server or cloud host | The same web service | Only when managing several devices centrally |
+
+Key points:
+
+1. **An edge is not "just A"**. An edge starts A (UI) + B (local backend) by default, so even offline you can add people, delete people and query records on that machine.
+2. **Cloud B and edge B are the same code**, not two programs. They differ only in which machine they run on, which database they use and whether a camera exists.
+3. One machine can be both "edge + cloud", or only one of them. The `services` setting decides, with no code changes.
+
+### 0.2 Remember the four cases with one picture
+
+```text
+① Cloud only             ② Edge only
+┌──────────────┐        ┌─────────────────────┐
+│  Cloud B      │        │  A UI + local B      │
+│  no camera    │        │  local DB / offline  │
+└──────────────┘        └─────────────────────┘
+
+③ Edge + cloud on one host   ④ Edge + cloud + extra edges
+┌─────────────────────┐  ┌──────────────┐   ┌──────────────┐
+│ A UI + B (also cloud)│  │ Cloud B (one) │──│ Edge A+B #1  │
+│ one DB / 127.0.0.1   │  │ main also edge│──│ Edge A+B #2  │
+└─────────────────────┘  └──────────────┘   └──────────────┘
+```
+
+Choosing in one line:
+
+- One machine, no server: pick **③ edge + cloud on one host**.
+- One machine, never networked: pick **② edge only**.
+- A server but no camera: pick **① cloud only**, then connect edges to it.
+- A server plus several door machines: pick **④ mixed**.
+
+### 0.3 Three hard rules
+
+1. **There can only be one global cloud.** Never set `services=cloud` on a second machine.
+2. **Every edge's `device_id` must be unique.** Do not name every machine `caos-terminal-01`.
+3. **`dd/`, `logs/` and `config.ini` are never shared.** Code can be identical; data must stay per machine.
+
+### 0.4 Is Raspberry Pi a separate codebase?
+
+No. **Raspberry Pi is a separate hardware/deployment target, not a separate code branch.** The business layer (backend, face database, sync, conflicts, attendance, database) is the same Python code on Windows, ordinary Linux and Raspberry Pi.
+
+What does vary per platform is four "adaptation layers", not the whole business logic:
+
+| Adaptation layer | Raspberry Pi | Ordinary Linux / Windows |
+|---|---|---|
+| Camera | CSI ribbon cameras via `picamera2` / libcamera; USB also supported | USB/UVC via OpenCV: `V4L2` on Linux, `DirectShow` on Windows |
+| Dependencies | aarch64 may lack PySide6 wheels; prefer system packages / `--system-site-packages` | `pip install` directly on x86_64 |
+| Display/input | `run_all.sh` sets `DISPLAY=:0` and the fcitx IME | Windows starts on the desktop; Linux uses the current `DISPLAY`; headless servers start no UI |
+| Startup wrapper | `deploy/pi/run_all.sh`, `stop_all.sh`; `wake.sh` for local emergency restarts only | `deploy/start.py` or systemd |
+
+Cameras are not "detect Raspberry Pi and switch a whole code path" either; the choice is capability-based: `[Camera] backend=auto` first checks for `picamera2` and real V4L2 nodes, using CSI when available, otherwise trying USB and falling back to CSI. A Raspberry Pi with a USB camera, or ordinary Linux with `picamera2` and a CSI camera, both go through the same capture interface.
+
+So `run_all.sh` is just the Raspberry Pi "startup wrapper", not a Pi-specific edition; the core remains `deploy/launch.py` and the same `services`.
+
+### 0.5 How different systems stay compatible
+
+One codebase adapts by "capability", not by "machine name":
+
+- **Paths**: `pathlib` everywhere; `C:\...` on Windows, `/...` on Linux, never hard-coded.
+- **Processes/locks**: `msvcrt` on Windows, `fcntl` on Linux, with one launcher and single-instance lock interface.
+- **Cameras**: DirectShow on Windows, V4L2 on Linux, picamera2 on Raspberry Pi, all normalised to BGR frames.
+- **UI**: native Qt on Windows, X11/Wayland on Linux; a server without `DISPLAY` runs the backend only and never forces a UI.
+- **Dependencies**: `requirements-edge.txt` / `requirements-web.txt` split by role, and install scripts choose pip or system packages by OS/architecture.
+- **Autostart**: the Windows Startup folder, Linux XDG, Raspberry Pi labwc, or a systemd user service on headless machines, chosen automatically by `autostart.py`.
+- **Business**: `services` decides cloud/edge/same-host, independent of the operating system.
+
+In one line: **the OS decides "how it runs", `services` decides "which processes run", and Raspberry Pi only affects the camera/dependency/display adaptation layers.**
+
+---
+
+## 1. Before deployment
+
+### 1.1 Hardware list
+
+| Scenario | What you need |
+|---|---|
+| Just want to see the UI | Any Windows/Linux PC, no camera needed |
+| Demo recognition | A PC + one working USB camera |
+| Real access control | Edge machine (Raspberry Pi / mini PC) + camera + relay/lock (optional) |
+| Central management of several devices | One always-on cloud server + several edge machines |
+| Networked sync | All machines on the same LAN, or the cloud reachable over public HTTPS |
+
+Beginners should first get it running on **a Windows PC without a camera**, then move to a real edge machine (Raspberry Pi or a small Linux host).
+
+### 1.2 Software list
+
+| Software | Requirement | Check command |
+|---|---|---|
+| Python | 3.10+, 3.11/3.12 recommended | `python --version` |
+| Git | Able to clone the repository | `git --version` |
+| Git LFS | Face models are stored in LFS | `git lfs version` |
+| Browser | Recent Chrome/Edge | Open `http://127.0.0.1:6100/` |
+
+For ordinary Linux prefer Ubuntu 22.04+ / Debian 12+; for Raspberry Pi use **64-bit Raspberry Pi OS**, never a 32-bit system.
+
+### 1.3 Network preparation
+
+Decide each machine's IP before deploying:
+
+```bash
+# Linux / Raspberry Pi
+hostname -I
+ip addr
+
+# Windows
+ipconfig
+```
+
+Prefer a **DHCP reservation** per machine on the router; otherwise a changed IP after reboot means edges cannot find the cloud.
+
+Port conventions:
+
+| Port | Purpose | Who connects |
+|---|---|---|
+| `6100/tcp` | Web console | Browsers, edge sync, cloud proxying |
+| `22/tcp` | SSH | Operations only, never exposed publicly |
+
+### 1.4 Fill in a "deployment information sheet" first
+
+What gets confusing during deployment is not the commands but the names and secrets. Write them down first:
+
+| Item | Your value | Notes |
+|---|---|---|
+| Cloud machine IP | `________________` | Only one |
+| Edge 1 IP | `________________` | Door machine |
+| Edge 1 device_id | `caos-edge-01` | Globally unique |
+| Edge 2 device_id | `caos-edge-02` | If present |
+| Web admin password | `________________` | Generated on first start (kept on migration), see logs, change after login |
+| Terminal admin PIN | `________________` | 4–8 digits |
+| Sync secret | `________________` | Must be identical on all cloud/edge machines |
+| Cloud access URL | `http://________________:6100/` | For browsers |
+
+---
+
+## 2. Installing from scratch on Windows (do this first)
+
+### 2.1 Get the code
+
+Either way:
+
+**Option A: git clone (recommended)**
+
+```powershell
+cd C:\Users\yourname\Documents\work\py
+git clone <repo-url> CaosBioGuard
+cd CaosBioGuard
+git lfs install
+git lfs pull
+```
+
+**Option B: someone hands you a ZIP**
+
+Extract it into a directory **without Chinese characters or spaces in the path**, for example:
+
+```text
+C:\CaosBioGuard
+```
+
+Then enter it:
+
+```powershell
+cd C:\CaosBioGuard
+```
+
+### 2.2 Check the models actually downloaded
+
+```powershell
+Get-ChildItem models\insightface\buffalo_l
+```
+
+You should see five `.onnx` files, for example:
+
+```text
+1k3d68.onnx
+2d106det.onnx
+det_10g.onnx
+genderage.onnx
+w600k_r50.onnx
+```
+
+If the files are only a hundred-odd bytes they are LFS pointers, not models. Run:
+
+```powershell
+git lfs install
+git lfs pull
+```
+
+### 2.3 Create the virtual environment
+
+From the project root:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+```
+
+If PowerShell refuses to run scripts, allow it for this window only:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\.venv\Scripts\Activate.ps1
+```
+
+### 2.4 Install dependencies
+
+```powershell
+pip install -r requirements\requirements-edge.txt
+pip install -r requirements\requirements-web.txt
+```
+
+This installs PySide6, OpenCV, ONNX Runtime, Flask, Waitress and so on; the first run is slow. If your network is poor you can use a domestic mirror, but do not mix several indexes.
+
+### 2.5 Generate configuration and self-check
+
+```powershell
+python deploy\install.py
+```
+
+Normal output looks like:
+
+```text
+[ok] directories ready: logs, dd, sideUI/dd, sideUI/face_images, web_admin/uploads
+[ok] config.ini missing entries filled
+[ok] dependencies complete
+[ok] face models ready: 5 files / ...MB
+[done] deployment complete, start with: python deploy/launch.py
+```
+
+If it reports missing dependencies, install what it prints; if it reports missing models, go back to 2.2.
+
+### 2.6 Validate the deployment configuration
+
+```powershell
+python deployment.py
+```
+
+The default on first run is `services = cloud,edge`, and the output should contain:
+
+```json
+{
+  "ok": true,
+  "services": ["cloud", "edge"],
+  "topology": "both"
+}
+```
+
+`topology` is only a legacy field and can be ignored; `services` is what actually takes effect.
+
+---
+
+## 3. Installing from scratch on Linux (not just Raspberry Pi)
+
+The commands below target **Ubuntu / Debian**; RHEL / Fedora / Rocky use `dnf` for the equivalent development packages and Arch uses `pacman`, while Python and venv usage is identical. Raspberry Pi specifics are in 3.6.
+
+### 3.1 Install system dependencies
+
+```bash
+sudo apt update
+sudo apt install -y python3 python3-venv python3-pip git git-lfs \
+  libgl1 libegl1 libxkbcommon0 libxcb-cursor0 \
+  libportaudio2 libasound2
+```
+
+For RHEL / Fedora the equivalents are roughly:
+
+```bash
+sudo dnf install -y python3 python3-pip git git-lfs mesa-libGL libxkbcommon \
+  libxkbcommon-x11 libxcb alsa-lib portaudio
+```
+
+Camera permissions:
+
+```bash
+sudo usermod -aG video "$USER"
+```
+
+**Log out and back in** afterwards or the permission will not apply. Cloud servers without cameras can skip this.
+
+### 3.2 Pull the code
+
+Normal user directory:
+
+```bash
+cd ~
+git clone <repo-url> CaosBioGuard
+cd CaosBioGuard
+git lfs install
+git lfs pull
+```
+
+Cloud servers are better placed at `/opt/CaosBioGuard`; edges can use `~/CaosBioGuard`. The path only affects the `cd` in commands, not program logic.
+
+If you see `git-lfs: command not found`, install `git-lfs` per 3.1 first; missing model files are reported explicitly by the deployment self-check.
+
+### 3.3 Create the virtual environment
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -r requirements/requirements-edge.txt
+pip install -r requirements/requirements-web.txt
+```
+
+On 64-bit Raspberry Pi, PySide6 usually installs directly. If pip reports "no aarch64 wheel", use the system package:
+
+```bash
+sudo apt install -y python3-pyside6.qtwidgets
+python3 -m venv --system-site-packages .venv
+source .venv/bin/activate
+```
+
+Then install the remaining dependencies. Never end up with two PySide6 versions at once.
+
+### 3.4 Self-check
+
+```bash
+python deploy/install.py
+python deployment.py
+```
+
+On Debian / Ubuntu you can save typing with the bundled one-stop script:
+
+```bash
+bash deploy/install.sh --deps
+```
+
+It creates `.venv`, installs system and Python dependencies, fills `config.ini` and runs the self-check; use `--deps` on first deployment and plain `bash deploy/install.sh` for later upgrades. Other distributions should install system packages per 3.1 first, then run `python deploy/install.py --install-deps`.
+
+### 3.5 Starting on Linux (general)
+
+With a desktop environment (an edge that needs a screen):
+
+```bash
+python deploy/start.py --check
+python deploy/start.py
+```
+
+Pure cloud / headless server (no camera and no UI):
+
+```bash
+python deploy/start.py --check
+python deploy/start.py
+```
+
+`start.py` pre-checks and then hands over to `launch.py`; `services` decides whether it starts the backend, the terminal UI, or both.
+
+Long-running via systemd (pure cloud example):
+
+```ini
+[Unit]
+Description=CaosBioGuard
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/CaosBioGuard
+ExecStart=/opt/CaosBioGuard/.venv/bin/python /opt/CaosBioGuard/deploy/launch.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now caosbioguard
+```
+
+An edge's UI needs a graphical session, so prefer desktop autostart (`python deploy/install.py --autostart`) or the Raspberry Pi `run_all.sh`; never force a Qt UI to start from a systemd service without `DISPLAY`.
+
+### 3.6 Raspberry Pi differences (same codebase)
+
+Beyond the Linux steps above, on Raspberry Pi:
+
+- Use 64-bit Raspberry Pi OS, not 32-bit;
+- Cameras go through `libcamera`; after connecting the camera run `libcamera-hello` to confirm it produces an image;
+- If pip lacks an aarch64 PySide6 wheel, install `python3-pyside6.qtwidgets` via apt per 3.3 and add `--system-site-packages` to the venv;
+- Use the `deploy/pi/` scripts to start, stop and emergency-restart.
+
+```bash
+cd ~/CaosBioGuard    # replace with your actual directory
+bash deploy/pi/run_all.sh
+```
+
+The script handles automatically:
+
+- Showing on screen when a graphical desktop exists (`DISPLAY=:0`);
+- Running headless when there is no desktop;
+- Chinese IME environment variables;
+- Writing logs to `logs/launcher.log` and `logs/web_admin.log`.
+
+Stop:
+
+```bash
+bash deploy/pi/stop_all.sh
+```
+
+Clear the breaker and restart:
+
+```bash
+bash deploy/pi/wake.sh
+```
+
+> `stop_all.sh` may also end your current SSH session, which is normal. SSH back in and start again.
+
+---
+
+## 4. Demo mode: get the system running without a camera
+
+Demo mode is not a fifth deployment; it is just "the edge uses the demo UI and falls back to a demo picture when there is no camera". Purpose: first confirm dependencies, UI, backend and database are all fine.
+
+### 4.1 Look at the production UI only (lightest)
+
+No camera, no inference, no backend:
+
+```powershell
+python -m sideUI.terminal --preview --windowed --width 1280 --height 800
+```
+
+You will see the production terminal's recognition view. This mode only verifies the UI can be drawn.
+
+It roughly looks like this (sample data):
+
+![Production terminal recognition view](screenshots/terminal/01-stage-hidden-pass.png)
+
+### 4.2 Full demo (recommended)
+
+```powershell
+python deploy\launch.py --ui kiosk
+```
+
+It starts:
+
+- The local web backend: `http://127.0.0.1:6100/`
+- The kiosk demo UI
+
+With no camera, the kiosk switches to the built-in demo picture after about 1.4 seconds. At that point:
+
+- The camera lamp is grey, which is normal;
+- The demo picture **does not perform face recognition**; it is only a placeholder;
+- The relay is in simulator mode by default and never really unlocks a door.
+
+### 4.3 What you can see in the demo
+
+1. The kiosk top bar shows engine, camera and cloud-edge status;
+2. The bottom navigation has recognition, enrolment, multi-modal, records and administration;
+3. The admin page asks you to set an admin PIN the first time;
+4. Browsing `http://127.0.0.1:6100/` lets you log into the console;
+5. The console's face management can upload a face photo to seed the person database.
+
+### 4.4 What demo mode cannot prove
+
+- That the camera delivers frames;
+- That the face model can recognise;
+- That a real relay/lock opens;
+- That cloud-edge sync works on another machine.
+
+Those must be verified with a real camera and two separate machines.
+
+---
+
+## 5. Logging into the console for the first time
+
+### 5.1 Open the address
+
+Local machine:
+
+```text
+http://127.0.0.1:6100/
+```
+
+Another computer on the same LAN:
+
+```text
+http://<this machine's IP>:6100/
+```
+
+For example `http://192.168.1.50:6100/`.
+
+### 5.2 Find the initial password
+
+The console admin password is **not a fixed default**. Only when `Token` / `Salt` under `[WebAdmin]` are empty and the backend starts for the first time does it generate a random 24-hex-character password and print it to the log:
+
+```text
+WEB ADMIN INITIAL PASSWORD: 3f9c2a7b1e8d4c6a5b0f
+```
+
+The configuration file stores a hash, not the plaintext, so **the password can never be read from `config.ini`**. If this machine was migrated from an old one, `Token` / `Salt` come along, nothing is regenerated at startup and no new initial password is printed; keep using the pre-migration password.
+
+#### Windows
+
+Open PowerShell in the repository directory:
+
+```powershell
+Select-String -Path .\logs\web_admin.log -Pattern "WEB ADMIN INITIAL PASSWORD" | Select-Object -Last 1
+```
+
+If the log is long, look at the last lines:
+
+```powershell
+Get-Content .\logs\web_admin.log -Tail 80
+```
+
+#### Linux / Raspberry Pi
+
+```bash
+cd /path/to/CaosBioGuard          # on Raspberry Pi usually /home/hakan/venvs
+grep -n "WEB ADMIN INITIAL PASSWORD" logs/web_admin.log | tail -1
+```
+
+If it is not there, first check whether the backend actually started:
+
+```bash
+tail -80 logs/web_admin.log
+```
+
+#### systemd-hosted pure cloud
+
+If you started it as a "pure cloud systemd" service, stdout went to the journal rather than `logs/web_admin.log`:
+
+```bash
+sudo journalctl -u caos-cloud --no-pager | grep "WEB ADMIN INITIAL PASSWORD" | tail -1
+```
+
+Use whatever unit name you actually created, e.g. `caos-cloud` or `caos-bioguard`.
+
+#### Docker
+
+```bash
+docker logs <container-name> 2>&1 | grep "WEB ADMIN INITIAL PASSWORD" | tail -1
+```
+
+For example use `caos-web` if that is the container name.
+
+#### Which machine to check in cloud-edge mode
+
+- **Same host `services=cloud,edge`**: the cloud and edge backends share one `config.ini`, so there is only one admin password; check that machine's log;
+- **Cloud and edge deployed separately**: the browser logs into the cloud backend, so you must check the **cloud machine's** `logs/web_admin.log`; an edge's log holds the edge's own password, not the cloud's;
+- If `WEB ADMIN INITIAL PASSWORD` is absent, this machine was not the first generation (it already has `Token/Salt`), or the log was cleared/rotated. Do not restart repeatedly; first confirm whether the pre-migration password applies, and if it is genuinely lost reset it per 5.3.
+
+**If you only have an external browser and no SSH / cloud console / container log access, this version cannot show you that password from the browser.** Ask the deployer, or reset it on the cloud machine per 5.3. Never post the password from the log into chat groups, tickets or public docs.
+
+The password is printed only once at first generation; the log file usually keeps the line unless it is cleared or rotated. Change the password right after logging in.
+
+### 5.3 What if the password is lost
+
+Precondition: you can edit files and restart services on the **cloud machine**. With only a browser and no machine access, this version has no remote "recover password" entry.
+
+1. Back up the configuration first:
+
+   ```bash
+   cp config.ini config.ini.bak
+   ```
+
+2. Stop the backend:
+   - Windows: close the launch window;
+   - Raspberry Pi: `bash deploy/pi/stop_all.sh`;
+   - systemd: `sudo systemctl stop caos-cloud`.
+
+3. Open `config.ini`, find `[WebAdmin]` and delete the `Token` and `Salt` lines, or clear their values. Match the actual case in the file, commonly `token` / `salt`:
+
+   ```ini
+   [WebAdmin]
+   host = 0.0.0.0
+   port = 6100
+   # token and salt deleted or left empty
+   ```
+
+4. Restart to generate a new password:
+
+   ```bash
+   python deploy/start.py
+   ```
+
+   For a systemd cloud use:
+
+   ```bash
+   sudo systemctl start caos-cloud
+   ```
+
+5. Look up `WEB ADMIN INITIAL PASSWORD` again with the command from 5.2, and change the password immediately after logging in.
+
+Notes:
+
+- Never write a plaintext password into the configuration; the system stores a hash, so a plaintext value has no effect.
+- On a same-host `services=cloud,edge` you are resetting that shared backend password; with cloud and edge deployed separately only the machine you touch is affected.
+- Anyone who can read `config.ini` and the logs could already reset the password, so tighten configuration file permissions and never commit them to Git.
+
+### 5.4 First-login welcome dialog
+
+The first login shows a dialog explaining "single machine / cloud-edge integrated / cloud-edge split".
+
+**It is explanatory only and never changes your deployment configuration.** Click "Skip for now, use single-machine mode". What really decides the role is `services` in `config.ini`.
+
+### 5.5 Changing the password
+
+Top-right user menu → **Change password**, or **System settings → Security settings**.
+
+Use a random string of 16+ characters, never `123456`.
+
+### 5.6 Terminal admin PIN
+
+The production terminal uses a hidden entry by default:
+
+1. Move the mouse to the "Administrator" button in the bottom-right corner;
+2. Hold for about 1.1 seconds;
+3. The first time it asks you to set a 4–8 digit PIN;
+4. Afterwards you enter the PIN.
+
+Forgot the PIN: stop the service, clear `[Terminal] admin_pin=` in `config.ini`, restart and set it again.
+
+The kiosk demo UI's PIN is `[Kiosk] admin_pin`, same idea.
+
+---
+
+## 6. The four deployment shapes (the important part)
+
+Remember one principle first:
+
+> **One codebase; every machine can hold the full repository; change only `services` in `config.ini`, never maintain two code copies.**
+
+By default every machine pulls the full repository and you never hand-pick files; a missing module usually only surfaces at runtime. Only trim to the boundaries of `deploy/Dockerfile.web` / `Dockerfile.edge` when building container images where size is a hard constraint.
+
+### 6.0 Quick configuration table for the four shapes
+
+| Shape | `services` | `[Cloud] enabled` | `[Sync] endpoint` | UI? |
+|---|---|---|---|---|
+| ① Cloud only | `cloud` | `false` | May be empty | No |
+| ② Edge only | `edge` | `false` | Empty | Yes |
+| ③ Same host | `cloud,edge` | `false` | `http://127.0.0.1:6100/api/sync/events` | Yes |
+| ④ Mixed main machine | `cloud,edge` | `false` | Loopback | Yes |
+| ④ Mixed extra edge | `edge` | `true` | Cloud address | Yes |
+
+`[Cloud] enabled` means exactly one thing: **whether this edge proxies writes to a remote cloud.**
+
+- Same-host deployment: the cloud is itself, so `false`, using the local database;
+- Extra edge: `true`, which starts command polling and cloud proxying;
+- Edge-only offline: `false`.
+
+One easy trap: `[Cloud] enabled=true` does not automatically mean "use MySQL". The program looks at `[MySQL] Password`:
+
+- No MySQL password → keep using local SQLite and only do cloud-edge sync (which is the extra-edge case);
+- MySQL password configured → use the cloud MySQL face database (only needed for a large pure-cloud database).
+
+To force a choice, add a line under `[Cloud]`:
+
+```ini
+FaceStore = auto    ; auto / local / cloud
+```
+
+Beginners should keep `auto`. Write `cloud` only when you really need the MySQL database, and make `[MySQL]` work first or the backend cannot connect.
+
+### 6.0.1 How files are actually placed
+
+One source tree; it does not fork into "cloud edition / edge edition". Put the full repository on every machine and let `services` control processes, so "missing module, runtime error" never happens.
+
+```text
+CaosBioGuard/
+├─ deploy/
+│  ├─ launch.py              shared entry point for all roles
+│  ├─ start.py               preflight + one-click start
+│  ├─ pi/                    edge start/stop/wake
+│  └─ Dockerfile.web/edge    optional containers
+├─ sideUI/                   terminal UI (edge only)
+│  ├─ terminal/              production terminal
+│  └─ kiosk/                 demo terminal
+├─ web_admin/                cloud backend + edge local backend (shared)
+├─ biometrics/               recognition and sync protocol (shared)
+├─ managers.py               data layer, cloud-edge proxy (shared)
+├─ models/                   face models (shared)
+├─ notify/ registry/ agent_tools/   backend dependencies
+├─ requirements/             dependency lists
+├─ dd/                       runtime database (per machine)
+├─ logs/                     runtime logs (per machine)
+├─ config.ini                runtime configuration (per machine)
+└─ docs/ tests/              can be deleted
+```
+
+**Stop hand-picking files by role.** Clone everything; every machine uses the same source and `[Deployment] services` decides which processes start. Trimming looks like it saves space but easily drops a template or module that only fails at runtime, and troubleshooting costs far more than the few hundred MB.
+
+One-stop from scratch on Debian / Ubuntu:
+
+```bash
+git clone <repo-url> CaosBioGuard
+cd CaosBioGuard
+bash deploy/install.sh --deps    # venv + system deps + Python deps + config + self-check
+python deploy/start.py --check  # confirm role and ports
+python deploy/start.py          # start per services
+```
+
+On other distributions replace `install.sh --deps` with:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python deploy/install.py --install-deps
+```
+
+Truly one command (Debian/Ubuntu):
+
+```bash
+git clone <repo-url> CaosBioGuard && cd CaosBioGuard && bash deploy/install.sh --deps && python deploy/start.py
+```
+
+`install.sh` handles the environment and `start.py` handles preflight and start; both can be re-run and neither overwrites existing `dd/` data.
+
+Three sentences to remember:
+
+1. **Pull everything, never trim by hand**; use `services` to control the role;
+2. **An edge must include `web_admin/`**, otherwise its local backend cannot start and nobody can add people offline;
+3. **The cloud never edits edge files directly**; cross-side actions go through sync commands that edges acknowledge.
+
+### 6.1 Shape ①: cloud only
+
+#### Who it suits
+
+- You have a server/cloud host and no camera;
+- You want the central console first and door machines later;
+- You only want centralised people, records and conflict auditing.
+
+#### Who it does not suit
+
+- Anyone wanting to unlock a door by face on this machine. It has no camera and no terminal UI.
+
+#### Configuration
+
+Edit `config.ini` in the project root:
+
+```ini
+[Deployment]
+operation_mode = online
+network_scope = lan
+services = cloud
+cloud_id = caos-cloud-01
+
+[Cloud]
+enabled = false
+
+[WebAdmin]
+host = 0.0.0.0
+port = 6100
+protocol = http
+
+[Sync]
+device_id = caos-cloud-01
+secret = replace-with-your-own-long-random-string
+```
+
+Notes:
+
+- Even a pure cloud needs `[Sync] secret`, otherwise edge reports are rejected (the server returns "secret not configured");
+- `endpoint` may stay empty for a pure cloud; it never reports outbound;
+- In production never use the default token; change the password right after first start.
+
+#### Installation
+
+Same as the Windows/Linux steps; installing the full dependency set is recommended:
+
+```bash
+python deploy/install.py --install-deps
+```
+
+#### Starting
+
+**Foreground trial (recommended first):**
+
+Windows:
+
+```powershell
+$env:FLASK_ENV='production'
+$env:FLASK_PORT='6100'
+.\.venv\Scripts\python.exe -m web_admin.app
+```
+
+Linux:
+
+```bash
+FLASK_ENV=production FLASK_PORT=6100 .venv/bin/python -m web_admin.app
+```
+
+Seeing `Starting PRODUCTION server on http://0.0.0.0:6100` means it started. Do not close this window; closing it stops the backend.
+
+**Long-running (systemd recommended on Linux):**
+
+For a pure cloud the cleanest option is systemd hosting the web backend directly; `launch.py` now supervises the backend without exiting, but the extra parent process adds nothing:
+
+```ini
+# /etc/systemd/system/caos-cloud.service
+[Unit]
+Description=CaosBioGuard Cloud
+After=network-online.target
+
+[Service]
+Type=simple
+User=caos
+WorkingDirectory=/opt/CaosBioGuard
+Environment=FLASK_ENV=production
+Environment=FLASK_PORT=6100
+ExecStart=/opt/CaosBioGuard/.venv/bin/python -m web_admin.app
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Replace `User=caos` and `/opt/CaosBioGuard` with the real user and path on your machine; if there is no `caos` user, use your own login user.
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now caos-cloud
+sudo systemctl status caos-cloud
+```
+
+#### Verification
+
+```bash
+curl -s http://127.0.0.1:6100/api/health
+```
+
+Should show:
+
+```json
+{"ok":true,"service":"caos-web-admin","services":["cloud"]}
+```
+
+Open `http://<server-ip>:6100/` in a browser; being able to log in means success.
+
+#### Common misconceptions
+
+- Looking for a camera page on a pure cloud and concluding "the camera will not open": the cloud never attaches a local camera, it only proxies edge camera APIs.
+- A pure cloud with no edges has an empty person database, which is normal.
+- Never set `services=cloud,edge` on a pure cloud — it tries to start a UI, and servers have no desktop.
+
+---
+
+### 6.2 Shape ②: edge only
+
+#### Who it suits
+
+- A single access machine;
+- No server and no internet on site;
+- A requirement that people can be added, recognition run, doors opened and records queried while offline.
+
+#### Configuration
+
+```ini
+[Deployment]
+operation_mode = offline
+network_scope = lan
+services = edge
+
+[Cloud]
+enabled = false
+
+[Sync]
+endpoint =
+device_id = caos-edge-01
+secret =
+
+[WebAdmin]
+host = 0.0.0.0
+port = 6100
+```
+
+Notes:
+
+- An empty `endpoint` means no cloud reporting at all;
+- `[Cloud] enabled=false`;
+- All data is authoritative in the local `dd/`;
+- The local backend still exists, so browsing to port 6100 on this machine manages people.
+
+#### Starting
+
+```bash
+python deploy/launch.py
+```
+
+It starts A (UI) + B (local backend).
+
+On an ordinary Linux desktop `python deploy/start.py` is enough; on Raspberry Pi use the all-in-one script:
+
+```bash
+bash deploy/pi/run_all.sh
+```
+
+#### Verification
+
+```bash
+curl -s http://127.0.0.1:6100/api/health
+```
+
+Should show:
+
+```json
+{"ok":true,"service":"caos-web-admin","services":["edge"]}
+```
+
+Then confirm:
+
+- The terminal UI appears;
+- Port 6100 on this machine allows login;
+- Face management can add a person;
+- Unplug the network cable and scan again: recognition and records still work.
+
+#### Where the data lives
+
+| Content | Location |
+|---|---|
+| Face database | `dd/records.db` |
+| Face images | `sideUI/face_images/` |
+| Access events | `dd/kiosk_events.db` |
+| Attendance | `dd/attendance.db` |
+| Pending sync queue | `dd/sync_outbox.db` (only used in cloud mode) |
+| Admin face | `dd/admin_face.npz` |
+
+#### Common misconceptions
+
+- Assuming "edge only" has no backend and deleting `web_admin/`. **Do not delete it**; the edge's local B is exactly that.
+- Setting `[Cloud] enabled` to `true` without a cloud address: startup complains about a missing endpoint/secret. Keep it `false` for an offline standalone machine.
+
+---
+
+### 6.3 Shape ③: edge + cloud on one host
+
+#### Who it suits
+
+- One machine that both recognises faces and serves the console;
+- Single sites, PoCs, temporary projects;
+- No wish to maintain a separate server.
+
+#### Configuration
+
+```ini
+[Deployment]
+operation_mode = online
+network_scope = lan
+services = cloud,edge
+cloud_id = caos-main-01
+
+[Cloud]
+enabled = false
+
+[Sync]
+endpoint = http://127.0.0.1:6100/api/sync/events
+device_id = caos-main-01
+secret = replace-with-your-own-long-random-string
+
+[WebAdmin]
+host = 0.0.0.0
+port = 6100
+```
+
+#### Starting
+
+```bash
+python deploy/launch.py
+```
+
+On Raspberry Pi use the all-in-one script:
+
+```bash
+bash deploy/pi/run_all.sh
+```
+
+#### Verification
+
+```bash
+curl -s http://127.0.0.1:6100/api/health
+```
+
+Should show:
+
+```json
+{"ok":true,"service":"caos-web-admin","services":["cloud","edge"]}
+```
+
+The startup log should contain a line like:
+
+```text
+[launch] root=... services=cloud,edge ui=terminal port=6100
+```
+
+#### Why this shape cannot be "half online"
+
+A same-host deployment has only one backend B. When cloud pages call edge APIs they go over `127.0.0.1:6100` loopback to that same B.
+
+Therefore:
+
+- If the backend is up, both cloud and edge are up;
+- If the backend dies, both die together;
+- There is no "cloud online, edge offline" half-and-half state.
+
+#### Common misconceptions
+
+- Setting `[Cloud] enabled` to `true` on a same-host deployment. That makes the edge treat itself as a split client and proxy to a cloud, which is usually not what you want. Keep it `false`.
+- Configuring a remote endpoint on a same-host deployment. Keep loopback unless you really are connecting another cloud.
+
+---
+
+### 6.4 Shape ④: edge + cloud + extra edges (mixed)
+
+This is the proper shape for multiple door machines.
+
+#### Role assignment
+
+| Machine | Role | services |
+|---|---|---|
+| Main machine/server | Global cloud + its own door machine | `cloud,edge` |
+| Door machine 1 | Extra edge | `edge` |
+| Door machine 2 | Extra edge | `edge` |
+
+Rules:
+
+- **There is exactly one global cloud**;
+- Each edge has its own local database;
+- Edges keep opening doors while offline and re-upload after recovery;
+- The cloud never edits edge files; cross-side operations go through a command queue.
+
+#### Step 1: configure the main machine
+
+```ini
+[Deployment]
+operation_mode = online
+network_scope = lan
+services = cloud,edge
+cloud_id = caos-main-01
+
+[Cloud]
+enabled = false
+
+[Sync]
+endpoint = http://127.0.0.1:6100/api/sync/events
+device_id = caos-main-01
+secret = the-same-long-random-secret
+
+[WebAdmin]
+host = 0.0.0.0
+port = 6100
+protocol = http
+```
+
+Generate a secret first. Linux:
+
+```bash
+openssl rand -hex 24
+```
+
+Windows PowerShell:
+
+```powershell
+-join ((1..48) | ForEach-Object { '{0:x}' -f (Get-Random -Max 16) })
+```
+
+Paste the result verbatim into the main machine's `[Sync] secret`. **Every edge must use the same one.**
+
+#### Step 2: configure each extra edge
+
+For door machine 1, for example:
+
+```ini
+[Deployment]
+operation_mode = online
+network_scope = lan
+services = edge
+
+[Cloud]
+enabled = true
+
+[Sync]
+endpoint = http://<main-machine-IP>:6100/api/sync/events
+device_id = caos-edge-01
+secret = the-same-long-random-secret
+
+[WebAdmin]
+host = 0.0.0.0
+port = 6100
+```
+
+Door machine 2 differs only in `device_id = caos-edge-02`.
+
+Notes:
+
+- `endpoint` is the **main machine's** address, not `127.0.0.1`;
+- `device_id` must be unique;
+- `secret` must match the main machine exactly, including no leading or trailing spaces;
+- An extra edge's `[Cloud] enabled` must be `true`, otherwise command polling never starts;
+- Write-proxy and reconciliation addresses are derived from `[Sync] endpoint`, so `[Cloud] host` does not need filling in separately.
+
+#### Step 3: startup order
+
+1. Start the main machine first (the cloud must be alive);
+2. Wait until `http://<main-machine-IP>:6100/` opens;
+3. Then start each edge;
+4. After each edge starts, check its local log for successful sync.
+
+#### Step 4: verify sync
+
+**On the edge itself:**
+
+```bash
+curl -s http://127.0.0.1:6100/api/health
+```
+
+Should be `services:["edge"]`.
+
+**On the main machine:**
+
+```bash
+curl -s http://127.0.0.1:6100/api/health
+```
+
+Should be `services:["cloud","edge"]`.
+
+**Create an event on the edge:**
+
+Scan an unregistered face, or add a person to the local database and delete them again. Then check the edge log:
+
+```bash
+tail -50 logs/web_admin.log
+```
+
+You should see outbox flush, `sent`, `acked` and similar records.
+
+**Check statistics in the cloud:**
+
+Log into the main machine's console → System settings → General settings → Cloud-edge sync to see receive statistics; or directly:
+
+```bash
+curl -s -H "X-Sync-Timestamp: ..." ... http://127.0.0.1:6100/api/sync/stats
+```
+
+Ordinary users do not need to hand-sign requests; just use the page.
+
+#### Step 5: offline drill
+
+1. Unplug the edge's network cable;
+2. Scan a face and confirm recognition and unlocking still work;
+3. Confirm records still accumulate locally;
+4. Plug the cable back in and wait 10–30 seconds;
+5. Cloud statistics increase and the edge log shows successful re-upload.
+
+This step is mandatory. Leaving everything plugged in proves nothing about offline capability.
+
+#### Step 6: conflict handling
+
+Conflicts only occur when "the same person is modified on both edge and cloud".
+
+1. Cloud console → System settings → General settings → Cloud-edge conflict handling;
+2. The page lists `pending` conflicts;
+3. Choose "keep local" or "use cloud";
+4. The cloud writes the decision as a command, and the edge polls it within 10 seconds;
+5. Only after the edge acknowledges does the cloud mark the conflict `resolved`.
+
+If the page stays on "waiting for edge execution":
+
+- Check whether the edge's `[Cloud] enabled` is `true`;
+- Check whether the edge can reach the cloud endpoint;
+- Check whether both secrets match;
+- Check whether the two machines' clocks differ by more than 5 minutes.
+
+#### How files are placed in mixed mode
+
+Put the full repository on every machine; do not trim.
+
+Mixed mode is also **fully cloned**; never delete directories by hand because of a table like this. Keeping `sideUI/` does not make the cloud open a camera — only `services` decides — while accidentally deleting `web_admin/` leaves an edge without its local backend.
+
+**The cloud never opens a local camera, but you do not need to delete `sideUI/` for that; an edge's local backend is `web_admin/`, which must never be deleted.**
+
+### 6.5 What if you discover two clouds
+
+The system does not elect a primary automatically and does not merge automatically. Two runs with `services=cloud` fork events and people.
+
+Take stock of each candidate machine:
+
+```bash
+python deployment.py
+curl -s http://127.0.0.1:6100/api/health
+```
+
+Check whether `services` includes `cloud`, and whether their `cloud_id` values differ.
+
+Handling order:
+
+1. Choose one **official cloud**: the one with the most complete data, a stable address and that you confirm you want to keep;
+2. Stop the other:
+
+   ```bash
+   bash deploy/pi/stop_all.sh
+   # or
+   sudo systemctl stop caos-cloud
+   ```
+
+3. **Do not delete** the old cloud's `dd/`; keep it for reference;
+4. Point every edge's `[Sync] endpoint` at the official cloud and change `secret` to the official cloud's secret;
+5. Restart all edges and watch whether the outbox re-uploads;
+6. Rename the old cloud to something explicit (e.g. `services=edge`, or just retired) and never start it again.
+
+Do not:
+
+- Keep both as `cloud` and claim "they are already unified";
+- Copy `dd/` over the other machine while online;
+- Give both clouds the same `device_id` to pretend they are one.
+
+### 6.6 What if one machine starts two edge instances
+
+Normally it cannot: `deploy/launch.py` locks `dd/instance.lock` at startup, and a second instance exits immediately (exit code 3) printing the first instance's PID/role. The holder details are in `dd/instance.json`.
+
+If two already exist:
+
+```bash
+pgrep -af "[d]eploy/launch.py"
+ss -lntp | grep 6100
+cat dd/instance.json
+```
+
+Handle it:
+
+```bash
+bash deploy/pi/stop_all.sh
+bash deploy/pi/wake.sh
+```
+
+On Windows close the extra windows, or kill by PID:
+
+```powershell
+Stop-Process -Id <PID> -Force
+```
+
+Only after confirming no `launch.py`/UI process remains should you consider deleting `dd/instance.lock` and `dd/instance.json`. **Deleting the lock while the process is alive does not help and lets the next instance bypass the check.**
+
+Multiple edges require multiple machines/VMs, each with its own `services=edge` and a distinct `device_id`.
+
+### 6.7 Can the console switch the run mode at runtime?
+
+**You cannot switch `services` directly.** Neither the edge backend nor the cloud backend has a button to turn cloud into edge or vice versa; `services` decides the process tree (whether to start the UI, the cloud backend, the sync client), so the machine must be restarted after a change.
+
+What the console can change are "connection parameters", not "this machine's role":
+
+- General settings → Cloud-edge sync: change `[Sync] endpoint`, `device_id` and secret; saved into `config.ini`, and the sync client usually uses the new configuration only after a restart;
+- The cloud can push business configuration to edges (e.g. attendance/access mode), but that is not a deployment role change;
+- The console no longer offers one-click wake or whole-stack restart buttons; restarting requires running the startup script / systemd on the machine.
+
+Correct steps to switch `services`:
+
+1. Confirm whether the target machine should run `cloud`, `edge` or `cloud,edge`;
+2. Back up `config.ini` and `dd/`;
+3. Change `[Deployment] services` and check `[Cloud] enabled` and `[Sync] endpoint`;
+4. Stop the old instance, re-run `python deploy/start.py --check`, then start;
+5. Use `/api/health` to confirm the returned `services` matches the configuration.
+
+Never edit `services` while running and expect the old process to morph; it does not reload the process tree, which easily creates the illusion that "config says edge but a cloud backend is still running".
+
+### 6.8 Migrating devices/data: source, configuration and data are separate
+
+**Copying only the source is not enough.** The source is just the program; what makes a machine "still the same system" is the identity/secrets in `config.ini` plus runtime data such as `dd/`.
+
+First separate three layers:
+
+| Layer | Content | How to migrate |
+|---|---|---|
+| Source | Repository code, `models/` | `git clone` + `git lfs pull` on the new machine; never copy `.venv/` across systems |
+| Configuration | `config.ini` | Can be copied, but `services`, `cloud_id`, `device_id` and endpoint must be adjusted for the new machine |
+| Data | `dd/`, `sideUI/face_images/`, `web_admin/uploads/` | Back up/restore as a whole after stopping services; never copy a single SQLite file that is being written |
+
+#### Directories that must be migrated
+
+- `dd/`: person/face database, attendance, access events, `sync_outbox.db`, `sync_inbox.db`, capture versions, admin face, etc.;
+- `sideUI/face_images/`: face images;
+- `web_admin/uploads/`: console attachments;
+- `config.ini`: role, secrets, device ID;
+- `models/`: can be re-pulled via LFS; copying from the old machine is unnecessary.
+
+Do not migrate:
+
+- `.venv/`: not portable between Windows/Linux or x86_64/arm64;
+- `dd/instance.lock`, `dd/instance.json`: they make the launcher on the new machine think an instance already exists;
+- `dd/launcher_blocked.json`: an old breaker marker the new machine does not need;
+- `logs/`: useful for troubleshooting but not business data.
+
+#### Copying SQLite safely
+
+The safest approach is to stop the old machine and backend, then copy `dd/` as a whole. When downtime is impossible, use the SQLite backup command rather than copying a `.db` that is being written:
+
+```bash
+sqlite3 dd/records.db ".backup '/tmp/records.db.bak'"
+sqlite3 dd/attendance.db ".backup '/tmp/attendance.db.bak'"
+```
+
+If the directory contains `-wal` / `-shm` files, either stop writes and copy them too, or use `.backup`; never copy only the main `.db`.
+
+#### Cloud migration
+
+1. Stop the old cloud, back up `dd/` and `config.ini`;
+2. If MySQL is used: back up the database with `mysqldump --single-transaction`; sync the R2/S3 bucket separately;
+3. Configure the new cloud with `services=cloud`, a new unique `cloud_id` and the original `[Sync] secret`;
+4. After starting, check `/api/health`, login, person count and record count;
+5. Point every edge's `[Sync] endpoint` at the new cloud and confirm the outbox re-uploads;
+6. Keep the old cloud stopped; never have two clouds serving edges at once.
+
+Note: if the cloud uses MySQL + R2 for the face database, you migrate MySQL and object storage, not overwrite them with an edge's `dd/records.db`.
+
+#### Edge migration
+
+- **New hardware, same device identity**: stop the old machine → back up `dd/`, `sideUI/face_images/`, `config.ini` → restore on the new machine → keep the same `device_id`;
+- **New device, new identity**: use a new `device_id` and do not overwrite the new device's history with old `dd/`; import the person database separately if it must be kept, and leave attendance history on the old device/cloud;
+- Before migrating, let the old edge's outbox drain if possible; if the old machine is dead, copy `sync_outbox.db`, re-upload after the new machine starts and the cloud deduplicates by idempotency key;
+- The new machine's camera index/backend may differ; check with `python deployment.py` and the console camera page first;
+- Never have two machines with the same `device_id` online at once, or events and conflicts duplicate.
+
+#### Mixed migration order
+
+Migrate the cloud first, then the edges, and retire the old cloud last:
+
+1. Stop writes on all machines and back up;
+2. Bring up the new cloud and confirm login and event reception;
+3. Restore each edge's data, change endpoint/secret, start it and confirm re-upload;
+4. Only after all edges point at the new cloud, retire the old cloud;
+5. Keep the old `dd/` for a while; never delete it on the spot.
+
+#### Can I just copy the whole project directory?
+
+On the same OS and architecture, with services stopped, copying the whole directory (including `.venv`, `dd/`, `config.ini`) to a new machine usually works, but three extra steps are required:
+
+1. Delete `dd/instance.lock` and `dd/instance.json` on the new machine;
+2. Change `device_id`/`cloud_id` to avoid clashing with the old machine;
+3. Confirm `[Security] encryptionkey` is unchanged, otherwise encrypted fields in the old data cannot be decrypted.
+
+Across Windows/Linux or x86_64/arm64, never copy `.venv`; rebuild the virtual environment. Source and data can move, but the interpreter and binary dependencies must be reinstalled.
+
+### 6.9 One-command migration tool: back up first, then push or package
+
+Manual migration steps easily miss files. The repository now provides `deploy/migrate/`, which writes migration packages to `migrations/` in the root by default (Git-ignored) and never touches source or `.venv`.
+
+Run from the repository root:
+
+```bash
+# 1. Back up and package only: produces migrations/caos-migrate-*.tar.gz
+python -m deploy.migrate backup
+
+# 2. See what is inside
+python -m deploy.migrate inspect migrations/caos-migrate-xxx.tar.gz
+
+# 3. Restore locally (overwrites dd/, faces and uploads; restores config.ini by default)
+python -m deploy.migrate restore migrations/caos-migrate-xxx.tar.gz --yes
+
+# 4. Push to the target machine and restore remotely
+python -m deploy.migrate push hakan@192.168.0.20 --apply --target-dir /home/hakan/venvs
+```
+
+`push` order is "package locally first, then scp". So when the target's SSH/SCP is unreachable, there is no network, or the target's code is too old, a complete migration package still remains locally — there is never a "migration failed and no backup" situation. Failure output includes the manual restore command.
+
+Preconditions for restoring on the target:
+
+- The target has cloned the same repository including `deploy/migrate/`; update older versions first;
+- The target's services are stopped, or add `--stop-remote` so the tool runs `deploy/pi/stop_all.sh` first;
+- Linux targets default to `python3`; Windows can use `--remote-python python`;
+- If an instance is still running on the target the tool reads the PID from `dd/instance.json` and refuses to overwrite, protecting the live database.
+
+Restore takes a `migrations/caos-rollback-*.tar.gz` snapshot of the target first by default, then verifies sha256 from `manifest.json` before replacing data. Add `--no-config` when the target's identity must not be overwritten, which suits a "new device, new identity" edge migration.
+
+The package contains: `config.ini`, `dd/`, `sideUI/dd/`, `sideUI/face_images/`, `web_admin/uploads/`. It excludes: source, `.venv/`, `dd/instance.lock`, `dd/instance.json`, `dd/launcher_blocked.json`; `logs/` is excluded by default and included with `--include-logs`.
+
+**Note**: `config.ini` contains `[Security] encryptionkey`, the sync secret and database passwords, so migration packages must be stored as sensitive files — never commit them to Git or post them in public groups. MySQL and R2/S3 are still backed up separately per 6.8; this tool does not replace `mysqldump` or object-storage sync.
+
+---
+
+## 7. Day-to-day use
+
+### 7.1 Production terminal UI
+
+Default layout:
+
+- The recognition view fills the screen;
+- A bottom status bar: device name / three lamps / version and FPS;
+- "Administrator" and "Exit" buttons in the bottom-right corner.
+
+The three lamps:
+
+| Lamp | Green | Grey |
+|---|---|---|
+| Face | Face model loaded | Model not loaded / failed |
+| Camera | Camera delivering frames | No camera, picture is the demo state |
+| Cloud | Cloud-edge channel connected | No cloud configured or not connected; local access still works |
+
+Two green and one grey is common and does not affect local unlocking.
+
+### 7.2 Entering the admin console
+
+1. Hold "Administrator" for about 1.1 seconds;
+2. Enter the PIN;
+3. The console opens with pages: overview, people, attendance, parameters, appearance, system;
+4. "Lock and return to recognition" is at the top right.
+
+![Terminal console overview](screenshots/terminal/07-admin-overview.png)
+
+Exiting the program:
+
+- Short press "Exit" → enter the PIN;
+- Hold "Exit" for 10 seconds → force quit (the button shows a yellow progress bar).
+
+### 7.3 Adding a person on the terminal
+
+1. Console → People;
+2. Enter a name;
+3. Click "Enrol face";
+4. Face the camera and follow the prompts;
+5. Save.
+
+If it reports poor quality: dim lighting, a face that is too small, or too large an angle all fail. Move to a frontal, evenly lit environment.
+
+### 7.4 Adding a person in the web console
+
+1. Log into the console;
+2. "Face management" on the left;
+3. "Add face" at the top right;
+4. Enter the name;
+5. Choose the owning device:
+   - "Global (all devices)" suits centrally managed people;
+   - A specific device suits a person only one door machine should know;
+6. Choose the business group (attendance/access) and list type;
+7. Upload a photo with **exactly one frontal face**;
+8. Save.
+
+Note: in this version the edge treats its local database as authoritative. **To have a door machine recognise someone immediately, add the person in that edge's own console/terminal**; the cloud global database is mainly for aggregation, auditing and later distribution.
+
+### 7.5 Switching camera positions
+
+In the terminal console:
+
+1. Console → Parameters;
+2. Find "Camera position";
+3. Click "Re-detect";
+4. Pick one in the dropdown and check the small preview first;
+5. Click "Apply this camera".
+
+Capture restarts in a background thread and recognition pauses for about 1–2 seconds. Never run two programs fighting over the same camera.
+
+### 7.6 Attendance mode
+
+1. Console → Attendance;
+2. Set operating purpose to "Attendance";
+3. Choose fixed/flexible/hybrid;
+4. Set the in-window, latest check-in, out-window and required hours;
+5. Saving takes effect immediately.
+
+Access events live in `dd/kiosk_events.db` and attendance in `dd/attendance.db`; the two are independent.
+
+### 7.7 Records and statistics
+
+Left side of the console:
+
+- Record query: passes, rejects, strangers, alarms, etc.;
+- Data statistics: aggregated by time/person;
+- Runtime logs: backend logs.
+
+### 7.8 Mobile
+
+Open in a browser on the same LAN:
+
+```text
+http://<console-IP>:6100/m/
+```
+
+This is the PWA page, installable via "Add to Home screen". Public use requires HTTPS.
+
+---
+
+## 8. Operations
+
+### 8.1 Start / stop / restart
+
+**One-click start (recommended):**
+
+```powershell
+python deploy\start.py --check   # only shows role, ports and errors
+python deploy\start.py           # starts after preflight passes
+```
+
+`start.py` only does "preflight + start + single-instance lock"; it never installs dependencies, changes configuration or deletes data by itself.
+
+**Direct start:**
+
+```powershell
+python deploy\launch.py
+```
+
+Closing the window stops it. To run in the background use `pythonw` or autostart; beginners should not hand-roll a service.
+
+**Linux (non-Raspberry Pi):**
+
+```bash
+python deploy/start.py          # preflight + start
+sudo systemctl restart caos-cloud   # a cloud already configured with systemd
+```
+
+**Raspberry Pi all-in-one scripts:**
+
+```bash
+bash deploy/pi/run_all.sh     # start
+bash deploy/pi/stop_all.sh    # stop
+bash deploy/pi/wake.sh        # clear the breaker + restart
+```
+
+**Pure cloud:**
+
+```bash
+sudo systemctl restart caos-cloud
+```
+
+**The console's one-click wake has been removed:**
+
+The old button existed for the all-in-one dual-service case and easily misled people into thinking it could "wake an offline cloud from the edge". Now that `services` is explicit, the console offers no whole-stack restart and never wakes another machine.
+
+When a restart is needed:
+
+- Linux: SSH into the machine and run `bash deploy/pi/wake.sh` (local emergency restart only, not remote wake);
+- Windows: close the launch window and run `python deploy\start.py` again;
+- Pure cloud: `sudo systemctl restart caos-cloud`;
+- The whole service is unreachable: only SSH can help; console buttons were never able to.
+
+### 8.2 Autostart on boot
+
+Windows / Linux in general:
+
+```bash
+python deploy/install.py --autostart
+```
+
+Disable:
+
+```bash
+python deploy/install.py --no-autostart
+```
+
+Raspberry Pi autostart writes `~/.config/labwc/autostart`, provided `[Startup] autostart=1`.
+
+### 8.3 Three-layer status check
+
+```bash
+# 1. Configuration layer
+python deployment.py
+
+# 2. Runtime layer
+curl -s http://127.0.0.1:6100/api/health
+
+# 3. Startup log
+grep '\[launch\]' logs/launcher.log | tail -1
+```
+
+The three must agree:
+
+- `deployment.py` says `cloud` but `health` says `["cloud","edge"]`: you changed configuration but did not restart;
+- `health` does not open: the backend is not up;
+- No `ui=` in the log: only the backend started, no UI.
+
+### 8.4 Where the logs are
+
+| File | Content |
+|---|---|
+| `logs/launcher.log` | Launcher log (Raspberry Pi `run_all.sh` redirect) |
+| `logs/web_admin.log` | Backend log, initial password, error stacks |
+| `logs/run_all.log` | Raspberry Pi startup script log |
+| `logs/selftest.log` | Self-check log (if present) |
+
+When started manually on Windows the launcher writes to the console and the backend to `logs/web_admin.log`.
+
+### 8.5 Upgrading
+
+Always back up before upgrading.
+
+```bash
+# 1. Stop services
+bash deploy/pi/stop_all.sh
+
+# 2. Back up
+tar czf ~/caos-backup-$(date +%Y%m%d).tar.gz \
+  config.ini dd sideUI/face_images web_admin/uploads
+
+# 3. Pull code
+git pull --ff-only
+
+# 4. Add dependencies
+.venv/bin/pip install -r requirements/requirements-edge.txt \
+  -r requirements/requirements-web.txt
+
+# 5. Validate
+.venv/bin/python deployment.py
+
+# 6. Start
+bash deploy/pi/run_all.sh
+```
+
+On Windows replace the commands with `.\.venv\Scripts\python.exe` and `Compress-Archive`.
+
+If `git pull` reports a conflict: **do not `git reset --hard`**; first check whether someone edited source on a production machine. Production machines should never have source edits.
+
+### 8.6 Backup and restore
+
+Back up:
+
+```text
+config.ini
+dd/
+sideUI/face_images/
+web_admin/uploads/
+```
+
+Restore:
+
+1. Stop services;
+2. Use the same code version;
+3. Put those four items back in place;
+4. `python deployment.py`;
+5. Start;
+6. Log into the console and spot-check people, records and sync statistics.
+
+`dd/` holds SQLite, so stop services before copying to avoid WAL inconsistency.
+
+### 8.7 Disk and logs
+
+Logs grow forever. Clean them periodically:
+
+```bash
+# Sizes only
+du -sh logs dd sideUI/face_images
+
+# Truncate logs (do not delete the directory)
+: > logs/web_admin.log
+: > logs/launcher.log
+```
+
+Never delete `dd/`; that is the database.
+
+### 8.8 Time synchronisation
+
+HMAC signatures allow ±300 seconds. A clock difference above 5 minutes makes sync return 401.
+
+Linux:
+
+```bash
+sudo timedatectl set-ntp true
+timedatectl status
+```
+
+Windows: Settings → Time & language → Set time automatically.
+
+---
+
+## 9. FAQ (look up by symptom)
+
+### Q1: `python` is not recognised
+
+Tick "Add Python to PATH" when installing Python, or use `py -3.11`.
+
+### Q2: PowerShell refuses to activate the venv
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\.venv\Scripts\Activate.ps1
+```
+
+This only affects the current window.
+
+### Q3: `pip install` hangs or times out
+
+Upgrade pip first, then switch to a domestic mirror. Do not run several pips at once. Compiled packages are very slow on Raspberry Pi; prefer system packages.
+
+### Q4: Model files are only a hundred-odd bytes
+
+They are Git LFS pointers, not models:
+
+```bash
+git lfs install
+git lfs pull
+```
+
+### Q5: Startup reports `ModuleNotFoundError`
+
+Dependencies are incomplete, or only part of the files were copied during deployment. First:
+
+```bash
+python deploy/install.py --install-deps
+```
+
+If that does not help, check `logs/web_admin.log` for the missing module and add the file/dependency. **Never copy only `app.py` without the modules it newly imports.**
+
+### Q6: Black screen / no picture
+
+Check the camera lamp first:
+
+- Grey: no camera or no frames, so the system falls back to the demo picture;
+- Green but black picture: the camera is held by another program, or permissions are insufficient.
+
+On Linux check:
+
+```bash
+ls -l /dev/video*
+groups
+```
+
+Make sure the user is in the `video` group and no other program holds the camera.
+
+### Q7: No UI after starting over SSH on Raspberry Pi
+
+`run_all.sh` detects `DISPLAY`. Confirm:
+
+```bash
+echo $DISPLAY
+ls /tmp/.X11-unix/
+```
+
+For a headless SSH session set:
+
+```bash
+export DISPLAY=:0
+export XAUTHORITY=$HOME/.Xauthority
+```
+
+then run `run_all.sh`. Never start a GUI with `sudo`.
+
+### Q8: The browser cannot open port 6100
+
+Check in order:
+
+1. Whether the backend runs: `curl http://127.0.0.1:6100/api/health`;
+2. Whether configuration says `host=0.0.0.0` rather than `127.0.0.1`;
+3. Whether the firewall allows 6100;
+4. Whether you are visiting this machine's LAN IP.
+
+Allow it on Windows (administrator PowerShell):
+
+```powershell
+New-NetFirewallRule -DisplayName "Caos 6100" -Direction Inbound -LocalPort 6100 -Protocol TCP -Action Allow
+```
+
+Linux:
+
+```bash
+sudo ufw allow 6100/tcp
+```
+
+### Q9: I do not know the console password
+
+See 5.3: delete `Token`/`Salt` under `[WebAdmin]`, restart, and look for the new password in `logs/web_admin.log`.
+
+### Q10: Login keeps saying the password is wrong
+
+- Check for stray spaces;
+- Confirm you edited **this machine's** `config.ini`;
+- If you just changed the password, restart the backend and retry;
+- Consecutive failures lock for 15 minutes; wait or restart the backend.
+
+### Q11: The edge's "cloud" lamp is grey
+
+Depends on the case:
+
+- Edge-only offline: normal, there is no cloud;
+- Same host: check whether `[Sync] endpoint` is loopback and the backend is up;
+- Extra edge: check `[Cloud] enabled=true`, whether `curl` reaches the endpoint, and whether the secrets match.
+
+### Q12: Sync returns 401 / signature error
+
+Check in order:
+
+1. Whether both `[Sync] secret` values are identical (spaces and newlines count);
+2. Whether the two machines' clocks differ by more than 5 minutes;
+3. Whether the endpoint path is `/api/sync/events`;
+4. Whether the cloud's `[Sync] secret` is empty (an empty one returns 503 immediately).
+
+### Q13: Events exist on the edge but not in the cloud
+
+1. Whether the edge's `[Cloud] enabled` is `true`;
+2. Whether `[Sync] endpoint` points at the cloud rather than `127.0.0.1`;
+3. Whether cloud port 6100 is reachable from the edge;
+4. Whether the edge log shows the outbox retrying;
+5. Whether `device_id` is duplicated.
+
+### Q14: What happens if two edges share a `device_id`
+
+Events, conflicts and commands get mixed and the cloud cannot tell them apart. Every edge must be unique.
+
+### Q15: The conflict page stays on "waiting for edge execution"
+
+That means the command is queued but the edge has not taken it or not acknowledged:
+
+- The edge's `[Cloud] enabled` must be `true`;
+- The edge must be able to reach the cloud;
+- Check the edge log for `sync/commands` polling;
+- Check both machines' clocks.
+
+Same-host deployments generally produce no cloud conflicts because there is only one database.
+
+### Q16: The backend keeps crashing and will not start
+
+The launcher has a breaker: 5 backend crashes or 6 terminal crashes within 10 minutes stop automatic restarts and write `dd/launcher_blocked.json`.
+
+Handle it:
+
+```bash
+bash deploy/pi/wake.sh
+```
+
+or delete `dd/launcher_blocked.json` and restart. Read the last error in `logs/web_admin.log` first; do not restart blindly.
+
+### Q17: Port 6100 is already in use
+
+```bash
+# Linux
+ss -lntp | grep 6100
+
+# Windows
+netstat -ano | findstr :6100
+```
+
+Stop the old instance first, then start. Never run two backends at once.
+
+### Q18: The cloud camera page will not open
+
+The cloud has no local camera; it must reach the edge:
+
+- The edge must be online;
+- The edge must have reported its IP;
+- Port 6100 must be reachable from cloud to edge;
+- It usually does not work across NAT/public networks; a leased line/VPN or the planned command queue is needed.
+
+### Q19: Chinese input does not work on Raspberry Pi
+
+`run_all.sh` already sets the fcitx variables. If it still fails, check:
+
+```bash
+pgrep -x fcitx
+echo $QT_IM_MODULE
+```
+
+It should be `fcitx`. Keep these variables when starting a GUI over SSH.
+
+### Q20: A 500 after upgrading, the log says a module is missing
+
+Usually only `app.py` was replaced without the modules it newly imports. Fix by deploying the whole package / updating the whole repository, or copying the missing files into place, then `wake.sh`.
+
+### Q21: `services` is written incorrectly
+
+The only legal values are:
+
+```ini
+services = cloud
+services = edge
+services = cloud,edge
+```
+
+Case-insensitive, but never `integrated` / `separated`. The old `topology` no longer controls startup.
+
+### Q22: Does a pure cloud need MySQL / R2?
+
+Not for the first run. Local SQLite starts it fine. Configure MySQL/R2 in the console only when scale grows, several clouds must share a database, or you need object storage. Do not treat "optional" as "required".
+
+### Q23: Can one machine simulate several edges?
+
+Not recommended. One `services=edge` is one local database and one `device_id`. For multiple edges use multiple machines/VMs with unique `device_id`s.
+
+### Q24: Can the cloud edit an edge's `config.ini` directly?
+
+No. The cloud never touches edge files. Cross-side actions go through sync commands that the edge acknowledges. To change camera position/configuration, prefer the edge's local console.
+
+### Q25: Startup says "a CaosBioGuard instance is already running on this machine"
+
+That means `dd/instance.lock` is held by another process. Check the PID in the message and `cat dd/instance.json`, then stop the old instance:
+
+```bash
+bash deploy/pi/stop_all.sh
+bash deploy/pi/wake.sh
+```
+
+Do not delete the lock file directly. The lock is held by the OS; deleting the file while the process lives does not release it.
+
+### Q26: Two machines are both running `services=cloud`
+
+That means two clouds. The system neither elects a primary nor merges. Stop one, keep the one with the most complete data as the official cloud, point every edge's `endpoint` and `secret` at it, and keep the old cloud's `dd/` for now without overwriting it online. See 6.5.
+
+---
+
+## 10. Pre-launch checklist
+
+### Demo acceptance
+
+- [ ] `python deploy/install.py` is all green
+- [ ] `python deployment.py` reports `ok=true`
+- [ ] The terminal UI opens
+- [ ] With no camera the demo picture shows and the camera lamp is grey
+- [ ] `http://127.0.0.1:6100/` allows login
+- [ ] A face can be added and appears in the list
+
+### Edge only
+
+- [ ] `services=edge`
+- [ ] `[Cloud] enabled=false`
+- [ ] `endpoint` empty
+- [ ] Offline, recognition, recording and unlocking still work
+- [ ] The local console can add and delete people
+- [ ] `dd/` and `sideUI/face_images/` are backed up
+
+### Cloud only
+
+- [ ] `services=cloud`
+- [ ] `[WebAdmin] host=0.0.0.0`
+- [ ] 6100 is open only to necessary subnets
+- [ ] `[Sync] secret` is set
+- [ ] `health` returns `["cloud"]`
+- [ ] The initial password has been changed
+- [ ] systemd hosts `web_admin.app`, not `launch.py`
+
+### Same host
+
+- [ ] `services=cloud,edge`
+- [ ] `[Cloud] enabled=false`
+- [ ] endpoint is loopback
+- [ ] `health` returns `["cloud","edge"]`
+- [ ] The log has `ui=terminal`
+- [ ] Cloud pages and the terminal work at the same time
+
+### Mixed
+
+- [ ] Exactly one global cloud
+- [ ] Every edge's `device_id` is unique
+- [ ] All machines share an identical secret
+- [ ] Edge endpoints point at the cloud, not loopback
+- [ ] Edge `[Cloud] enabled=true`
+- [ ] Cloud port 6100 is reachable from edges
+- [ ] All machine clocks are synchronised
+- [ ] Offline → recover → re-upload drill passed
+- [ ] Conflict adjudication → edge ack drill passed
+- [ ] Only one instance per machine (`dd/instance.lock`)
+- [ ] No second machine runs `services=cloud`
+
+### Production security
+
+- [ ] Initial web password changed
+- [ ] Terminal PIN changed
+- [ ] Default HMAC secret changed
+- [ ] Public access uses HTTPS
+- [ ] 6100 and 22 are not exposed directly to the internet
+- [ ] R2/database keys never enter Git
+- [ ] `dd/`, images and `config.ini` are backed up regularly
+
+---
+
+## 11. Command cheat sheet
+
+```bash
+# Install and self-check
+python deploy/install.py
+python deploy/install.py --install-deps
+python deploy/install.py --autostart
+python deployment.py
+
+# Start
+python deploy/start.py --check
+python deploy/start.py
+python deploy/launch.py
+python deploy/launch.py --ui kiosk
+python deploy/launch.py --ui terminal
+python deploy/launch.py --no-web
+
+# Raspberry Pi
+bash deploy/pi/run_all.sh
+bash deploy/pi/stop_all.sh
+bash deploy/pi/wake.sh
+
+# Status
+curl -s http://127.0.0.1:6100/api/health
+tail -50 logs/web_admin.log
+tail -50 logs/launcher.log
+
+# Backup
+tar czf caos-backup-$(date +%Y%m%d).tar.gz config.ini dd sideUI/face_images web_admin/uploads
+```
+
+---
+
+## 12. Appendix
+
+### 12.1 A complete `config.ini` example (same host)
+
+```ini
+[UI]
+theme = obsidian
+app = terminal
+
+[Deployment]
+operation_mode = online
+network_scope = lan
+services = cloud,edge
+cloud_id = caos-main-01
+
+[Camera]
+backend = auto
+index = 0
+width = 1280
+height = 720
+color = auto
+fourcc = MJPG
+
+[Startup]
+autostart = 0
+force_fullscreen = 1
+
+[WebAdmin]
+host = 0.0.0.0
+port = 6100
+protocol = http
+
+[Sync]
+endpoint = http://127.0.0.1:6100/api/sync/events
+device_id = caos-main-01
+secret = put-your-own-long-random-string-here
+
+[Cloud]
+enabled = false
+
+[Hardware]
+enabled = true
+mode = simulator
+unlock_duration = 3
+
+[Terminal]
+layout = auto
+exposure = hidden
+entry = corner
+entry_gesture = longpress
+admin_pin =
+purpose = access
+```
+
+### 12.2 What can and cannot be touched in the tree
+
+| Path | Deletable? | Notes |
+|---|---|---|
+| `sideUI/` | Not on an edge | Terminal UI |
+| `web_admin/` | No | Backend for cloud and edge |
+| `biometrics/` | No | Recognition and sync |
+| `managers.py` | No | Data layer |
+| `models/` | No | Face models |
+| `dd/` | No | Database/queues |
+| `logs/` | Can be truncated | Logs |
+| `config.ini` | No | Role/secrets/addresses |
+| `docs/` | Yes | Documentation |
+| `tests/` | Yes | Tests |
+
+### 12.3 Glossary
+
+| Term | Meaning |
+|---|---|
+| Edge | Door machine; captures, recognises and unlocks |
+| Cloud | Central console; aggregates, audits and issues commands |
+| A | The edge's Qt UI process |
+| B | The web backend process (shared by cloud and edge) |
+| `services` | The service combination enabled on this machine |
+| `device_id` | Unique edge device identifier |
+| `secret` | Cloud-edge HMAC signing key, must match on both sides |
+| outbox | The edge's queue of events pending upload |
+| ack | The edge's acknowledgement after executing a cloud command |
+| Conflict | The same face modified on both cloud and edge, needing a human decision |
+
+---
+
+## 13. One last thing
+
+If you just want it running:
+
+```powershell
+python deploy\install.py
+python deploy\launch.py
+```
+
+Then open `http://127.0.0.1:6100/` and look up the initial password in the logs.
+
+For a real multi-device deployment: copy the "main machine + one edge each" configuration in section 6.4 correctly first, and worry about the rest afterwards. Most "cloud-edge does not work" cases are not code problems — they are one wrong value among `services`, `endpoint`, `secret` and `device_id`.

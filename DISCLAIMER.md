@@ -1,5 +1,7 @@
 # 免责与使用条款 (Disclaimer and Terms of Use)
 
+[**简体中文**](DISCLAIMER.md) | [**English**](DISCLAIMER_en.md)
+
 请在使用 **Caos BioGuard**（下称“本项目”或“本软件”）之前仔细阅读以下条款。使用本软件即表示您同意遵守这些条款。
 
 ## 1. 项目用途 (Intended Use)

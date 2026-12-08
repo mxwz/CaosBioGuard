@@ -1,5 +1,7 @@
 # CaosBioGuard Agent 部署与运维手册
 
+[**简体中文**](agent-deployment.md) | [**English**](agent-deployment_en.md)
+
 > 读者：AI Agent、自动化脚本、远程运维助手。  
 > 人类部署请看 [`小白部署与使用指南.md`](小白部署与使用指南.md)。  
 > 本手册只写 Agent 需要的判断、命令、验收和禁区，不重复讲界面怎么点。

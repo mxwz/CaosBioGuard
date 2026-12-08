@@ -1,5 +1,7 @@
 # 端侧终端部署手册
 
+[**简体中文**](terminal-deployment.md) | [**English**](terminal-deployment_en.md)
+
 本文只讲 `sideUI.terminal` 的门禁/考勤一体机怎么从出厂走到现场：**构建哪两个版本、首次怎么找到设备、布局怎么自动适配、服务端怎么切、断网怎么办、IP 怎么改**。
 
 通用部署维度（离线/在线、局域网/公网、集成/分离）见

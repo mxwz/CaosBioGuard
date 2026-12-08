@@ -1,5 +1,7 @@
 # 树莓派一体化部署
 
+[**简体中文**](README.md) | [**English**](README_en.md)
+
 一台 Pi 同时跑**端侧生产界面**（`sideUI.terminal`，默认）与 Web 管理后台（`web_admin`），
 存储走本地 SQLite，不依赖 MySQL / R2。Windows / Ubuntu / Debian 用的是同一份
 `deploy/launch.py` 与 `deploy/install.py`，只有系统依赖的装法不同。

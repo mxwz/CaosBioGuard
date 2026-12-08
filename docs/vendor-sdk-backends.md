@@ -1,5 +1,7 @@
 # 模型识别与厂商 SDK 双后端说明
 
+[**简体中文**](vendor-sdk-backends.md) | [**English**](vendor-sdk-backends_en.md)
+
 ## 1. 为什么不是二选一
 
 生物识别系统通常同时存在两类后端：

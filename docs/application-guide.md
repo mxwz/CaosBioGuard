@@ -1,5 +1,7 @@
 # 应用说明
 
+[**简体中文**](application-guide.md) | [**English**](application-guide_en.md)
+
 ## 1. 产品定位
 
 CaosBioGuard 是面向工厂、园区、社区、实验室和小型办公场景的多生物识别考勤与门禁系统。系统覆盖边缘终端、Web 管理后台、PWA 手机端和微信小程序，支持离线本地识别、在线统一管理、云边同步和硬件门锁控制。

@@ -1,5 +1,7 @@
 # CaosBioGuard 迁移工具
 
+[**简体中文**](README.md) | [**English**](README_en.md)
+
 这个目录只放**迁移代码**；迁移包默认生成在仓库根目录的 `migrations/`，已被 `.gitignore` 忽略。
 
 目标：一条命令完成“备份 -> 打包”，网络可达时再“直推目标机 -> 远程恢复”；SCP/SSH 不可达时，包仍然留在本机，可以 U 盘/网盘搬走。

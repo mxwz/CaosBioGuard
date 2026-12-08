@@ -1,5 +1,7 @@
 # 环境安装与配置说明
 
+[**简体中文**](environment-setup.md) | [**English**](environment-setup_en.md)
+
 本文面向管理员和部署人员，说明 CaosBioGuard 的虚拟环境、依赖、密钥、端口和运行配置。普通用户通常只需要访问管理员提供的 Web/PWA/小程序地址，不需要自行安装 Python 环境。
 
 ## 1. 部署要求

@@ -1,5 +1,7 @@
 # 依赖模型
 
+[**简体中文**](README.md) | [**English**](README_en.md)
+
 模型通过 **Git LFS** 入库，克隆前请先装 LFS：
 
 ```bash

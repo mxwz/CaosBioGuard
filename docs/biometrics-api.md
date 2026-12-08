@@ -1,5 +1,7 @@
 # 多生物特征 API（/api/biometrics）
 
+[**简体中文**](biometrics-api.md) | [**English**](biometrics-api_en.md)
+
 鉴权：管理员 session，或请求头 `Authorization: Bearer <[WebAdmin] token>`（也接受 `X-Auth-Token`）。
 
 ## 端点

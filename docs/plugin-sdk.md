@@ -1,5 +1,7 @@
 # 拔插式 SDK 插件协议
 
+[**简体中文**](plugin-sdk.md) | [**English**](plugin-sdk_en.md)
+
 本文说明 CaosBioGuard 的厂商 SDK 插件、标准模板包、签名校验和注册中心。插件目录默认不进入仓库，示例插件位于 `plugins/available/`，运行时安装目录为 `plugins/installed/`。
 
 ## 1. 两类可导入对象

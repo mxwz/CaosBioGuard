@@ -1,5 +1,7 @@
 # CI/CD 工作流
 
+[**简体中文**](README.md) | [**English**](README_en.md)
+
 `.github/workflows/ci.yml` 和 `.github/workflows/deploy.yml` 已启用（2026-12-08）。`deploy/ci/` 下的同名文件是模板副本，修改工作流时两边要同步。
 
 ## 修改后的启用方式

@@ -1,5 +1,7 @@
 # 硬件选型、组装部署与 APK 实施方案
 
+[**简体中文**](hardware-apk-deployment.md) | [**English**](hardware-apk-deployment_en.md)
+
 本文面向 CaosBioGuard 后续门禁一体机、边缘端、服务器和手机端建设，提供通用选型、接线、部署和 APK 路线。具体品牌型号可在采购前根据预算、门体和安装环境复核。
 
 ## 1. 总体架构

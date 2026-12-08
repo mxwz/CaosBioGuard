@@ -1,5 +1,7 @@
 # 百度人脸离线 SDK 接入说明
 
+[**简体中文**](baidu-face-sdk-integration.md) | [**English**](baidu-face-sdk-integration_en.md)
+
 本文记录百度人脸离线识别 SDK 在 CaosBioGuard 中的 Windows 桥接方案、当前实现状态和授权验收边界。官方文档地址：
 
 https://ai.baidu.com/ai-doc/FACE/Yk37c1opz

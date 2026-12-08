@@ -1,5 +1,7 @@
 # Caos BioGuard - Release & GPG Signature Guide
 
+[**简体中文**](release-guide.md) | [**English**](release-guide_en.md)
+
 为确保发布版本（Release）的真实性和完整性，防止他人冒用名义发布恶意代码，我们建议对每一个发布的版本进行 GPG（GNU Privacy Guard）签名。
 
 以下是完整的 GPG 签名与验证流程指南：

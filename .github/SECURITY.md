@@ -1,5 +1,7 @@
 # 安全策略 (Security Policy)
 
+[**简体中文**](SECURITY.md) | [**English**](SECURITY_en.md)
+
 ## 支持的版本 (Supported Versions)
 
 以下列出了当前接受安全更新的项目版本。为了您的系统安全，建议始终使用最新版本。

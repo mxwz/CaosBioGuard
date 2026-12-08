@@ -1,5 +1,7 @@
 # 硬件端设计说明
 
+[**简体中文**](hardware-design.md) | [**English**](hardware-design_en.md)
+
 ## 1. 总体结构
 
 ```text

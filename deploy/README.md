@@ -1,5 +1,7 @@
 # Docker / Compose 部署
 
+[**简体中文**](README.md) | [**English**](README_en.md)
+
 完整说明见 [docs/docker-cicd.md](../docs/docker-cicd.md)。这里只保留最短入口。
 
 ## 云端 Web

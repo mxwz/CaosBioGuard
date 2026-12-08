@@ -56,7 +56,7 @@ This server adopts a classic **MVC** layered architecture to ensure high cohesio
 ### 1. Database Preparation
 Ensure your server has MySQL 5.7 or above installed.
 ```sql
-CREATE DATABASE caos_BioGuard DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE DATABASE face_recognition DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 ```
 
 ### 2. Environment Configuration
@@ -67,7 +67,7 @@ host = 127.0.0.1
 port = 3306
 user = root
 password = your_password
-database = caos_BioGuard
+database = face_recognition
 ```
 
 ### 3. Start the Service

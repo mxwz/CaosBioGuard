@@ -1,5 +1,7 @@
 # 部署服务与文件结构
 
+[**简体中文**](deployment-modes.md) | [**English**](deployment-modes_en.md)
+
 本文是部署的唯一入口说明。旧文档里的 `topology = integrated/separated` 已废弃，不再控制启动；现在只看：
 
 ```ini

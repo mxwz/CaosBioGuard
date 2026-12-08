@@ -1,5 +1,7 @@
 # 阿里云人脸四条产品线接入说明
 
+[**简体中文**](aliyun-integration.md) | [**English**](aliyun-integration_en.md)
+
 ## 1. 范围
 
 当前批次同时预留以下四条路线，但它们属于不同产品和计费链路，不能合并成一个 SDK：

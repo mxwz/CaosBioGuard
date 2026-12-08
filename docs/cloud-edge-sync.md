@@ -1,5 +1,7 @@
 # 云边同步协议（v1）
 
+[**简体中文**](cloud-edge-sync.md) | [**English**](cloud-edge-sync_en.md)
+
 ## 1. 现状与耦合问题
 
 旧实现中边缘端通过 `managers.py` 直接连接 MySQL / 调用云端 HTTP，问题：

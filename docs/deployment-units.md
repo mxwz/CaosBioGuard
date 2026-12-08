@@ -1,5 +1,7 @@
 # 端侧 UI 版本与运行时边界
 
+[**简体中文**](deployment-units.md) | [**English**](deployment-units_en.md)
+
 > 部署拓扑、服务组合、文件结构和四种部署场景，以 [`deployment-modes.md`](deployment-modes.md) 为准。本文只讲端侧 Qt UI 的两个版本，以及它们和后台的边界。
 
 ---

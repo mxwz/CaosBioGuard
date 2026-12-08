@@ -79,6 +79,36 @@ docs/*
 !docs/x2000-protocol-dump.txt
 !docs/architecture.md
 !docs/architecture-diagram.svg
+# 英文版只随已入库的中文版成对入库：逐条白名单，未列入的 docs/*.md 一律不入库
+!docs/agent-deployment_en.md
+!docs/aliyun-integration_en.md
+!docs/application-guide_en.md
+!docs/architecture_en.md
+!docs/baidu-face-sdk-integration_en.md
+!docs/biometrics-api_en.md
+!docs/capture-versioning_en.md
+!docs/cloud-edge-sync_en.md
+!docs/consent-and-pia_en.md
+!docs/deployment-modes_en.md
+!docs/deployment-requirements_en.md
+!docs/deployment-units_en.md
+!docs/docker-cicd_en.md
+!docs/environment-setup_en.md
+!docs/git-notes_en.md
+!docs/hardware-apk-deployment_en.md
+!docs/hardware-design_en.md
+!docs/pi-input-method_en.md
+!docs/plugin-sdk_en.md
+!docs/release-guide_en.md
+!docs/run-modes_en.md
+!docs/sync-architecture_en.md
+!docs/terminal-deployment_en.md
+!docs/terminal-ui_en.md
+!docs/terminal-ui-selection_en.md
+!docs/vendor-sdk-backends_en.md
+!docs/x2000-module_en.md
+!docs/x2000-requirements_en.md
+!docs/beginner-deployment-and-usage-guide_en.md
 # 评估/审查报告类文件仅本地留存，不入库；统一放 docs/reports/ 并以日期命名
 docs/reports/
 

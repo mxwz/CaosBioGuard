@@ -1,5 +1,7 @@
 # Git 从零到一完整教程
 
+[**简体中文**](git-notes.md) | [**English**](git-notes_en.md)
+
 > 面向 CaosBioGuard 项目，但也适用于任何 Git 仓库。
 > 本教程用 `origin` 表示远程名（Git 通用惯例）；**本仓库实际远程名是 `main`**，使用时把 `origin` 换成 `main` 即可（详见第十五部分）。
 

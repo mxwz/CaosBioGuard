@@ -1,5 +1,7 @@
 # 端侧终端 UI 选型手册
 
+[**简体中文**](terminal-ui-selection.md) | [**English**](terminal-ui-selection_en.md)
+
 这份文档只回答三个问题：**这台设备要不要后台、用哪种布局、现场怎么配**。
 所有界面来自同一套 `sideUI/terminal` 代码，打包也是同一个可执行文件，差别只在
 `config.ini` 的 `exposure` 与 `layout`。截图均为 2026-12 离屏渲染，姓名为演示数据。

@@ -1,5 +1,7 @@
 # 打包说明
 
+[**简体中文**](README.md) | [**English**](README_en.md)
+
 ## Windows（Kiosk）
 
 ```powershell

@@ -1,5 +1,7 @@
 # 树莓派中文输入法（fcitx4）
 
+[**简体中文**](pi-input-method.md) | [**English**](pi-input-method_en.md)
+
 Pi 上已装 `fcitx4 + fcitx-pinyin/sunpinyin/googlepinyin + qt5/qt6 frontend`，缺的是「会话环境变量」和「自启」：
 
 1. `deploy/pi/run_all.sh` 在图形会话分支导出 `GTK_IM_MODULE=fcitx`、`QT_IM_MODULE=fcitx`、`XMODIFIERS=@im=fcitx`，并确保 `fcitx -d` 在跑。

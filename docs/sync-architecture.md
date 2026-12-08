@@ -1,5 +1,7 @@
 # 云边数据架构与冲突处理（决策稿）
 
+[**简体中文**](sync-architecture.md) | [**English**](sync-architecture_en.md)
+
 ## 1. 部署形态
 
 | 形态 | 谁对外 | 端侧连谁 | 存储 |

@@ -29,6 +29,8 @@ datasets:
 ---
 
 # FLRGB 模型介绍
+
+[**简体中文**](README.md) | [**English**](README_en.md)
 稳定调用及效果更好的API，详见视觉开放智能平台：[人脸活体检测](https://vision.aliyun.com/experience/detail?tagName=facebody&children=DetectLivingFace&spm=a2cio.27993362)、[红外人脸活体检测](https://vision.aliyun.com/experience/detail?tagName=facebody&children=DetectInfraredLivingFace&spm=a2cio.27993362)、[视频活体检测](https://vision.aliyun.com/experience/detail?tagName=facebody&children=DetectVideoLivingFace&spm=a2cio.27993362)。
 
 RGB人脸活体检测模型FLRGB
