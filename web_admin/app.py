@@ -488,6 +488,11 @@ def check_auth():
     # 多模态 API / 手机端 API：Blueprint 内部用 Bearer token 或 session 双向鉴权
     if request.path.startswith('/api/biometrics/') or request.path.startswith('/api/mobile/'):
         return None
+
+    # 边缘机位 API：由 edge_camera 蓝图自己做 HMAC / token 校验。
+    # 不能落进会话重定向，否则云端代理和本机回环请求都会拿到登录页 HTML。
+    if request.path.startswith('/api/edge/'):
+        return None
         
     if request.endpoint and request.endpoint not in allowed_endpoints:
         # Check if user is logged in
