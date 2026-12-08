@@ -2294,12 +2294,17 @@ def inject_registry_nav():
 
 @app.context_processor
 def inject_onboarding_flag():
-    """模板据此决定是否渲染首次登录引导弹窗。"""
+    """模板据此决定是否渲染首次登录引导弹窗；同时给 theme.css 带版本号防缓存。"""
     try:
         seen = config_manager.get_onboarding_seen()
     except Exception:
         seen = False
-    return {'onboarding_seen': seen}
+    try:
+        theme_css = os.path.join(app.static_folder, 'css', 'theme.css')
+        theme_v = str(int(os.path.getmtime(theme_css)))
+    except Exception:
+        theme_v = ''
+    return {'onboarding_seen': seen, 'theme_v': theme_v}
 
 
 if __name__ == '__main__':

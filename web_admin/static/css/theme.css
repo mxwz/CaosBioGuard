@@ -173,7 +173,10 @@ body::before {
 
 .content {
     position: relative;
-    z-index: 1;
+    /* 不能加 z-index：一旦形成层叠上下文，页面内所有 modal（z-index 1055）
+       会被困在这个上下文里，反而落到 body 上的 .modal-backdrop（z-index 1050）下面，
+       表现就是弹窗发灰、点不动。背景层 body::before 是 z-index:0 且 pointer-events:none，
+       靠 DOM 顺序即可排在它上面。 */
     background: transparent;
 }
 
