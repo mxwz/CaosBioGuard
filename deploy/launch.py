@@ -67,6 +67,24 @@ def _value(parser, section: str, key: str, default: str = '') -> str:
         return default
 
 
+def _face_store_mode_signature() -> tuple[bool, bool]:
+    """返回 (Cloud.enabled, 是否使用云端 MySQL 人脸库)。
+
+    face_store 在 web_admin 启动时绑定，运行中切模式必须重启后台才能生效。
+    启动器用这个签名做“改完配置自动重启”，避免用户手工杀进程。
+    """
+    parser = _read_config()
+    enabled = _value(parser, 'Cloud', 'enabled', 'false').strip().lower() in {
+        '1', 'true', 'yes', 'on'
+    }
+    mode = _value(parser, 'Cloud', 'FaceStore', 'auto').strip().lower()
+    password = _value(parser, 'MySQL', 'Password', '').strip()
+    use_cloud = bool(enabled and (
+        mode == 'cloud' or (mode != 'local' and bool(password))
+    ))
+    return enabled, use_cloud
+
+
 def _ensure_dirs() -> None:
     for rel in ('logs', 'dd', 'sideUI/dd', 'sideUI/face_images', 'web_admin/uploads'):
         (ROOT / rel).mkdir(parents=True, exist_ok=True)
@@ -115,6 +133,8 @@ def _watch_web_admin(port: int, holder: dict, stop: "threading.Event") -> None:
     fails: list[float] = []
     while not stop.wait(3.0):
         proc = holder.get('proc')
+        if holder.get('restarting'):
+            continue
         if proc is None:
             continue
         if proc.poll() is None:
@@ -135,6 +155,43 @@ def _watch_web_admin(port: int, holder: dict, stop: "threading.Event") -> None:
         holder['proc'] = start_web_admin(port)
         print('[launch] Web 后台重启完成' if holder['proc'] else
               '[launch] Web 后台重启失败，下轮再试', flush=True)
+
+
+def _restart_web_admin(port: int, holder: dict) -> None:
+    """停止并重新拉起后台，让 face_store 按新配置重新绑定。"""
+    holder['restarting'] = True
+    try:
+        stop_web_admin(holder.get('proc'))
+        for _ in range(20):
+            if not _port_open(port):
+                break
+            time.sleep(0.5)
+        holder['proc'] = start_web_admin(port)
+    finally:
+        holder['restarting'] = False
+
+
+def _watch_face_store_mode(port: int, holder: dict, stop: "threading.Event") -> None:
+    """检测 Cloud.enabled / MySQL 人脸库配置变化，自动重启后台。
+
+    `face_store`、MySQL 连接和 `_edge_command_loop` 都在 web_admin 启动时确定；
+    运行中改模式后不重启，后台仍会拿旧后端。启动器负责兜底重启。
+    """
+    baseline = _face_store_mode_signature()
+    while not stop.wait(3.0):
+        try:
+            signature = _face_store_mode_signature()
+        except Exception:
+            continue
+        if signature == baseline:
+            continue
+        baseline = signature
+        enabled, use_cloud = signature
+        print(f'[launch] 检测到云边存储模式变化 enabled={enabled} cloud_store={use_cloud}，'
+              '正在重启 Web 后台', flush=True)
+        _restart_web_admin(port, holder)
+        print('[launch] Web 后台已按新模式重启' if holder.get('proc') else
+              '[launch] Web 后台重启失败，请查看 logs/web_admin.log', flush=True)
 
 
 def _write_block(reason: str) -> None:
@@ -211,26 +268,30 @@ def main() -> int:
     # 云端服务需要后台；边缘服务需要本地后台（除非明确 --no-web）。
     need_web = has_cloud or (has_edge and not args.no_web)
     web_proc = start_web_admin(port) if need_web else None
-    if kind == 'web':
-        print('[launch] 仅云端服务：后台已启动，无终端 UI', flush=True)
-        rc = 0
-        try:
-            if web_proc is not None:
-                while web_proc.poll() is None:
-                    time.sleep(1.0)
-                rc = web_proc.returncode or 1
-        except KeyboardInterrupt:
-            pass
-        finally:
-            stop_web_admin(web_proc)
-            lock.release()
-        return rc
-
     holder = {'proc': web_proc}
     stop = threading.Event()
     if web_proc is not None:
         threading.Thread(target=_watch_web_admin, args=(port, holder, stop),
                          name='web-watchdog', daemon=True).start()
+        threading.Thread(target=_watch_face_store_mode, args=(port, holder, stop),
+                         name='face-store-mode-watchdog', daemon=True).start()
+    if kind == 'web':
+        print('[launch] 仅云端服务：后台已启动，无终端 UI', flush=True)
+        rc = 0
+        try:
+            proc = holder.get('proc')
+            if proc is not None:
+                while proc.poll() is None:
+                    time.sleep(1.0)
+                rc = proc.returncode or 1
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
+            stop_web_admin(holder.get('proc'))
+            lock.release()
+        return rc
+
     try:
         # 终端异常退出（崩溃/被杀）自动拉起；正常退出（返回 0）就真的退出。
         # 连续崩溃走退避，窗口内超限直接熔断，避免无限重启占满 CPU。
