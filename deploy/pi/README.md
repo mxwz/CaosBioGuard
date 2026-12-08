@@ -86,3 +86,6 @@ fourcc = MJPG
 - 无头（offscreen）运行时没有可视输出，只验证采集/推理链路；接屏用 `xcb` 或 Wayland。
 - 没有可用摄像头时自动切内置演示流（那层扫描线/人形是演示装饰，生产界面没有）。
 - 日志：`logs/launcher.log`、`logs/web_admin.log`；`Failed to initialize MySQL` 在单机模式下可忽略。
+  每次 `run_all.sh` 启动前会按 5MB × 3 份轮转 `logs/*.log`（`CAOS_LOG_MAX_BYTES`、`CAOS_LOG_KEEP` 可调）。
+- 识别帧率：`[Kiosk] infer_fps`，`0` 表示每帧都跑（默认）；可在终端管理台「参数 → 识别帧率」
+  切到 15/10/5/3 fps 降低 CPU，保存后立即生效，无需重启。
