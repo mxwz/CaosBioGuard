@@ -195,6 +195,8 @@ class InferenceWorker(QThread):
         except Exception as exc:
             print(f'[kiosk] 活体模型加载失败：{exc}')
         has_model = pad_model is not None
+        if has_model:
+            print(f'[kiosk] 活体模型已加载：{getattr(pad_model, "model_path", "?")} mode={mode}')
         if not has_model and mode != 'off':
             mode = 'degraded'
         policy = LivenessPolicy(mode=mode,
