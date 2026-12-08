@@ -287,13 +287,26 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
 
     # ------------------------------------------------------- 远程「应用机位」
     def _ipc_available() -> bool:
-        """端侧界面是否在跑本机 IPC：这是「能不能远程应用」的唯一开关。"""
+        """端侧界面是否在跑本机 IPC：这是「能不能远程应用」的唯一开关。
+
+        不能只看 ipc.json 的 ts：文件只在终端启动时写一次，两分钟后就"过期"，
+        会把一直在跑的终端误判成离线。这里直接 ping 一下回环端口，连不上才算离线。
+        """
         try:
             info = json.loads((live_dir / 'ipc.json').read_text(encoding='utf-8'))
-            return (int(info.get('port') or 0) > 0
-                    and bool(info.get('token'))
-                    and time.time() - float(info.get('ts', 0)) <= 120)
-        except (TypeError, ValueError, OSError):
+            port = int(info.get('port') or 0)
+            token = str(info.get('token') or '')
+        except (TypeError, ValueError, OSError, json.JSONDecodeError):
+            return False
+        if port <= 0 or not token:
+            return False
+        try:
+            import urllib.request
+            with urllib.request.urlopen(
+                    f'http://127.0.0.1:{port}/ping', timeout=0.6) as resp:
+                data = json.loads(resp.read() or b'{}')
+            return str(data.get('service') or '') == 'caos-terminal-ipc'
+        except Exception:
             return False
 
     def _ipc_apply(backend: str, index: int, width: int, height: int) -> Optional[Dict[str, Any]]:
@@ -309,10 +322,10 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         try:
             port = int(info.get('port') or 0)
             token = str(info.get('token') or '')
-            age = time.time() - float(info.get('ts', 0))
         except (TypeError, ValueError):
             return None
-        if port <= 0 or not token or age > 120:
+        # 端口连不上时下面的请求会失败，不需要再靠 ts 猜终端还在不在
+        if port <= 0 or not token:
             return None
         body = json.dumps({'backend': backend, 'index': index,
                            'width': int(width), 'height': int(height)}).encode('utf-8')
