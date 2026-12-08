@@ -204,7 +204,11 @@ class InferenceWorker(QThread):
                                 passive_threshold=self.config.get_float('Kiosk', 'liveness_threshold', 0.72),
                                 heuristic_threshold=self.config.get_float(
                                     'Kiosk', 'liveness_heuristic_threshold', 0.40),
-                                consecutive=2, ema_alpha=0.55)
+                                # 有模型时单帧置信度已经足够（实测真人 0.99）；再要求连续 2 帧
+                                # 且人脸框抖动 <18%，人正常呼吸/微动就会一直重置，永远过不去。
+                                consecutive=1 if has_model else 2,
+                                bbox_jitter_max=0.50 if has_model else 0.18,
+                                ema_alpha=0.55)
         return FacePadGate(FaceLivenessDetector(pad_model, policy), policy)
 
     def _dump_live_fail(self, frame: np.ndarray, bbox: Sequence[float]) -> None:

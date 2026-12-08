@@ -63,6 +63,14 @@ class PadModelTests(unittest.TestCase):
         self.assertTrue(report.mode.startswith('model'))
         self.assertEqual(len(stub.calls), 1)
 
+    def test_model_single_frame_with_motion_passes(self):
+        stub = _StubFaceModel()
+        policy = LivenessPolicy(mode='strict', consecutive=1, bbox_jitter_max=0.5)
+        gate = FacePadGate(FaceLivenessDetector(stub, policy), policy)
+        frame = np.random.default_rng(4).integers(0, 255, (240, 320, 3), dtype=np.uint8)
+        self.assertTrue(gate.check(frame, [100, 60, 200, 180]).passed)
+        self.assertTrue(gate.check(frame, [140, 60, 240, 180]).passed)
+
     def test_compatibility_reports_pad_model(self):
         model = load_default_pad_model()
         info = liveness_compatibility(model is not None, True)
