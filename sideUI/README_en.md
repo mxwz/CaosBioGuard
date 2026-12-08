@@ -2,65 +2,87 @@
   <img src="https://img.icons8.com/fluency/150/000000/facial-recognition-scan.png" alt="Edge Icon"/>
   <h1>👁️ Caos BioGuard - Edge AI Device</h1>
   <p><strong>The Ultra-Fast Edge AI Sensory</strong></p>
-  
+
   <p>
     <img src="https://img.shields.io/badge/AI_Engine-InsightFace-FF6F00?style=for-the-badge" />
     <img src="https://img.shields.io/badge/Deep_Learning-PyTorch-EE4C2C?style=for-the-badge&logo=pytorch&logoColor=white" />
     <img src="https://img.shields.io/badge/GUI-PySide6-41CD52?style=for-the-badge&logo=qt&logoColor=white" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue?style=for-the-badge" /></a>
   </p>
-  
-  [**中文版本**](README.md) | [**Back to Main**](../README_en.md)
+
+  [**简体中文**](README.md) | [**English**](README_en.md) | [**Back to Main**](../README_en.md)
 </div>
 
 ---
 
-## 🌟 Core Mission
+## 🌟 Core mission
 
-As the "Sensory Terminal" of the system, the **Edge Device** is deployed at physical entrances like turnstiles or attendance machines. Relying on powerful edge computing capabilities, it achieves **millisecond-level facial comparison** and **anti-spoofing interception** even in weak or disconnected network environments.
+As the system's "sensory terminal", the **edge device** is deployed at physical entrances such as turnstiles, doors or attendance machines. Backed by edge computing, it delivers **millisecond-level face matching** and **liveness anti-spoofing interception** even on weak or disconnected networks.
 
 ---
 
-## 🔮 Feature Highlights
+## 🗂️ Current structure
+
+| Path | Purpose |
+|---|---|
+| `sideUI/terminal/` | Production terminal UI (the default): four layouts, `pure`/`hidden` exposure, attendance rules, admin console |
+| `sideUI/kiosk/` | Earlier kiosk UI (feature-frozen, demo/compatibility), five tabbed pages |
+| `sideUI/dd/`, `sideUI/face_images/` | Local runtime data and cached face images |
+
+Detailed docs: [terminal-ui.md](../docs/terminal-ui_en.md), [terminal-ui-selection.md](../docs/terminal-ui-selection_en.md), [terminal-deployment.md](../docs/terminal-deployment_en.md).
+
+## 🔮 Feature highlights
 
 <table>
   <tr>
-    <td><b>⚡ Ultra-Fast AI Inference</b><br>Deeply integrates <code>InsightFace</code> (`buffalo_l` model), supporting automatic CPU/CUDA hardware acceleration switching, completing feature extraction and vector comparison in the blink of an eye.</td>
-    <td><b>🛡️ Industrial-Grade Anti-Spoofing (FAS)</b><br>Built-in lightweight liveness detection neural network based on <code>PyTorch</code>, effectively resisting various fraud attacks like HD photos, screen videos, and 3D masks.</td>
+    <td><b>⚡ Ultra-fast AI inference</b><br>Deeply integrates <code>InsightFace</code> (`buffalo_l`), with automatic CPU/CUDA provider selection, completing feature extraction and high-dimensional vector matching in a blink.</td>
+    <td><b>🛡️ Industrial-grade anti-spoofing (FAS)</b><br>A lightweight PyTorch liveness network resists HD photos, screen replay and 3D masks, with <code>strict/degraded/off</code> policies.</td>
   </tr>
   <tr>
-    <td><b>🍓 Raspberry Pi Hardware Deep Adaptation</b><br>In addition to the standard PC version (`sideUI_unified.py`), a dedicated `sideUI_unified_pi.py` is provided, natively calling <code>libcamera</code> and <code>picamera2</code> to unleash CSI camera performance.</td>
-    <td><b>🔄 Asynchronous Concurrent Engine</b><br>Built on <code>PySide6</code>, ensuring absolute isolation between the UI rendering thread and the AI inference thread. Supports asynchronous high-concurrency architecture for silky-smooth visuals.</td>
+    <td><b>🍓 Raspberry Pi adaptation</b><br>CSI cameras go through <code>picamera2</code>; USB cameras use V4L2/DSHOW. Serial defaults and resource paths are detected automatically by <code>platform_utils.py</code>.</td>
+    <td><b>🔄 Asynchronous engine</b><br>Built on <code>PySide6</code>: UI rendering, capture, tracking and inference run in separate threads, so recognition stays smooth.</td>
   </tr>
   <tr>
-    <td><b>🔊 Immersive Interactive Experience</b><br>Modern dark-themed UI with real-time face tracking boxes. Integrates <code>pyttsx3</code> for millisecond-level local voice broadcast feedback ("Sign-in successful", "Recognition failed").</td>
-    <td><b>🗄️ Offline-Proof Engine</b><br>Adopts local `SQLite` database and feature vector hash caching. Cloud disconnected? No problem. Local recognition remains smooth, and records are silently synced in the background once the network recovers.</td>
+    <td><b>🔊 Immersive interaction</b><br>Modern dark UI with live tracking boxes and <code>pyttsx3</code> local voice feedback ("Checked in", "Recognition failed").</td>
+    <td><b>🗄️ Offline-capable</b><br>Local SQLite plus a sync outbox. If the cloud is unreachable, recognition continues and events are re-uploaded silently once the network returns.</td>
   </tr>
 </table>
 
 ---
 
-## ⚠️ Important Runtime Notice (Avoid Stuttering)
+## ⚠️ Important runtime notice (avoiding stutter)
 
-> **Anti-Stutter Warning for First Run**:
-> Before starting the Edge UI, **you MUST ensure that the Web Server's MySQL database is correctly configured and running**! If the edge device fails to connect to the cloud to pull configurations and sync data, the repeated retries of its background sync thread will cause **noticeable stuttering (lagging UI and camera feed)**.
+> **First-run warning**:
+> Before starting the edge UI with cloud sync enabled, **make sure the server's MySQL database is configured and running**. If the edge cannot reach the cloud to pull configuration and sync data, repeated retries in the background sync thread cause **noticeable stuttering** of the UI and camera feed. For a fully offline site, leave `[Cloud] enabled=false` and `[Sync] endpoint` empty instead.
 
-### How to Start?
+### How to start
 
-*   **Standard PC / Windows / x86 Linux** (Using USB Webcams):
+*   **Production terminal UI (default)**:
     ```bash
-    python sideUI/sideUI_unified.py
+    python -m sideUI.terminal
     ```
-*   **Raspberry Pi Edition** (Using CSI Camera, run from the root directory):
+*   **Production terminal UI, windowed preview**:
     ```bash
-    python sideUI_unified_pi.py
+    python -m sideUI.terminal --preview --windowed --width 1024 --height 600
+    ```
+*   **Earlier kiosk UI** (feature-frozen, demo/compatibility):
+    ```bash
+    python -m sideUI.kiosk.app
+    ```
+*   **Whole edge host via the unified launcher** (recommended, starts backend + UI per `[Deployment] services`):
+    ```bash
+    python deploy/launch.py
+    ```
+*   **Raspberry Pi edge**:
+    ```bash
+    bash deploy/pi/run_all.sh
     ```
 
 ---
 
-## 📄 License & Authorization
+## 📄 License
 
-The core edge code (including UI and local inference logic) is open-sourced under the **[Apache License 2.0](LICENSE)** license.
+The core edge code (UI and local inference) is open-sourced under the **[Apache License 2.0](LICENSE)**.
 
-Due to the use of `PySide6` (LGPLv3), when distributing commercially, please note:
-*   If you package this program into standalone software (e.g., `.exe`) or flash it into hardware devices for external sales, please ensure you comply with the open-source obligations of LGPLv3 regarding dynamic linking and user-replaceable libraries.
+Because it uses `PySide6` (LGPLv3), note when distributing commercially:
+*   If you package this program as standalone software (e.g. `.exe`) or flash it into hardware sold externally, you must comply with LGPLv3 obligations on dynamic linking and user-replaceable libraries.

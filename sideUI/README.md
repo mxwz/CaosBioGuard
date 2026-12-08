@@ -47,13 +47,21 @@
 
 ### 如何启动？
 
-*   **普通 PC / Windows / x86 Linux** (使用 USB 摄像头)：
+*   **生产终端 UI（默认）**：
     ```bash
-    python sideUI/sideUI_unified.py
+    python -m sideUI.terminal
     ```
-*   **树莓派专版** (使用 CSI 摄像头，需在根目录运行)：
+*   **旧 Kiosk UI**（功能冻结，演示/兼容）：
     ```bash
-    python sideUI_unified_pi.py
+    python -m sideUI.kiosk.app
+    ```
+*   **整个边缘主机**（推荐，按 `[Deployment] services` 起后台 + UI）：
+    ```bash
+    python deploy/launch.py
+    ```
+*   **树莓派边缘**：
+    ```bash
+    bash deploy/pi/run_all.sh
     ```
 
 ---

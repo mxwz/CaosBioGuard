@@ -719,12 +719,24 @@ class AdminConsole(QWidget):
         grid.addWidget(QLabel('同一人重复识别冷却'), 3, 0)
         grid.addWidget(self.cooldown_spin, 3, 1)
 
+        # 识别帧率：默认每帧都跑（响应最快、CPU 最高）；现场嫌热/卡可降到 5–10fps
+        self.infer_combo = QComboBox()
+        for label, value in (('每帧（默认）', '0'), ('15 fps', '15'), ('10 fps', '10'),
+                             ('5 fps', '5'), ('3 fps', '3')):
+            self.infer_combo.addItem(label, value)
+        current_fps = str(int(self.config.get_float('Kiosk', 'infer_fps', 0) or 0))
+        index = self.infer_combo.findData(current_fps)
+        if index >= 0:
+            self.infer_combo.setCurrentIndex(index)
+        grid.addWidget(QLabel('识别帧率'), 4, 0)
+        grid.addWidget(self.infer_combo, 4, 1)
+
         # 摄像头序号不再手填：下面「摄像头机位」卡片负责检测、预览与切换，
         # 手填编号既不直观，也容易和 [Camera] index 打架。
         self.mirror_check = QCheckBox('前置摄像头镜像画面')
         self.mirror_check.setChecked(self.config.get_bool('Terminal', 'mirror', False))
-        grid.addWidget(QLabel('画面方向'), 4, 0)
-        grid.addWidget(self.mirror_check, 4, 1)
+        grid.addWidget(QLabel('画面方向'), 5, 0)
+        grid.addWidget(self.mirror_check, 5, 1)
         layout.addLayout(grid)
         self.param_pill = StatusPill('参数未修改', 'idle')
         layout.addWidget(self.param_pill, alignment=Qt.AlignLeft)
@@ -1430,6 +1442,7 @@ class AdminConsole(QWidget):
         self.config.set('Kiosk', 'liveness_threshold',
                         f'{self.live_threshold.value() / 100:.2f}')
         self.config.set('Kiosk', 'cooldown', f'{self.cooldown_spin.value():.1f}')
+        self.config.set('Kiosk', 'infer_fps', self.infer_combo.currentData() or '0')
         self.config.set('Terminal', 'mirror', '1' if self.mirror_check.isChecked() else '0')
         self.param_pill.set_state('ok', '已保存')
         self.message.emit('识别参数已保存并生效', 'ok')

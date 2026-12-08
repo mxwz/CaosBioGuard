@@ -11,6 +11,8 @@
 [![PySide6](https://img.shields.io/badge/PySide6-41CD52?style=for-the-badge&logo=qt&logoColor=white)](https://www.qt.io/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue?style=for-the-badge)](LICENSE)
 
+[**简体中文**](README.md) | [**English**](README_en.md)
+
 </div>
 
 ## 1. 系统简介

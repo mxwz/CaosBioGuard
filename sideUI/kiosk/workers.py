@@ -236,6 +236,14 @@ class InferenceWorker(QThread):
     def submit(self, frame: np.ndarray, seq: int = -1, ts: float = 0.0) -> None:
         """投递一帧；``seq``/``ts`` 原样带回结果，便于判断结果有多旧。"""
         job = (frame, int(seq), float(ts) or time.time())
+        # 识别帧率上限：0 表示每帧都跑（默认）。调低可明显降低 CPU，
+        # 但会牺牲响应速度；配置在管理台「参数 → 识别帧率」热生效。
+        fps = self.config.get_float('Kiosk', 'infer_fps', 0.0)
+        if fps > 0:
+            gap = 1.0 / fps
+            if job[2] - getattr(self, '_last_infer_ts', 0.0) < gap:
+                return
+            self._last_infer_ts = job[2]
         try:
             self._queue.put_nowait(job)
         except queue.Full:

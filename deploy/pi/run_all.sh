@@ -14,6 +14,9 @@ PY="$ROOT/.venv/bin/python"
 
 mkdir -p logs sideUI/dd sideUI/face_images dd web_admin/uploads
 
+# 启动前轮转日志：旧堆栈不和新日志挤在同一文件里（默认 5MB × 3 份）
+bash "$ROOT/deploy/pi/rotate_logs.sh" "$ROOT/logs" || true
+
 # 有本地图形会话（XWayland/Xorg）就上屏，否则无头运行，保证能起来
 if [ -n "${CAOS_QT_PLATFORM:-}" ]; then
   export QT_QPA_PLATFORM="$CAOS_QT_PLATFORM"
