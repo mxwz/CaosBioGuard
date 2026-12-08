@@ -48,9 +48,10 @@ class BiometricService:
 
     def _build_default_gate(self) -> FacePadGate:
         from .liveness import FaceLivenessDetector
+        from .pad_iic import load_default_pad_model
         # 服务层可能收到单张图片，因此单帧也能给出结论；Kiosk 连续视频仍使用自己的多帧 Gate。
         policy = replace(self.liveness_policy, consecutive=1)
-        return FacePadGate(FaceLivenessDetector(None, policy), policy)
+        return FacePadGate(FaceLivenessDetector(load_default_pad_model(), policy), policy)
 
     def _sync_face_gate(self) -> None:
         try:
