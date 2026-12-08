@@ -331,6 +331,31 @@ class TerminalUiTests(unittest.TestCase):
         # 终端成为唯一写配置的一方
         self.assertEqual(window.config.get('Camera', 'index'), '2')
 
+    def test_resolution_change_keeps_backend_auto(self):
+        """只改分辨率时必须保留 backend=auto，否则树莓派会从 picamera2 掉到 V4L2 打不开。"""
+        from unittest.mock import MagicMock
+
+        window = self._window('stage', 'hidden')
+        window.preview = False
+        restart = MagicMock()
+        window._restart_camera = restart
+        window._camera = None
+        window._camera_key = ('usb', 0)
+        window.config.set('Camera', 'backend', 'auto')
+        window.config.set('Camera', 'index', '0')
+        window.config.set('Camera', 'width', '1280')
+        window.config.set('Camera', 'height', '720')
+
+        result = window._apply_camera_command(
+            {'backend': 'usb', 'index': 0, 'width': 960, 'height': 540})
+
+        self.assertTrue(result['ok'])
+        self.assertTrue(result['applied'])
+        self.assertEqual(window.config.get('Camera', 'backend'), 'auto')
+        self.assertEqual(window.config.get('Camera', 'width'), '960')
+        self.assertEqual(window.config.get('Camera', 'height'), '540')
+        restart.assert_called_once_with('usb', 0)
+
     def test_remote_camera_command_applies_once(self):
         """云端应用机位：命令只执行一次、必须回执，且回执内容带目标机位。"""
         from unittest.mock import MagicMock

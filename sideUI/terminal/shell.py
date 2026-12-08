@@ -743,7 +743,17 @@ class TerminalWindow(QMainWindow):
         running = self._camera is not None and self._camera.isRunning()
         same_target = (key == self._camera_key and running
                        and (width, height) == (current_width, current_height))
-        self._write_camera_config(backend, index, width, height)
+        # backend=auto 归一后看起来是 usb，但绝不能把 auto 写成 usb：
+        # 树莓派上 auto 走 picamera2，写成 usb 会去抢 ISP 虚拟节点，采集直接失败。
+        cfg_backend = (self.config.get('Camera', 'backend', 'auto') or 'auto').strip().lower()
+        cfg_index = self.config.get_int(
+            'Camera', 'index', self.config.get_int('Kiosk', 'camera_index', 0))
+        same_position = (key == ('csi', 0) if cfg_backend == 'csi'
+                         else key == ('usb', int(cfg_index)))
+        if same_position and cfg_backend in ('auto', '', 'gstreamer'):
+            self._write_camera_config('auto', int(cfg_index), width, height)
+        else:
+            self._write_camera_config(backend, index, width, height)
         camera = {'backend': backend, 'index': index,
                   'width': width, 'height': height}
         if same_target:

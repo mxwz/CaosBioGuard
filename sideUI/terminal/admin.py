@@ -763,7 +763,7 @@ class AdminConsole(QWidget):
 
         bar = QHBoxLayout()
         bar.setSpacing(10)
-        bar.addWidget(SectionHeader('摄像头机位', '检测到多台时可切换并预览，应用后主视频流自动重启'))
+        bar.addWidget(SectionHeader('摄像头机位', '检测到多台时可切换并预览；分辨率越低采集/预览开销越小，应用后主视频流自动重启'))
         bar.addStretch(1)
         self.camera_combo = QComboBox()
         self.camera_combo.setMinimumWidth(230)
@@ -775,6 +775,14 @@ class AdminConsole(QWidget):
         self.camera_scan_btn.setMinimumHeight(32)
         self.camera_scan_btn.clicked.connect(lambda: self._scan_cameras(force=True))
         bar.addWidget(self.camera_scan_btn)
+        # 采集分辨率：默认 1280x720，现场可降到更低（写 [Camera] width/height，应用时热重启）
+        self.camera_res_combo = QComboBox()
+        self.camera_res_combo.setMinimumWidth(140)
+        self.camera_res_combo.addItem('1280×720（默认）', (1280, 720))
+        self.camera_res_combo.addItem('960×540', (960, 540))
+        self.camera_res_combo.addItem('640×480', (640, 480))
+        self._sync_camera_resolution()
+        bar.addWidget(self.camera_res_combo)
         layout.addLayout(bar)
 
         row = QHBoxLayout()
@@ -802,6 +810,24 @@ class AdminConsole(QWidget):
         layout.addLayout(row)
         layout.addStretch(1)
         return card
+
+    def _sync_camera_resolution(self) -> None:
+        """把下拉框对齐到 config.ini 的 [Camera] width/height（后台改过也要跟上）。"""
+        combo = getattr(self, 'camera_res_combo', None)
+        if combo is None:
+            return
+        want = (self.config.get_int('Camera', 'width', 1280),
+                self.config.get_int('Camera', 'height', 720))
+        combo.blockSignals(True)
+        for i in range(combo.count()):
+            if combo.itemData(i) == want:
+                combo.setCurrentIndex(i)
+                break
+        else:
+            # 手工填过其它合法尺寸：临时加一项，避免下拉框显示错的档位
+            combo.addItem(f'{want[0]}×{want[1]}', want)
+            combo.setCurrentIndex(combo.count() - 1)
+        combo.blockSignals(False)
 
     def _active_camera_key(self) -> Optional[tuple]:
         """配置里当前机位的等价键；backend=auto 时按 USB 序号理解。"""
@@ -950,10 +976,13 @@ class AdminConsole(QWidget):
         self.config.set('Camera', 'backend', option.backend)
         self.config.set('Camera', 'index', str(int(option.index)))
         self.config.set('Kiosk', 'camera_index', str(int(option.index)))
+        width, height = self.camera_res_combo.currentData() or (1280, 720)
+        self.config.set('Camera', 'width', str(int(width)))
+        self.config.set('Camera', 'height', str(int(height)))
         self._populate_camera_combo(prefer=option.key)
         self.cameraChanged.emit(option.backend, int(option.index))
         self.param_pill.set_state('ok', '机位已切换')
-        self.message.emit(f'已切换摄像头：{option.label}，主视频流重启中', 'ok')
+        self.message.emit(f'已切换摄像头：{option.label} · {width}×{height}，主视频流重启中', 'ok')
         self.refresh()
 
     # ------------------------------------------------------------------
@@ -1239,6 +1268,7 @@ class AdminConsole(QWidget):
         return self._engine
 
     def refresh(self) -> None:
+        self._sync_camera_resolution()
         stats = self.events.stats_today()
         names = self.repo.names()
         bio = self.repo.bio_summary() or {}
