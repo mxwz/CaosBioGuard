@@ -12,6 +12,8 @@ services = cloud,edge
 - `cloud,edge`：同一台机器兼任两者。
 - 全局云端始终只有一个，可以接多个边缘。
 
+各角色的硬件、系统、端口和容量基线见 [部署硬件与软件要求](deployment-requirements.md)。
+
 ---
 
 ## 1. 四种部署

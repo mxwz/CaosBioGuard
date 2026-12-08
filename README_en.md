@@ -5,13 +5,13 @@
 # 🔮 Caos BioGuard
 **Distributed Face Recognition Access Control & Attendance System**
 
-[![Python Version](https://img.shields.io/badge/python-3.8%2B-blue?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![PyTorch](https://img.shields.io/badge/PyTorch-EE4C2C?style=for-the-badge&logo=pytorch&logoColor=white)](https://pytorch.org/)
+[![Python Version](https://img.shields.io/badge/python-3.10%2B-blue?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![ONNX Runtime](https://img.shields.io/badge/ONNX%20Runtime-005CED?style=for-the-badge&logo=onnx&logoColor=white)](https://onnxruntime.ai/)
 [![Flask](https://img.shields.io/badge/flask-%23000.svg?style=for-the-badge&logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
 [![PySide6](https://img.shields.io/badge/PySide6-41CD52?style=for-the-badge&logo=qt&logoColor=white)](https://www.qt.io/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue?style=for-the-badge)](LICENSE)
 
-> A high-performance face recognition system based on `InsightFace` and `PyTorch`. It perfectly integrates **Cloud Centralized Management** and **Edge Real-time Computing**, supporting cross-platform (PC/Raspberry Pi) deployment to create a futuristic seamless access and attendance experience.
+> A high-performance face recognition system based on `InsightFace` and `ONNX Runtime`. It integrates **Cloud Centralized Management** and **Edge Real-time Computing**, supporting cross-platform (PC/Raspberry Pi) deployment to create a seamless access and attendance experience.
 
 [**中文版本**](README.md) | [**Go to Server Docs**](web_admin/README_en.md) | [**Go to Edge Docs**](sideUI/README_en.md)
 
@@ -30,7 +30,7 @@ The "Brain" of the system. Provides a global visual dashboard, personnel feature
 
 ### 👁️ [Edge AI Device ➔](sideUI/README_en.md)
 The "Sensory" of the system. Deployed at turnstiles or physical entrances, providing millisecond-level offline face recognition, anti-spoofing interception, real-time voice broadcasting, and asynchronous offline caching.
-- Architecture: `PySide6` + `InsightFace` + `PyTorch` + `SQLite`
+- Architecture: `PySide6` + `InsightFace` + `ONNX Runtime` + `SQLite`
 - Scenarios: Windows PC, x86 hosts with cameras, Raspberry Pi
 
 ---
@@ -65,9 +65,23 @@ Compared with common access control solutions, this system has significant advan
 
 ## 🛠️ Environment & Dependencies
 
-This project relies on `PyTorch` for model inference:
-- **GPU Version (Recommended)**: Please visit the [official PyTorch website (https://pytorch.org/)](https://pytorch.org/) to manually install the GPU version for optimal performance.
-- **CPU Version**: If you are using a pure CPU environment, please manually install the CPU version of `onnx` and the CPU version of `PyTorch`, otherwise you may encounter runtime errors.
+Face inference runs on **InsightFace + ONNX Runtime (CPU by default)**. No GPU is required; a CUDA provider is only used if you install `onnxruntime-gpu` yourself, which is not part of the default dependencies or CI.
+
+Deployment baselines (the authoritative list is in [`docs/deployment-requirements.md`](docs/deployment-requirements.md), in Chinese):
+
+| Role | Minimum | Recommended |
+| :--- | :--- | :--- |
+| Edge terminal | 4-core 64-bit CPU / 4 GB RAM / 32 GB disk / 720P UVC camera / 1024×600 screen | 4-core 8-thread / 8 GB / 128 GB SSD / 1080P camera / 1280×800 touch screen |
+| Cloud backend | 2 cores / 4 GB / 40 GB | 4 cores / 8 GB / 100 GB SSD |
+| Single-host `cloud,edge` | 4 cores / 8 GB / 64 GB | 8 cores / 16 GB / 256 GB SSD |
+
+- **OS**: Windows 10 22H2 / 11 x64, Ubuntu 22.04/24.04 LTS, Debian 12, Raspberry Pi OS Bookworm 64-bit.
+- **Python**: 3.10+ (3.13 recommended; CI and Docker images use 3.13).
+- **Database**: SQLite on the edge (bundled with Python); MySQL 8.0 for the cloud.
+- **Containers**: Docker 24+ with Compose v2; the cloud container is the production path, the edge container is experimental.
+- **Browser**: Chrome / Edge 100+; public access requires HTTPS and a domain name.
+
+> 2 cores / 2 GB is only enough for demo animation, simulated relays and a light admin page — not for production face recognition.
 
 > 💡 **Edge Database Configuration Note**:
 > When configuring the MySQL connection on the Edge device (SideUI), **DO NOT use** `127.0.0.1` or `localhost` as the server address (this points to the edge device itself). You MUST use the server's actual **LAN IP** or **Public IP** so the edge device can correctly connect to the server's database across the network.

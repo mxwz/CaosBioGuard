@@ -85,7 +85,30 @@ python deployment.py
 [部署服务与文件结构](docs/deployment-modes.md)，AI/Agent 部署见
 [Agent 部署与运维手册](docs/agent-deployment.md)。
 
-## 4. 硬件联动
+## 4. 部署环境要求
+
+按角色给最低和推荐两档。完整清单（软件版本、端口、容量估算、规模选型）见
+[部署硬件与软件要求](docs/deployment-requirements.md)。
+
+| 角色 | 最低 | 推荐 |
+|---|---|---|
+| 边缘终端 | 4 核 64 位 CPU / 4 GB 内存 / 32 GB 磁盘 / 720P UVC 摄像头 / 1024×600 屏 | 4 核 8 线程 / 8 GB / 128 GB SSD / 1080P 摄像头 / 1280×800 触摸屏 |
+| 云端后台 | 2 核 / 4 GB / 40 GB | 4 核 / 8 GB / 100 GB SSD |
+| 同机 `cloud,edge` | 4 核 / 8 GB / 64 GB | 8 核 / 16 GB / 256 GB SSD |
+
+软件基线：
+
+- **系统**：Windows 10 22H2 / 11 x64、Ubuntu 22.04/24.04 LTS、Debian 12、Raspberry Pi OS Bookworm 64-bit；
+- **Python**：3.10 以上，推荐 3.13（CI、Docker 和当前开发环境一致）；
+- **数据库**：边缘用 Python 自带 SQLite，云端用 MySQL 8.0；
+- **容器**：Docker 24+ 与 Compose v2，仅云端容器为生产主路径；
+- **浏览器**：Chrome / Edge 100+；公网访问必须 HTTPS + 域名；
+- **其他**：系统时间需 NTP 同步；Linux 需 Qt/xcb 运行库和简体中文字体。
+
+> 2 核 2 GB 只能跑演示动画、仿真继电器和轻量后台，不建议用于真人脸识别生产。
+> 不需要独立显卡，人脸推理默认走 CPU；GPU 属于非默认、需自行验证的配置。
+
+## 5. 硬件联动
 
 `hardware/` 提供：
 
@@ -110,7 +133,9 @@ unlock_duration=3
 
 详见 [硬件端设计说明](docs/hardware-design.md)。
 
-## 5. 快速开始
+## 6. 快速开始
+
+先对照第 4 节确认机器满足最低要求，再按角色安装依赖。
 
 Windows PowerShell：
 
@@ -138,7 +163,7 @@ python deploy/start.py
 
 生产环境必须替换默认 token、HMAC secret、管理员 PIN，并在公网模式下启用 HTTPS。
 
-### 5.1 迁移与备份
+### 6.1 迁移与备份
 
 迁移代码在 `deploy/migrate/`，默认把包写到 `migrations/`：
 
@@ -149,7 +174,7 @@ python -m deploy.migrate push user@host --apply --target-dir /home/user/CaosBioG
 
 `push` 先打包再传输；SSH/SCP 不通时仍会保留本机迁移包。迁移范围是 `config.ini`、`dd/`、`sideUI/dd/`、`sideUI/face_images/`、`web_admin/uploads/`，不含源码和 `.venv/`。详见 [deploy/migrate/README.md](deploy/migrate/README.md)。
 
-## 6. 打包与 Docker
+## 7. 打包与 Docker
 
 边缘端可执行文件：
 
@@ -189,8 +214,10 @@ docker compose logs web | grep "WEB ADMIN INITIAL PASSWORD" | tail -1
 - `.github/workflows/ci.yml`
 - `.github/workflows/deploy.yml`
 
-## 7. 文档导航
+## 8. 文档导航
 
+- [部署硬件与软件要求（最低 / 推荐）](docs/deployment-requirements.md)
+- [环境安装与配置说明](docs/environment-setup.md)
 - [运行流程与模式切换](docs/run-modes.md)
 - [应用说明](docs/application-guide.md)
 - [部署模式说明](docs/deployment-modes.md)
@@ -204,7 +231,7 @@ docker compose logs web | grep "WEB ADMIN INITIAL PASSWORD" | tail -1
 - [Web 服务端文档](web_admin/README.md)
 - [边缘端历史文档](sideUI/README.md)
 
-## 8. 当前能力边界
+## 9. 当前能力边界
 
 - 非人脸模态的合成数据验证只证明软件链路可运行，不代表真实硬件精度。
 - 指纹、虹膜、掌纹、静脉、视网膜等需要真实采集设备和厂商 SDK。

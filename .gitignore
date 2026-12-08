@@ -66,6 +66,7 @@ docs/*
 !docs/plugin-sdk.md
 !docs/run-modes.md
 !docs/environment-setup.md
+!docs/deployment-requirements.md
 !docs/capture-versioning.md
 !docs/consent-and-pia.md
 !docs/x2000_开发需求文档.md
