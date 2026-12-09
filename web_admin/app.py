@@ -185,6 +185,7 @@ from web_admin.mobile_api import create_mobile_blueprint
 app.register_blueprint(create_mobile_blueprint(config_manager, db_manager, BASE_DIR))
 # 边缘机位只读服务：云端远程「检测机位 + 看快照」的数据来源，由边缘单元提供
 from web_admin.edge_camera import create_edge_camera_blueprint
+from web_admin import cloud_devices
 app.register_blueprint(create_edge_camera_blueprint(config_manager, BASE_DIR))
 
 # 注册中心：统一登记并管理三类注册器（通知渠道 / 人脸存储后端 / Agent 工具）
@@ -801,8 +802,25 @@ def statistics():
 def device_management():
     """Device Management Page"""
     local_device = db_manager.get_local_device_info()
-    cloud_devices = db_manager.get_all_devices()
-    return render_template('devices.html', local_device=local_device, devices=cloud_devices)
+    device_rows = db_manager.get_all_devices()
+    pending_devices = cloud_devices.all_devices()
+    return render_template('devices.html', local_device=local_device,
+                           devices=device_rows, pending_devices=pending_devices)
+
+
+@app.route('/devices/approval/<device_id>/<action>', methods=['POST'])
+def decide_device_access(device_id, action):
+    """边缘接入审批：approve / reject。只改门禁名单，不直接改边缘配置。"""
+    mapping = {'approve': 'approved', 'reject': 'rejected'}
+    if action not in mapping:
+        flash('未知审批动作', 'error')
+        return redirect(url_for('device_management'))
+    cloud_devices.set_status(device_id, mapping[action])
+    user = session.get('user', 'admin')
+    db_manager.add_admin_log(user, f'device_{action}', device_id,
+                             f'Device access {mapping[action]}', 'high')
+    flash(f'设备 {device_id} 已{"批准" if action == "approve" else "拒绝"}', 'success')
+    return redirect(url_for('device_management'))
 
 @app.route('/devices/delete/<device_id>', methods=['POST'])
 def delete_device(device_id):
@@ -2109,6 +2127,8 @@ def api_face_sync_push():
         if not name:
             logger.error('Missing name')
             return jsonify({'message': 'Missing name'}), 400
+        if not device_id or cloud_devices.status(device_id) != 'approved':
+            return jsonify({'message': 'device not approved'}), 403
             
         import json
         try:
@@ -2309,8 +2329,14 @@ def api_face_sync_meta():
     """
     try:
         request_device_id = request.args.get('device_id')
+        access_status = 'pending'
+        if request_device_id:
+            access_status = cloud_devices.touch(request_device_id)
         meta = db_manager.get_face_meta(request_device_id)
-        return jsonify(meta)
+        resp = jsonify(meta)
+        resp.headers['X-Device-Status'] = access_status
+        resp.headers['X-Device-Bound'] = '1' if access_status == 'approved' else '0'
+        return resp
     except Exception as e:
         logger.error(f"Sync Meta Error: {e}")
         return jsonify({'message': str(e)}), 500

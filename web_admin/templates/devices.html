@@ -17,6 +17,60 @@
         </div>
     </div>
 
+    <div class="card mb-4">
+        <div class="card-header">边缘接入审批</div>
+        <div class="card-body">
+            <p class="text-muted mb-3">边缘设备第一次请求云端后会出现在这里；未批准前只允许健康检查，禁止上传人脸/事件。改地址等于切换归属，旧云端自然断开。</p>
+            <div class="table-responsive">
+                <table class="table table-striped align-middle">
+                    <thead>
+                        <tr>
+                            <th>设备ID</th>
+                            <th>状态</th>
+                            <th>首次请求</th>
+                            <th>最后请求</th>
+                            <th>操作</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for item in pending_devices %}
+                        <tr>
+                            <td>{{ item.device_id }}</td>
+                            <td>
+                                {% if item.status == 'approved' %}
+                                <span class="badge bg-success">已批准</span>
+                                {% elif item.status == 'rejected' %}
+                                <span class="badge bg-danger">已拒绝</span>
+                                {% else %}
+                                <span class="badge bg-warning text-dark">待审批</span>
+                                {% endif %}
+                            </td>
+                            <td>{{ item.first_seen }}</td>
+                            <td>{{ item.last_seen }}</td>
+                            <td>
+                                {% if item.status != 'approved' %}
+                                <form action="{{ url_for('decide_device_access', device_id=item.device_id, action='approve') }}" method="post" class="d-inline">
+                                    <button type="submit" class="btn btn-sm btn-success">批准接入</button>
+                                </form>
+                                {% endif %}
+                                {% if item.status != 'rejected' %}
+                                <form action="{{ url_for('decide_device_access', device_id=item.device_id, action='reject') }}" method="post" class="d-inline">
+                                    <button type="submit" class="btn btn-sm btn-outline-danger">拒绝</button>
+                                </form>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        {% else %}
+                        <tr>
+                            <td colspan="5" class="text-center text-muted">暂无边缘接入请求</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
     <div class="card">
         <div class="card-header d-flex justify-content-between align-items-center">
             <span>云端已注册设备 (MySQL)</span>

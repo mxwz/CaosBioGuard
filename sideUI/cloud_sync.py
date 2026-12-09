@@ -119,6 +119,10 @@ class CloudSyncClient:
     def bound(self) -> bool:
         return self._bool('Sync', 'bound', False)
 
+    def set_bound(self, bound: bool) -> None:
+        """记录云端审批结果；只有云端返回 approved 才允许写 true。"""
+        self.config.set('Sync', 'bound', 'true' if bound else 'false')
+
     def token(self) -> str:
         return (os.environ.get('CAOS_SYNC_TOKEN', '').strip()
                 or self._value('Security', 'sync_token')
@@ -197,7 +201,15 @@ class CloudSyncClient:
             return 'warn', f'{target.base} 可达，但认证失败'
         if not 200 <= resp.status_code < 300:
             return 'warn', f'{target.base} 响应异常 HTTP {resp.status_code}'
+        access = (resp.headers.get('X-Device-Status') or 'pending').strip().lower()
+        bound_header = (resp.headers.get('X-Device-Bound') or '').strip()
+        if bound_header in ('0', '1'):
+            approved = bound_header == '1'
+            if self.bound() != approved:
+                self.set_bound(approved)
         if not self.bound():
+            if access == 'rejected':
+                return 'warn', f'{target.base} 可达 · 接入被拒绝'
             return 'warn', f'{target.base} 可达 · 未绑定（待审批）'
         return 'ok', f'{target.base} 已连接'
 
