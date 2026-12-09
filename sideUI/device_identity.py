@@ -97,5 +97,8 @@ class DeviceIdentity:
         raw = base64.b64decode(self.public_key_b64())
         return hashlib.sha256(raw).hexdigest()[:16]
 
+    def hardware_fingerprint(self) -> str:
+        return hardware_fingerprint()
+
     def key_id(self) -> str:
         return hashlib.sha256(self.public_key_b64().encode('ascii')).hexdigest()[:16]
