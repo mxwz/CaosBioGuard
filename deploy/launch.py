@@ -11,7 +11,7 @@
 
 用法::
 
-    python deploy/launch.py                # 按 config.ini 起 UI + 后台
+    python deploy/launch.py                # 按 edge.ini / cloud.ini 起 UI + 后台
     python deploy/launch.py --ui kiosk     # 临时切回 Kiosk（演示/兼容，功能冻结）
     python deploy/launch.py --ui web       # 只起后台
     python deploy/launch.py --no-web       # 只起 UI

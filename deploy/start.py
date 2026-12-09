@@ -2,7 +2,7 @@
 
 只做三件事，不自动装依赖、不自动改配置：
 
-1. 读 ``config.ini``，校验 ``[Deployment] services``；
+1. 读 ``edge.ini`` / ``cloud.ini``，校验 ``[Deployment] services``；
 2. 打印本机角色、UI、端口、警告/错误；
 3. 无阻断错误时调用 ``deploy/launch.py``。
 

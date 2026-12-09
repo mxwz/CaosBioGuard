@@ -89,8 +89,7 @@ def mkdir_if_not_exists(path):
 
 class ConfigManager:
     def __init__(self, config_path: str | None = None):
-        # 云端进程默认读 cloud.ini；边缘进程用 KioskConfig 读 edge.ini。
-        # 旧部署没有拆分文件时回退 config.ini，保证升级不中断。
+        # 云端进程默认读 cloud.ini；不存在时首次运行自动生成，不再回退 config.ini。
         base_dir = os.path.dirname(os.path.abspath(__file__))
         if config_path is None:
             from config_paths import cloud_config_path, ensure_runtime_configs
