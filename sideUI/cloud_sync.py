@@ -1,0 +1,247 @@
+"""边缘端云端同步客户端。
+
+只做两件事：
+1. 生成/解析 ``[Sync] endpoint``（协议 / 地址 / 端口三段在管理台里编辑）；
+2. 把 AdminConsole 录入的人脸推送到云端 ``/api/face/sync/push``。
+
+云端地址只有一个：改地址就是切换归属，旧云端自然断开；这里不处理解绑。
+不依赖 PySide6，便于单测。
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, Optional, Tuple
+from urllib.parse import urlparse
+
+import cv2
+import numpy as np
+import requests
+
+
+DEFAULT_SCHEME = 'http'
+DEFAULT_HOST = '127.0.0.1'
+DEFAULT_PORT = 6100
+DEFAULT_PATH = '/api/sync/events'
+
+
+@dataclass(frozen=True)
+class EndpointParts:
+    scheme: str = DEFAULT_SCHEME
+    host: str = DEFAULT_HOST
+    port: int = DEFAULT_PORT
+    path: str = DEFAULT_PATH
+
+    @property
+    def base(self) -> str:
+        return f'{self.scheme}://{self.host}:{self.port}'
+
+    @property
+    def endpoint(self) -> str:
+        return f'{self.base}{self.path}'
+
+
+def parse_endpoint(value: str) -> EndpointParts:
+    raw = (value or '').strip() or f'{DEFAULT_SCHEME}://{DEFAULT_HOST}:{DEFAULT_PORT}{DEFAULT_PATH}'
+    if '://' not in raw:
+        raw = f'{DEFAULT_SCHEME}://{raw}'
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or DEFAULT_SCHEME).lower()
+    if scheme not in ('http', 'https'):
+        scheme = DEFAULT_SCHEME
+    host = parsed.hostname or DEFAULT_HOST
+    try:
+        port = parsed.port or (443 if scheme == 'https' else DEFAULT_PORT)
+    except ValueError:
+        port = 443 if scheme == 'https' else DEFAULT_PORT
+    path = parsed.path or DEFAULT_PATH
+    if path.rstrip('/') == '':
+        path = DEFAULT_PATH
+    return EndpointParts(scheme=scheme, host=host, port=int(port), path=path)
+
+
+def build_endpoint(scheme: str, host: str, port: int,
+                   path: str = DEFAULT_PATH) -> str:
+    scheme = (scheme or DEFAULT_SCHEME).strip().lower()
+    if scheme not in ('http', 'https'):
+        scheme = DEFAULT_SCHEME
+    host = (host or DEFAULT_HOST).strip().rstrip('/')
+    if '://' in host:
+        host = urlparse(host).hostname or DEFAULT_HOST
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        port = 443 if scheme == 'https' else DEFAULT_PORT
+    if not 1 <= port <= 65535:
+        raise ValueError('端口必须在 1–65535 之间')
+    if not host:
+        host = DEFAULT_HOST
+    path = (path or DEFAULT_PATH).strip()
+    if not path.startswith('/'):
+        path = '/' + path
+    return f'{scheme}://{host}:{port}{path}'
+
+
+class CloudSyncClient:
+    """基于 config.ini 的轻量同步客户端。"""
+
+    def __init__(self, config) -> None:
+        self.config = config
+
+    # -- 配置读取 -------------------------------------------------
+    def _value(self, section: str, key: str, fallback: str = '') -> str:
+        return str(self.config.get(section, key, fallback=fallback) or '').strip()
+
+    def _bool(self, section: str, key: str, fallback: bool = False) -> bool:
+        value = self._value(section, key, '1' if fallback else '0').lower()
+        return value in ('1', 'true', 'yes', 'on')
+
+    def enabled(self) -> bool:
+        return self._bool('Cloud', 'enabled', False)
+
+    def endpoint(self) -> str:
+        return self._value('Sync', 'endpoint',
+                           f'{DEFAULT_SCHEME}://{DEFAULT_HOST}:{DEFAULT_PORT}{DEFAULT_PATH}')
+
+    def parts(self) -> EndpointParts:
+        return parse_endpoint(self.endpoint())
+
+    def device_id(self) -> str:
+        return self._value('Sync', 'device_id') or self._value('Kiosk', 'device_id', 'EDGE-KIOSK-01')
+
+    def bound(self) -> bool:
+        return self._bool('Sync', 'bound', False)
+
+    def token(self) -> str:
+        return (os.environ.get('CAOS_SYNC_TOKEN', '').strip()
+                or self._value('Security', 'sync_token')
+                or self._value('WebAdmin', 'token'))
+
+    def secret(self) -> str:
+        return (os.environ.get('CAOS_SYNC_HMAC_SECRET', '').strip()
+                or os.environ.get('CAOS_HMAC_SECRET', '').strip()
+                or self._value('Sync', 'hmac_secret')
+                or self._value('Security', 'sync_hmac_secret')
+                or self._value('Sync', 'secret'))
+
+    # -- 保存 -----------------------------------------------------
+    def save(self, enabled: bool, scheme: str, host: str, port: int,
+             device_id: str, secret: str = '') -> str:
+        endpoint = build_endpoint(scheme, host, port)
+        old = self.endpoint()
+        # 地址变了就是切换云端归属：旧云端自然断开，边界状态重新置为未绑定。
+        if old and old != endpoint:
+            self.config.set('Sync', 'bound', 'false')
+        self.config.set('Cloud', 'enabled', 'true' if enabled else 'false')
+        self.config.set('Sync', 'endpoint', endpoint)
+        self.config.set('Sync', 'device_id', device_id.strip() or self.device_id())
+        if secret.strip():
+            self.config.set('Sync', 'secret', secret.strip())
+        return endpoint
+
+    # -- 请求 -----------------------------------------------------
+    def _signed_request(self, method: str, url: str, *, data=None, files=None,
+                        params=None, timeout: int = 6,
+                        secret_override: Optional[str] = None) -> requests.Response:
+        headers = {}
+        token = self.token()
+        if token:
+            headers['Authorization'] = f'Bearer {token}'
+        request = requests.Request(method, url, headers=headers,
+                                   data=data, files=files, params=params)
+        prepared = requests.Session().prepare_request(request)
+        secret = self.secret() if secret_override is None else secret_override
+        if secret:
+            body = prepared.body
+            if body is None:
+                body = b''
+            elif isinstance(body, str):
+                body = body.encode('utf-8')
+            elif not isinstance(body, bytes):
+                body = bytes(body)
+            timestamp = str(time.time())
+            signature = hmac.new(
+                secret.encode('utf-8'),
+                timestamp.encode('utf-8') + b'.' + body,
+                hashlib.sha256,
+            ).hexdigest()
+            prepared.headers['X-Sync-Timestamp'] = timestamp
+            prepared.headers['X-Sync-Signature'] = signature
+        return requests.Session().send(prepared, timeout=timeout)
+
+    def probe(self, parts: Optional[EndpointParts] = None,
+              timeout: int = 6, enabled: Optional[bool] = None,
+              secret: Optional[str] = None) -> Tuple[str, str]:
+        """返回 (状态, 说明)。状态：ok / warn / danger / idle。"""
+        if enabled is None:
+            enabled = self.enabled()
+        if not enabled:
+            return 'idle', '云端同步未启用'
+        target = parts or self.parts()
+        try:
+            resp = self._signed_request(
+                'GET', f'{target.base}/api/face/sync/meta',
+                params={'device_id': self.device_id()}, timeout=timeout,
+                secret_override=secret,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return 'danger', f'{target.base} 不可达（{exc}）'
+        if resp.status_code in (401, 403):
+            return 'warn', f'{target.base} 可达，但认证失败'
+        if not 200 <= resp.status_code < 300:
+            return 'warn', f'{target.base} 响应异常 HTTP {resp.status_code}'
+        if not self.bound():
+            return 'warn', f'{target.base} 可达 · 未绑定（待审批）'
+        return 'ok', f'{target.base} 已连接'
+
+    def push_face(self, name: str, embedding: np.ndarray,
+                  image: Optional[np.ndarray] = None,
+                  groups: str = 'all', list_type: str = 'white',
+                  metadata: Optional[Dict[str, Any]] = None,
+                  timeout: int = 15) -> Tuple[bool, str]:
+        """把人脸推到云端；失败返回原因，本机数据不回滚。"""
+        if not self.enabled():
+            return False, '云端同步未启用'
+        target = self.parts()
+        vec = np.asarray(embedding, dtype=np.float32).reshape(-1)
+        if vec.size == 0 or not np.isfinite(vec).all():
+            return False, '人脸特征无效'
+        data = {
+            'name': name,
+            'groups': groups or 'all',
+            'list_type': list_type or 'white',
+            'metadata': json.dumps(metadata or {}, ensure_ascii=False),
+            'device_id': self.device_id(),
+            'embedding': base64.b64encode(vec.tobytes()).decode('ascii'),
+        }
+        files = None
+        if image is not None:
+            try:
+                img = np.asarray(image)
+                if img.size and img.ndim in (2, 3):
+                    ok, buffer = cv2.imencode(
+                        '.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+                    if ok:
+                        files = {'file': ('face.jpg', buffer.tobytes(), 'image/jpeg')}
+            except Exception:
+                files = None
+        try:
+            resp = self._signed_request(
+                'POST', f'{target.base}/api/face/sync/push',
+                data=data, files=files, timeout=timeout,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return False, f'云端不可达（{exc}）'
+        if 200 <= resp.status_code < 300:
+            return True, '已同步到云端'
+        try:
+            message = resp.json().get('message') or resp.text
+        except Exception:
+            message = resp.text
+        return False, f'云端拒绝 HTTP {resp.status_code}：{message}'

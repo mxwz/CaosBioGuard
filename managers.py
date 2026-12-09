@@ -339,21 +339,58 @@ class ConfigManager:
         return self.config.getboolean('Cloud', 'Enabled', fallback=False)
 
     def use_cloud_face_store(self):
-        """是否使用云端 MySQL 人脸库。
+        """云端是否使用 MySQL 人脸库。
 
-        ``[Cloud] enabled`` 同时被用来表示“连接远端云端”。边缘端也会打开它，
-        但边缘没有 MySQL，不能因此把本地 SQLite 换掉。只有显式配置了 MySQL
-        密码，或 ``[Cloud] face_store=cloud``，才使用 CloudFaceStore。
+        默认是 SQLite；只有云端后台明确选择 ``[Database] Backend=mysql``
+        并填好 MySQL 连接，才切换。没有配置/没选 MySQL 时不再尝试连接，
+        也就不会在日志里反复报 MySQL 错误。
         """
-        if not self.get_cloud_enabled():
-            return False
         self.config.read(self.config_path, encoding='utf-8')
-        mode = str(self.config.get('Cloud', 'FaceStore', fallback='auto')).strip().lower()
+        mode = str(self.config.get('Cloud', 'FaceStore', fallback='')).strip().lower()
         if mode == 'local':
             return False
-        if mode == 'cloud':
+        backend = str(self.config.get('Database', 'Backend', fallback='sqlite')).strip().lower()
+        if backend == 'mysql':
+            mysql = self.get_mysql_config()
+            return bool(mysql['host'].strip() and mysql['database'].strip())
+        # 兼容旧配置：显式 [Cloud] FaceStore=cloud 时仍允许 MySQL。
+        if mode == 'cloud' and 'Database' not in self.config:
             return True
-        return bool(str(self.config.get('MySQL', 'Password', fallback='')).strip())
+        return False
+
+    def get_database_backend(self):
+        self.config.read(self.config_path, encoding='utf-8')
+        value = str(self.config.get('Database', 'Backend', fallback='sqlite')).strip().lower()
+        return value if value in ('sqlite', 'mysql') else 'sqlite'
+
+    def set_database_backend(self, backend):
+        backend = str(backend or 'sqlite').strip().lower()
+        if backend not in ('sqlite', 'mysql'):
+            raise ValueError('数据库后端只能是 sqlite 或 mysql')
+        if 'Database' not in self.config:
+            self.config['Database'] = {}
+        self.config['Database']['Backend'] = backend
+        with open(self.config_path, 'w', encoding='utf-8') as f:
+            self.config.write(f)
+
+    def test_mysql_connection(self, host, user, password, database, port=3306):
+        """只做一次短连接测试；不建库、不写配置。"""
+        if not pymysql:
+            return False, '当前环境未安装 pymysql'
+        try:
+            conn = pymysql.connect(
+                host=host, user=user, password=password, database=database,
+                port=int(port), connect_timeout=3,
+                cursorclass=pymysql.cursors.DictCursor)
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute('SELECT 1')
+                cursor.fetchone()
+            return True, '连接成功'
+        finally:
+            conn.close()
 
     def get_cloud_enabled_last(self):
         """读取上次启动时的 Cloud.enabled 状态（用于检测云端→单机模式切换）。"""

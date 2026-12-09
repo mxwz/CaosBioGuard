@@ -2,44 +2,94 @@
 
 {% block content %}
 <div class="d-flex justify-content-between align-items-center mb-4">
-    <h3>数据库配置</h3>
+    <h3>云端数据库</h3>
 </div>
 
 <div class="row">
     <div class="col-md-8">
         <div class="card">
             <div class="card-header">
-                <i class="fas fa-database me-2"></i> MySQL 连接设置
+                <i class="fas fa-database me-2"></i> 存储后端
             </div>
             <div class="card-body">
-                <form method="post" action="{{ url_for('settings_database') }}">
-                    <div class="mb-3">
-                        <label class="form-label">主机地址 (Host)</label>
-                        <input type="text" class="form-control" name="db_host" value="{{ mysql_config.host }}" required>
+                <form method="post" action="{{ url_for('settings_database') }}" id="dbForm">
+                    <div class="mb-4">
+                        <div class="form-check mb-2">
+                            <input class="form-check-input" type="radio" name="db_backend"
+                                   id="backendSqlite" value="sqlite"
+                                   {% if database_backend != 'mysql' %}checked{% endif %}>
+                            <label class="form-check-label" for="backendSqlite">
+                                <strong>SQLite（默认）</strong>
+                                <span class="text-muted">— 零配置，云端开箱即用，不连接 MySQL。</span>
+                            </label>
+                        </div>
+                        <div class="form-check">
+                            <input class="form-check-input" type="radio" name="db_backend"
+                                   id="backendMysql" value="mysql"
+                                   {% if database_backend == 'mysql' %}checked{% endif %}>
+                            <label class="form-check-label" for="backendMysql">
+                                <strong>MySQL</strong>
+                                <span class="text-muted">— 需要填写连接信息，测试成功后才能保存并切换。</span>
+                            </label>
+                        </div>
                     </div>
-                    <div class="mb-3">
-                        <label class="form-label">端口 (Port)</label>
-                        <input type="number" class="form-control" name="db_port" value="{{ mysql_config.port }}" required>
+
+                    <div id="mysqlFields" class="border rounded p-3 mb-3"
+                         style="{% if database_backend != 'mysql' %}display:none{% endif %}">
+                        <div class="mb-3">
+                            <label class="form-label">主机地址 (Host)</label>
+                            <input type="text" class="form-control" name="db_host"
+                                   value="{{ mysql_config.host }}" placeholder="127.0.0.1">
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label">端口 (Port)</label>
+                            <input type="number" class="form-control" name="db_port"
+                                   value="{{ mysql_config.port }}" min="1" max="65535">
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label">用户名 (User)</label>
+                            <input type="text" class="form-control" name="db_user"
+                                   value="{{ mysql_config.user }}">
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label">密码 (Password)</label>
+                            <input type="password" class="form-control" name="db_password"
+                                   value="{{ mysql_config.password }}">
+                        </div>
+                        <div class="mb-2">
+                            <label class="form-label">数据库名 (Database)</label>
+                            <input type="text" class="form-control" name="db_name"
+                                   value="{{ mysql_config.database }}">
+                        </div>
                     </div>
-                    <div class="mb-3">
-                        <label class="form-label">用户名 (User)</label>
-                        <input type="text" class="form-control" name="db_user" value="{{ mysql_config.user }}" required>
-                    </div>
-                    <div class="mb-3">
-                        <label class="form-label">密码 (Password)</label>
-                        <input type="password" class="form-control" name="db_password" value="{{ mysql_config.password }}">
-                    </div>
-                    <div class="mb-3">
-                        <label class="form-label">数据库名 (Database)</label>
-                        <input type="text" class="form-control" name="db_name" value="{{ mysql_config.database }}" required>
-                    </div>
-                    
-                    <button type="submit" class="btn btn-primary">
-                        <i class="fas fa-save me-2"></i> 保存配置
+
+                    <button type="submit" name="action" value="test"
+                            class="btn btn-outline-primary" id="testBtn"
+                            style="{% if database_backend != 'mysql' %}display:none{% endif %}">
+                        <i class="fas fa-plug me-2"></i> 测试连接
+                    </button>
+                    <button type="submit" name="action" value="save" class="btn btn-primary">
+                        <i class="fas fa-save me-2"></i> 保存并应用
                     </button>
                 </form>
+                <div class="form-text mt-3">
+                    选择 SQLite 后，云端不会读取 MySQL 配置，也不会在日志里报 MySQL 连接错误。
+                    选择 MySQL 后，只有测试连接成功并保存，后台重载时才会切换。
+                </div>
             </div>
         </div>
     </div>
 </div>
+
+<script>
+function toggleMysqlFields() {
+    const mysql = document.getElementById('backendMysql').checked;
+    document.getElementById('mysqlFields').style.display = mysql ? '' : 'none';
+    document.getElementById('testBtn').style.display = mysql ? '' : 'none';
+}
+document.querySelectorAll('input[name="db_backend"]').forEach(function (el) {
+    el.addEventListener('change', toggleMysqlFields);
+});
+toggleMysqlFields();
+</script>
 {% endblock %}

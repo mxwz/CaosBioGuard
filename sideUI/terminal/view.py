@@ -46,6 +46,9 @@ class RecognitionView(QWidget):
         self._engine_ok = True
         self._camera_ok = True
         self._cloud_ok = False
+        self._engine_state = 'ok'
+        self._camera_state = 'ok'
+        self._cloud_state = 'idle'
         # 识别源可能不是摄像头（X2000 模组内部采集），空闲/离线文案由外部覆盖
         self._idle_guide_text = ''
         self._offline_guide_text = '视频流未连接 · 请检查摄像头'
@@ -97,19 +100,25 @@ class RecognitionView(QWidget):
     def set_detection(self, bbox) -> None:
         self.camera.set_detection(bbox)
 
-    def set_camera_status(self, text: str, ok: bool) -> None:
-        self._camera_ok = bool(ok)
+    def set_camera_status(self, text: str, ok) -> None:
+        state = ok if isinstance(ok, str) and ok in ('ok', 'warn', 'danger', 'idle') \
+            else ('ok' if ok else 'warn')
+        self._camera_state = state
+        self._camera_ok = state == 'ok'
         self.camera.set_hint(text)
         if getattr(self, 'bar', None) is not None:
-            self.bar.set_dots(engine=self._engine_ok, camera=ok, cloud=None)
-        if not ok and not self._showing_result:
+            self.bar.set_dots(engine=self._engine_state, camera=state, cloud=None)
+        if state != 'ok' and not self._showing_result:
             self.set_guide(self._offline_guide_text, 'warn')
 
-    def set_engine_status(self, text: str, ok: bool) -> None:
-        self._engine_ok = bool(ok)
+    def set_engine_status(self, text: str, ok) -> None:
+        state = ok if isinstance(ok, str) and ok in ('ok', 'warn', 'danger', 'idle') \
+            else ('ok' if ok else 'warn')
+        self._engine_state = state
+        self._engine_ok = state == 'ok'
         if getattr(self, 'bar', None) is not None:
-            self.bar.set_dots(engine=ok, camera=self._camera_ok, cloud=None)
-        if not ok and not self._showing_result:
+            self.bar.set_dots(engine=state, camera=self._camera_state, cloud=None)
+        if state != 'ok' and not self._showing_result:
             self.set_guide('识别引擎降级 · 仍可维持本机记录', 'warn')
 
     def set_idle_guide(self, text: str) -> None:
@@ -130,13 +139,17 @@ class RecognitionView(QWidget):
         if not self._showing_result and not self._camera_ok:
             self.set_guide(self._offline_guide_text, 'warn')
 
-    def set_cloud_status(self, text: str, ok: bool) -> None:
-        """云边同步那颗灯：只有真的启用并连得上才亮绿。"""
-        self._cloud_ok = bool(ok)
+    def set_cloud_status(self, text: str, ok) -> None:
+        """云边同步那颗灯：绿=已启用且已绑定，黄=可达未绑定，灰=未启用，红=不可达。"""
+        state = ok if isinstance(ok, str) and ok in ('ok', 'warn', 'danger', 'idle') \
+            else ('ok' if ok else 'warn')
+        self._cloud_state = state
+        self._cloud_ok = state == 'ok'
         if getattr(self, 'bar', None) is not None:
-            self.bar.set_dots(cloud=ok)
-            tip = '状态灯（左→右）：人脸引擎 · 摄像头 · 云边服务；绿色=正常，灰色=未连接/未就绪'
-            self.bar.setToolTip(f'{tip}\n云边服务：{text}')
+            self.bar.set_dots(cloud=state)
+            tip = ('状态灯（左→右）：人脸引擎 · 摄像头 · 云边；'
+                   '绿=正常，黄=检测到但未就绪/未绑定，灰=未启用，红=故障')
+            self.bar.setToolTip(f'{tip}\n云边：{text}')
 
     def set_result(self, name: str, passed: bool, score: float, liveness: float,
                    latency: float, reason: str = '') -> None:

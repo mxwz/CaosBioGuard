@@ -758,6 +758,11 @@ class RailButton(QPushButton):
             p.drawEllipse(QRectF(cx - 8, cy - 8, 16, 16))
             p.setBrush(_c(color, 90))
             p.drawPie(QRectF(cx - 8, cy - 8, 16, 16), 90 * 16, 180 * 16)
+        elif kind == 'cloud':
+            p.drawEllipse(QRectF(cx - 7.5, cy - 1, 7, 6))
+            p.drawEllipse(QRectF(cx + 0.5, cy - 6, 7, 6))
+            p.drawEllipse(QRectF(cx + 2.5, cy + 1, 7, 6))
+            p.drawLine(cx - 7, cy + 7, cx + 10, cy + 7)
         elif kind == 'system':
             p.drawEllipse(QRectF(cx - 8, cy - 8, 16, 16))
             p.setBrush(_c(color, 235))
@@ -781,7 +786,8 @@ class StatusBar(QWidget):
         self._right = ''
         self._right_reserved = 0
         self._dots_state = {'engine': 'idle', 'camera': 'idle', 'cloud': 'idle'}
-        self.setToolTip('状态灯（左→右）：人脸引擎 · 摄像头 · 云边服务；绿色=正常，灰色=未连接/未就绪')
+        self.setToolTip('状态灯（左→右）：人脸引擎 · 摄像头 · 云边；'
+                        '绿=正常，黄=检测到但未就绪/未绑定，灰=未启用，红=故障')
 
     def set_metrics(self, metrics: Metrics) -> None:
         self._metrics = metrics
@@ -800,13 +806,17 @@ class StatusBar(QWidget):
             self._right_reserved = px
             self.update()
 
-    def set_dots(self, engine: Optional[bool] = None,
-                 camera: Optional[bool] = None,
-                 cloud: Optional[bool] = None) -> None:
+    def set_dots(self, engine: Optional[object] = None,
+                 camera: Optional[object] = None,
+                 cloud: Optional[object] = None) -> None:
+        """状态可传 bool（True=绿，False=黄）或 ok/warn/danger/idle。"""
         for key, value in (('engine', engine), ('camera', camera), ('cloud', cloud)):
             if value is None:
                 continue
-            self._dots_state[key] = 'ok' if value else 'warn'
+            if isinstance(value, str) and value in STATUS_COLORS:
+                self._dots_state[key] = value
+            else:
+                self._dots_state[key] = 'ok' if value else 'warn'
         self.update()
 
     def entry_rect(self) -> QRect:

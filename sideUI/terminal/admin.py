@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import threading
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -26,6 +27,8 @@ from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QComboBox,
 from ui_kit import (THEMES, THEME_MANAGER, Card, MetricTile, SectionHeader, StatusPill,
                     theme_names)
 from version import CURRENT_VERSION
+
+from sideUI.cloud_sync import CloudSyncClient
 
 from .auth import AdminAuth, AdminSession, face_template
 from .camera import CameraOption, CameraPreviewWorker, CameraProbeWorker
@@ -104,6 +107,8 @@ class AdminConsole(QWidget):
     subjectsChanged = Signal()
     purposeChanged = Signal(str)
     message = Signal(str, str)
+    # 云端测试/保存后的状态：ok / warn / danger / idle + 说明
+    cloudStatus = Signal(str, str)
     # 摄像头机位切换：backend（usb/csi）+ index；由 shell 热重启主采集线程
     cameraChanged = Signal(str, int)
 
@@ -115,6 +120,7 @@ class AdminConsole(QWidget):
         self.events = events
         self.auth = auth
         self.attendance = attendance
+        self.cloud_client = CloudSyncClient(config)
         self._session: Optional[AdminSession] = None
         self._frame: Optional[np.ndarray] = None
         self._page_bodies: List[QWidget] = []
@@ -167,7 +173,8 @@ class AdminConsole(QWidget):
 
         self.stack = QStackedWidget(self)
         items = (('overview', '概览'), ('people', '人员'), ('attendance', '考勤'),
-                 ('params', '参数'), ('appearance', '外观'), ('system', '系统'))
+                 ('params', '参数'), ('appearance', '外观'), ('cloud', '云端'),
+                 ('system', '系统'))
         for idx, (kind, label) in enumerate(items):
             btn = RailButton(kind, label)
             btn.clicked.connect(lambda _=False, i=idx: self._show_page(i))
@@ -223,7 +230,10 @@ class AdminConsole(QWidget):
         self.pages.addWidget(self._scroll(self._build_attendance()))
         self.pages.addWidget(self._scroll(self._build_params()))
         self.pages.addWidget(self._scroll(self._build_appearance()))
+        self.pages.addWidget(self._scroll(self._build_cloud()))
         self.pages.addWidget(self._scroll(self._build_system()))
+
+        self.cloudStatus.connect(self._on_cloud_status)
 
         self._session_timer = QTimer(self)
         self._session_timer.setInterval(1000)
@@ -1059,6 +1069,209 @@ class AdminConsole(QWidget):
         return page
 
     # ------------------------------------------------------------------
+    # 云端同步（边缘后台，不在这里填 MySQL）
+    # ------------------------------------------------------------------
+    def _build_cloud(self) -> QWidget:
+        page = self._page()
+        box = page.layout()
+
+        state_card = Card()
+        sl = QVBoxLayout(state_card)
+        sl.setContentsMargins(22, 20, 22, 18)
+        sl.setSpacing(10)
+        head = QHBoxLayout()
+        head.addWidget(SectionHeader('云端同步', '边缘只连云端 HTTP；云端数据库由云端自己连接'))
+        head.addStretch(1)
+        self.cloud_page_pill = StatusPill('未启用', 'idle')
+        head.addWidget(self.cloud_page_pill)
+        sl.addLayout(head)
+
+        self.cloud_detail = QLabel('云端同步未启用')
+        self.cloud_detail.setProperty('class', 'cap')
+        self.cloud_detail.setWordWrap(True)
+        sl.addWidget(self.cloud_detail)
+
+        self.cloud_bound_label = QLabel('绑定状态：未绑定')
+        self.cloud_bound_label.setProperty('class', 'code')
+        sl.addWidget(self.cloud_bound_label)
+
+        self.cloud_enabled_check = QCheckBox('启用云端同步')
+        self.cloud_enabled_check.setToolTip('总开关；关闭后不发起连接，也不推送本机录入')
+        sl.addWidget(self.cloud_enabled_check)
+
+        form = QGridLayout()
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(10)
+        form.addWidget(QLabel('协议'), 0, 0)
+        self.cloud_scheme = QComboBox()
+        self.cloud_scheme.addItems(['http', 'https'])
+        self.cloud_scheme.setMinimumWidth(110)
+        form.addWidget(self.cloud_scheme, 0, 1)
+
+        form.addWidget(QLabel('云端地址'), 0, 2)
+        self.cloud_host = QLineEdit()
+        self.cloud_host.setPlaceholderText('localhost / IP / 域名')
+        form.addWidget(self.cloud_host, 0, 3)
+
+        form.addWidget(QLabel('端口'), 0, 4)
+        self.cloud_port = QSpinBox()
+        self.cloud_port.setRange(1, 65535)
+        self.cloud_port.setValue(6100)
+        self.cloud_port.setMinimumWidth(110)
+        form.addWidget(self.cloud_port, 0, 5)
+
+        form.addWidget(QLabel('设备 ID'), 1, 0)
+        self.cloud_device = QLineEdit()
+        self.cloud_device.setPlaceholderText('caos-terminal-01')
+        form.addWidget(self.cloud_device, 1, 1, 1, 2)
+
+        form.addWidget(QLabel('同步密钥'), 1, 3)
+        self.cloud_secret = QLineEdit()
+        self.cloud_secret.setEchoMode(QLineEdit.Password)
+        self.cloud_secret.setPlaceholderText('留空表示不修改')
+        form.addWidget(self.cloud_secret, 1, 4, 1, 2)
+
+        self.cloud_secret_state = QLabel('密钥：未配置')
+        self.cloud_secret_state.setProperty('class', 'cap')
+        form.addWidget(self.cloud_secret_state, 2, 0, 1, 6)
+        form.setColumnStretch(3, 1)
+        sl.addLayout(form)
+
+        actions = QHBoxLayout()
+        actions.addStretch(1)
+        self.cloud_test_btn = QPushButton('测试连接')
+        self.cloud_test_btn.setProperty('class', 'ghost')
+        self.cloud_test_btn.setMinimumHeight(36)
+        self.cloud_test_btn.clicked.connect(self._test_cloud)
+        actions.addWidget(self.cloud_test_btn)
+        self.cloud_save_btn = QPushButton('保存并应用')
+        self.cloud_save_btn.setProperty('class', 'primary')
+        self.cloud_save_btn.setMinimumHeight(36)
+        self.cloud_save_btn.clicked.connect(self._save_cloud)
+        actions.addWidget(self.cloud_save_btn)
+        sl.addLayout(actions)
+        box.addWidget(state_card)
+
+        note = Card()
+        nl = QVBoxLayout(note)
+        nl.setContentsMargins(22, 18, 22, 18)
+        nl.setSpacing(8)
+        nl.addWidget(SectionHeader('连接规则', '一个边缘只有一个云端地址'))
+        for text in (
+            '• 默认 http://127.0.0.1:6100；外部云端改成对应 IP/域名和端口。',
+            '• 修改地址就是切换云端归属：旧云端连接自然断开，不需要在这里解绑。',
+            '• 云端可达但未绑定/待审批时，第三颗云灯为黄色；绑定并同步后才变绿。',
+            '• 边缘端不填写 MySQL；云端用 SQLite 还是 MySQL，由云端后台决定。',
+        ):
+            label = QLabel(text)
+            label.setProperty('class', 'cap')
+            label.setWordWrap(True)
+            nl.addWidget(label)
+        box.addWidget(note)
+        box.addStretch(1)
+        page.setMinimumHeight(430)
+        self._load_cloud_fields()
+        return page
+
+    def _load_cloud_fields(self) -> None:
+        parts = self.cloud_client.parts()
+        self.cloud_scheme.setCurrentText(parts.scheme)
+        self.cloud_host.setText(parts.host)
+        self.cloud_port.setValue(parts.port)
+        self.cloud_device.setText(self.cloud_client.device_id())
+        self.cloud_enabled_check.setChecked(self.cloud_client.enabled())
+        self.cloud_secret.clear()
+        self.cloud_secret_state.setText(
+            '密钥：已配置（留空不修改）' if self.cloud_client.secret() else '密钥：未配置')
+        self._refresh_cloud_state()
+
+    def _read_cloud_fields(self) -> Dict[str, Any]:
+        device_id = self.cloud_device.text().strip() or self.cloud_client.device_id()
+        return {
+            'enabled': self.cloud_enabled_check.isChecked(),
+            'scheme': self.cloud_scheme.currentText().strip().lower(),
+            'host': self.cloud_host.text().strip(),
+            'port': self.cloud_port.value(),
+            'device_id': device_id,
+            'secret': self.cloud_secret.text().strip(),
+        }
+
+    def _refresh_cloud_state(self) -> None:
+        if not hasattr(self, 'cloud_page_pill'):
+            return
+        client = self.cloud_client
+        if not client.enabled():
+            state, text = 'idle', '云端同步未启用'
+        elif client.bound():
+            state, text = 'ok', '已启用 · 已绑定'
+        else:
+            state, text = 'warn', '已启用 · 未绑定（待审批）'
+        self.cloud_page_pill.set_state(state, text)
+        self.cloud_detail.setText(
+            f'目标：{client.endpoint()} · 设备：{client.device_id()}')
+        self.cloud_bound_label.setText(
+            '绑定状态：已绑定' if client.bound() else '绑定状态：未绑定（云端审批后变绿）')
+
+    def _on_cloud_status(self, state: str, note: str) -> None:
+        if not hasattr(self, 'cloud_page_pill'):
+            return
+        self.cloud_page_pill.set_state(state, {
+            'ok': '已连接', 'warn': '可达未绑定',
+            'danger': '连接失败', 'idle': '未启用',
+        }.get(state, '状态未知'))
+        self.cloud_detail.setText(note)
+
+    def _test_cloud(self) -> None:
+        fields = self._read_cloud_fields()
+        self.cloud_test_btn.setEnabled(False)
+        self.cloud_page_pill.set_state('busy', '测试中…')
+        self.cloud_detail.setText('正在连接云端…')
+
+        def job():
+            from sideUI.cloud_sync import build_endpoint, parse_endpoint
+            try:
+                endpoint = build_endpoint(fields['scheme'], fields['host'], fields['port'])
+                parts = parse_endpoint(endpoint)
+                return self.cloud_client.probe(
+                    parts, timeout=5, enabled=fields['enabled'],
+                    secret=fields['secret'] or None)
+            except Exception as exc:  # noqa: BLE001
+                return 'danger', str(exc)
+
+        def done(result):
+            state, note = result
+            self.cloudStatus.emit(state, note)
+            self.cloud_test_btn.setEnabled(True)
+
+        def failed(text):
+            self.cloudStatus.emit('danger', str(text))
+            self.cloud_test_btn.setEnabled(True)
+
+        pool = getattr(self, 'pool', None)
+        if pool is not None:
+            from sideUI.kiosk.workers import run_task
+            run_task(pool, job, done, failed)
+        else:
+            threading.Thread(target=lambda: done(job()), name='cloud-test', daemon=True).start()
+
+    def _save_cloud(self) -> None:
+        fields = self._read_cloud_fields()
+        try:
+            endpoint = self.cloud_client.save(
+                fields['enabled'], fields['scheme'], fields['host'],
+                fields['port'], fields['device_id'], fields['secret'])
+        except Exception as exc:  # noqa: BLE001
+            self.message.emit(f'云端配置保存失败：{exc}', 'error')
+            return
+        self.cloud_secret.clear()
+        self.cloud_secret_state.setText(
+            '密钥：已配置（留空不修改）' if self.cloud_client.secret() else '密钥：未配置')
+        self._refresh_cloud_state()
+        self.message.emit(f'云端配置已保存：{endpoint}', 'ok')
+        # 保存后立即做一次只读探测；不改变绑定状态。
+        self._test_cloud()
+
+    # ------------------------------------------------------------------
     # 系统
     # ------------------------------------------------------------------
     def _build_system(self) -> QWidget:
@@ -1225,7 +1438,8 @@ class AdminConsole(QWidget):
         for i, btn in enumerate(self._nav_buttons):
             btn.setChecked(i == index)
         self.pages.setCurrentIndex(index)
-        titles = ('概览', '人员与模板', '考勤规则', '识别参数', '外观主题', '系统与安全')
+        titles = ('概览', '人员与模板', '考勤规则', '识别参数', '外观主题',
+                  '云端同步', '系统与安全')
         self.title.setText(titles[index] if 0 <= index < len(titles) else '管理中心')
         # 预览要独占设备：只在「参数」页开，切到别的页立刻放掉
         if index == 3:
@@ -1258,8 +1472,12 @@ class AdminConsole(QWidget):
         if getattr(self, '_cam_preview_active', False) and getattr(self, 'cam_preview', None):
             self.cam_preview.set_frame(frame)
 
-    def set_camera_status(self, text: str, ok: bool) -> None:
-        self.camera_pill.set_state('ok' if ok else 'warn', '视频流在线' if ok else '视频流异常')
+    def set_camera_status(self, text: str, ok) -> None:
+        state = ok if isinstance(ok, str) and ok in ('ok', 'warn', 'danger', 'idle') \
+            else ('ok' if ok else 'warn')
+        self.camera_pill.set_state(
+            state, {'ok': '视频流在线', 'warn': '已检测未连接',
+                    'danger': '视频流异常', 'idle': '未检测到摄像头'}.get(state, '视频流异常'))
         self.camera_pill.setToolTip(text)
 
     def set_engine_status(self, text: str, ok: bool) -> None:
@@ -1409,6 +1627,7 @@ class AdminConsole(QWidget):
             f'{self.config.get("Kiosk", "company", "Caos BioGuard")} · '
             f'{self.config.get("Kiosk", "device_id", "EDGE-KIOSK-01")} · '
             f'{LAYOUT_LABELS.get(layout_key, "自动布局")}')
+        self._refresh_cloud_state()
 
     # ------------------------------------------------------------------
     # 操作
@@ -1773,6 +1992,7 @@ class EnrollPanel(QFrame):
                     name = self.name_edit.text().strip()
                     self.console.repo.add_face(name, embedding, crop, quality=quality)
                     self.console.message.emit(f'{name} 已录入人脸模板', 'ok')
+                    self._push_face_to_cloud(name, embedding, crop)
             except Exception as exc:
                 self.capture_btn.setEnabled(True)
                 self._set_status(f'保存失败：{exc}', True)
@@ -1794,6 +2014,25 @@ class EnrollPanel(QFrame):
                 failed(str(exc))
             return
         run_task(pool, job, done, failed)
+
+    def _push_face_to_cloud(self, name: str, embedding: np.ndarray,
+                            crop: Optional[np.ndarray]) -> None:
+        """本机写入成功后再推云端；失败只提示，不回滚本机模板。"""
+        client = self.console.cloud_client
+        if not client.enabled():
+            return
+
+        def job():
+            return client.push_face(
+                name, embedding, crop, metadata={'source': 'admin_console'})
+
+        def done(result) -> None:
+            ok, note = result
+            self.console.message.emit(
+                f'{name} 云端同步：{note}', 'ok' if ok else 'warn')
+
+        threading.Thread(target=lambda: done(job()), name='cloud-push',
+                         daemon=True).start()
 
     def _stop_camera(self) -> None:
         worker = self._camera

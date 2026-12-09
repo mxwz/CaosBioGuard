@@ -1778,27 +1778,55 @@ def settings_conflicts():
 
 @app.route('/settings/database', methods=['GET', 'POST'])
 def settings_database():
-    """Database Settings Page"""
+    """云端数据库设置：默认 SQLite；选择 MySQL 时先测试连接，成功才保存。"""
     user = session.get('user', 'admin')
     if request.method == 'POST':
-        host = request.form.get('db_host')
-        port = request.form.get('db_port')
-        user_db = request.form.get('db_user')
-        password = request.form.get('db_password')
-        database = request.form.get('db_name')
-        
+        backend = (request.form.get('db_backend') or 'sqlite').strip().lower()
+        if backend not in ('sqlite', 'mysql'):
+            flash('数据库后端只能是 SQLite 或 MySQL', 'error')
+            return redirect(url_for('settings_database'))
+        if backend == 'sqlite':
+            config_manager.set_database_backend('sqlite')
+            db_manager.add_admin_log(user, 'settings_update', 'database', 'Backend: sqlite', 'high')
+            flash('已切换到 SQLite；后台重载后生效，不再尝试连接 MySQL', 'success')
+            return redirect(url_for('settings_database'))
+
+        host = (request.form.get('db_host') or '').strip()
+        port = request.form.get('db_port') or '3306'
+        user_db = (request.form.get('db_user') or '').strip()
+        password = request.form.get('db_password') or ''
+        database = (request.form.get('db_name') or '').strip()
+        if not host or not user_db or not database:
+            flash('MySQL 的主机、用户名、数据库名不能为空', 'error')
+            return redirect(url_for('settings_database'))
+
         try:
             port = int(port)
-            config_manager.set_mysql_config(host, user_db, password, database, port)
-            db_manager.add_admin_log(user, 'settings_update', 'database', f'Updated MySQL config: {host}', 'high')
-            flash('Database settings updated successfully', 'success')
-        except ValueError:
-            flash('Invalid port number', 'error')
-            
+        except (TypeError, ValueError):
+            flash('MySQL 端口必须是整数', 'error')
+            return redirect(url_for('settings_database'))
+
+        action = (request.form.get('action') or 'save').strip().lower()
+        ok, message = config_manager.test_mysql_connection(
+            host, user_db, password, database, port)
+        if not ok:
+            flash(f'MySQL 连接失败，未保存：{message}', 'error')
+            return redirect(url_for('settings_database'))
+        if action == 'test':
+            flash('MySQL 连接成功（尚未保存）', 'success')
+            return redirect(url_for('settings_database'))
+
+        config_manager.set_mysql_config(host, user_db, password, database, port)
+        config_manager.set_database_backend('mysql')
+        db_manager.add_admin_log(user, 'settings_update', 'database',
+                                 f'Backend: mysql {host}:{port}/{database}', 'high')
+        flash('MySQL 连接成功并已保存；后台重载后切换到 MySQL', 'success')
         return redirect(url_for('settings_database'))
 
     mysql_config = config_manager.get_mysql_config()
-    return render_template('settings/database.html', mysql_config=mysql_config)
+    backend = config_manager.get_database_backend()
+    return render_template('settings/database.html', mysql_config=mysql_config,
+                           database_backend=backend)
 
 @app.route('/settings/storage', methods=['GET', 'POST'])
 def settings_storage():

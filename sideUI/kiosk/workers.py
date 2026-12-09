@@ -59,6 +59,7 @@ class CameraWorker(QThread):
         self.backend = (backend or '').strip()  # 非空 = 本次运行临时指定，优先于配置
         self._running = False
         self.info = None
+        self.detected = None  # 系统层面是否看到摄像头节点；None=未知
 
     def _options(self) -> Dict[str, Any]:
         """[Camera] 段优先，缺省时沿用旧的 [Kiosk] camera_index。"""
@@ -89,6 +90,14 @@ class CameraWorker(QThread):
         from .camera import open_camera
 
         self._running = True
+        try:
+            from .camera import IS_LINUX, real_video_devices
+            self.detected = bool(real_video_devices()) if IS_LINUX else None
+            if IS_LINUX and not self.detected:
+                from .camera import _picamera2_available
+                self.detected = bool(_picamera2_available())
+        except Exception:
+            self.detected = None
         source = None
         try:
             opts = self._options()

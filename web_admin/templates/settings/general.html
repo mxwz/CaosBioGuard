@@ -66,57 +66,16 @@
 
         <div class="card mt-4">
             <div class="card-header">
-                <i class="fas fa-cloud-upload-alt me-2"></i> 云边同步
+                <i class="fas fa-database me-2"></i> 云端存储
             </div>
             <div class="card-body">
-                <div class="row">
-                    <div class="col-md-3 mb-3">
-                        <label class="form-label fw-bold" for="sync_scheme">协议</label>
-                        <select class="form-select" id="sync_scheme">
-                            <option value="http">http</option>
-                            <option value="https">https</option>
-                        </select>
-                    </div>
-                    <div class="col-md-5 mb-3">
-                        <label class="form-label fw-bold" for="sync_host">云端地址</label>
-                        <input type="text" class="form-control" id="sync_host"
-                               placeholder="localhost">
-                        <div class="form-text">同机部署填 <code>localhost</code>；外部云端填公网 IP 或域名。</div>
-                    </div>
-                    <div class="col-md-4 mb-3">
-                        <label class="form-label fw-bold" for="sync_port">端口</label>
-                        <input type="number" class="form-control" id="sync_port"
-                               min="1" max="65535" value="6100" placeholder="6100">
-                        <div class="form-text">默认 <code>6100</code>；反向代理 HTTPS 通常是 <code>443</code>。</div>
-                    </div>
+                <p class="mb-2">云端默认使用 SQLite；需要 MySQL 时到
+                    <a href="{{ url_for('settings_database') }}">数据库配置</a> 选择后端、测试连接并保存。
+                </p>
+                <div class="form-text">
+                    边缘端不再使用这个 Web 后台。边缘的云端地址、设备 ID 和同步开关，
+                    在边缘机“长按管理员按钮”进入的管理台 → 云端同步里配置。
                 </div>
-                <div class="alert alert-light border py-2 small mb-3">
-                    边缘端通过这个地址连接云端后台：同机默认 <code>http://localhost:6100</code>；
-                    如果云端在另一台机器或公网，改成对应 IP/域名和端口，协议按实际填写。保存后地址会立即用于写代理，
-                    命令轮询线程也会在下一轮重新读取。
-                </div>
-                <div class="row">
-                    <div class="col-md-6 mb-3">
-                        <label class="form-label fw-bold" for="sync_device">设备 ID</label>
-                        <input type="text" class="form-control" id="sync_device" placeholder="caos-terminal-01">
-                    </div>
-                    <div class="col-md-6 mb-3">
-                        <label class="form-label fw-bold" for="sync_secret">HMAC 密钥</label>
-                        <input type="password" class="form-control" id="sync_secret"
-                               placeholder="留空表示不修改">
-                    </div>
-                </div>
-                <div class="form-check mb-3">
-                    <input class="form-check-input" type="checkbox" id="sync_generate">
-                    <label class="form-check-label" for="sync_generate">
-                        重新生成密钥（端侧需重启后生效）
-                    </label>
-                </div>
-                <button class="btn btn-primary" type="button" onclick="saveSyncSettings()">
-                    <i class="fas fa-save me-2"></i> 保存云边配置
-                </button>
-                <span id="sync_state" class="ms-3 text-muted"></span>
-                <div class="form-text mt-2" id="sync_stats"></div>
                 <a class="btn btn-outline-warning btn-sm mt-3" href="{{ url_for('settings_conflicts') }}">
                     <i class="fas fa-code-branch me-1"></i> 云边冲突处理
                 </a>
@@ -190,47 +149,6 @@ async function applyLocalCameraResolution() {
 }
 
 loadLocalCamera(false);
-
-async function loadSyncSettings() {
-    const resp = await fetch('/api/sync/settings');
-    if (!resp.ok) return;
-    const data = await resp.json();
-    document.getElementById('sync_scheme').value = data.scheme || 'http';
-    document.getElementById('sync_host').value = data.host || 'localhost';
-    document.getElementById('sync_port').value = data.port || 6100;
-    window.syncPath = data.path || '/api/sync/events';
-    document.getElementById('sync_device').value = data.device_id || '';
-    document.getElementById('sync_state').textContent =
-        data.has_secret ? ('密钥已配置 ' + (data.secret_hint || '')) : '尚未配置密钥';
-    const inbox = data.inbox || {};
-    document.getElementById('sync_stats').textContent = '已接收事件：' + (inbox.total || 0);
-}
-async function saveSyncSettings() {
-    const payload = {
-        scheme: document.getElementById('sync_scheme').value,
-        host: document.getElementById('sync_host').value.trim(),
-        port: document.getElementById('sync_port').value,
-        path: window.syncPath || '/api/sync/events',
-        device_id: document.getElementById('sync_device').value.trim(),
-        generate_secret: document.getElementById('sync_generate').checked,
-    };
-    const secret = document.getElementById('sync_secret').value.trim();
-    if (secret) payload.secret = secret;
-    const resp = await fetch('/api/sync/settings', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(payload)
-    });
-    const data = await resp.json();
-    document.getElementById('sync_state').textContent =
-        resp.ok ? ('已保存，' + (data.has_secret ? '密钥已配置' : '缺少密钥'))
-                : ('保存失败：' + (data.message || resp.status));
-    if (resp.ok) {
-        document.getElementById('sync_secret').value = '';
-        document.getElementById('sync_generate').checked = false;
-    }
-    loadSyncSettings();
-}
-loadSyncSettings();
 </script>
 {% endblock %}
 

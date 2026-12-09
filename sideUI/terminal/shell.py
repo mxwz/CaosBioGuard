@@ -46,8 +46,8 @@ class TerminalWindow(QMainWindow):
 
     # 跟踪线程 → UI：框、帧序号、该帧时间戳
     trackedBox = Signal(object, int, float)
-    # 云边探测线程 → UI：是否连通、说明
-    cloudProbe = Signal(bool, str)
+    # 云边探测线程 → UI：ok / warn / danger / idle + 说明
+    cloudProbe = Signal(str, str)
 
     def __init__(self, config: Optional[TerminalConfig] = None,
                  layout: Optional[str] = None,
@@ -234,6 +234,7 @@ class TerminalWindow(QMainWindow):
             self.console.purposeChanged.connect(self.set_purpose)
             self.console.subjectsChanged.connect(self._on_subjects_changed)
             self.console.message.connect(self.toast_message)
+            self.console.cloudStatus.connect(self._on_cloud_status)
             self.console.pool = self._pool
             self.console.model_provider = lambda: getattr(self._inference, '_model', None)
             self.stack.addWidget(self.console)
@@ -896,18 +897,23 @@ class TerminalWindow(QMainWindow):
             camera.stop()
         self._start_demo()
 
-    def _on_camera_status(self, text: str, ok: bool) -> None:
+    def _on_camera_status(self, text: str, ok) -> None:
         if self._suspended:
             # 管理台已经主动释放摄像头，停止/中断信号不应再触发演示流兜底
             return
         sender = self.sender()
         if sender is self._camera and self._demo is not None and not ok and '停止' in text:
             return
-        self.view.set_camera_status(text, ok)
+        if ok:
+            state = 'ok'
+        else:
+            detected = getattr(sender, 'detected', None)
+            state = 'idle' if detected is False else 'warn'
+        self.view.set_camera_status(text, state)
         if self.console is not None:
-            self.console.set_camera_status(text, ok)
+            self.console.set_camera_status(text, state)
         if self._loading is not None:
-            self._set_loading_status('正在连接摄像头…' if ok is False and '连接' in text else text)
+            self._set_loading_status('正在连接摄像头…' if not ok and '连接' in text else text)
         if not ok and sender is self._camera and any(k in text for k in ('不可用', '中断', '异常')):
             self._demo_kick.start(200)
 
@@ -961,39 +967,30 @@ class TerminalWindow(QMainWindow):
                 self.view.set_detection(None)
 
     def _probe_cloud(self) -> None:
-        """云边服务灯：探 [Sync] endpoint 那台服务（默认本机回环 127.0.0.1:6100）。
+        """云边灯：按 AdminConsole 的云端地址探测，区分未启用/不可达/未绑定/已连接。"""
+        from sideUI.cloud_sync import CloudSyncClient
 
-        一体化部署里“云”就是同机跑的管理服务：端侧走回环，管理服务监听 0.0.0.0
-        供外部访问。探活用 /api/health，比之前的 3306 更贴近真实链路。
-        """
-        endpoint = (self.config.get('Sync', 'endpoint', '')
-                    or 'http://127.0.0.1:6100/api/sync/events').strip()
-        try:
-            from urllib.parse import urlparse
-            parsed = urlparse(endpoint)
-            base = f'{parsed.scheme}://{parsed.netloc}'
-        except Exception:
-            base = 'http://127.0.0.1:6100'
-        label = base.replace('http://', '').replace('https://', '')
+        client = CloudSyncClient(self.config)
+        if not client.enabled():
+            self.cloudProbe.emit('idle', '云端同步未启用')
+            return
 
         def job() -> None:
-            import urllib.request
             try:
-                with urllib.request.urlopen(base + '/api/health', timeout=2.0) as resp:
-                    ok = 200 <= resp.status < 300
-                self.cloudProbe.emit(ok, f'{label} ' + ('已连接' if ok else '响应异常'))
-            except Exception as exc:
-                self.cloudProbe.emit(False, f'{label} 不可达（{exc}）')
+                state, note = client.probe(timeout=3)
+            except Exception as exc:  # noqa: BLE001
+                state, note = 'danger', f'云端不可达（{exc}）'
+            self.cloudProbe.emit(state, note)
 
         import threading
         threading.Thread(target=job, name='cloud-probe', daemon=True).start()
 
-    def _on_cloud_status(self, ok: bool, note: str) -> None:
+    def _on_cloud_status(self, state: str, note: str) -> None:
         if getattr(self, 'view', None) is not None:
-            self.view.set_cloud_status(note, ok)
+            self.view.set_cloud_status(note, state)
         if getattr(self, '_cloud_note', None) != note:
             self._cloud_note = note
-            print(f'[cloud] {"已连接" if ok else "未连接"} · {note}', flush=True)
+            print(f'[cloud] {state} · {note}', flush=True)
 
     def _box_iou(self, bbox) -> float:
         a = self._last_box
