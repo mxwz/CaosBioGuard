@@ -42,3 +42,14 @@ def test_save_switches_endpoint_and_clears_bound(tmp_path: Path) -> None:
     config.set('Sync', 'bound', 'true')
     client.save(True, 'http', '10.0.0.2', 6100, 'edge-a')
     assert client.bound() is True
+
+
+def test_push_requires_cloud_approval(tmp_path: Path) -> None:
+    import numpy as np
+
+    config = KioskConfig(tmp_path / 'config.ini')
+    config.set('Cloud', 'enabled', 'true')
+    client = CloudSyncClient(config)
+    ok, message = client.push_face('测试', np.ones(8, dtype=np.float32))
+    assert ok is False
+    assert '待审批' in message

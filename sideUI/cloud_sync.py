@@ -209,6 +209,8 @@ class CloudSyncClient:
         """把人脸推到云端；失败返回原因，本机数据不回滚。"""
         if not self.enabled():
             return False, '云端同步未启用'
+        if not self.bound():
+            return False, '云端未绑定（待审批），本机模板已保存'
         target = self.parts()
         vec = np.asarray(embedding, dtype=np.float32).reshape(-1)
         if vec.size == 0 or not np.isfinite(vec).all():
