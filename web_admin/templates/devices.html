@@ -27,6 +27,8 @@
                         <tr>
                             <th>设备</th>
                             <th>稳定 UID</th>
+                            <th>公钥指纹</th>
+                            <th>机器指纹</th>
                             <th>状态</th>
                             <th>首次请求</th>
                             <th>最后请求</th>
@@ -38,6 +40,8 @@
                         <tr>
                             <td>{{ item.device_id }}</td>
                             <td><code class="small">{{ item.uid or '—' }}</code></td>
+                            <td><code class="small">{{ item.pubkey_short or '—' }}</code></td>
+                            <td><code class="small">{{ item.hardware_short or '—' }}</code></td>
                             <td>
                                 {% if item.status == 'approved' %}
                                 <span class="badge bg-success">白名单</span>
@@ -85,7 +89,7 @@
                         </tr>
                         {% else %}
                         <tr>
-                            <td colspan="6" class="text-center text-muted">暂无边缘接入请求</td>
+                            <td colspan="8" class="text-center text-muted">暂无边缘接入请求</td>
                         </tr>
                         {% endfor %}
                     </tbody>

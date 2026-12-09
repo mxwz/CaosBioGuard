@@ -77,7 +77,8 @@ def _normalize(item: dict, now: float | None = None) -> bool:
     return changed
 
 
-def touch(device_id: str, uid: str = '') -> str:
+def touch(device_id: str, uid: str = '', pubkey: str = '',
+          hardware: str = '') -> str:
     """登记一次接入请求，返回当前审批状态；不会重置已批准的名单。
 
     uid 是稳定身份；旧数据没有 uid 时用 device_id 当 key。若同一 device_id
@@ -117,6 +118,10 @@ def touch(device_id: str, uid: str = '') -> str:
                 item['device_id'] = device_id
             if uid:
                 item['uid'] = uid
+        if pubkey and not item.get('pubkey'):
+            item['pubkey'] = pubkey
+        if hardware and not item.get('hardware'):
+            item['hardware'] = hardware
         _normalize(item, now)
         _save(data)
         status = str(item.get('status') or 'pending')
@@ -136,6 +141,12 @@ def status(device_id: str, uid: str = '') -> str:
     _normalize(item)
     value = str(item.get('status') or 'pending')
     return value if value in _STATUSES else 'pending'
+
+
+def get(key: str) -> dict:
+    with _LOCK:
+        item = _load().get((key or '').strip())
+    return dict(item) if item else {}
 
 
 def set_status(key: str, new_status: str, silent_seconds: int = SILENT_SECONDS) -> bool:
@@ -187,5 +198,8 @@ def all_devices() -> List[dict]:
                 item['silent_until_text'] = _stamp(float(until))
             except (TypeError, ValueError):
                 item['silent_until_text'] = ''
+        pubkey = str(item.get('pubkey') or '')
+        item['pubkey_short'] = pubkey[:16] + '…' if len(pubkey) > 16 else pubkey
+        item['hardware_short'] = str(item.get('hardware') or '')[:16]
     rows.sort(key=lambda row: str(row.get('last_seen') or ''), reverse=True)
     return rows

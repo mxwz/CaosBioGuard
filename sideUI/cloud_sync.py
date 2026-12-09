@@ -126,6 +126,12 @@ class CloudSyncClient:
             self.config.set('Identity', 'created_at', str(int(time.time())))
         return value
 
+    def identity(self):
+        if not hasattr(self, '_identity'):
+            from sideUI.device_identity import DeviceIdentity
+            self._identity = DeviceIdentity(self.config)
+        return self._identity
+
     def bound(self) -> bool:
         return self._bool('Sync', 'bound', False)
 
@@ -171,15 +177,15 @@ class CloudSyncClient:
         request = requests.Request(method, url, headers=headers,
                                    data=data, files=files, params=params)
         prepared = requests.Session().prepare_request(request)
+        body = prepared.body
+        if body is None:
+            body = b''
+        elif isinstance(body, str):
+            body = body.encode('utf-8')
+        elif not isinstance(body, bytes):
+            body = bytes(body)
         secret = self.secret() if secret_override is None else secret_override
         if secret:
-            body = prepared.body
-            if body is None:
-                body = b''
-            elif isinstance(body, str):
-                body = body.encode('utf-8')
-            elif not isinstance(body, bytes):
-                body = bytes(body)
             timestamp = str(time.time())
             signature = hmac.new(
                 secret.encode('utf-8'),
@@ -188,6 +194,18 @@ class CloudSyncClient:
             ).hexdigest()
             prepared.headers['X-Sync-Timestamp'] = timestamp
             prepared.headers['X-Sync-Signature'] = signature
+
+        # 设备身份签名：UID + 公钥 + 机器指纹 + 私钥签名，四者一起证明“同一台设备”。
+        identity = self.identity()
+        uid = self.uid()
+        device_timestamp = str(time.time())
+        device_signature = identity.sign_b64(
+            f'{uid}.{device_timestamp}.'.encode('utf-8'))
+        prepared.headers['X-Device-UID'] = uid
+        prepared.headers['X-Device-PubKey'] = identity.public_key_b64()
+        prepared.headers['X-Device-Hardware'] = identity.hardware_fingerprint()
+        prepared.headers['X-Device-Timestamp'] = device_timestamp
+        prepared.headers['X-Device-Signature'] = device_signature
         return requests.Session().send(prepared, timeout=timeout)
 
     def probe(self, parts: Optional[EndpointParts] = None,

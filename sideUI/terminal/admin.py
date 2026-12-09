@@ -1183,6 +1183,15 @@ class AdminConsole(QWidget):
         self._load_cloud_fields()
         return page
 
+    def _identity_text(self) -> str:
+        client = self.cloud_client
+        try:
+            identity = client.identity()
+            return (f'稳定 UID：{client.uid()}\n'
+                    f'公钥：{identity.key_id()} · 机器：{identity.hardware_fingerprint()[:16]}')
+        except Exception as exc:  # noqa: BLE001
+            return f'稳定 UID：{client.uid()} · 身份密钥异常：{exc}'
+
     def _reset_cloud_display_id(self) -> None:
         """只改显示名；稳定 UID 不变，因此不用重新审批。"""
         import uuid
@@ -1196,7 +1205,7 @@ class AdminConsole(QWidget):
         self.cloud_host.setText(parts.host)
         self.cloud_port.setValue(parts.port)
         self.cloud_device.setText(self.cloud_client.device_id())
-        self.cloud_uid.setText(f'稳定 UID：{self.cloud_client.uid()}')
+        self.cloud_uid.setText(self._identity_text())
         self.cloud_enabled_check.setChecked(self.cloud_client.enabled())
         self.cloud_secret.clear()
         self.cloud_secret_state.setText(
@@ -1227,7 +1236,7 @@ class AdminConsole(QWidget):
         self.cloud_page_pill.set_state(state, text)
         self.cloud_detail.setText(
             f'目标：{client.endpoint()} · 设备：{client.device_id()}')
-        self.cloud_uid.setText(f'稳定 UID：{client.uid()}')
+        self.cloud_uid.setText(self._identity_text())
         self.cloud_bound_label.setText(
             '绑定状态：已绑定' if client.bound() else '绑定状态：未绑定（云端审批后变绿）')
 

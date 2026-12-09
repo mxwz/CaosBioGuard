@@ -4,6 +4,7 @@ import logging
 import hmac
 import secrets
 import hashlib
+import base64
 import time
 from functools import wraps
 from datetime import timedelta
@@ -186,6 +187,8 @@ app.register_blueprint(create_mobile_blueprint(config_manager, db_manager, BASE_
 # 边缘机位只读服务：云端远程「检测机位 + 看快照」的数据来源，由边缘单元提供
 from web_admin.edge_camera import create_edge_camera_blueprint
 from web_admin import cloud_devices
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.exceptions import InvalidSignature
 app.register_blueprint(create_edge_camera_blueprint(config_manager, BASE_DIR))
 
 # 注册中心：统一登记并管理三类注册器（通知渠道 / 人脸存储后端 / Agent 工具）
@@ -292,6 +295,51 @@ def _valid_sync_signature() -> bool:
         return hmac.compare_digest(signature, expected)
     except (TypeError, ValueError):
         return False
+
+
+def _valid_device_signature(uid: str, pubkey: str, timestamp: str,
+                            signature: str) -> bool:
+    if not uid or not pubkey or not timestamp or not signature:
+        return False
+    try:
+        if abs(time.time() - float(timestamp)) > 300:
+            return False
+        raw = base64.b64decode(pubkey, validate=True)
+        public = Ed25519PublicKey.from_public_bytes(raw)
+        payload = f'{uid}.{timestamp}.'.encode('utf-8')
+        public.verify(base64.b64decode(signature, validate=True), payload)
+        return True
+    except (InvalidSignature, ValueError, TypeError):
+        return False
+
+
+def _device_access() -> tuple[str, bool, str]:
+    """校验设备身份，返回 (状态, 是否可信, 原因)。
+
+    pending 阶段只要能把 UID/公钥/机器指纹登记上来；approved 阶段必须
+    同时满足：公钥未变、机器指纹未变、请求签名有效。
+    """
+    uid = (request.headers.get('X-Device-UID') or '').strip()
+    if not uid:
+        return 'legacy', True, 'legacy'
+    device_id = (request.args.get('device_id') or request.form.get('device_id')
+                 or request.headers.get('X-Device-ID') or '').strip()
+    pubkey = (request.headers.get('X-Device-PubKey') or '').strip()
+    hardware = (request.headers.get('X-Device-Hardware') or '').strip()
+    state = cloud_devices.touch(device_id or uid, uid=uid,
+                                pubkey=pubkey, hardware=hardware)
+    record = cloud_devices.get(uid)
+    if state != 'approved':
+        return state, True, state
+    if not record.get('pubkey') or record.get('pubkey') != pubkey:
+        return state, False, 'device public key mismatch'
+    if not record.get('hardware') or record.get('hardware') != hardware:
+        return state, False, 'device hardware mismatch'
+    timestamp = (request.headers.get('X-Device-Timestamp') or '').strip()
+    signature = (request.headers.get('X-Device-Signature') or '').strip()
+    if not _valid_device_signature(uid, pubkey, timestamp, signature):
+        return state, False, 'invalid device signature'
+    return state, True, 'ok'
 
 
 def require_bearer(kind: str = 'sync'):
@@ -2145,8 +2193,10 @@ def api_face_sync_push():
             logger.error('Missing name')
             return jsonify({'message': 'Missing name'}), 400
         access_key = device_uid or device_id
-        if not access_key or cloud_devices.status(access_key) != 'approved':
-            return jsonify({'message': 'device not approved'}), 403
+        access_status, trusted, reason = _device_access()
+        if (not access_key or access_status != 'approved' or not trusted):
+            return jsonify({'message': reason if access_status == 'approved'
+                            else 'device not approved'}), 403
             
         import json
         try:
@@ -2348,10 +2398,9 @@ def api_face_sync_meta():
     try:
         request_device_id = request.args.get('device_id')
         request_uid = (request.args.get('uid') or '').strip()
-        access_status = 'pending'
-        if request_device_id or request_uid:
-            access_status = cloud_devices.touch(request_device_id or request_uid,
-                                                uid=request_uid)
+        access_status, trusted, reason = _device_access()
+        if access_status == 'approved' and not trusted:
+            return jsonify({'message': reason}), 401
         meta = db_manager.get_face_meta(request_device_id)
         resp = jsonify(meta)
         resp.headers['X-Device-Status'] = access_status
