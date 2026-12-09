@@ -1002,6 +1002,9 @@ def main() -> int:
     app.setApplicationName('Caos BioGuard Kiosk')
     app.setStyle('Fusion')
     config = KioskConfig()
+    from sideUI.cursor_autohide import CursorAutoHide
+    app._cursor_autohide = CursorAutoHide(
+        app, config.get_int('UI', 'cursor_hide_timeout_ms', 5000))
     THEME_MANAGER.apply(app, config.get('UI', 'theme', 'obsidian'))
     window = KioskWindow()
     fullscreen = (config.get_bool('Startup', 'force_fullscreen', True)

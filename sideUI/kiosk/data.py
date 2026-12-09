@@ -44,7 +44,8 @@ class KioskConfig:
         self._defaults()
 
     def _defaults(self) -> None:
-        self._ensure('UI', {'theme': 'obsidian', 'app': 'terminal'})
+        self._ensure('UI', {'theme': 'obsidian', 'app': 'terminal',
+                            'cursor_hide_timeout_ms': '5000'})
         self._ensure('Kiosk', {
             'camera_index': '0',
             'fullscreen': '1',

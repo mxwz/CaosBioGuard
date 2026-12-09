@@ -35,7 +35,8 @@ EDGE_SECTIONS: Dict[str, Dict[str, str]] = {
         'company': 'Caos BioGuard',
         'admin_pin': '',
     },
-    'UI': {'theme': 'obsidian', 'app': 'terminal'},
+    'UI': {'theme': 'obsidian', 'app': 'terminal',
+           'cursor_hide_timeout_ms': '5000'},
     'Camera': {
         'backend': 'auto',
         'index': '0',

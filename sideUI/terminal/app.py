@@ -65,6 +65,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     app.setStyle('Fusion')
 
     config = TerminalConfig(Path(args.config) if args.config else None)
+    from sideUI.cursor_autohide import CursorAutoHide
+    app._cursor_autohide = CursorAutoHide(
+        app, config.get_int('UI', 'cursor_hide_timeout_ms', 5000))
     if args.entry:
         config.set('Terminal', 'entry', args.entry)
     if args.gesture:
