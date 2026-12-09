@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 import json
 import os
 import socket
@@ -217,6 +218,38 @@ def _write_block(reason: str) -> None:
         pass
 
 
+def _ensure_edge_sync_token(timeout: float = 8.0) -> None:
+    """同机部署时，把云端生成的 token 复制到 edge.ini 的 [Sync] token。
+
+    新装机器第一次启动时，cloud.ini 的 [WebAdmin] token 由 Web 后台生成；
+    edge.ini 不能一直空着，否则边缘 probe 会 401。独立边缘机没有本机
+    cloud.ini，仍需管理员手工填 token。
+    """
+    edge_path = edge_config_path()
+    cloud_path = cloud_config_path()
+    if not edge_path.exists() or not cloud_path.exists():
+        return
+    edge = configparser.ConfigParser()
+    edge.read(edge_path, encoding='utf-8')
+    if str(edge.get('Sync', 'token', fallback='')).strip():
+        return
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        cloud = configparser.ConfigParser()
+        cloud.read(cloud_path, encoding='utf-8')
+        token = str(cloud.get('WebAdmin', 'token', fallback='')).strip()
+        if token:
+            if not edge.has_section('Sync'):
+                edge.add_section('Sync')
+            edge.set('Sync', 'token', token)
+            with open(edge_path, 'w', encoding='utf-8') as fh:
+                edge.write(fh)
+            print('[launch] 已把 cloud.ini 的 Web token 同步到 edge.ini [Sync] token', flush=True)
+            return
+        time.sleep(0.5)
+
+
 def run_ui(kind: str, skip_layout_chooser: bool = False) -> int:
     # 只有开机自启（无人值守）才跳过“首次布局选择”；手动/部署启动保留首启向导，
     # 否则新设备第一次上电永远见不到布局选择页。
@@ -281,6 +314,8 @@ def main() -> int:
     # 云端服务需要后台；边缘服务需要本地后台（除非明确 --no-web）。
     need_web = has_cloud or (has_edge and not args.no_web)
     web_proc = start_web_admin(port) if need_web else None
+    if has_edge and web_proc is not None:
+        _ensure_edge_sync_token()
     holder = {'proc': web_proc}
     stop = threading.Event()
     if web_proc is not None:
