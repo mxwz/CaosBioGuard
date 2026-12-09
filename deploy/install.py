@@ -148,6 +148,14 @@ def ensure_config() -> None:
     else:
         print('[ok] config.ini 无需改动')
 
+    # 物理拆分：旧现场自动补 edge.ini / cloud.ini；已存在则不覆盖。
+    try:
+        from deploy.split_config import split
+        split(path, ROOT / 'edge.ini', ROOT / 'cloud.ini', force=False)
+    except SystemExit as exc:
+        # 已拆分过的现场会走到这里，不是错误
+        print(f'[ok] {exc}')
+
 
 def check_deps() -> list:
     missing = []

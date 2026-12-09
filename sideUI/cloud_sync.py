@@ -141,6 +141,7 @@ class CloudSyncClient:
 
     def token(self) -> str:
         return (os.environ.get('CAOS_SYNC_TOKEN', '').strip()
+                or self._value('Sync', 'token')
                 or self._value('Security', 'sync_token')
                 or self._value('WebAdmin', 'token'))
 

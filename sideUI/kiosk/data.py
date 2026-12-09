@@ -29,7 +29,14 @@ class KioskConfig:
     def __init__(self, path: Optional[Path] = None):
         import configparser
         self._lock = threading.RLock()
-        self.path = Path(path or (ROOT / 'config.ini'))
+        if path is None:
+            env_path = os.environ.get('CAOS_EDGE_CONFIG', '').strip()
+            if env_path:
+                path = Path(env_path)
+            else:
+                from config_paths import edge_config_path
+                path = edge_config_path()
+        self.path = Path(path)
         self._parser = configparser.ConfigParser()
         if self.path.exists():
             self._parser.read(self.path, encoding='utf-8')

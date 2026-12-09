@@ -196,7 +196,8 @@ class DeploymentProfile:
 if __name__ == '__main__':
     import json
     from managers import ConfigManager
+    from config_paths import node_config_path
 
-    current = DeploymentProfile.from_config(ConfigManager())
+    current = DeploymentProfile.from_config(ConfigManager(str(node_config_path())))
     print(json.dumps(current.to_dict(), ensure_ascii=False, indent=2))
     raise SystemExit(0 if current.ok else 1)

@@ -33,8 +33,9 @@ def main() -> int:
 
     from deployment import DeploymentProfile
     from managers import ConfigManager
+    from config_paths import node_config_path
 
-    profile = DeploymentProfile.from_config(ConfigManager())
+    profile = DeploymentProfile.from_config(ConfigManager(str(node_config_path())))
     data = profile.to_dict()
 
     if args.json:

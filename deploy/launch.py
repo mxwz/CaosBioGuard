@@ -51,10 +51,21 @@ def _port_open(port: int, host: str = '127.0.0.1', timeout: float = 0.4) -> bool
 
 
 def _read_config():
-    """只读两三个键，用标准库 configparser，避免启动器把 cv2/onnxruntime 拉起来。"""
+    """只读节点/边缘配置，用标准库 configparser，避免启动器把 cv2/onnxruntime 拉起来。"""
     import configparser
+    from config_paths import node_config_path
     parser = configparser.ConfigParser()
-    path = ROOT / 'config.ini'
+    path = node_config_path()
+    if path.exists():
+        parser.read(path, encoding='utf-8')
+    return parser
+
+
+def _read_cloud_config():
+    import configparser
+    from config_paths import cloud_config_path
+    parser = configparser.ConfigParser()
+    path = cloud_config_path()
     if path.exists():
         parser.read(path, encoding='utf-8')
     return parser
@@ -73,7 +84,7 @@ def _face_store_mode_signature() -> tuple[bool, bool]:
     face_store 在 web_admin 启动时绑定，运行中切模式必须重启后台才能生效。
     启动器用这个签名做“改完配置自动重启”，避免用户手工杀进程。
     """
-    parser = _read_config()
+    parser = _read_cloud_config()
     enabled = _value(parser, 'Cloud', 'enabled', 'false').strip().lower() in {
         '1', 'true', 'yes', 'on'
     }
@@ -101,6 +112,8 @@ def start_web_admin(port: int) -> subprocess.Popen | None:
     env.setdefault('FLASK_ENV', 'production')
     env['FLASK_PORT'] = str(port)
     env['PYTHONUNBUFFERED'] = '1'
+    from config_paths import cloud_config_path
+    env['CAOS_CONFIG_PATH'] = str(cloud_config_path())
     proc = subprocess.Popen([sys.executable, '-m', 'web_admin.app'], cwd=str(ROOT),
                             env=env, stdout=log, stderr=subprocess.STDOUT,
                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -249,7 +262,7 @@ def main() -> int:
     if not has_edge:
         kind = 'web'
     try:
-        port = int(_value(config, 'WebAdmin', 'port', '6100'))
+        port = int(_value(_read_cloud_config(), 'WebAdmin', 'port', '6100'))
     except ValueError:
         port = 6100
 
