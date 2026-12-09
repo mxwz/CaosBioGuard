@@ -50,3 +50,20 @@ def test_block_and_release(tmp_path: Path, monkeypatch) -> None:
     assert cloud_devices.status('uid-c') == 'blocked'
     assert cloud_devices.release('uid-c') is True
     assert cloud_devices.status('uid-c') == 'pending'
+
+
+def test_enrollment_records_pubkey_and_hardware(tmp_path: Path, monkeypatch) -> None:
+    target = tmp_path / 'cloud_devices.json'
+    monkeypatch.setattr(cloud_devices, '_registry_path', lambda: target)
+
+    cloud_devices.touch('edge-d', uid='uid-d', pubkey='PUB', hardware='HW')
+    row = cloud_devices.get('uid-d')
+    assert row['pubkey'] == 'PUB'
+    assert row['hardware'] == 'HW'
+
+    # 已登记的公钥/指纹不能被后续请求悄悄覆盖
+    cloud_devices.touch('edge-d', uid='uid-d', pubkey='OTHER', hardware='OTHER-HW')
+    row = cloud_devices.get('uid-d')
+    assert row['pubkey'] == 'PUB'
+    assert row['hardware'] == 'HW'
+
