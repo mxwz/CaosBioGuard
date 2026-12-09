@@ -810,16 +810,32 @@ def device_management():
 
 @app.route('/devices/approval/<device_id>/<action>', methods=['POST'])
 def decide_device_access(device_id, action):
-    """边缘接入审批：approve / reject。只改门禁名单，不直接改边缘配置。"""
-    mapping = {'approve': 'approved', 'reject': 'rejected'}
-    if action not in mapping:
+    """边缘接入审批：白名单 / 静默 24h / 黑名单 / 移出后重新申请。"""
+    current = cloud_devices.status(device_id)
+    if action == 'approve':
+        if current == 'blocked':
+            flash('该设备在黑名单，请先移出黑名单再批准', 'error')
+            return redirect(url_for('device_management'))
+        cloud_devices.set_status(device_id, 'approved')
+        note = '已加入白名单'
+    elif action == 'reject':
+        cloud_devices.set_status(device_id, 'silent')
+        note = '已拒绝，进入 24 小时静默名单'
+    elif action == 'block':
+        if current == 'approved':
+            flash('该设备在白名单，请先移出白名单再加入黑名单', 'error')
+            return redirect(url_for('device_management'))
+        cloud_devices.set_status(device_id, 'blocked')
+        note = '已加入黑名单'
+    elif action == 'release':
+        cloud_devices.release(device_id)
+        note = '已移出名单，回到待审批'
+    else:
         flash('未知审批动作', 'error')
         return redirect(url_for('device_management'))
-    cloud_devices.set_status(device_id, mapping[action])
     user = session.get('user', 'admin')
-    db_manager.add_admin_log(user, f'device_{action}', device_id,
-                             f'Device access {mapping[action]}', 'high')
-    flash(f'设备 {device_id} 已{"批准" if action == "approve" else "拒绝"}', 'success')
+    db_manager.add_admin_log(user, f'device_{action}', device_id, note, 'high')
+    flash(f'设备 {device_id} {note}', 'success')
     return redirect(url_for('device_management'))
 
 @app.route('/devices/delete/<device_id>', methods=['POST'])
@@ -2123,11 +2139,13 @@ def api_face_sync_push():
         list_type = request.form.get('list_type', 'white')
         metadata_str = request.form.get('metadata', '{}')
         device_id = request.form.get('device_id')
+        device_uid = (request.form.get('uid') or '').strip()
         
         if not name:
             logger.error('Missing name')
             return jsonify({'message': 'Missing name'}), 400
-        if not device_id or cloud_devices.status(device_id) != 'approved':
+        access_key = device_uid or device_id
+        if not access_key or cloud_devices.status(access_key) != 'approved':
             return jsonify({'message': 'device not approved'}), 403
             
         import json
@@ -2329,13 +2347,17 @@ def api_face_sync_meta():
     """
     try:
         request_device_id = request.args.get('device_id')
+        request_uid = (request.args.get('uid') or '').strip()
         access_status = 'pending'
-        if request_device_id:
-            access_status = cloud_devices.touch(request_device_id)
+        if request_device_id or request_uid:
+            access_status = cloud_devices.touch(request_device_id or request_uid,
+                                                uid=request_uid)
         meta = db_manager.get_face_meta(request_device_id)
         resp = jsonify(meta)
         resp.headers['X-Device-Status'] = access_status
         resp.headers['X-Device-Bound'] = '1' if access_status == 'approved' else '0'
+        if request_uid:
+            resp.headers['X-Device-UID'] = request_uid
         return resp
     except Exception as e:
         logger.error(f"Sync Meta Error: {e}")

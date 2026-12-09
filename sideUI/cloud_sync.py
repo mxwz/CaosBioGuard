@@ -16,6 +16,7 @@ import hmac
 import json
 import os
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlparse
@@ -116,6 +117,15 @@ class CloudSyncClient:
     def device_id(self) -> str:
         return self._value('Sync', 'device_id') or self._value('Kiosk', 'device_id', 'EDGE-KIOSK-01')
 
+    def uid(self) -> str:
+        """稳定设备身份；只在首次生成，重置 device_id 不会改变它。"""
+        value = self._value('Identity', 'uid')
+        if not value:
+            value = uuid.uuid4().hex
+            self.config.set('Identity', 'uid', value)
+            self.config.set('Identity', 'created_at', str(int(time.time())))
+        return value
+
     def bound(self) -> bool:
         return self._bool('Sync', 'bound', False)
 
@@ -192,7 +202,8 @@ class CloudSyncClient:
         try:
             resp = self._signed_request(
                 'GET', f'{target.base}/api/face/sync/meta',
-                params={'device_id': self.device_id()}, timeout=timeout,
+                params={'device_id': self.device_id(), 'uid': self.uid()},
+                timeout=timeout,
                 secret_override=secret,
             )
         except Exception as exc:  # noqa: BLE001
@@ -208,8 +219,10 @@ class CloudSyncClient:
             if self.bound() != approved:
                 self.set_bound(approved)
         if not self.bound():
-            if access == 'rejected':
-                return 'warn', f'{target.base} 可达 · 接入被拒绝'
+            if access == 'blocked':
+                return 'warn', f'{target.base} 可达 · 已拉黑'
+            if access == 'silent':
+                return 'warn', f'{target.base} 可达 · 已拒绝（静默 24h）'
             return 'warn', f'{target.base} 可达 · 未绑定（待审批）'
         return 'ok', f'{target.base} 已连接'
 
@@ -233,6 +246,7 @@ class CloudSyncClient:
             'list_type': list_type or 'white',
             'metadata': json.dumps(metadata or {}, ensure_ascii=False),
             'device_id': self.device_id(),
+            'uid': self.uid(),
             'embedding': base64.b64encode(vec.tobytes()).decode('ascii'),
         }
         files = None

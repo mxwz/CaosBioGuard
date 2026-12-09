@@ -1134,10 +1134,19 @@ class AdminConsole(QWidget):
         self.cloud_secret_state = QLabel('密钥：未配置')
         self.cloud_secret_state.setProperty('class', 'cap')
         form.addWidget(self.cloud_secret_state, 2, 0, 1, 6)
+        self.cloud_uid = QLabel('稳定 UID：—')
+        self.cloud_uid.setProperty('class', 'cap')
+        self.cloud_uid.setWordWrap(True)
+        form.addWidget(self.cloud_uid, 3, 0, 1, 6)
         form.setColumnStretch(3, 1)
         sl.addLayout(form)
 
         actions = QHBoxLayout()
+        self.cloud_reset_id_btn = QPushButton('重置显示 ID')
+        self.cloud_reset_id_btn.setProperty('class', 'ghost')
+        self.cloud_reset_id_btn.setMinimumHeight(36)
+        self.cloud_reset_id_btn.clicked.connect(self._reset_cloud_display_id)
+        actions.addWidget(self.cloud_reset_id_btn)
         actions.addStretch(1)
         self.cloud_test_btn = QPushButton('测试连接')
         self.cloud_test_btn.setProperty('class', 'ghost')
@@ -1161,6 +1170,7 @@ class AdminConsole(QWidget):
             '• 默认 http://127.0.0.1:6100；外部云端改成对应 IP/域名和端口。',
             '• 修改地址就是切换云端归属：旧云端连接自然断开，不需要在这里解绑。',
             '• 云端可达但未绑定/待审批时，第三颗云灯为黄色；绑定并同步后才变绿。',
+            '• 重置“显示 ID”不改变稳定 UID，云端仍认得这台设备，不用重新审批；只有重置 UID 才等于换设备。',
             '• 边缘端不填写 MySQL；云端用 SQLite 还是 MySQL，由云端后台决定。',
         ):
             label = QLabel(text)
@@ -1173,12 +1183,20 @@ class AdminConsole(QWidget):
         self._load_cloud_fields()
         return page
 
+    def _reset_cloud_display_id(self) -> None:
+        """只改显示名；稳定 UID 不变，因此不用重新审批。"""
+        import uuid
+
+        self.cloud_device.setText(f'edge-{uuid.uuid4().hex[:8]}')
+        self.cloud_detail.setText('显示 ID 已重置，点“保存并应用”后生效；稳定 UID 不变，审批不丢。')
+
     def _load_cloud_fields(self) -> None:
         parts = self.cloud_client.parts()
         self.cloud_scheme.setCurrentText(parts.scheme)
         self.cloud_host.setText(parts.host)
         self.cloud_port.setValue(parts.port)
         self.cloud_device.setText(self.cloud_client.device_id())
+        self.cloud_uid.setText(f'稳定 UID：{self.cloud_client.uid()}')
         self.cloud_enabled_check.setChecked(self.cloud_client.enabled())
         self.cloud_secret.clear()
         self.cloud_secret_state.setText(
@@ -1209,6 +1227,7 @@ class AdminConsole(QWidget):
         self.cloud_page_pill.set_state(state, text)
         self.cloud_detail.setText(
             f'目标：{client.endpoint()} · 设备：{client.device_id()}')
+        self.cloud_uid.setText(f'稳定 UID：{client.uid()}')
         self.cloud_bound_label.setText(
             '绑定状态：已绑定' if client.bound() else '绑定状态：未绑定（云端审批后变绿）')
 

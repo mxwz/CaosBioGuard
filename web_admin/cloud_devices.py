@@ -1,7 +1,13 @@
-"""云端侧边缘接入登记：设备第一次请求即进入待审批，审批后才允许同步。
+"""云端侧边缘接入审批名单。
 
-只保存接入审批状态，不替代设备表；存放在云端本机的 sideUI/dd 下，
-SQLite / MySQL 切换都不影响这张“门禁名单”。
+状态是单值，一台设备同一时间只能处于一种名单：
+- pending  待审批
+- approved 白名单（允许同步）
+- silent   静默名单（拒绝后 24 小时，到期自动回到 pending）
+- blocked  黑名单（需人工移出，才能重新申请）
+
+稳定身份是 ``uid``，``device_id`` 只是显示名/设备标签；改标签不换审批，
+改 uid 才等于换了一台设备，需要重新审批。
 """
 
 from __future__ import annotations
@@ -13,7 +19,8 @@ from pathlib import Path
 from typing import Dict, List
 
 _LOCK = threading.RLock()
-_STATUSES = {'pending', 'approved', 'rejected'}
+_STATUSES = {'pending', 'approved', 'silent', 'blocked'}
+SILENT_SECONDS = 24 * 3600
 
 
 def _registry_path() -> Path:
@@ -41,55 +48,144 @@ def _save(data: Dict[str, dict]) -> None:
     tmp.replace(path)
 
 
-def touch(device_id: str) -> str:
-    """登记一次接入请求，返回当前审批状态；已有记录不会被重置。"""
+def _stamp(ts: float | None = None) -> str:
+    return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts or time.time()))
+
+
+def _normalize(item: dict, now: float | None = None) -> bool:
+    """修正旧状态、处理静默到期；返回是否有改动。"""
+    changed = False
+    now = now or time.time()
+    status = str(item.get('status') or 'pending').lower()
+    if status == 'rejected':  # 旧版本把“拒绝”写成 rejected
+        status = 'silent'
+        item['status'] = status
+        item.setdefault('silent_until', now + SILENT_SECONDS)
+        changed = True
+    if status == 'silent':
+        try:
+            until = float(item.get('silent_until') or 0)
+        except (TypeError, ValueError):
+            until = 0
+        if until <= now:
+            item['status'] = 'pending'
+            item.pop('silent_until', None)
+            changed = True
+    elif status not in _STATUSES:
+        item['status'] = 'pending'
+        changed = True
+    return changed
+
+
+def touch(device_id: str, uid: str = '') -> str:
+    """登记一次接入请求，返回当前审批状态；不会重置已批准的名单。
+
+    uid 是稳定身份；旧数据没有 uid 时用 device_id 当 key。若同一 device_id
+    下已有审批记录、现在第一次带 uid 请求，则把旧记录迁到 uid 上，避免
+    升级后要求所有边缘重新审批。
+    """
     device_id = (device_id or '').strip()
-    if not device_id:
+    uid = (uid or '').strip()
+    key = uid or device_id
+    if not key:
         return 'pending'
     with _LOCK:
         data = _load()
-        now = time.strftime('%Y-%m-%d %H:%M:%S')
-        item = data.get(device_id)
-        if not item:
-            item = {'device_id': device_id, 'status': 'pending',
-                    'first_seen': now, 'last_seen': now}
-            data[device_id] = item
+        now = time.time()
+        item = data.get(key)
+        if item is None and uid and device_id:
+            legacy = data.get(device_id)
+            if legacy and str(legacy.get('status')) in _STATUSES:
+                item = legacy
+                item['uid'] = uid
+                item['key'] = key
+                data[key] = item
+                data.pop(device_id, None)
+        if item is None:
+            item = {
+                'key': key,
+                'uid': uid,
+                'device_id': device_id or key,
+                'status': 'pending',
+                'first_seen': _stamp(now),
+                'last_seen': _stamp(now),
+            }
+            data[key] = item
         else:
-            item['last_seen'] = now
+            item['last_seen'] = _stamp(now)
+            if device_id:
+                item['device_id'] = device_id
+            if uid:
+                item['uid'] = uid
+        _normalize(item, now)
         _save(data)
         status = str(item.get('status') or 'pending')
         return status if status in _STATUSES else 'pending'
 
 
-def status(device_id: str) -> str:
+def status(device_id: str, uid: str = '') -> str:
+    key = (uid or device_id or '').strip()
+    if not key:
+        return 'pending'
     with _LOCK:
-        item = _load().get((device_id or '').strip()) or {}
+        item = _load().get(key)
+        if item is None and uid and device_id:
+            item = _load().get(device_id)
+    if not item:
+        return 'pending'
+    _normalize(item)
     value = str(item.get('status') or 'pending')
     return value if value in _STATUSES else 'pending'
 
 
-def set_status(device_id: str, new_status: str) -> bool:
+def set_status(key: str, new_status: str, silent_seconds: int = SILENT_SECONDS) -> bool:
+    """设置单一名单状态；白/黑互斥由单值状态天然保证。"""
     if new_status not in _STATUSES:
         raise ValueError(f'unknown status: {new_status}')
-    device_id = (device_id or '').strip()
-    if not device_id:
+    key = (key or '').strip()
+    if not key:
         return False
     with _LOCK:
         data = _load()
-        item = data.get(device_id) or {
-            'device_id': device_id,
-            'first_seen': time.strftime('%Y-%m-%d %H:%M:%S'),
+        item = data.get(key) or {
+            'key': key,
+            'uid': key,
+            'device_id': key,
+            'first_seen': _stamp(),
         }
         item['status'] = new_status
-        item['updated_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
-        data[device_id] = item
+        item['updated_at'] = _stamp()
+        if new_status == 'silent':
+            item['silent_until'] = time.time() + max(0, int(silent_seconds))
+        else:
+            item.pop('silent_until', None)
+        data[key] = item
         _save(data)
     return True
+
+
+def release(key: str) -> bool:
+    """移出白/黑/静默名单，回到待审批；用于“移出后重新申请”。"""
+    return set_status(key, 'pending')
 
 
 def all_devices() -> List[dict]:
     with _LOCK:
         data = _load()
+        changed = False
+        for key, item in data.items():
+            item.setdefault('key', key)
+            item.setdefault('device_id', key)
+            changed = _normalize(item) or changed
+        if changed:
+            _save(data)
     rows = list(data.values())
+    for item in rows:
+        until = item.get('silent_until')
+        if until:
+            try:
+                item['silent_until_text'] = _stamp(float(until))
+            except (TypeError, ValueError):
+                item['silent_until_text'] = ''
     rows.sort(key=lambda row: str(row.get('last_seen') or ''), reverse=True)
     return rows
