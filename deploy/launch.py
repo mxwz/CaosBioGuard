@@ -225,6 +225,7 @@ def _ensure_edge_sync_token(timeout: float = 8.0) -> None:
     edge.ini 不能一直空着，否则边缘 probe 会 401。独立边缘机没有本机
     cloud.ini，仍需管理员手工填 token。
     """
+    from config_paths import cloud_config_path, edge_config_path
     edge_path = edge_config_path()
     cloud_path = cloud_config_path()
     if not edge_path.exists() or not cloud_path.exists():
