@@ -152,6 +152,7 @@ class DeviceIdentity:
         root = Path(getattr(config, 'path', '.')).resolve().parent
         self.key_path = Path(key_path or (root / 'sideUI' / 'dd' / 'identity' / 'edge_key.pem'))
         self._private = self._load_or_create()
+        self._board_hash: Optional[str] = None
 
     def _load_or_create(self) -> Ed25519PrivateKey:
         if self.key_path.exists():
@@ -193,7 +194,9 @@ class DeviceIdentity:
         return hardware_fingerprint()
 
     def board_serial_hash(self) -> str:
-        return board_serial_hash()
+        if self._board_hash is None:
+            self._board_hash = board_serial_hash()
+        return self._board_hash
 
     def key_id(self) -> str:
         return hashlib.sha256(self.public_key_b64().encode('ascii')).hexdigest()[:16]
