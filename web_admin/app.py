@@ -476,7 +476,7 @@ def health():
 def check_auth():
     """Check authentication before request"""
     # Allow API endpoints to bypass session auth (they should use tokens if needed, but for now we open them for client sync)
-    allowed_endpoints = ['login', 'static', 'face_image', 'sync_config', 'api_face_sync_push', 'api_face_sync_all', 'api_face_delete', 'sync_now', 'mobile_app', 'health', 'api_sync_events', 'api_sync_stats', 'api_sync_conflicts', 'api_sync_commands', 'api_sync_command_ack']
+    allowed_endpoints = ['login', 'static', 'face_image', 'sync_config', 'api_face_sync_push', 'api_face_sync_meta', 'api_face_sync_one', 'api_face_sync_all', 'api_face_delete', 'sync_now', 'mobile_app', 'health', 'api_sync_events', 'api_sync_stats', 'api_sync_conflicts', 'api_sync_commands', 'api_sync_command_ack']
     
     # We must explicitly allow the delete method, since the endpoint name might be generated differently
     if request.path.startswith('/api/face/') and request.method == 'DELETE':
