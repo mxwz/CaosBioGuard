@@ -7,8 +7,21 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from sideUI.device_identity import DeviceIdentity, hardware_fingerprint
+from sideUI.device_identity import (
+    DeviceIdentity,
+    _clean_serial,
+    board_serial_hash,
+    hardware_fingerprint,
+)
 from sideUI.kiosk.data import KioskConfig
+
+
+def test_board_serial_cleaning() -> None:
+    assert _clean_serial('  ABC123  ') == 'ABC123'
+    assert _clean_serial('To be filled by O.E.M.') == ''
+    assert _clean_serial('Default string') == ''
+    assert _clean_serial('') == ''
+    assert len(board_serial_hash()) in (0, 64)
 
 
 def test_identity_key_and_signature(tmp_path: Path) -> None:

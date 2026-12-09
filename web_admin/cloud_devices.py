@@ -78,7 +78,7 @@ def _normalize(item: dict, now: float | None = None) -> bool:
 
 
 def touch(device_id: str, uid: str = '', pubkey: str = '',
-          hardware: str = '') -> str:
+          hardware: str = '', board: str = '') -> str:
     """登记一次接入请求，返回当前审批状态；不会重置已批准的名单。
 
     uid 是稳定身份；旧数据没有 uid 时用 device_id 当 key。若同一 device_id
@@ -122,10 +122,31 @@ def touch(device_id: str, uid: str = '', pubkey: str = '',
             item['pubkey'] = pubkey
         if hardware and not item.get('hardware'):
             item['hardware'] = hardware
+        # 已批准的老记录不在 touch 里补主板哈希，避免未验签的请求先绑定；
+        # 首次验签通过后由 app._device_access 调 set_board 补。
+        if board and not item.get('board') and str(item.get('status')) != 'approved':
+            item['board'] = board
         _normalize(item, now)
         _save(data)
         status = str(item.get('status') or 'pending')
         return status if status in _STATUSES else 'pending'
+
+
+def set_board(key: str, board: str) -> bool:
+    """只允许在设备签名验签通过后补记主板哈希。"""
+    key = (key or '').strip()
+    board = (board or '').strip()
+    if not key or not board:
+        return False
+    with _LOCK:
+        data = _load()
+        item = data.get(key)
+        if not item:
+            return False
+        item['board'] = board
+        item['updated_at'] = _stamp()
+        _save(data)
+    return True
 
 
 def status(device_id: str, uid: str = '') -> str:
@@ -201,5 +222,6 @@ def all_devices() -> List[dict]:
         pubkey = str(item.get('pubkey') or '')
         item['pubkey_short'] = pubkey[:16] + '…' if len(pubkey) > 16 else pubkey
         item['hardware_short'] = str(item.get('hardware') or '')[:16]
+        item['board_short'] = str(item.get('board') or '')[:16]
     rows.sort(key=lambda row: str(row.get('last_seen') or ''), reverse=True)
     return rows

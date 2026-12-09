@@ -1188,7 +1188,8 @@ class AdminConsole(QWidget):
         try:
             identity = client.identity()
             return (f'稳定 UID：{client.uid()}\n'
-                    f'公钥：{identity.key_id()} · 机器：{identity.hardware_fingerprint()[:16]}')
+                    f'公钥：{identity.key_id()} · 机器：{identity.hardware_fingerprint()[:16]}\n'
+                    f'主板：{identity.board_serial_hash()[:16] or "未读取到"}')
         except Exception as exc:  # noqa: BLE001
             return f'稳定 UID：{client.uid()} · 身份密钥异常：{exc}'
 

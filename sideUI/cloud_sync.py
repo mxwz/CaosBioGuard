@@ -205,6 +205,9 @@ class CloudSyncClient:
         prepared.headers['X-Device-UID'] = uid
         prepared.headers['X-Device-PubKey'] = identity.public_key_b64()
         prepared.headers['X-Device-Hardware'] = identity.hardware_fingerprint()
+        board_hash = identity.board_serial_hash()
+        if board_hash:
+            prepared.headers['X-Device-Board'] = board_hash
         prepared.headers['X-Device-Timestamp'] = device_timestamp
         prepared.headers['X-Device-Signature'] = device_signature
         return requests.Session().send(prepared, timeout=timeout)

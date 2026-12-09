@@ -27,6 +27,98 @@ def _read_text(path: str) -> str:
         return ''
 
 
+_INVALID_SERIALS = {
+    '', 'none', 'unknown', 'default string', 'to be filled by o.e.m.',
+    'to be filled by oem', 'not specified', 'not applicable',
+    'system serial number', 'base board serial number', '0',
+}
+
+
+def _clean_serial(value: str) -> str:
+    text = ' '.join(str(value or '').split())
+    if text.lower() in _INVALID_SERIALS:
+        return ''
+    return text
+
+
+def _linux_board_serial() -> str:
+    for path in ('/sys/class/dmi/id/board_serial',
+                 '/sys/class/dmi/id/product_serial'):
+        value = _clean_serial(_read_text(path))
+        if value:
+            return value
+    try:
+        out = subprocess.check_output(
+            ['dmidecode', '-s', 'baseboard-serial-number'],
+            text=True, timeout=3, stderr=subprocess.DEVNULL)
+        value = _clean_serial(out)
+        if value:
+            return value
+    except Exception:
+        pass
+    # 树莓派没有 DMI 主板序列号，用 CPU 序列号作为板级序列
+    for line in _read_text('/proc/cpuinfo').splitlines():
+        if line.lower().startswith('serial'):
+            return _clean_serial(line.split(':', 1)[-1])
+    return ''
+
+
+def _windows_board_serial() -> str:
+    commands = [
+        ['wmic', 'baseboard', 'get', 'serialnumber'],
+        ['powershell', '-NoProfile', '-Command',
+         '(Get-CimInstance Win32_BaseBoard).SerialNumber'],
+    ]
+    for command in commands:
+        try:
+            out = subprocess.check_output(
+                command, text=True, timeout=5, stderr=subprocess.DEVNULL)
+        except Exception:
+            continue
+        for line in reversed(out.splitlines()):
+            value = _clean_serial(line)
+            if value and value.lower() != 'serialnumber':
+                return value
+    return ''
+
+
+def _macos_board_serial() -> str:
+    try:
+        out = subprocess.check_output(
+            ['ioreg', '-rd1', '-c', 'IOPlatformExpertDevice'],
+            text=True, timeout=5, stderr=subprocess.DEVNULL)
+    except Exception:
+        return ''
+    for line in out.splitlines():
+        if 'IOPlatformUUID' in line and '=' in line:
+            return _clean_serial(line.split('=', 1)[-1].strip().strip('"'))
+    return ''
+
+
+def board_serial() -> str:
+    """读取主板序列号；取不到时返回空串，不阻断启动。
+
+    Linux 优先 sysfs，权限不足再试 dmidecode；Windows 走 WMI/CIM；
+    macOS 没有通用“主板序列号”，退化为 IOPlatformUUID。
+    """
+    system = platform.system()
+    if system == 'Linux':
+        return _linux_board_serial()
+    if system == 'Windows':
+        return _windows_board_serial()
+    if system == 'Darwin':
+        return _macos_board_serial()
+    return ''
+
+
+def board_serial_hash() -> str:
+    """云端只收哈希，不保存主板序列号原文。"""
+    serial = board_serial()
+    if not serial:
+        return ''
+    return hashlib.sha256(serial.encode('utf-8')).hexdigest()
+
+
 def hardware_fingerprint() -> str:
     """尽量稳定的机器指纹；不追求绝对不可伪造，目标是阻止配置整体拷机。"""
     parts = [
@@ -99,6 +191,9 @@ class DeviceIdentity:
 
     def hardware_fingerprint(self) -> str:
         return hardware_fingerprint()
+
+    def board_serial_hash(self) -> str:
+        return board_serial_hash()
 
     def key_id(self) -> str:
         return hashlib.sha256(self.public_key_b64().encode('ascii')).hexdigest()[:16]

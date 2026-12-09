@@ -56,14 +56,30 @@ def test_enrollment_records_pubkey_and_hardware(tmp_path: Path, monkeypatch) -> 
     target = tmp_path / 'cloud_devices.json'
     monkeypatch.setattr(cloud_devices, '_registry_path', lambda: target)
 
-    cloud_devices.touch('edge-d', uid='uid-d', pubkey='PUB', hardware='HW')
+    cloud_devices.touch('edge-d', uid='uid-d', pubkey='PUB', hardware='HW', board='BOARD')
     row = cloud_devices.get('uid-d')
     assert row['pubkey'] == 'PUB'
     assert row['hardware'] == 'HW'
+    assert row['board'] == 'BOARD'
 
     # 已登记的公钥/指纹不能被后续请求悄悄覆盖
-    cloud_devices.touch('edge-d', uid='uid-d', pubkey='OTHER', hardware='OTHER-HW')
+    cloud_devices.touch('edge-d', uid='uid-d', pubkey='OTHER', hardware='OTHER-HW', board='OTHER-BOARD')
     row = cloud_devices.get('uid-d')
     assert row['pubkey'] == 'PUB'
     assert row['hardware'] == 'HW'
+    assert row['board'] == 'BOARD'
+
+
+def test_board_is_filled_only_after_verification(tmp_path: Path, monkeypatch) -> None:
+    target = tmp_path / 'cloud_devices.json'
+    monkeypatch.setattr(cloud_devices, '_registry_path', lambda: target)
+
+    cloud_devices.touch('edge-e', uid='uid-e', pubkey='PUB', hardware='HW')
+    cloud_devices.set_status('uid-e', 'approved')
+    # 已批准老记录：普通请求不能先绑定主板
+    cloud_devices.touch('edge-e', uid='uid-e', pubkey='PUB', hardware='HW', board='FAKE')
+    assert not cloud_devices.get('uid-e').get('board')
+    # 验签通过后由 app 显式补记
+    assert cloud_devices.set_board('uid-e', 'REAL') is True
+    assert cloud_devices.get('uid-e')['board'] == 'REAL'
 

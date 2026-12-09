@@ -326,8 +326,9 @@ def _device_access() -> tuple[str, bool, str]:
                  or request.headers.get('X-Device-ID') or '').strip()
     pubkey = (request.headers.get('X-Device-PubKey') or '').strip()
     hardware = (request.headers.get('X-Device-Hardware') or '').strip()
+    board = (request.headers.get('X-Device-Board') or '').strip()
     state = cloud_devices.touch(device_id or uid, uid=uid,
-                                pubkey=pubkey, hardware=hardware)
+                                pubkey=pubkey, hardware=hardware, board=board)
     record = cloud_devices.get(uid)
     if state != 'approved':
         return state, True, state
@@ -335,10 +336,15 @@ def _device_access() -> tuple[str, bool, str]:
         return state, False, 'device public key mismatch'
     if not record.get('hardware') or record.get('hardware') != hardware:
         return state, False, 'device hardware mismatch'
+    if record.get('board') and record.get('board') != board:
+        return state, False, 'device board mismatch'
     timestamp = (request.headers.get('X-Device-Timestamp') or '').strip()
     signature = (request.headers.get('X-Device-Signature') or '').strip()
     if not _valid_device_signature(uid, pubkey, timestamp, signature):
         return state, False, 'invalid device signature'
+    # 老记录没有主板哈希：首次验签通过后补记，之后按同一主板校验。
+    if board and not record.get('board'):
+        cloud_devices.set_board(uid, board)
     return state, True, 'ok'
 
 
