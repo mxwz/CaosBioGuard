@@ -227,7 +227,12 @@ class CloudSyncClient:
         except Exception as exc:  # noqa: BLE001
             return 'danger', f'{target.base} 不可达（{exc}）'
         if resp.status_code in (401, 403):
-            return 'warn', f'{target.base} 可达，但认证失败'
+            try:
+                reason = str((resp.json() or {}).get('message') or '').strip()
+            except Exception:
+                reason = ''
+            detail = f'：{reason}' if reason else ''
+            return 'warn', f'{target.base} 可达，但认证失败{detail}'
         if not 200 <= resp.status_code < 300:
             return 'warn', f'{target.base} 响应异常 HTTP {resp.status_code}'
         access = (resp.headers.get('X-Device-Status') or 'pending').strip().lower()
