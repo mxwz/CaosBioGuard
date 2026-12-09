@@ -103,7 +103,8 @@ class CloudSyncClient:
         return value in ('1', 'true', 'yes', 'on')
 
     def enabled(self) -> bool:
-        return self._bool('Cloud', 'enabled', False)
+        # 边缘默认开启：首次开机会主动请求云端；云端未审批时只到“未绑定”黄灯。
+        return self._bool('Cloud', 'enabled', True)
 
     def endpoint(self) -> str:
         return self._value('Sync', 'endpoint',
