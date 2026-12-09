@@ -3,7 +3,7 @@
 做的事情（都可以重复执行，幂等）：
 
 1. 建运行期目录（dd/、sideUI/dd/、sideUI/face_images/、web_admin/uploads/、logs/）；
-2. 补齐 config.ini 必需段（不覆盖已有值）：[UI]/[Camera]/[WebAdmin]/[Startup]/[Security]；
+2. 首次安装生成 edge.ini / cloud.ini（不再创建 config.ini）；
 3. 检查依赖与模型是否就位，缺什么给出**对应平台**的安装命令；
 4. ``--install-deps`` 时按 requirements 装依赖（用的是当前解释器，建议先建好 venv）；
 5. ``--autostart`` 时写入开机自启（Windows 启动文件夹 / XDG / labwc / systemd）。
@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import argparse
 import platform
-import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -42,42 +41,6 @@ MODULES = [
 
 DIRS = ('logs', 'dd', 'sideUI/dd', 'sideUI/face_images', 'web_admin/uploads')
 
-CONFIG_TEMPLATE = """[UI]
-theme = obsidian
-app = terminal
-
-[Deployment]
-operation_mode = online
-network_scope = lan
-services = cloud,edge
-
-[Camera]
-backend = auto
-index = 0
-width = 1280
-height = 720
-color = auto
-fourcc = MJPG
-
-[Startup]
-autostart = 0
-force_fullscreen = 1
-
-[WebAdmin]
-host = 0.0.0.0
-port = 6100
-protocol = http
-
-[Sync]
-endpoint = http://127.0.0.1:6100/api/sync/events
-device_id = caos-terminal-01
-secret =
-
-[Security]
-encryptionkey = {key}
-flask_secret_key = {secret}
-"""
-
 
 def ensure_dirs() -> None:
     for rel in DIRS:
@@ -86,75 +49,12 @@ def ensure_dirs() -> None:
 
 
 def ensure_config() -> None:
-    import configparser
+    """首次安装直接生成 edge.ini / cloud.ini，不再创建 config.ini。"""
+    from config_paths import (cloud_config_path, edge_config_path,
+                              ensure_runtime_configs)
 
-    path = ROOT / 'config.ini'
-    parser = configparser.ConfigParser()
-    parser.optionxform = str
-    if path.exists():
-        parser.read(path, encoding='utf-8')
-    else:
-        path.write_text(CONFIG_TEMPLATE.format(
-            key=__import__('base64').b64encode(secrets.token_bytes(32)).decode(),
-            secret=secrets.token_hex(32)), encoding='utf-8')
-        parser.read(path, encoding='utf-8')
-        print(f'[ok] 生成 {path.name}')
-
-    changed = False
-    defaults = {
-        'UI': {'theme': 'obsidian', 'app': 'terminal'},
-        'Camera': {'backend': 'auto', 'index': '0', 'width': '1280', 'height': '720',
-                   'color': 'auto', 'fourcc': 'MJPG'},
-        'Startup': {'autostart': '0', 'force_fullscreen': '1'},
-        'WebAdmin': {'host': '0.0.0.0', 'port': '6100', 'protocol': 'http'},
-        'Deployment': {'operation_mode': 'online', 'network_scope': 'lan', 'services': 'cloud,edge'},
-        # 云边一体：端侧默认走本机回环访问同机管理服务，管理服务监听 0.0.0.0 对外
-        'Sync': {'endpoint': 'http://127.0.0.1:6100/api/sync/events',
-                 'device_id': 'caos-terminal-01', 'secret': ''},
-    }
-    for section, values in defaults.items():
-        if not parser.has_section(section):
-            parser.add_section(section)
-            changed = True
-        for key, value in values.items():
-            if not parser.has_option(section, key):
-                parser.set(section, key, value)
-                changed = True
-
-    if parser.has_section('Security'):
-        if not parser.get('Security', 'encryptionkey', fallback=''):
-            parser.set('Security', 'encryptionkey',
-                       __import__('base64').b64encode(secrets.token_bytes(32)).decode())
-            changed = True
-        if not parser.get('Security', 'flask_secret_key', fallback=''):
-            parser.set('Security', 'flask_secret_key', secrets.token_hex(32))
-            changed = True
-    else:
-        parser.add_section('Security')
-        parser.set('Security', 'encryptionkey',
-                   __import__('base64').b64encode(secrets.token_bytes(32)).decode())
-        parser.set('Security', 'flask_secret_key', secrets.token_hex(32))
-        changed = True
-
-    if parser.has_section('Sync') and not parser.get('Sync', 'secret', fallback=''):
-        # 云边同机：服务端与端侧共用同一份 secret，首次安装生成并持久化
-        parser.set('Sync', 'secret', secrets.token_hex(24))
-        changed = True
-
-    if changed:
-        with open(path, 'w', encoding='utf-8') as fh:
-            parser.write(fh)
-        print('[ok] config.ini 已补齐缺失项')
-    else:
-        print('[ok] config.ini 无需改动')
-
-    # 物理拆分：旧现场自动补 edge.ini / cloud.ini；已存在则不覆盖。
-    try:
-        from deploy.split_config import split
-        split(path, ROOT / 'edge.ini', ROOT / 'cloud.ini', force=False)
-    except SystemExit as exc:
-        # 已拆分过的现场会走到这里，不是错误
-        print(f'[ok] {exc}')
+    ensure_runtime_configs()
+    print(f'[ok] 配置已就绪：{edge_config_path().name} / {cloud_config_path().name}')
 
 
 def check_deps() -> list:

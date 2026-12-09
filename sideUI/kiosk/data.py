@@ -34,7 +34,8 @@ class KioskConfig:
             if env_path:
                 path = Path(env_path)
             else:
-                from config_paths import edge_config_path
+                from config_paths import edge_config_path, ensure_runtime_configs
+                ensure_runtime_configs()
                 path = edge_config_path()
         self.path = Path(path)
         self._parser = configparser.ConfigParser()

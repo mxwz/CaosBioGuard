@@ -93,7 +93,8 @@ class ConfigManager:
         # 旧部署没有拆分文件时回退 config.ini，保证升级不中断。
         base_dir = os.path.dirname(os.path.abspath(__file__))
         if config_path is None:
-            from config_paths import cloud_config_path
+            from config_paths import cloud_config_path, ensure_runtime_configs
+            ensure_runtime_configs()
             config_path = str(cloud_config_path())
         env_config_path = os.environ.get('CAOS_CONFIG_PATH', '').strip()
         if env_config_path:

@@ -275,6 +275,8 @@ def main() -> int:
     os.chdir(ROOT)
     _ensure_dirs()
 
+    from config_paths import ensure_runtime_configs
+    ensure_runtime_configs()
     config = _read_config()
     kind = (args.ui or _value(config, 'UI', 'app', 'terminal')).strip().lower()
     if kind not in ('terminal', 'kiosk', 'web'):

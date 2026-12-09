@@ -6,6 +6,7 @@ import configparser
 from pathlib import Path
 
 from deploy.split_config import split
+import config_paths
 
 
 def _read(path: Path) -> configparser.ConfigParser:
@@ -44,3 +45,19 @@ def test_split_edge_and_cloud_sections(tmp_path: Path) -> None:
     assert not c.has_option('Sync', 'endpoint')
     assert not c.has_section('Kiosk')
     assert c.get('WebAdmin', 'token') == 'abc'
+
+
+def test_first_run_creates_two_files_without_config_ini(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(config_paths, 'ROOT', tmp_path)
+    config_paths.ensure_runtime_configs()
+
+    edge = tmp_path / 'edge.ini'
+    cloud = tmp_path / 'cloud.ini'
+    assert edge.exists() and cloud.exists()
+    assert not (tmp_path / 'config.ini').exists()
+    e = _read(edge)
+    c = _read(cloud)
+    assert e.get('Sync', 'secret') == c.get('Sync', 'secret')
+    assert e.get('Security', 'encryptionkey')
+    assert c.get('Security', 'encryptionkey')
+    assert c.get('Security', 'flask_secret_key')
