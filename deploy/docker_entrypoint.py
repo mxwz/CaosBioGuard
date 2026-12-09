@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 TEMPLATE = Path(__file__).with_name("config.docker.ini.example")
-DEFAULT_CONFIG_PATH = "/data/config.ini"
+DEFAULT_CONFIG_PATH = "/data/cloud.ini"
 
 
 def _env(environ, name: str, default: str = "") -> str:
@@ -45,7 +45,8 @@ def build_config(
 ) -> tuple[bool, str]:
     """生成 Docker 配置；返回 (是否写入, 说明)。"""
     env = dict(os.environ if environ is None else environ)
-    path = Path(config_path or _env(env, "CAOS_CONFIG_PATH", DEFAULT_CONFIG_PATH))
+    path = Path(config_path or _env(env, "CAOS_CONFIG_PATH", "")
+                or _env(env, "CAOS_EDGE_CONFIG", DEFAULT_CONFIG_PATH))
     template = Path(template_path or TEMPLATE)
 
     if path.exists() and not force:

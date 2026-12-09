@@ -37,7 +37,7 @@ services:
     environment:
       FLASK_ENV: production
       FLASK_PORT: 6100
-      CAOS_CONFIG_PATH: /data/config.ini
+      CAOS_CONFIG_PATH: /data/cloud.ini
       CAOS_SERVICES: ${CAOS_SERVICES:-cloud}
       CAOS_CLOUD_ID: ${CAOS_CLOUD_ID:-caos-cloud-01}
       CAOS_DEVICE_ID: ${CAOS_DEVICE_ID:-caos-cloud-01}
@@ -95,7 +95,7 @@ services:
     environment:
       DISPLAY: ${DISPLAY:-:0}
       QT_QPA_PLATFORM: xcb
-      CAOS_CONFIG_PATH: /data/config.ini
+      CAOS_EDGE_CONFIG: /data/edge.ini
       CAOS_SERVICES: edge
       CAOS_CLOUD_ENABLED: "true"
       CAOS_DEVICE_ID: ${CAOS_EDGE_DEVICE_ID:-caos-edge-01}

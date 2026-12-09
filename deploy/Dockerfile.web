@@ -21,7 +21,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     FLASK_ENV=production \
     FLASK_PORT=6100 \
     TZ=Asia/Shanghai \
-    CAOS_CONFIG_PATH=/data/config.ini
+    CAOS_CONFIG_PATH=/data/cloud.ini
 
 WORKDIR /app
 

@@ -17,7 +17,7 @@ docker compose logs web | grep "WEB ADMIN INITIAL PASSWORD" | tail -1
 
 It is reachable at `http://127.0.0.1:6100/` by default. For LAN/external access, set `WEB_BIND_ADDRESS` in `.env` to `0.0.0.0` and allow only necessary sources; add an HTTPS reverse proxy for public access.
 
-The in-container configuration is `/data/config.ini`, persisted in the `caos_config` volume; an existing config is never overwritten by environment variables. `dd/`, face images, uploads and logs are still bind-mounted to the host.
+The in-container configuration is `/data/cloud.ini` (cloud) or `/data/edge.ini` (edge), persisted in the `caos_config` volume; an existing config is never overwritten by environment variables. `dd/`, face images, uploads and logs are still bind-mounted to the host.
 
 ## Edge (experimental)
 
@@ -33,7 +33,7 @@ For real cameras, locks and X11/Wayland desktop terminals, prefer native deploym
 
 ```bash
 docker compose logs -f web
-docker compose exec web sed -n '1,120p' /data/config.ini
+docker compose exec web sed -n '1,120p' /data/cloud.ini
 docker compose down          # keeps mysql_data / caos_config / dd
 docker compose down -v       # also deletes the database and config volumes (careful)
 ```
@@ -46,3 +46,4 @@ docker compose down -v       # also deletes the database and config volumes (car
 
 Log in once on the server before pulling from GHCR, and set
 `CAOS_WEB_IMAGE=ghcr.io/<owner>/<repo>/caos-web:<tag>` in `.env`.
+
