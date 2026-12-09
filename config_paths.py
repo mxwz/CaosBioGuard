@@ -124,23 +124,14 @@ def _read_secret(path: Path) -> str:
 
 
 def ensure_runtime_configs() -> None:
-    """保证 edge.ini / cloud.ini 存在；首次运行直接生成，不写 config.ini。
+    """保证 edge.ini / cloud.ini 存在；首次运行直接生成，不读 config.ini。
 
-    只有两份文件都不存在、且现场还留着旧 config.ini 时，才做一次迁移拆分。
+    旧现场要迁移时，先显式执行 deploy/split_config.py；运行期不会自动回退。
     """
     edge = edge_config_path()
     cloud = cloud_config_path()
     if edge.exists() and cloud.exists():
         return
-
-    legacy = ROOT / 'config.ini'
-    if not edge.exists() and not cloud.exists() and legacy.exists():
-        try:
-            from deploy.split_config import split
-            split(legacy, edge, cloud, force=False)
-            return
-        except SystemExit:
-            pass
 
     secret = _read_secret(edge) or _read_secret(cloud) or secrets.token_hex(24)
     encryption_key = (
