@@ -250,7 +250,7 @@ class AdminPage(QWidget):
         self.sync_interval.setValue(30)
         form.addWidget(QLabel('同步周期'), 0, 0)
         form.addWidget(self.sync_interval, 0, 1)
-        endpoint = QLabel(self.config.get('WebAdmin', 'endpoint', '未配置'))
+        endpoint = QLabel(self.config.get('Sync', 'endpoint', '未配置'))
         endpoint.setProperty('class', 'mono')
         form.addWidget(QLabel('云端地址'), 1, 0)
         form.addWidget(endpoint, 1, 1)
