@@ -6,6 +6,7 @@ import secrets
 import hashlib
 import base64
 import time
+from typing import List, Optional
 from functools import wraps
 from datetime import timedelta
 from flask import Flask, render_template, request, jsonify, redirect, url_for, flash, send_from_directory, session, Response
@@ -26,7 +27,7 @@ from agent_tools.mcp import mcp_bp
 from agent_tools import build_agent_system, create_agent_v2_blueprint
 from notify import init_notify_center, get_notify_center, Event
 from registry import init_registry_center, get_registry_center
-from biometrics import BioTemplate, CaptureRepository
+from biometrics import BioSample, BioTemplate, CaptureRepository
 from biometrics.sync_server import init_sync_receiver
 
 config_manager = ConfigManager()
@@ -211,7 +212,8 @@ app.register_blueprint(mcp_bp)
 from web_admin.biometric_api import create_biometric_blueprint
 app.register_blueprint(create_biometric_blueprint(config_manager, BASE_DIR))
 
-from web_admin.features_api import create_features_blueprint
+from web_admin.features_api import create_features_blueprint, match_login_modality, _read_wav
+from web_admin.admin_roles import (DEFAULT_ADMIN_MODALITIES, get_role, load_roles)
 app.register_blueprint(create_features_blueprint(config_manager, BASE_DIR))
 from web_admin.mobile_api import create_mobile_blueprint
 app.register_blueprint(create_mobile_blueprint(config_manager, db_manager, BASE_DIR))
@@ -601,6 +603,60 @@ def check_auth():
                 return redirect(url_for('login'))
             session['last_active'] = now
 
+def _legacy_admin_modalities(name: str) -> List[str]:
+    """旧数据兜底：没有 admin_roles.json 时，从人脸记录 metadata 推断登录钥匙。"""
+    mods = set()
+    for face in (db_manager.database or {}).get(name, []):
+        metadata = face.get('metadata') or {}
+        if metadata.get('is_admin'):
+            raw = metadata.get('admin_modalities') or []
+            if isinstance(raw, str):
+                raw = [m.strip() for m in raw.split(',') if m.strip()]
+            mods.update(m for m in raw if m in DEFAULT_ADMIN_MODALITIES)
+            if not raw:
+                mods.add('face')
+        elif face.get('device_id') == 'admin':
+            mods.add('face')
+    return [m for m in DEFAULT_ADMIN_MODALITIES if m in mods]
+
+
+def _admin_role_for_login(name: str) -> Optional[dict]:
+    if not name:
+        return None
+    for face in (db_manager.database or {}).get(name, []):
+        if str(face.get('list_type') or '').lower() == 'black':
+            return None
+    role = get_role(BASE_DIR, name)
+    if role:
+        return role
+    mods = _legacy_admin_modalities(name)
+    if mods:
+        return {'is_admin': True, 'is_super': False, 'login_modalities': mods}
+    return None
+
+
+def _available_admin_login_modalities() -> List[str]:
+    mods = set()
+    names = set((load_roles(BASE_DIR) or {}).keys()) | set((db_manager.database or {}).keys())
+    for name in names:
+        role = _admin_role_for_login(name)
+        if role:
+            mods.update(m for m in (role.get('login_modalities') or [])
+                        if m in DEFAULT_ADMIN_MODALITIES)
+    return [m for m in DEFAULT_ADMIN_MODALITIES if m in mods]
+
+
+def _complete_feature_login(name: str, modality: str):
+    session.permanent = True
+    session['logged_in'] = True
+    session['user'] = name
+    session['user_avatar_device'] = 'admin'
+    session['last_active'] = time.time()
+    db_manager.add_admin_log(name, 'login', 'web_admin', f'{modality} login success', 'high')
+    flash(f'欢迎回来, {name}', 'success')
+    return redirect(url_for('index'))
+
+
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     """Login Page"""
@@ -641,23 +697,21 @@ def login():
             else:
                 try:
                     # Decode base64 image
-                    import base64
                     # Remove header (data:image/jpeg;base64,)
                     if ',' in image_data:
                         image_data = image_data.split(',')[1]
-                    
+
                     img_bytes = base64.b64decode(image_data)
                     nparr = np.frombuffer(img_bytes, np.uint8)
                     img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-                    
+
                     if img is None:
                          flash('无效的图像数据', 'error')
                     else:
                         # Use face analysis model
-                        # Ensure model is loaded
                         if not hasattr(app, 'face_app') or app.face_app is None:
                              load_face_model()
-                             
+
                         if hasattr(app, 'face_app') and app.face_app:
                             faces = app.face_app.get(img)
                             if not faces:
@@ -665,52 +719,66 @@ def login():
                             elif len(faces) > 1:
                                 flash('检测到多张人脸，请确保只有一个人', 'error')
                             else:
-                                # Get embedding
                                 embedding = faces[0].embedding
-                                # Find match in DB
-                                # Web Admin login should ONLY match faces that are actually web admins
-                                # so we need to filter the database to only 'admin' device_id faces, or
-                                # at least verify the returned match has a web admin profile and high similarity.
-                                # Since find_best_match searches ALL faces, it might match a regular user profile
-                                # of the same person first. We need to check if ANY profile of this person is a web admin.
                                 match_name, similarity, matched_device, _ = db_manager.find_best_match(embedding)
-                                
+
                                 if match_name and similarity > 0.6:
-                                    # Check if admin
-                                    user_faces = db_manager.database.get(match_name, [])
-                                    is_web_admin = any(f.get('device_id') == 'admin' for f in user_faces)
-                                    
-                                    if is_web_admin:
+                                    role = _admin_role_for_login(match_name)
+                                    if role and 'face' in (role.get('login_modalities') or []):
                                         _clear_login_attempts(ip)
-                                        session.permanent = True
-                                        session['logged_in'] = True
-                                        session['user'] = match_name
-                                        session['user_avatar_device'] = 'admin' # Store this to force fetching admin avatar
-                                        session['last_active'] = time.time()
-                                        flash(f'欢迎回来, {match_name}', 'success')
-                                        
-                                        # Log login
-                                        db_manager.add_admin_log(match_name, 'login', 'web_admin', 'Face login success', 'high')
-                                        
-                                        return redirect(url_for('index'))
-                                    else:
-                                        # Log failed login
-                                        db_manager.add_admin_log(match_name, 'login_failed', 'web_admin', 'Face login failed: Not admin', 'medium')
-                                        flash(f'用户 {match_name} 不是管理员', 'error')
+                                        return _complete_feature_login(match_name, 'face')
+                                    db_manager.add_admin_log(match_name, 'login_failed', 'web_admin',
+                                                             'Face login failed: not allowed', 'medium')
+                                    flash(f'用户 {match_name} 未启用“人脸”后台登录钥匙', 'error')
                                 else:
                                     flash('未匹配到已知用户', 'error')
                         else:
                              flash('人脸识别模型加载失败，请联系管理员', 'error')
-                             
+
                 except Exception as e:
                     flash(f'登录失败: {e}', 'error')
                     logger.error(f"Login error: {e}")
-                    
+
+        elif login_type in ('voiceprint', 'signature'):
+            sample_data = request.form.get('sample_data') or request.form.get('image_data') or ''
+            if not sample_data:
+                flash('未接收到验证样本', 'error')
+            else:
+                try:
+                    if ',' in sample_data:
+                        sample_data = sample_data.split(',')[1]
+                    raw = base64.b64decode(sample_data)
+                    if login_type == 'voiceprint':
+                        wav = _read_wav(raw)
+                        if wav is None:
+                            flash('无法解析录音，请重新录制 WAV', 'error')
+                            return redirect(url_for('login'))
+                        sample = BioSample.audio(*wav)
+                    else:
+                        image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+                        if image is None:
+                            flash('无法解析签名图片', 'error')
+                            return redirect(url_for('login'))
+                        sample = BioSample.image(image)
+                    result = match_login_modality(config_manager, BASE_DIR, login_type,
+                                                  sample, threshold=0.55)
+                    role = _admin_role_for_login(result.subject) if result.passed else None
+                    if result.passed and role and login_type in (role.get('login_modalities') or []):
+                        _clear_login_attempts(ip)
+                        return _complete_feature_login(result.subject, login_type)
+                    db_manager.add_admin_log(result.subject or 'unknown', 'login_failed', 'web_admin',
+                                             f'{login_type} login failed: score={result.score:.3f}', 'medium')
+                    flash(f'{login_type} 验证失败' if not result.passed else
+                          f'用户 {result.subject} 未启用该登录方式', 'error')
+                except Exception as e:
+                    flash(f'登录失败: {e}', 'error')
+                    logger.error(f"{login_type} login error: {e}")
+
         # If POST failed, redirect back to login (flashed messages will show)
         return redirect(url_for('login'))
-        
+
     # GET request
-    return render_template('login.html')
+    return render_template('login.html', login_modalities=_available_admin_login_modalities())
 
 @app.route('/logout')
 def logout():

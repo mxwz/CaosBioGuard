@@ -23,30 +23,41 @@
                     <option value="all" {{ 'selected' if selected_device == 'all' }}>所有设备 (All)</option>
                     {% for d in all_devices %}
                     <option value="{{ d }}" {{ 'selected' if selected_device == d }}>
-                        {{ '管理员 (Web)' if d == 'admin' else d[:8] ~ '...' }}
+                        {{ '全局设备' if d == 'admin' else d }}
                     </option>
                     {% endfor %}
                 </select>
                 <button class="btn btn-secondary btn-sm" type="submit"><i class="fas fa-search"></i> 筛选</button>
             </form>
+            <button class="btn btn-outline-info btn-sm" data-bs-toggle="modal" data-bs-target="#sampleGuideModal">
+                <i class="fas fa-circle-question"></i> 样本规范
+            </button>
+            <button class="btn btn-outline-success btn-sm" id="importZipBtn">
+                <i class="fas fa-file-import"></i> 导入压缩包
+            </button>
+            <a class="btn btn-outline-secondary btn-sm" href="{{ url_for('features.download_template') }}">
+                <i class="fas fa-download"></i> 下载模板
+            </a>
+            <input type="file" id="importZipInput" accept=".zip,application/zip" class="d-none">
             <button class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#enrollModal">
                 <i class="fas fa-plus"></i> 添加特征
             </button>
         </div>
     </div>
     <div class="card-body">
+        <div id="importStatus" class="d-none mb-3"></div>
         <div class="table-responsive">
             <table class="table table-striped table-hover align-middle mb-0" id="subjectTable">
                 <thead><tr>
                     <th>头像</th><th>姓名</th><th>特征</th><th>所属设备</th>
-                    <th>分组</th><th>名单类型</th><th>详情</th><th>是否为管理员</th><th>操作</th>
+                    <th>分组</th><th>名单类型</th><th>详情</th><th>角色</th><th>操作</th>
                 </tr></thead>
                 <tbody>
                 {% for s in subjects %}
                 <tr>
                     <td>
-                        {% if s.has_image and s.face_device_id %}
-                        <img src="{{ url_for('face_image', name=s.subject, device_id=s.face_device_id) }}"
+                        {% if s.has_image and s.face_image_device %}
+                        <img src="{{ url_for('face_image', name=s.subject, device_id=s.face_image_device) }}"
                              alt="{{ s.subject }}" width="50" height="50" class="rounded-circle">
                         {% else %}
                         <div class="rounded-circle bg-secondary d-flex justify-content-center align-items-center"
@@ -61,13 +72,13 @@
                               data-device="{{ m.device_id }}"
                               title="{{ m.device_id }}{% if m.quality %} · 质量 {{ m.quality }}{% endif %}">
                             {{ MOD_LABELS.get(m.modality, m.modality) }}{% if m.quality %} <span class="text-muted">{{ '%.2f'|format(m.quality) }}</span>{% endif %}
-                            <a href="#" class="text-danger ms-1 feature-del" title="删除该模态">&times;</a>
+                            {% if s.can_manage %}<a href="#" class="text-danger ms-1 feature-del" title="删除该模态（所有设备）">&times;</a>{% endif %}
                         </span>
                         {% endfor %}
                     </td>
                     <td class="small">
                         {% for d in s.devices %}
-                        <span class="badge bg-info me-1">{{ '管理员 (Web)' if d == 'admin' else d[:8] ~ '...' }}</span>
+                        <span class="badge bg-info me-1">{{ d }}</span>
                         {% else %}<span class="text-muted">—</span>{% endfor %}
                     </td>
                     <td>
@@ -86,11 +97,13 @@
                         </button>
                     </td>
                     <td>
-                        {% if s.is_admin %}<span class="badge bg-success"><i class="fas fa-check-circle"></i> 是</span>
-                        {% else %}<span class="badge bg-secondary">否</span>{% endif %}
+                        {% if s.is_super %}<span class="badge bg-danger"><i class="fas fa-crown"></i> 超级管理员</span>
+                        {% elif s.is_admin %}<span class="badge bg-success"><i class="fas fa-user-shield"></i> 云端管理员</span>
+                        {% else %}<span class="badge bg-secondary">普通人员</span>{% endif %}
                     </td>
                     <td>
-                        <button class="btn btn-sm btn-danger delete-subject" data-subject="{{ s.subject }}">删除</button>
+                        <button class="btn btn-sm btn-danger delete-subject" data-subject="{{ s.subject }}"
+                                {% if not s.can_manage %}disabled title="不能操作超级管理员、同级管理员或自己"{% endif %}>删除</button>
                     </td>
                 </tr>
                 {% else %}
@@ -98,6 +111,35 @@
                 {% endfor %}
                 </tbody>
             </table>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="sampleGuideModal" tabindex="-1">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header"><h5 class="modal-title">多模态样本规范</h5>
+                <button class="btn-close" data-bs-dismiss="modal"></button></div>
+            <div class="modal-body">
+                <div class="alert alert-light border small">
+                    所有样本都只用于提取特征，不做人脸/声纹的“美颜”或修音。导入压缩包时，文件名必须与下表一致。
+                </div>
+                <table class="table table-sm table-bordered align-middle">
+                    <thead><tr><th style="width:110px">模态</th><th style="width:150px">文件名</th><th>提交什么 / 怎么录</th></tr></thead>
+                    <tbody>
+                    <tr><td>人脸</td><td><code>face.jpg</code></td><td>正脸、无口罩墨镜、光线均匀，人脸占画面 1/3 以上；JPG/PNG，建议 640×640 以上。</td></tr>
+                    <tr><td>声纹</td><td><code>voiceprint.wav</code></td><td>安静环境，自然朗读 3–8 秒；建议照着念“1、2、3、4、5，今天天气很好”，不要只发一个“啊”。WAV，16kHz 或 44.1kHz，单声道/双声道均可。</td></tr>
+                    <tr><td>指纹</td><td><code>fingerprint.png</code></td><td>指纹采集器导出的 500dpi 灰度图；没有采集器时不要用手机拍屏幕。</td></tr>
+                    <tr><td>掌纹</td><td><code>palmprint.png</code></td><td>手掌摊平、掌纹清晰、无遮挡；可见光或 IR 采集图。</td></tr>
+                    <tr><td>指静脉</td><td><code>vein.png</code></td><td>近红外指静脉图，手指居中、纹路清晰。</td></tr>
+                    <tr><td>虹膜</td><td><code>iris.png</code></td><td>虹膜特写，眼睛睁开、无眼镜反光；需要 IR 摄像头。</td></tr>
+                    <tr><td>视网膜</td><td><code>retina.png</code></td><td>眼底相机图，血管弓清晰；普通摄像头拍不了。</td></tr>
+                    <tr><td>步态</td><td><code>gait.mp4</code></td><td>人物正面朝镜头自然走 3–5 秒，全身入镜，不要多人同框。</td></tr>
+                    <tr><td>签名</td><td><code>signature.png</code></td><td>白纸黑字手写签名后拍照/扫描，或签字板导出的图；不要打印体，不要只写一个字。</td></tr>
+                    </tbody>
+                </table>
+                <div class="small text-muted">声纹示例文本：<b>“1、2、3、4、5，今天天气很好。”</b> 签名示例：完整签写本人常用签名 1 次。</div>
+            </div>
         </div>
     </div>
 </div>
@@ -164,10 +206,34 @@
                             <option value="black">黑名单（禁止通行/报警）</option>
                         </select>
                         <div class="form-check mt-2">
-                            <input class="form-check-input" type="checkbox" id="enrollAdmin">
-                            <label class="form-check-label" for="enrollAdmin">设为 Web 管理员</label>
+                            <input class="form-check-input" type="checkbox" id="enrollAdmin"
+                                   {% if not is_super_admin %}disabled{% endif %}>
+                            <label class="form-check-label" for="enrollAdmin">
+                                设为云端管理员
+                                {% if not is_super_admin %}<span class="text-muted small">（仅超级管理员可设置）</span>{% endif %}
+                            </label>
                         </div>
+                        <div class="form-text">黑名单人员不能设为管理员；管理员分为超级管理员与普通管理员。</div>
                     </div>
+                </div>
+
+                <div id="infoTemplatePanel" class="border rounded p-2 mb-3 d-none">
+                    <div class="d-flex justify-content-between align-items-center mb-2">
+                        <span class="fw-semibold"><i class="fas fa-table-list me-1"></i>信息模板</span>
+                        <span class="text-muted small">按勾选的业务分组补充，可留空</span>
+                    </div>
+                    <div id="infoTemplateFields" class="row g-2"></div>
+                </div>
+
+                <div id="adminKeyPanel" class="border rounded p-2 mb-3 d-none">
+                    <div class="fw-semibold mb-1"><i class="fas fa-key me-1"></i>后台登录钥匙</div>
+                    <div class="text-muted small mb-2">只允许不依赖专用硬件的模态；云端/手机/电脑浏览器都能采集。</div>
+                    <div class="d-flex flex-wrap gap-3">
+                        <label class="form-check"><input class="form-check-input admin-key-check" type="checkbox" value="face" checked> <span class="form-check-label">人脸</span></label>
+                        <label class="form-check"><input class="form-check-input admin-key-check" type="checkbox" value="voiceprint"> <span class="form-check-label">声纹</span></label>
+                        <label class="form-check"><input class="form-check-input admin-key-check" type="checkbox" value="signature"> <span class="form-check-label">签名</span></label>
+                    </div>
+                    <div class="form-text">指纹、虹膜、掌纹、静脉、视网膜、步态不允许作为后台登录钥匙。可只选其中一部分。</div>
                 </div>
 
                 <label class="form-label">选择特征 <span class="text-danger">*</span></label>
@@ -210,6 +276,11 @@ const SAMPLE_HINT = {
 const SAMPLE_ACCEPT = {
     voiceprint: 'audio/wav,audio/x-wav', gait: 'video/mp4,video/*', signature: 'image/*'
 };
+const INFO_FIELDS = {
+    attendance: [['employee_no', '工号'], ['department', '部门'], ['shift', '班次']],
+    access: [['department', '部门'], ['valid_until', '有效期至'], ['area', '通行区域']]
+};
+const ADMIN_KEY_LABELS = {face: '人脸', voiceprint: '声纹', signature: '签名'};
 
 function syncDeviceChecks(changed) {
     const admin = document.getElementById('dev_admin');
@@ -233,7 +304,64 @@ function renderSampleFields() {
             <input class="form-control form-control-sm mt-1 sample-input" type="file"
                    data-modality="${m}" accept="${SAMPLE_ACCEPT[m] || 'image/*'}">
         </div>`).join('');
+    syncAdminKeyAvailability();
 }
+
+function selectedGroups() {
+    return [...document.querySelectorAll('.group-check:checked')].map(cb => cb.value);
+}
+
+function renderInfoTemplate() {
+    const groups = selectedGroups();
+    const panel = document.getElementById('infoTemplatePanel');
+    const box = document.getElementById('infoTemplateFields');
+    if (!groups.length) { panel.classList.add('d-none'); box.innerHTML = ''; return; }
+    panel.classList.remove('d-none');
+    const seen = new Set();
+    let html = '';
+    groups.forEach(group => {
+        (INFO_FIELDS[group] || []).forEach(([key, label]) => {
+            if (seen.has(key)) return;
+            seen.add(key);
+            html += `<div class="col-md-6"><label class="form-label small mb-1">${label}</label>
+                <input class="form-control form-control-sm info-field" data-info-key="${key}" placeholder="${label}"></div>`;
+        });
+    });
+    box.innerHTML = html || '<div class="text-muted small">该分组没有额外信息模板。</div>';
+}
+document.querySelectorAll('.group-check').forEach(cb => cb.addEventListener('change', renderInfoTemplate));
+
+function syncAdminUI() {
+    const isAdmin = document.getElementById('enrollAdmin').checked;
+    document.getElementById('adminKeyPanel').classList.toggle('d-none', !isAdmin);
+    if (isAdmin && document.getElementById('enrollListType').value === 'black') {
+        document.getElementById('enrollListType').value = 'white';
+    }
+    syncAdminKeyAvailability();
+}
+
+function syncAdminKeyAvailability() {
+    if (!document.getElementById('enrollAdmin').checked) return;
+    const enrolled = new Set([...document.querySelectorAll('.modality-check:checked')].map(c => c.value));
+    const keyBoxes = [...document.querySelectorAll('.admin-key-check')];
+    keyBoxes.forEach(cb => {
+        // 不在本次勾选里的钥匙仍可能是此前已注册的，保留可选项，只提示
+        cb.title = enrolled.has(cb.value) ? '' : '本次未勾选该模态；只有此前已注册该模态时才可作钥匙';
+    });
+    const checkedKeys = keyBoxes.filter(cb => cb.checked).map(cb => cb.value);
+    if (!checkedKeys.length || checkedKeys.every(k => !enrolled.has(k))) {
+        const preferred = ['face', 'voiceprint', 'signature'].find(k => enrolled.has(k));
+        if (preferred) keyBoxes.forEach(cb => { cb.checked = cb.value === preferred; });
+    }
+}
+document.getElementById('enrollAdmin').addEventListener('change', syncAdminUI);
+document.getElementById('enrollListType').addEventListener('change', () => {
+    if (document.getElementById('enrollListType').value === 'black') {
+        document.getElementById('enrollAdmin').checked = false;
+    }
+    syncAdminUI();
+});
+
 document.querySelectorAll('.modality-check').forEach(cb => cb.addEventListener('change', () => {
     cb.closest('.modality-card').classList.toggle('border-primary', cb.checked);
     renderSampleFields();
@@ -243,15 +371,24 @@ document.querySelectorAll('.feature-detail').forEach(btn => btn.addEventListener
     const row = SUBJECTS.find(s => s.subject === btn.dataset.subject);
     const body = document.getElementById('featureDetailBody');
     if (!row) { body.innerHTML = '<div class="text-muted">没有找到该主体</div>'; return; }
-    const modalities = (row.modalities || []).map(m =>
-        `<tr><td>${SPEC_MAP[m.modality]?.label || m.modality}</td><td>${m.device_id || '—'}</td>
-         <td>${m.quality == null ? '—' : Number(m.quality).toFixed(3)}</td></tr>`).join('');
+    const modalities = (row.modalities || []).map(m => {
+        const deviceText = (m.devices && m.devices.length ? m.devices : [m.device_id || '—']).join('、');
+        return `<tr><td>${SPEC_MAP[m.modality]?.label || m.modality}</td><td>${deviceText}</td>
+         <td>${m.quality == null ? '—' : Number(m.quality).toFixed(3)}</td></tr>`;
+    }).join('');
+    const roleText = row.is_super ? '超级管理员' : (row.is_admin ? '云端管理员' : '普通人员');
+    const keys = row.is_admin ? (row.admin_modalities || []).map(k => ADMIN_KEY_LABELS[k] || k).join('、') : '—';
+    const info = row.info_template || {};
+    const infoText = Object.keys(info).length
+        ? Object.entries(info).map(([k, v]) => `${k}：${v}`).join('；') : '—';
     body.innerHTML = `<table class="table table-bordered mb-0">
         <tr><th style="width:30%">姓名</th><td>${row.subject}</td></tr>
         <tr><th>所属设备</th><td>${(row.devices || []).join('、') || '—'}</td></tr>
         <tr><th>分组</th><td>${row.groups === 'all' ? '全部' : row.groups}</td></tr>
         <tr><th>名单类型</th><td>${row.list_type === 'black' ? '黑名单' : '白名单'}</td></tr>
-        <tr><th>是否为管理员</th><td>${row.is_admin ? '是' : '否'}</td></tr>
+        <tr><th>角色</th><td>${roleText}</td></tr>
+        <tr><th>后台登录钥匙</th><td>${keys}</td></tr>
+        <tr><th>信息模板</th><td>${infoText}</td></tr>
     </table>
     <h6 class="mt-3">已注册特征</h6>
     <table class="table table-sm table-bordered mb-0"><thead><tr><th>模态</th><th>设备</th><th>质量</th></tr></thead>
@@ -259,22 +396,38 @@ document.querySelectorAll('.feature-detail').forEach(btn => btn.addEventListener
     new bootstrap.Modal(document.getElementById('featureDetailModal')).show();
 }));
 
+async function postEnroll(form) {
+    return fetch('/api/features/enroll', {method: 'POST', body: form});
+}
+
 document.getElementById('enrollSubmit').addEventListener('click', async () => {
     const name = document.getElementById('enrollName').value.trim();
     const checked = [...document.querySelectorAll('.modality-check:checked')].map(c => c.value);
     const devices = [...document.querySelectorAll('.device-admin-check:checked, .device-checkbox:checked')]
         .map(cb => cb.value);
-    const groups = [...document.querySelectorAll('.group-check:checked')].map(cb => cb.value);
+    const groups = selectedGroups();
+    const adminChecked = document.getElementById('enrollAdmin').checked;
+    const adminKeys = [...document.querySelectorAll('.admin-key-check:checked')].map(cb => cb.value);
+    const infoTemplate = {};
+    document.querySelectorAll('.info-field').forEach(input => {
+        if (input.value.trim()) infoTemplate[input.dataset.infoKey] = input.value.trim();
+    });
     const box = document.getElementById('enrollResult');
     const show = (cls, text) => { box.className = 'alert mt-3 mb-0 ' + cls; box.textContent = text; };
     if (!name) return show('alert-warning', '请填写姓名');
     if (!checked.length) return show('alert-warning', '至少选择一个特征');
+    if (adminChecked && !adminKeys.length) return show('alert-warning', '管理员至少选择一种登录钥匙');
+    if (adminChecked && document.getElementById('enrollListType').value === 'black') {
+        return show('alert-warning', '黑名单人员不能设为管理员');
+    }
     const form = new FormData();
     form.append('name', name);
     form.append('device_ids', JSON.stringify(devices.length ? devices : ['admin']));
     form.append('groups', JSON.stringify(groups));
     form.append('list_type', document.getElementById('enrollListType').value);
-    form.append('is_admin', document.getElementById('enrollAdmin').checked ? '1' : '0');
+    form.append('is_admin', adminChecked ? '1' : '0');
+    form.append('admin_modalities', JSON.stringify(adminKeys));
+    form.append('info_template', JSON.stringify(infoTemplate));
     form.append('modalities', JSON.stringify(checked));
     for (const m of checked) {
         const input = document.querySelector(`.sample-input[data-modality="${m}"]`);
@@ -287,8 +440,18 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
     btn.disabled = true;
     show('alert-info', '正在校验并注册…');
     try {
-        const resp = await fetch('/api/features/enroll', {method: 'POST', body: form});
-        const data = await resp.json();
+        let resp = await postEnroll(form);
+        let data = await resp.json();
+        if (resp.status === 409 && data.code === 'exists') {
+            if (!confirm(data.message + '\n\n继续会覆盖所选模态的旧记录，是否继续？')) {
+                show('alert-secondary', '已取消，没有写入。');
+                return;
+            }
+            form.set('overwrite', '1');
+            show('alert-info', '正在覆盖并重新注册…');
+            resp = await postEnroll(form);
+            data = await resp.json();
+        }
         if (data.saved && data.saved.length) {
             const okNames = [...new Set(data.saved.map(s => SPEC_MAP[s.modality]?.label || s.modality))].join('、');
             const failText = (data.failed || []).map(f =>
@@ -297,7 +460,7 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
                  `已保存：${okNames}` + (failText ? `。未通过：${failText}` : '。'));
             setTimeout(() => location.reload(), 1800);
         } else {
-            show('alert-danger', '没有特征通过校验：' + (data.failed || []).map(f => f.reason).join('；'));
+            show('alert-danger', data.message || ('没有特征通过校验：' + (data.failed || []).map(f => f.reason).join('；')));
         }
     } catch (e) {
         show('alert-danger', '提交失败：' + e.message);
@@ -309,10 +472,11 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
 document.querySelectorAll('.feature-del').forEach(a => a.addEventListener('click', async ev => {
     ev.preventDefault();
     const chip = a.closest('.feature-chip');
-    if (!confirm(`删除 ${chip.dataset.subject} 的「${chip.dataset.modality}」特征？`)) return;
+    const label = SPEC_MAP[chip.dataset.modality]?.label || chip.dataset.modality;
+    if (!confirm(`删除 ${chip.dataset.subject} 的「${label}」？\n该模态在所有设备上的记录都会删除。`)) return;
     const resp = await fetch('/api/features/delete', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({subject: chip.dataset.subject, modality: chip.dataset.modality, device_id: chip.dataset.device})
+        body: JSON.stringify({subject: chip.dataset.subject, modality: chip.dataset.modality})
     });
     const data = await resp.json();
     if (data.ok) location.reload(); else alert(data.message || '删除失败');
@@ -320,12 +484,38 @@ document.querySelectorAll('.feature-del').forEach(a => a.addEventListener('click
 
 document.querySelectorAll('.delete-subject').forEach(btn => btn.addEventListener('click', async () => {
     const subject = btn.dataset.subject;
-    if (!confirm(`删除 ${subject} 的全部特征（含人脸）？`)) return;
+    if (!confirm(`删除 ${subject} 的全部特征（含人脸和管理员角色）？`)) return;
     const resp = await fetch('/api/features/delete', {
         method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({subject})
     });
     const data = await resp.json();
     if (data.ok) location.reload(); else alert(data.message || '删除失败');
 }));
+
+document.getElementById('importZipBtn').addEventListener('click', () => {
+    document.getElementById('importZipInput').click();
+});
+document.getElementById('importZipInput').addEventListener('change', async ev => {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    const box = document.getElementById('importStatus');
+    box.className = 'alert alert-info mb-3';
+    box.textContent = '正在导入 ' + file.name + '…';
+    const form = new FormData();
+    form.append('file', file);
+    try {
+        const resp = await fetch('/api/features/import', {method: 'POST', body: form});
+        const data = await resp.json();
+        const failed = (data.failed || []).map(f => `${f.name || ''}/${f.modality || ''}：${f.reason}`).join('；');
+        box.className = 'alert ' + (data.ok ? (data.failed && data.failed.length ? 'alert-warning' : 'alert-success') : 'alert-danger') + ' mb-3';
+        box.textContent = (data.message || '导入完成') + (failed ? '。失败：' + failed : '');
+        if (data.ok) setTimeout(() => location.reload(), 2200);
+    } catch (e) {
+        box.className = 'alert alert-danger mb-3';
+        box.textContent = '导入失败：' + e.message;
+    } finally {
+        ev.target.value = '';
+    }
+});
 </script>
 {% endblock %}

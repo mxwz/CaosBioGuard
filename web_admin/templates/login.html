@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ArcFace 管理后台 - 登录</title>
+    <title>Caos BioGuard 管理后台 - 登录</title>
     <link href="{{ url_for('static', filename='vendor/bootstrap/bootstrap.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='vendor/fontawesome/css/all.min.css') }}" rel="stylesheet">
     <style>
@@ -69,7 +69,7 @@
 
 <div class="card login-card">
     <div class="login-header">
-        <h4 class="mb-0"><i class="fas fa-shield-alt me-2"></i>ArcFace 管理后台</h4>
+        <h4 class="mb-0"><i class="fas fa-shield-alt me-2"></i>Caos BioGuard 管理后台</h4>
     </div>
     <div class="card-body p-4">
         {% with messages = get_flashed_messages(with_categories=true) %}
@@ -87,9 +87,21 @@
             <li class="nav-item" role="presentation">
                 <button class="nav-link active" id="password-tab" data-bs-toggle="tab" data-bs-target="#password-pane" type="button" role="tab">密码登录</button>
             </li>
+            {% if 'face' in login_modalities %}
             <li class="nav-item" role="presentation">
                 <button class="nav-link" id="face-tab" data-bs-toggle="tab" data-bs-target="#face-pane" type="button" role="tab">人脸登录</button>
             </li>
+            {% endif %}
+            {% if 'voiceprint' in login_modalities %}
+            <li class="nav-item" role="presentation">
+                <button class="nav-link" id="voice-tab" data-bs-toggle="tab" data-bs-target="#voice-pane" type="button" role="tab">声纹登录</button>
+            </li>
+            {% endif %}
+            {% if 'signature' in login_modalities %}
+            <li class="nav-item" role="presentation">
+                <button class="nav-link" id="signature-tab" data-bs-toggle="tab" data-bs-target="#signature-pane" type="button" role="tab">签名登录</button>
+            </li>
+            {% endif %}
         </ul>
 
         <div class="tab-content" id="loginTabContent">
@@ -112,6 +124,7 @@
             </div>
 
             <!-- Face Login -->
+            {% if 'face' in login_modalities %}
             <div class="tab-pane fade" id="face-pane" role="tabpanel">
                 <div class="video-container">
                     <video id="videoElement" autoplay playsinline></video>
@@ -128,10 +141,45 @@
                     <input type="hidden" name="image_data" id="imageData">
                 </form>
             </div>
+            {% endif %}
+
+            {% if 'voiceprint' in login_modalities %}
+            <div class="tab-pane fade" id="voice-pane" role="tabpanel">
+                <div class="alert alert-light border">
+                    请朗读下面的示例文本，录音约 3-8 秒：<br>
+                    <strong>1、2、3、4、5，今天天气很好。</strong>
+                </div>
+                <div class="d-grid gap-2">
+                    <button id="voiceRecordBtn" class="btn btn-outline-primary"><i class="fas fa-microphone me-2"></i>开始录音</button>
+                </div>
+                <div id="voiceStatus" class="text-center mt-3 text-muted">点击开始录音，录完自动提交</div>
+                <form id="voiceForm" action="{{ url_for('login') }}" method="post" style="display:none;">
+                    <input type="hidden" name="login_type" value="voiceprint">
+                    <input type="hidden" name="sample_data" id="voiceData">
+                </form>
+            </div>
+            {% endif %}
+
+            {% if 'signature' in login_modalities %}
+            <div class="tab-pane fade" id="signature-pane" role="tabpanel">
+                <div class="text-muted small mb-2">请在下方区域手写完整签名（与注册时一致）。</div>
+                <canvas id="signaturePad" width="400" height="180"
+                        style="width:100%;height:180px;border:1px dashed #adb5bd;border-radius:6px;background:#fff;touch-action:none;"></canvas>
+                <div class="d-flex gap-2 mt-2">
+                    <button id="signatureClear" class="btn btn-outline-secondary flex-fill">清除</button>
+                    <button id="signatureSubmit" class="btn btn-primary flex-fill">提交签名</button>
+                </div>
+                <div id="signatureStatus" class="text-center mt-3 text-muted">先手写签名，再提交</div>
+                <form id="signatureForm" action="{{ url_for('login') }}" method="post" style="display:none;">
+                    <input type="hidden" name="login_type" value="signature">
+                    <input type="hidden" name="sample_data" id="signatureData">
+                </form>
+            </div>
+            {% endif %}
         </div>
     </div>
     <div class="card-footer text-center text-muted py-3 bg-light border-top-0">
-        <small>&copy; 2026 ArcFace System</small>
+        <small>&copy; 2026 Caos BioGuard</small>
     </div>
 </div>
 
@@ -147,59 +195,189 @@
         const faceForm = document.getElementById('faceForm');
         let stream = null;
 
-        startBtn.addEventListener('click', async () => {
-            try {
-                if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-                    throw new Error("当前环境不支持访问摄像头。请使用 localhost 或 https 协议访问。");
+        if (video && startBtn && captureBtn && faceStatus && imageDataInput && faceForm) {
+            startBtn.addEventListener('click', async () => {
+                try {
+                    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                        throw new Error("当前环境不支持访问摄像头。请使用 localhost 或 https 协议访问。");
+                    }
+                    stream = await navigator.mediaDevices.getUserMedia({ video: true });
+                    video.srcObject = stream;
+                    startBtn.style.display = 'none';
+                    captureBtn.disabled = false;
+                    scanLine.style.display = 'block';
+                    faceStatus.innerText = "请正对摄像头，点击识别";
+                    faceStatus.classList.remove('text-danger');
+                } catch (err) {
+                    console.error("Error accessing camera:", err);
+                    faceStatus.innerText = "无法访问摄像头: " + err.message;
+                    faceStatus.classList.add('text-danger');
                 }
-                stream = await navigator.mediaDevices.getUserMedia({ video: true });
-                video.srcObject = stream;
-                startBtn.style.display = 'none';
-                captureBtn.disabled = false;
-                scanLine.style.display = 'block';
-                faceStatus.innerText = "请正对摄像头，点击识别";
-                faceStatus.classList.remove('text-danger');
-            } catch (err) {
-                console.error("Error accessing camera:", err);
-                faceStatus.innerText = "无法访问摄像头: " + err.message;
-                faceStatus.classList.add('text-danger');
-            }
-        });
+            });
 
-        captureBtn.addEventListener('click', () => {
-            if (!stream) return;
-            
-            faceStatus.innerText = "正在识别...";
-            captureBtn.disabled = true;
-            
-            // Capture frame
-            const canvas = document.createElement('canvas');
-            canvas.width = video.videoWidth;
-            canvas.height = video.videoHeight;
-            const ctx = canvas.getContext('2d');
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            
-            // Convert to base64
-            const dataURL = canvas.toDataURL('image/jpeg');
-            imageDataInput.value = dataURL;
-            
-            // Submit form
-            faceForm.submit();
-        });
-
-        // Clean up stream when tab changes or page unloads
-        const faceTab = document.getElementById('face-tab');
-        faceTab.addEventListener('hidden.bs.tab', () => {
-            if (stream) {
-                stream.getTracks().forEach(track => track.stop());
-                stream = null;
-                video.srcObject = null;
-                startBtn.style.display = 'inline-block';
+            captureBtn.addEventListener('click', () => {
+                if (!stream) return;
+                faceStatus.innerText = "正在识别...";
                 captureBtn.disabled = true;
-                scanLine.style.display = 'none';
-                faceStatus.innerText = "摄像头已关闭";
+                const canvas = document.createElement('canvas');
+                canvas.width = video.videoWidth;
+                canvas.height = video.videoHeight;
+                const ctx = canvas.getContext('2d');
+                ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+                imageDataInput.value = canvas.toDataURL('image/jpeg');
+                faceForm.submit();
+            });
+
+            const faceTab = document.getElementById('face-tab');
+            if (faceTab) faceTab.addEventListener('hidden.bs.tab', () => {
+                if (stream) {
+                    stream.getTracks().forEach(track => track.stop());
+                    stream = null;
+                    video.srcObject = null;
+                    startBtn.style.display = 'inline-block';
+                    captureBtn.disabled = true;
+                    scanLine.style.display = 'none';
+                    faceStatus.innerText = "摄像头已关闭";
+                }
+            });
+        }
+
+        // 声纹登录：浏览器采集 PCM，前端编码 WAV
+        const recordBtn = document.getElementById('voiceRecordBtn');
+        const voiceStatus = document.getElementById('voiceStatus');
+        const voiceData = document.getElementById('voiceData');
+        const voiceForm = document.getElementById('voiceForm');
+        if (recordBtn && voiceStatus && voiceData && voiceForm) {
+            let mediaStream = null, audioCtx = null, source = null, processor = null;
+            let chunks = [], recording = false, stopTimer = null, sampleRate = 44100;
+
+            function mergeChunks() {
+                const total = chunks.reduce((n, c) => n + c.length, 0);
+                const merged = new Float32Array(total);
+                let offset = 0;
+                chunks.forEach(c => { merged.set(c, offset); offset += c.length; });
+                return merged;
             }
-        });
+            function writeString(view, offset, text) {
+                for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+            }
+            function encodeWav(samples, rate) {
+                const buffer = new ArrayBuffer(44 + samples.length * 2);
+                const view = new DataView(buffer);
+                writeString(view, 0, 'RIFF');
+                view.setUint32(4, 36 + samples.length * 2, true);
+                writeString(view, 8, 'WAVE');
+                writeString(view, 12, 'fmt ');
+                view.setUint32(16, 16, true);
+                view.setUint16(20, 1, true);
+                view.setUint16(22, 1, true);
+                view.setUint32(24, rate, true);
+                view.setUint32(28, rate * 2, true);
+                view.setUint16(32, 2, true);
+                view.setUint16(34, 16, true);
+                writeString(view, 36, 'data');
+                view.setUint32(40, samples.length * 2, true);
+                let offset = 44;
+                for (let i = 0; i < samples.length; i++, offset += 2) {
+                    const s = Math.max(-1, Math.min(1, samples[i]));
+                    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+                }
+                return new Uint8Array(buffer);
+            }
+            function stopRecording() {
+                if (!recording) return;
+                recording = false;
+                clearTimeout(stopTimer);
+                recordBtn.innerHTML = '<i class="fas fa-microphone me-2"></i>开始录音';
+                try { processor.disconnect(); source.disconnect(); } catch (e) {}
+                if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
+                if (audioCtx) audioCtx.close();
+                const samples = mergeChunks();
+                if (samples.length < sampleRate * 0.8) {
+                    voiceStatus.innerText = '录音太短，请重试（至少 1 秒）';
+                    voiceStatus.classList.add('text-danger');
+                    return;
+                }
+                const wav = encodeWav(samples, sampleRate);
+                let binary = '';
+                wav.forEach(b => binary += String.fromCharCode(b));
+                voiceData.value = 'data:audio/wav;base64,' + btoa(binary);
+                voiceStatus.innerText = '录音完成，正在验证声纹…';
+                voiceStatus.classList.remove('text-danger');
+                voiceForm.submit();
+            }
+            recordBtn.addEventListener('click', async () => {
+                if (recording) { stopRecording(); return; }
+                try {
+                    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                    sampleRate = audioCtx.sampleRate;
+                    source = audioCtx.createMediaStreamSource(mediaStream);
+                    processor = audioCtx.createScriptProcessor(4096, 1, 1);
+                    chunks = [];
+                    processor.onaudioprocess = e => {
+                        if (recording) chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+                    };
+                    source.connect(processor);
+                    processor.connect(audioCtx.destination);
+                    recording = true;
+                    recordBtn.innerHTML = '<i class="fas fa-stop me-2"></i>停止并验证';
+                    voiceStatus.innerText = '正在录音，请朗读示例文本…（最长 8 秒）';
+                    voiceStatus.classList.remove('text-danger');
+                    stopTimer = setTimeout(stopRecording, 8000);
+                } catch (err) {
+                    voiceStatus.innerText = '无法访问麦克风: ' + err.message;
+                    voiceStatus.classList.add('text-danger');
+                }
+            });
+        }
+
+        // 签名登录
+        const pad = document.getElementById('signaturePad');
+        const clearBtn = document.getElementById('signatureClear');
+        const submitBtn = document.getElementById('signatureSubmit');
+        const signatureStatus = document.getElementById('signatureStatus');
+        const signatureData = document.getElementById('signatureData');
+        const signatureForm = document.getElementById('signatureForm');
+        if (pad && clearBtn && submitBtn && signatureStatus && signatureData && signatureForm) {
+            const ctx2d = pad.getContext('2d');
+            let drawing = false, hasInk = false;
+            ctx2d.lineWidth = 2.2;
+            ctx2d.lineCap = 'round';
+            ctx2d.strokeStyle = '#111';
+            function pos(ev) {
+                const rect = pad.getBoundingClientRect();
+                const p = ev.touches ? ev.touches[0] : ev;
+                return {x: (p.clientX - rect.left) * pad.width / rect.width,
+                        y: (p.clientY - rect.top) * pad.height / rect.height};
+            }
+            function start(ev) { ev.preventDefault(); drawing = true; hasInk = true; const p = pos(ev); ctx2d.beginPath(); ctx2d.moveTo(p.x, p.y); }
+            function move(ev) { if (!drawing) return; ev.preventDefault(); const p = pos(ev); ctx2d.lineTo(p.x, p.y); ctx2d.stroke(); }
+            function end(ev) { if (ev) ev.preventDefault(); drawing = false; }
+            pad.addEventListener('mousedown', start);
+            pad.addEventListener('mousemove', move);
+            pad.addEventListener('mouseup', end);
+            pad.addEventListener('mouseleave', end);
+            pad.addEventListener('touchstart', start, {passive: false});
+            pad.addEventListener('touchmove', move, {passive: false});
+            pad.addEventListener('touchend', end, {passive: false});
+            clearBtn.addEventListener('click', () => {
+                ctx2d.clearRect(0, 0, pad.width, pad.height);
+                hasInk = false;
+                signatureStatus.innerText = '先手写签名，再提交';
+                signatureStatus.classList.remove('text-danger');
+            });
+            submitBtn.addEventListener('click', () => {
+                if (!hasInk) {
+                    signatureStatus.innerText = '请先在框内手写签名';
+                    signatureStatus.classList.add('text-danger');
+                    return;
+                }
+                signatureData.value = pad.toDataURL('image/png');
+                signatureStatus.innerText = '正在验证签名…';
+                signatureForm.submit();
+            });
+        }
     });
 </script>
 </body>
