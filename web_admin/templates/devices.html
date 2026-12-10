@@ -256,6 +256,11 @@ const HARDWARE_LABELS = {
     camera: '摄像头', microphone: '麦克风', fingerprint: '指纹采集器',
     ir_camera: 'IR 摄像头', fundus_camera: '眼底相机', touch_panel: '触控/签字板'
 };
+const MODALITY_REQ = {
+    face: ['camera', '人脸'], voiceprint: ['microphone', '声纹'], fingerprint: ['fingerprint', '指纹'],
+    palmprint: ['ir_camera', '掌纹'], vein: ['ir_camera', '指静脉'], iris: ['ir_camera', '虹膜'],
+    retina: ['fundus_camera', '视网膜'], gait: ['camera', '步态'], signature: ['touch_panel', '签名']
+};
 
 function viewDetails(deviceId) {
     var modal = new bootstrap.Modal(document.getElementById('detailsModal'));
@@ -389,7 +394,9 @@ async function loadDeviceHardware(deviceId) {
         const data = await resp.json();
         if (!data.ok) throw new Error(data.message || '读取失败');
         const hw = data.hardware || {};
-        const probe = (data.probe && data.probe.hardware) || {};
+        const probeAll = data.probe || {};
+        const probe = probeAll.hardware || {};
+        const modProbe = probeAll.modalities || {};
         let rows = '';
         Object.keys(HARDWARE_LABELS).forEach(key => {
             const p = probe[key];
@@ -405,6 +412,21 @@ async function loadDeviceHardware(deviceId) {
                 <td>${status}</td>
             </tr>`;
         });
+        let modRows = Object.keys(MODALITY_REQ).map(key => {
+            const [hwKey, label] = MODALITY_REQ[key];
+            const live = modProbe[key];
+            let ok, detail;
+            if (data.local && live) {
+                ok = !!live.ok;
+                detail = live.detail || (ok ? '采集硬件可用' : '采集硬件不可用');
+            } else {
+                ok = !!hw[hwKey];
+                detail = ok ? '已登记 ' + HARDWARE_LABELS[hwKey] : '未登记 ' + HARDWARE_LABELS[hwKey];
+            }
+            return `<tr><td>${label}</td><td>${HARDWARE_LABELS[hwKey]}</td>
+                <td>${ok ? '<span class="badge text-bg-success">可采集</span>' : '<span class="badge text-bg-secondary">不可采集</span>'}
+                <span class="text-muted small ms-1">${escHtml(detail)}</span></td></tr>`;
+        }).join('');
         let profileHtml = '';
         if (data.local && data.profile) {
             const pf = data.profile;
@@ -427,6 +449,8 @@ async function loadDeviceHardware(deviceId) {
             <div class="small text-muted mb-2">左侧勾选表示这台设备登记了该硬件；右侧是${data.local ? '本机实时探测' : '登记状态'}。模态引擎见「模型可用性」。</div>
             <table class="table table-sm align-middle"><thead><tr><th>硬件</th><th class="text-center" style="width:80px">登记</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table>
             <button class="btn btn-sm btn-primary" onclick="saveDeviceHardware()">保存硬件登记</button>
+            <h6 class="mt-4">模态采集条件</h6>
+            <table class="table table-sm align-middle"><thead><tr><th>模态</th><th>依赖硬件</th><th>状态</th></tr></thead><tbody>${modRows}</tbody></table>
             ${tests}${profileHtml}`;
     } catch (e) {
         pane.innerHTML = `<div class="alert alert-warning mb-0">硬件信息读取失败：${escHtml(e.message)}</div>`;
