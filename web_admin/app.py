@@ -2708,6 +2708,21 @@ def inject_onboarding_flag():
     return {'onboarding_seen': seen, 'theme_v': theme_v}
 
 
+def _serve_with_retry(runner, port: int, attempts: int = 5, wait: float = 2.0) -> None:
+    """启动 HTTP 服务；端口刚被上一个进程释放时（模式切换/原地重启）等待重试。"""
+    for i in range(1, attempts + 1):
+        try:
+            runner()
+            return
+        except OSError as exc:
+            busy = getattr(exc, 'errno', None) in (48, 98, 10048)
+            if not busy or i == attempts:
+                logger.error('HTTP 服务启动失败（第 %s/%s 次）: %s', i, attempts, exc)
+                raise
+            logger.warning('端口 %s 仍被占用，%.0f 秒后重试（第 %s/%s 次）', port, wait, i, attempts)
+            time.sleep(wait)
+
+
 if __name__ == '__main__':
     load_dotenv(find_dotenv())
     # context = (r'C:\Users\yang\localhost.pem', r'C:\Users\yang\localhost-key.pem')
@@ -2727,12 +2742,18 @@ if __name__ == '__main__':
     if flask_env == 'development':
         print(f"Starting DEVELOPMENT server on http://0.0.0.0:{flask_port}")
         # use_reloader=False：避免 reloader 起子进程，热重启交给 launch.py / 自身 execv
-        app.run(host='0.0.0.0', port=flask_port, debug=True, threaded=True,
-                use_reloader=False)
+        _serve_with_retry(
+            lambda: app.run(host='0.0.0.0', port=flask_port, debug=True,
+                            threaded=True, use_reloader=False),
+            flask_port,
+        )
     else:   # production
         from waitress import serve
         import logging
         logging.getLogger('waitress').setLevel(logging.INFO)
         print(f"Starting PRODUCTION server on http://0.0.0.0:{flask_port} using Waitress")
-        serve(app, host='0.0.0.0', port=flask_port, threads=4)
+        _serve_with_retry(
+            lambda: serve(app, host='0.0.0.0', port=flask_port, threads=4),
+            flask_port,
+        )
 
