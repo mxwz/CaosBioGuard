@@ -32,6 +32,7 @@ const ICONS = {
   spark: '<path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z"/><path d="m19 17 .7 1.9L21.5 20l-1.8.7L19 22l-.7-1.3L16.5 20l1.8-1.1L19 17Z"/>',
   filter: '<path d="M4 5h16M7 12h10M10 19h4"/>',
   download: '<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/>',
+  external: '<path d="M14 3h7v7"/><path d="M10 14 21 3"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/>',
 };
 
 export function icon(name, size = 18) {

@@ -33,10 +33,10 @@ export async function render() {
     </div>
     <div class="menu-group">
       <p class="menu-label">扩展</p>
-      ${menuItem({ label: '特征比对', hint: '1:1 / 1:N 比对与阈值', icon: 'users', phase2: true })}
-      ${menuItem({ label: 'AI 助手', hint: '自然语言查询与诊断', icon: 'spark', phase2: true })}
-      ${menuItem({ label: '巡检日报', hint: 'Agent 巡检报告', icon: 'shield', phase2: true })}
-      ${menuItem({ label: '系统设置', hint: '常规、枚举、数据库、存储、安全', icon: 'settings', phase2: true })}
+      ${menuItem({ label: '特征比对', hint: '人脸 1:1 比对与 1:N 检索', icon: 'users', nav: 'compare' })}
+      ${menuItem({ label: 'AI 助手', hint: '自然语言查询与诊断', icon: 'spark', nav: 'assistant' })}
+      ${menuItem({ label: '巡检日报', hint: 'Agent 巡检报告', icon: 'shield', nav: 'reports' })}
+      ${menuItem({ label: '系统设置', hint: '运行模式、数据库与安全概览', icon: 'settings', nav: 'settings' })}
     </div>
     <div class="menu-group">
       <p class="menu-label">系统</p>

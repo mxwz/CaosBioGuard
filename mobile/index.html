@@ -27,10 +27,6 @@
         <h2>把云端后台，装进口袋。</h2>
         <p>考勤、门禁、特征与边缘设备，一处处理。</p>
       </div>
-      <div class="segment login-seg" id="loginRoles">
-        <button class="segment-btn active" data-role="admin">管理员</button>
-        <button class="segment-btn" data-role="user">员工</button>
-      </div>
       <form id="adminForm" class="login-form">
         <label>管理员 Token
           <input id="adminToken" type="password" placeholder="Web 后台访问 Token" autocomplete="current-password" required>
@@ -40,19 +36,7 @@
         </label>
         <button class="btn primary block" id="adminLogin" type="submit">进入工作台</button>
       </form>
-      <form id="userForm" class="login-form hidden">
-        <label>姓名 / 工号
-          <input id="userSubject" type="text" placeholder="例如：林知远" autocomplete="username" required>
-        </label>
-        <label>PIN
-          <input id="userPin" type="password" inputmode="numeric" placeholder="个人 PIN" autocomplete="current-password" required>
-        </label>
-        <label>服务端地址 <span class="optional">可选</span>
-          <input id="userServerBase" type="url" placeholder="留空使用当前站点" autocomplete="url">
-        </label>
-        <button class="btn primary block" id="userLogin" type="submit">进入员工工作台</button>
-      </form>
-      <p class="login-foot">Token 由 Web 后台「系统设置 → 安全」生成。移动端不会保存明文 PIN。</p>
+      <p class="login-foot">仅管理员使用。Token 由 Web 后台「系统设置 → 安全」生成。</p>
     </div>
   </section>
 

@@ -1,4 +1,4 @@
-import { initApi, loginAdmin, loginUser, logout, state } from './js/api.js';
+import { initApi, loginAdmin, logout, state } from './js/api.js';
 import { $, closeSheet, esc, icon, toast } from './js/ui.js';
 import * as dashboard from './js/pages/dashboard.js';
 import * as features from './js/pages/features.js';
@@ -7,21 +7,22 @@ import * as devices from './js/pages/devices.js';
 import * as statistics from './js/pages/statistics.js';
 import * as availability from './js/pages/availability.js';
 import * as more from './js/pages/more.js';
+import * as reports from './js/pages/reports.js';
+import * as compare from './js/pages/compare.js';
+import * as assistant from './js/pages/assistant.js';
+import * as settings from './js/pages/settings.js';
 
-const PAGES = { dashboard, features, records, devices, statistics, availability, more };
-const ADMIN_TABS = [
+const PAGES = {
+  dashboard, features, records, devices, statistics, availability, more,
+  reports, compare, assistant, settings,
+};
+const TABS = [
   ['dashboard', '首页', 'home'],
   ['features', '特征', 'users'],
   ['records', '记录', 'list'],
   ['devices', '设备', 'device'],
   ['more', '更多', 'more'],
 ];
-const USER_TABS = [
-  ['dashboard', '首页', 'home'],
-  ['records', '记录', 'list'],
-  ['more', '更多', 'more'],
-];
-const ADMIN_ONLY = new Set(['features', 'devices', 'statistics', 'availability']);
 
 let currentPage = 'dashboard';
 let currentParams = {};
@@ -48,14 +49,13 @@ function hashFor(page, params = {}) {
 }
 
 function pageAllowed(page) {
-  return isAdmin() || !ADMIN_ONLY.has(page);
+  return Boolean(state.session) && isAdmin();
 }
 
 function renderTabs() {
-  const tabs = isAdmin() ? ADMIN_TABS : USER_TABS;
   const bar = $('#tabbar');
   if (!bar) return;
-  bar.innerHTML = tabs.map(([key, label, ico]) => `
+  bar.innerHTML = TABS.map(([key, label, ico]) => `
     <button class="tab-btn ${key === currentPage ? 'active' : ''}" data-nav="${key}">
       <span>${icon(ico, 20)}</span><label>${esc(label)}</label>
     </button>`).join('');
@@ -160,12 +160,6 @@ function setLoading(button, loading, text = '') {
 function bindLogin() {
   const loginView = $('#loginView');
   if (!loginView) return;
-  loginView.querySelectorAll('[data-role]').forEach(btn => btn.addEventListener('click', () => {
-    const role = btn.dataset.role;
-    loginView.querySelectorAll('[data-role]').forEach(b => b.classList.toggle('active', b === btn));
-    $('#adminForm')?.classList.toggle('hidden', role !== 'admin');
-    $('#userForm')?.classList.toggle('hidden', role !== 'user');
-  }));
 
   const serverInput = $('#serverBase');
   if (state.apiBase) serverInput.value = state.apiBase;
@@ -183,26 +177,6 @@ function bindLogin() {
       await loginAdmin(token, base);
       showApp();
       toast('已进入管理工作台');
-    } catch (error) {
-      toast('登录失败：' + error.message, true);
-    } finally {
-      setLoading(button, false);
-    }
-  });
-
-  $('#userForm')?.addEventListener('submit', async event => {
-    event.preventDefault();
-    const subject = $('#userSubject').value.trim();
-    const pin = $('#userPin').value.trim();
-    const base = $('#userServerBase').value.trim();
-    if (!subject || !pin) return toast('请填写姓名和 PIN', true);
-    if (!base && !state.apiBase && state.native) return toast('请填写服务端地址', true);
-    const button = $('#userLogin');
-    setLoading(button, true, '登录中…');
-    try {
-      await loginUser(subject, pin, base);
-      showApp();
-      toast('已进入员工工作台');
     } catch (error) {
       toast('登录失败：' + error.message, true);
     } finally {

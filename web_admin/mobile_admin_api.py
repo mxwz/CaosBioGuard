@@ -139,6 +139,12 @@ def create_mobile_admin_blueprint(config_manager, db_manager, base_dir: str,
             import os
             return os.environ.get('CAOS_VERSION', '')
 
+    def _safe_call(fn, default):
+        try:
+            return fn()
+        except Exception:
+            return default
+
     def _system_info() -> Dict[str, Any]:
         try:
             mode = config_manager.get_mode()
@@ -395,5 +401,115 @@ def create_mobile_admin_blueprint(config_manager, db_manager, base_dir: str,
             'range': {'start': start, 'end': end, 'device_id': device_id},
             'stats': stats,
         }})
+
+    @bp.get('/agent-reports')
+    def agent_reports():
+        guard = _guard()
+        if guard:
+            return guard
+        try:
+            limit = min(max(int(request.args.get('limit', 50)), 1), 100)
+        except ValueError:
+            limit = 50
+        try:
+            items = db_manager.get_agent_reports(limit=limit) or []
+        except Exception as exc:
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        return jsonify({'status': 'ok', 'data': _json_safe({'items': items, 'limit': limit})})
+
+    @bp.get('/settings')
+    def settings():
+        guard = _guard()
+        if guard:
+            return guard
+        try:
+            web = config_manager.get_web_admin_config() or {}
+        except Exception:
+            web = {}
+        try:
+            local = db_manager.get_local_device_info() or {}
+        except Exception:
+            local = {}
+        try:
+            mysql = config_manager.get_mysql_config() or {}
+        except Exception:
+            mysql = {}
+        try:
+            s3 = config_manager.get_s3_config() or {}
+        except Exception:
+            s3 = {}
+        try:
+            notify = config_manager.get_section('Notify') or {}
+        except Exception:
+            notify = {}
+        try:
+            security = config_manager.get_section('Security') or {}
+        except Exception:
+            security = {}
+        data = {
+            'mode': _safe_call(config_manager.get_mode, ''),
+            'sync_interval': _safe_call(config_manager.get_sync_interval, 30),
+            'database': _safe_call(config_manager.get_database_backend, 'sqlite'),
+            'services': sorted(_safe_call(config_manager.get_services, set()) or []),
+            'cloud_enabled': _safe_call(config_manager.get_cloud_enabled, False),
+            'web_admin': {
+                'protocol': web.get('protocol') or 'http',
+                'host': web.get('host') or '0.0.0.0',
+                'port': web.get('port') or 6100,
+                'debug': bool(str(web.get('debug') or '').lower() in ('1', 'true', 'yes', 'on')),
+                'session_timeout': _safe_call(config_manager.get_session_timeout, 10),
+                'token_configured': bool(web.get('token')),
+            },
+            'mysql': {
+                'host': mysql.get('host') or '',
+                'port': mysql.get('port') or 3306,
+                'user': mysql.get('user') or '',
+                'database': mysql.get('database') or '',
+                'password_configured': bool(mysql.get('password')),
+            },
+            's3': {
+                'endpoint': s3.get('endpoint') or '',
+                'bucket': s3.get('bucket') or '',
+                'region': s3.get('region') or 'auto',
+                'access_key_configured': bool(s3.get('access_key')),
+                'secret_key_configured': bool(s3.get('secret_key')),
+                'configured': bool(s3.get('access_key') and s3.get('secret_key')),
+            },
+            'notify': {
+                'enabled': bool(str(notify.get('Enabled') or notify.get('enabled') or '').lower()
+                                in ('1', 'true', 'yes', 'on')),
+            },
+            'security': {
+                'encryption_configured': bool(security.get('EncryptionKey')
+                                              or security.get('encryptionkey')),
+                'flask_secret_configured': bool(security.get('Flask_Secret_Key')
+                                                or security.get('flask_secret_key')),
+            },
+            'local': {k: local.get(k) for k in ('device_id', 'machine_code', 'registered_at')},
+            'version': _version(),
+        }
+        return jsonify({'status': 'ok', 'data': _json_safe(data)})
+
+    @bp.post('/settings')
+    def update_settings():
+        guard = _guard()
+        if guard:
+            return guard
+        payload = request.get_json(silent=True) or {}
+        if 'sync_interval' not in payload:
+            return jsonify({'status': 'error', 'error': '没有可更新的设置'}), 400
+        try:
+            interval = int(payload.get('sync_interval'))
+        except (TypeError, ValueError):
+            return jsonify({'status': 'error', 'error': '同步间隔必须是整数'}), 400
+        if interval < 0 or interval > 3600:
+            return jsonify({'status': 'error', 'error': '同步间隔需在 0–3600 秒之间'}), 400
+        try:
+            config_manager.set_sync_interval(interval)
+            db_manager.add_admin_log('admin', 'settings_update', 'general',
+                                     f'Sync: {interval}', 'medium')
+        except Exception as exc:
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        return jsonify({'status': 'ok', 'data': {'sync_interval': interval}})
 
     return bp

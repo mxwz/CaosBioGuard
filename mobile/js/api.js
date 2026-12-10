@@ -108,16 +108,6 @@ export async function loginAdmin(token, apiBase = '') {
   return state.session;
 }
 
-export async function loginUser(subject, pin, apiBase = '') {
-  setApiBase(apiBase);
-  const data = await api('/api/mobile/login', {
-    method: 'POST',
-    body: { subject, pin },
-  });
-  saveSession({ role: 'user', subject: data.subject || subject, token: data.token || '' });
-  return state.session;
-}
-
 export function logout() {
   clearSession();
 }

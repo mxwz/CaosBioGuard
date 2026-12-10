@@ -1,11 +1,12 @@
 /* CaosBioGuard PWA：只缓存静态壳，API 永远走网络，避免运营数据陈旧。 */
-const CACHE = 'caos-mobile-v8';
+const CACHE = 'caos-mobile-v10';
 const ASSETS = [
   './', './index.html', './styles.css', './config.js', './app.js', './manifest.json',
   './js/api.js', './js/ui.js',
   './js/pages/dashboard.js', './js/pages/features.js', './js/pages/records.js',
   './js/pages/devices.js', './js/pages/statistics.js', './js/pages/availability.js',
-  './js/pages/more.js'
+  './js/pages/more.js', './js/pages/reports.js', './js/pages/compare.js',
+  './js/pages/assistant.js', './js/pages/settings.js'
 ];
 
 self.addEventListener('install', (event) => {
