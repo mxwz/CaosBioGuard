@@ -66,6 +66,53 @@
 
         <div class="card mt-4">
             <div class="card-header">
+                <i class="fas fa-microchip me-2"></i> 推理负载
+            </div>
+            <div class="card-body">
+                {% if has_edge %}
+                <form method="post" action="{{ url_for('settings_general') }}">
+                    <div class="row">
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label fw-bold" for="infer_fps">识别帧率</label>
+                            <select class="form-select" id="infer_fps" name="infer_fps">
+                                {% for value, label in [(0, '每帧（默认，最耗 CPU）'), (15, '15 fps'), (10, '10 fps'), (5, '5 fps'), (3, '3 fps')] %}
+                                <option value="{{ value }}" {{ 'selected' if infer_fps == value }}>{{ label }}</option>
+                                {% endfor %}
+                            </select>
+                            <div class="form-text">
+                                限制每秒推理次数，<strong>保存即热生效</strong>；调低可显著降 CPU，代价是刷脸响应略慢。
+                            </div>
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label fw-bold" for="ort_threads">推理线程数</label>
+                            <select class="form-select" id="ort_threads" name="ort_threads">
+                                <option value="0" {{ 'selected' if ort_threads == 0 }}>自动（推荐 {{ recommended_threads }} 线程）</option>
+                                {% for n in range(1, max_threads + 1) %}
+                                <option value="{{ n }}" {{ 'selected' if ort_threads == n }}>{{ n }} 线程{% if n == recommended_threads %}（推荐）{% endif %}</option>
+                                {% endfor %}
+                            </select>
+                            <div class="form-text">
+                                本机 <strong>{{ cores }} 核</strong>，上限 {{ max_threads }}，推荐 {{ recommended_threads }}。
+                                线程越多单次推理越快，但会挤占采集和后台；当前生效 {{ effective_threads }} 线程。
+                                线程数为会话级设置，<strong>端侧程序重启后生效</strong>。
+                            </div>
+                        </div>
+                    </div>
+                    <button type="submit" class="btn btn-primary">
+                        <i class="fas fa-save me-2"></i> 保存推理负载
+                    </button>
+                    <div class="form-text mt-2">端侧配置文件：{{ edge_config }}</div>
+                </form>
+                {% else %}
+                <div class="alert alert-secondary mb-0">
+                    当前部署没有端侧（摄像头/推理）组件。本机 {{ cores }} 核，推理线程数自动取 {{ effective_threads }}。
+                </div>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="card mt-4">
+            <div class="card-header">
                 <i class="fas fa-database me-2"></i> 云端存储
             </div>
             <div class="card-body">

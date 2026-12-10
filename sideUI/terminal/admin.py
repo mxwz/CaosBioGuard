@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -741,12 +742,32 @@ class AdminConsole(QWidget):
         grid.addWidget(QLabel('识别帧率'), 4, 0)
         grid.addWidget(self.infer_combo, 4, 1)
 
+        # 推理线程数：按 CPU 核数给上限与推荐值；会话级设置，重启后生效
+        self.threads_combo = QComboBox()
+        try:
+            from inference_tuning import thread_limits
+            cores, max_threads, recommended = thread_limits()
+        except Exception:
+            cores, max_threads, recommended = (os.cpu_count() or 4), (os.cpu_count() or 4), 2
+        self.threads_combo.addItem(f'自动（推荐 {recommended} 线程）', '0')
+        for n in range(1, max_threads + 1):
+            suffix = '（推荐）' if n == recommended else ''
+            self.threads_combo.addItem(f'{n} 线程{suffix}', str(n))
+        current_threads = str(int(self.config.get_float('Kiosk', 'ort_threads', 0) or 0))
+        index = self.threads_combo.findData(current_threads)
+        if index >= 0:
+            self.threads_combo.setCurrentIndex(index)
+        self.threads_combo.setToolTip(
+            f'本机 {cores} 核，上限 {max_threads}。线程越多单次推理越快，但越挤占后台；重启后生效。')
+        grid.addWidget(QLabel('推理线程数'), 5, 0)
+        grid.addWidget(self.threads_combo, 5, 1)
+
         # 摄像头序号不再手填：下面「摄像头机位」卡片负责检测、预览与切换，
         # 手填编号既不直观，也容易和 [Camera] index 打架。
         self.mirror_check = QCheckBox('前置摄像头镜像画面')
         self.mirror_check.setChecked(self.config.get_bool('Terminal', 'mirror', False))
-        grid.addWidget(QLabel('画面方向'), 5, 0)
-        grid.addWidget(self.mirror_check, 5, 1)
+        grid.addWidget(QLabel('画面方向'), 6, 0)
+        grid.addWidget(self.mirror_check, 6, 1)
         layout.addLayout(grid)
         self.param_pill = StatusPill('参数未修改', 'idle')
         layout.addWidget(self.param_pill, alignment=Qt.AlignLeft)
@@ -1691,9 +1712,10 @@ class AdminConsole(QWidget):
                         f'{self.live_threshold.value() / 100:.2f}')
         self.config.set('Kiosk', 'cooldown', f'{self.cooldown_spin.value():.1f}')
         self.config.set('Kiosk', 'infer_fps', self.infer_combo.currentData() or '0')
+        self.config.set('Kiosk', 'ort_threads', self.threads_combo.currentData() or '0')
         self.config.set('Terminal', 'mirror', '1' if self.mirror_check.isChecked() else '0')
         self.param_pill.set_state('ok', '已保存')
-        self.message.emit('识别参数已保存并生效', 'ok')
+        self.message.emit('识别参数已保存并生效（线程数重启后生效）', 'ok')
         self.subjectsChanged.emit()
 
     def _save_pin(self) -> None:

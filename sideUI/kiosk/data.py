@@ -53,6 +53,7 @@ class KioskConfig:
             'liveness_mode': 'strict',
             'liveness_threshold': '0.60',
             'infer_fps': '0',
+            'ort_threads': '0',
             'cooldown': '3.0',
             'device_id': 'EDGE-KIOSK-01',
             'company': 'Caos BioGuard',

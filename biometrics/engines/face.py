@@ -58,7 +58,11 @@ def tune_onnxruntime_threads() -> None:
         _ORT_TUNED = True
         return
 
-    threads = max(1, int(os.environ.get('CAOS_ORT_THREADS', '2')))
+    try:
+        from inference_tuning import resolve_ort_threads
+        threads = resolve_ort_threads()
+    except Exception:
+        threads = max(1, int(os.environ.get('CAOS_ORT_THREADS', '') or 0) or 2)
 
     def _patched(self, path_or_bytes, sess_options=None, providers=None,
                  provider_options=None, **kwargs):

@@ -39,7 +39,12 @@ class IicPadModel:
         opts.log_severity_level = 3  # 该模型会刷大量 initializer 警告，压掉
         # 边缘设备只有 4 核：默认 4 线程 + 自旋等待会把 CPU 全部吃满，Web 后台跟着卡
         try:
-            opts.intra_op_num_threads = max(1, int(os.environ.get('CAOS_ORT_THREADS', '2')))
+            try:
+                from inference_tuning import resolve_ort_threads
+                threads = resolve_ort_threads()
+            except Exception:
+                threads = max(1, int(os.environ.get('CAOS_ORT_THREADS', '') or 0) or 2)
+            opts.intra_op_num_threads = threads
             opts.inter_op_num_threads = 1
             opts.add_session_config_entry('session.intra_op.allow_spinning', '0')
             opts.add_session_config_entry('session.inter_op.allow_spinning', '0')

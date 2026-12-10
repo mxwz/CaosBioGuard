@@ -1854,13 +1854,91 @@ def settings_general():
              except ValueError:
                  pass
 
-        db_manager.add_admin_log(user, 'settings_update', 'general', f'Sync: {sync_interval}', 'medium')
-        flash('General settings updated successfully', 'success')
+        # 推理负载：帧率热生效，线程数下次启动端侧程序生效
+        if 'infer_fps' in request.form or 'ort_threads' in request.form:
+            saved, errors = _save_edge_tuning(request.form)
+            if saved:
+                db_manager.add_admin_log(user, 'settings_update', 'inference',
+                                         f"fps={request.form.get('infer_fps')} "
+                                         f"threads={request.form.get('ort_threads')}", 'medium')
+                flash('推理负载已保存：帧率立即生效，线程数在端侧程序下次启动时生效', 'success')
+            if errors:
+                flash('；'.join(errors), 'error')
+
+        if sync_interval is not None:
+            db_manager.add_admin_log(user, 'settings_update', 'general', f'Sync: {sync_interval}', 'medium')
+            flash('General settings updated successfully', 'success')
         return redirect(url_for('settings_general'))
     
     sync_interval = config_manager.get_sync_interval()
     return render_template('settings/general.html', 
-                           sync_interval=sync_interval)
+                           sync_interval=sync_interval,
+                           **_edge_tuning_context())
+
+
+def _edge_tuning_context() -> dict:
+    """推理负载卡片的上下文：硬件规格 + 当前端侧配置。"""
+    from inference_tuning import thread_limits, resolve_ort_threads
+    cores, max_threads, recommended = thread_limits()
+    ctx = {
+        'cores': cores,
+        'max_threads': max_threads,
+        'recommended_threads': recommended,
+        'effective_threads': resolve_ort_threads(),
+        'infer_fps': 0,
+        'ort_threads': 0,
+        'edge_config': '',
+        'has_edge': False,
+    }
+    try:
+        from sideUI.kiosk.data import KioskConfig
+        cfg = KioskConfig()
+        ctx['has_edge'] = True
+        ctx['edge_config'] = str(cfg.path)
+        ctx['infer_fps'] = int(float(cfg.get('Kiosk', 'infer_fps', '0') or 0))
+        ctx['ort_threads'] = int(float(cfg.get('Kiosk', 'ort_threads', '0') or 0))
+    except Exception as exc:
+        logger.warning(f"读取端侧推理配置失败: {exc}")
+    return ctx
+
+
+def _save_edge_tuning(form) -> tuple[bool, list]:
+    """把推理帧率/线程数写回端侧配置（edge.ini 的 [Kiosk]）。"""
+    from inference_tuning import thread_limits
+    _, max_threads, _ = thread_limits()
+    errors, saved = [], False
+    try:
+        from sideUI.kiosk.data import KioskConfig
+        cfg = KioskConfig()
+    except Exception as exc:
+        return False, [f'当前部署没有可写的端侧配置：{exc}']
+
+    raw_fps = (form.get('infer_fps') or '').strip()
+    if raw_fps != '':
+        try:
+            fps = int(float(raw_fps))
+        except ValueError:
+            errors.append(f'识别帧率不合法：{raw_fps}')
+        else:
+            if fps < 0 or (0 < fps < 1):
+                errors.append('识别帧率需要是 0（每帧）或 ≥1')
+            else:
+                cfg.set('Kiosk', 'infer_fps', str(fps))
+                saved = True
+
+    raw_threads = (form.get('ort_threads') or '').strip()
+    if raw_threads != '':
+        try:
+            threads = int(float(raw_threads))
+        except ValueError:
+            errors.append(f'推理线程数不合法：{raw_threads}')
+        else:
+            if threads != 0 and not (1 <= threads <= max_threads):
+                errors.append(f'推理线程数需在 1–{max_threads} 之间（0 表示自动）')
+            else:
+                cfg.set('Kiosk', 'ort_threads', str(threads))
+                saved = True
+    return saved, errors
 
 @app.route('/api/onboarding/dismiss', methods=['POST'])
 def api_onboarding_dismiss():
