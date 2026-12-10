@@ -792,9 +792,28 @@ def logout():
 
 # --- Routes ---
 
+def _refresh_registered_devices():
+    """把云端已批准设备补登到本地 device_info，供仪表盘和设备管理共用。
+
+    以前只有打开「设备管理」才做这一步，所以刚登录仪表盘会看到 0 台在线；
+    现在首页也先补登，在线数不会因为“没进过设备页”而少算。
+    """
+    for row in cloud_devices.by_status('approved'):
+        try:
+            db_manager.register_device(
+                row.get('device_id') or row.get('key'),
+                machine_code=str(row.get('board') or '')[:32],
+                uid=row.get('uid') or '',
+                last_seen=row.get('last_seen') or None,
+            )
+        except Exception as exc:
+            logger.debug('补登已批准设备失败: %s', exc)
+
+
 @app.route('/')
 def index():
     """Dashboard"""
+    _refresh_registered_devices()
     total_users = 0
     all_names = db_manager.get_all_names()
     for name in all_names:
@@ -826,6 +845,29 @@ def index():
 
     current_mode = config_manager.get_mode()
     mysql_config = config_manager.get_mysql_config()
+    database_backend = config_manager.get_database_backend()
+    cloud_enabled = False
+    try:
+        cloud_enabled = bool(config_manager.get_cloud_enabled())
+    except Exception:
+        pass
+    try:
+        from biometrics.hardware import runtime_metrics
+        runtime = runtime_metrics()
+    except Exception:
+        runtime = {}
+    import platform as platform_module
+    system_status = {
+        'mode': '测试模式' if str(current_mode).lower() == 'test' else str(current_mode or '未设置'),
+        'database': ('MySQL · ' + mysql_config['host']) if database_backend == 'mysql'
+                    else 'SQLite（本地）',
+        'cloud': '已启用' if cloud_enabled else '未启用',
+        'platform': f"{platform_module.system()} {platform_module.release()} · {platform_module.machine()}",
+        'python': platform_module.python_version(),
+        'checked_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'online': f'{online_devices} / {total_devices}',
+    }
+    system_status.update(runtime)
     
     return render_template('index.html', 
                            total_users=total_users, 
@@ -834,7 +876,8 @@ def index():
                            current_mode=current_mode,
                            mysql_host=mysql_config['host'],
                            online_devices=online_devices,
-                           total_devices=total_devices)
+                           total_devices=total_devices,
+                           system_status=system_status)
 
 
 @app.route('/ai_assistant')
@@ -957,13 +1000,7 @@ def device_management():
     """Device Management Page"""
     local_device = db_manager.get_local_device_info()
     # 已批准 = 已注册：每次打开顺手补登一次，老部署不用重新点批准
-    for row in cloud_devices.by_status('approved'):
-        db_manager.register_device(
-            row.get('device_id') or row.get('key'),
-            machine_code=str(row.get('board') or '')[:32],
-            uid=row.get('uid') or '',
-            last_seen=row.get('last_seen') or None,
-        )
+    _refresh_registered_devices()
     device_rows = db_manager.get_all_devices()
     # 审批卡片按名单切换：pending 默认；white/black/silent 对应三个名单按钮
     list_filter = (request.args.get('list') or 'pending').strip().lower()
@@ -1062,6 +1099,23 @@ def device_settings_api(device_id):
             return jsonify({'success': True, 'message': 'Settings updated'})
         return jsonify({'success': False, 'message': 'Failed to update settings'}), 500
 
+def _device_is_online(details: dict) -> bool:
+    """详情页在线状态与设备列表保持同一口径：最近 90 秒有上报。"""
+    if details.get('is_online') is not None:
+        return bool(details.get('is_online'))
+    last_seen = details.get('last_seen')
+    if not last_seen:
+        return False
+    try:
+        from datetime import datetime
+        if hasattr(last_seen, 'timestamp'):
+            stamp = last_seen
+        else:
+            stamp = datetime.strptime(str(last_seen)[:19], '%Y-%m-%d %H:%M:%S')
+        return (datetime.now() - stamp).total_seconds() < 90
+    except Exception:
+        return False
+
 def _canonical_device_id(device_id: str) -> str:
     """把端侧 Kiosk 编号映射到上云 Sync 编号，详情/设置按同一台机器查询。"""
     device_id = str(device_id or '').strip()
@@ -1102,23 +1156,48 @@ def device_details(device_id):
     details = db_manager.get_device_details(device_id)
     if details:
         # 本机详情里没上报的硬件字段，用实时系统信息补上，避免整页都是“未上报”
+        is_local = False
         try:
             from managers import detect_lan_ip
             ip = str(details.get('ip_address') or '').split(':')[0]
             local_id = str((db_manager.get_local_device_info() or {}).get('device_id') or '')
             if (ip and ip == detect_lan_ip()) or (local_id and device_id == local_id):
+                is_local = True
                 from biometrics.hardware import system_profile
                 pf = system_profile()
-                if not details.get('processor_info'):
-                    details['processor_info'] = '%s (%s 核)' % (pf.get('processor') or pf.get('machine') or '未知', pf.get('cpu_count') or 0)
-                if not details.get('memory_capacity') and pf.get('memory_gb'):
-                    details['memory_capacity'] = '%s GB' % pf.get('memory_gb')
-                if not details.get('os_compatibility'):
-                    details['os_compatibility'] = '%s %s' % (pf.get('system') or '', pf.get('release') or '')
-                if not details.get('arch'):
-                    details['arch'] = pf.get('machine') or ''
+                live = db_manager.collect_system_info() or {}
+
+                def _fill(field, value):
+                    if not details.get(field) and value:
+                        details[field] = value
+
+                def _live(field, value):
+                    if value:
+                        details[field] = value
+
+                # 本机能直接探测的字段以实时结果为准，避免旧上报值或空值残留
+                _live('processor_info', '%s (%s 核)' % (
+                    pf.get('processor') or pf.get('machine') or '未知', pf.get('cpu_count') or 0))
+                _live('memory_capacity', ('%s GB' % pf['memory_gb']) if pf.get('memory_gb') else '')
+                _live('os_compatibility', ('%s %s' % (pf.get('system') or '', pf.get('release') or '')).strip())
+                _live('arch', pf.get('machine'))
+                _live('storage_info', pf.get('storage_info'))
+                _live('expansion_slots', pf.get('expansion_slots'))
+                _live('model', pf.get('model'))
+                _live('manufacturer', pf.get('manufacturer'))
+                _live('serial_number', pf.get('serial_number'))
+                _live('production_date', pf.get('production_date'))
+                _live('firmware_version', live.get('firmware_version'))
+                _live('network_interface', live.get('network_interface'))
+                _live('power_status', live.get('power_status'))
+                _live('run_status', live.get('run_status'))
+                _live('start_time', live.get('start_time'))
+                _live('runtime_duration', live.get('runtime_duration'))
+                _live('resource_usage', live.get('resource_usage'))
+                _fill('device_type', '边缘终端')
         except Exception as exc:
             logger.debug('本机详情补充系统信息失败: %s', exc)
+        details['is_online'] = True if is_local else _device_is_online(details)
         return jsonify({'success': True, 'data': details})
     return jsonify({'success': False, 'message': 'Device not found'})
 

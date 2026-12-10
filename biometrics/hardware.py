@@ -195,6 +195,167 @@ def _memory_gb() -> Optional[float]:
     return None
 
 
+def _disk_info() -> Optional[Dict[str, Any]]:
+    """系统盘容量；本机 shell 就能取到，不依赖设备上报。"""
+    try:
+        root = os.path.abspath(os.sep)
+        usage = shutil.disk_usage(root)
+        total = usage.total / (1024 ** 3)
+        free = usage.free / (1024 ** 3)
+        used = usage.used / (1024 ** 3)
+        percent = round(used / total * 100) if total else 0
+        return {
+            'total_gb': round(total, 1),
+            'used_gb': round(used, 1),
+            'free_gb': round(free, 1),
+            'percent': percent,
+            'label': f'{total:.1f} GB（已用 {used:.1f} GB，可用 {free:.1f} GB，{percent}%）',
+        }
+    except Exception:
+        return None
+
+
+def _usb_count() -> Optional[int]:
+    """可扩展的 USB 接口/设备数量，跨平台取一个保守值。"""
+    if _is_windows():
+        def fetch():
+            shell = shutil.which('powershell') or shutil.which('pwsh')
+            if not shell:
+                return None
+            script = (
+                "$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+                "(Get-PnpDevice -PresentOnly -Class USB -ErrorAction SilentlyContinue | "
+                "Measure-Object).Count"
+            )
+            text = _run([shell, '-NoProfile', '-NonInteractive', '-Command', script]).strip()
+            try:
+                return int(text) if text else None
+            except ValueError:
+                return None
+        return _cached('usb_count', 120.0, fetch)
+
+    if _is_macos():
+        names = _mac_names('SPUSBDataType')
+        # system_profiler 的列表会带一层根集线器，至少能反映“有没有 USB 设备”
+        return len(names) if names else None
+
+    try:
+        return len(glob.glob('/sys/bus/usb/devices/*/idVendor'))
+    except Exception:
+        return None
+
+
+def _read_first(paths: List[str]) -> str:
+    for path in paths:
+        try:
+            with open(path, encoding='utf-8', errors='replace') as fh:
+                value = fh.read().strip().strip('\x00')
+            if value:
+                return value
+        except Exception:
+            continue
+    return ''
+
+
+def _linux_machine_info() -> Dict[str, str]:
+    model = _read_first([
+        '/proc/device-tree/model',
+        '/sys/firmware/devicetree/base/model',
+    ])
+    serial = _read_first([
+        '/sys/firmware/devicetree/base/serial-number',
+        '/proc/device-tree/serial-number',
+    ])
+    if not serial:
+        try:
+            with open('/proc/cpuinfo', encoding='utf-8', errors='replace') as fh:
+                for line in fh:
+                    if line.lower().startswith('serial') and ':' in line:
+                        serial = line.split(':', 1)[1].strip()
+                        break
+        except Exception:
+            pass
+    bios_date = _read_first(['/sys/class/dmi/id/bios_date'])
+    manufacturer = ''
+    if 'raspberry pi' in model.lower():
+        manufacturer = 'Raspberry Pi Foundation'
+    elif model:
+        manufacturer = 'Linux'
+    return {
+        'model': model,
+        'manufacturer': manufacturer,
+        'serial_number': serial,
+        'production_date': bios_date,
+    }
+
+
+def _windows_machine_info() -> Dict[str, str]:
+    def fetch():
+        shell = shutil.which('powershell') or shutil.which('pwsh')
+        if not shell:
+            return {}
+        script = (
+            "$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+            "$cs=Get-CimInstance Win32_ComputerSystem;"
+            "$bios=Get-CimInstance Win32_BIOS;"
+            "$rd=''; if($bios.ReleaseDate){ try { $rd=([datetime]$bios.ReleaseDate).ToString('yyyyMMdd') } catch { $rd=([string]$bios.ReleaseDate) } };"
+            "[pscustomobject]@{Manufacturer=$cs.Manufacturer;Model=$cs.Model;"
+            "SerialNumber=$bios.SerialNumber;ReleaseDate=$rd} | "
+            "ConvertTo-Json -Compress"
+        )
+        text = _run([shell, '-NoProfile', '-NonInteractive', '-Command', script]).strip()
+        if not text:
+            return {}
+        try:
+            data = json.loads(text)
+        except Exception:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    data = _cached('windows_machine_info', 300.0, fetch) or {}
+    released = str(data.get('ReleaseDate') or '')
+    # WMI 日期可能形如 20240101000000.000000+000，也可能被序列化成 /Date(...)/
+    digits = ''.join(ch for ch in released if ch.isdigit())
+    production_date = f'{digits[:4]}-{digits[4:6]}-{digits[6:8]}' if len(digits) >= 8 else ''
+    return {
+        'manufacturer': str(data.get('Manufacturer') or ''),
+        'model': str(data.get('Model') or ''),
+        'serial_number': str(data.get('SerialNumber') or ''),
+        'production_date': production_date,
+    }
+
+
+def _mac_machine_info() -> Dict[str, str]:
+    def fetch():
+        text = _run(['system_profiler', 'SPHardwareDataType', '-json'], timeout=15.0)
+        if not text.strip():
+            return {}
+        try:
+            data = json.loads(text)
+        except Exception:
+            return {}
+        items = data.get('SPHardwareDataType') or []
+        if isinstance(items, list) and items:
+            return items[0] if isinstance(items[0], dict) else {}
+        return {}
+
+    data = _cached('mac_machine_info', 300.0, fetch) or {}
+    return {
+        'manufacturer': 'Apple',
+        'model': str(data.get('model_name') or data.get('machine_model') or ''),
+        'serial_number': str(data.get('serial_number') or ''),
+        'production_date': '',
+    }
+
+
+def _machine_info() -> Dict[str, str]:
+    if _is_windows():
+        return _windows_machine_info()
+    if _is_macos():
+        return _mac_machine_info()
+    return _linux_machine_info()
+
+
 
 def _camera_index() -> int:
     try:
@@ -458,9 +619,12 @@ def probe_touch_panel() -> Dict[str, Any]:
 
 
 def system_profile() -> Dict[str, Any]:
-    """本机“硬件详情”：系统、CPU、内存与已识别到的采集设备。"""
+    """本机“硬件详情”：系统、CPU、内存、存储、序列号与采集设备。"""
     system = platform.system()
     pretty = {'Windows': 'Windows', 'Darwin': 'macOS', 'Linux': 'Linux'}.get(system, system or '未知')
+    machine = _machine_info()
+    disk = _disk_info() or {}
+    usb_count = _usb_count()
     return {
         'system': pretty,
         'release': platform.release(),
@@ -468,11 +632,62 @@ def system_profile() -> Dict[str, Any]:
         'processor': platform.processor() or platform.machine(),
         'cpu_count': os.cpu_count() or 0,
         'memory_gb': _memory_gb(),
+        'storage_info': disk.get('label') or '',
+        'storage_total_gb': disk.get('total_gb'),
+        'storage_used_gb': disk.get('used_gb'),
+        'storage_free_gb': disk.get('free_gb'),
+        'storage_percent': disk.get('percent'),
+        'expansion_slots': f'USB 设备 {usb_count} 个' if usb_count else '',
+        'model': machine.get('model') or '',
+        'manufacturer': machine.get('manufacturer') or '',
+        'serial_number': machine.get('serial_number') or '',
+        'production_date': machine.get('production_date') or '',
         'camera': _camera_devices(),
         'camera_label': '视频节点' if system == 'Linux' else '摄像头',
         'microphone': _mic_devices(),
         'serial': _serial_ports(),
     }
+
+
+def runtime_metrics() -> Dict[str, Any]:
+    """仪表盘用的轻量运行指标；psutil 缺失时返回空值，不影响页面。"""
+    metrics = {
+        'cpu_percent': None,
+        'memory_percent': None,
+        'memory_used_gb': None,
+        'memory_total_gb': None,
+        'storage_percent': None,
+        'storage_used_gb': None,
+        'storage_total_gb': None,
+        'process_uptime': '',
+        'boot_time': '',
+    }
+    try:
+        import psutil
+    except Exception:
+        return metrics
+    try:
+        metrics['cpu_percent'] = round(psutil.cpu_percent(interval=0.15), 1)
+        mem = psutil.virtual_memory()
+        metrics['memory_percent'] = round(mem.percent, 1)
+        metrics['memory_used_gb'] = round(mem.used / (1024 ** 3), 1)
+        metrics['memory_total_gb'] = round(mem.total / (1024 ** 3), 1)
+        disk = psutil.disk_usage(os.path.abspath(os.sep))
+        metrics['storage_percent'] = round(disk.percent, 1)
+        metrics['storage_used_gb'] = round(disk.used / (1024 ** 3), 1)
+        metrics['storage_total_gb'] = round(disk.total / (1024 ** 3), 1)
+        proc = psutil.Process(os.getpid())
+        seconds = max(0, int(time.time() - proc.create_time()))
+        days, rem = divmod(seconds, 86400)
+        hours, rem = divmod(rem, 3600)
+        minutes, _ = divmod(rem, 60)
+        metrics['process_uptime'] = (
+            f'{days} 天 {hours} 小时 {minutes} 分' if days else f'{hours} 小时 {minutes} 分'
+        )
+        metrics['boot_time'] = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(psutil.boot_time()))
+    except Exception:
+        pass
+    return metrics
 
 
 def probe_all(config_manager: Any = None) -> Dict[str, Any]:

@@ -330,7 +330,9 @@ function renderDetails(d) {
     const fields = {
         'basic': [
             ['设备ID', d.device_id], ['机器码', d.machine_code], ['型号', d.model],
-            ['设备类型', d.device_type], ['在线状态', d.status], ['最近在线', d.last_seen],
+            ['设备类型', d.device_type],
+            ['在线状态', d.is_online === true || d.is_online === 1 ? '在线' : '离线'],
+            ['审批状态', d.status], ['最近在线', d.last_seen],
             ['序列号', d.serial_number], ['制造商', d.manufacturer], ['生产日期', d.production_date]
         ],
         'network': [
@@ -364,7 +366,7 @@ function renderDetails(d) {
         let activeClass = tab === 'basic' ? 'show active' : '';
         contentHtml += `<div class="tab-pane fade ${activeClass}" id="${tab}"><table class="table table-bordered">`;
         fields[tab].forEach(item => {
-            contentHtml += `<tr><th style="width:30%">${item[0]}</th><td>${item[1] || '未上报'}</td></tr>`;
+            contentHtml += `<tr><th style="width:30%">${item[0]}</th><td>${escHtml(item[1] || '-')}</td></tr>`;
         });
         contentHtml += `</table></div>`;
     }
@@ -406,9 +408,11 @@ async function loadDeviceHardware(deviceId) {
                     ? `<span class="badge text-bg-success">检测到</span> <span class="text-muted small">${escHtml(p.detail || '')}</span>`
                     : `<span class="badge text-bg-warning">未检测到</span> <span class="text-muted small">${escHtml((p && p.detail) || '')}</span>`;
             }
+            const checkCell = data.local ? ''
+                : `<td class="text-center"><input class="form-check-input hw-check" type="checkbox" value="${key}" ${hw[key] ? 'checked' : ''}></td>`;
             rows += `<tr>
                 <td>${HARDWARE_LABELS[key]}</td>
-                <td class="text-center"><input class="form-check-input hw-check" type="checkbox" value="${key}" ${hw[key] ? 'checked' : ''}></td>
+                ${checkCell}
                 <td>${status}</td>
             </tr>`;
         });
@@ -433,6 +437,7 @@ async function loadDeviceHardware(deviceId) {
             profileHtml = `<div class="alert alert-light border small mt-3 mb-0">
                 <strong>本机：</strong>${escHtml(pf.system)} ${escHtml(pf.release)} · ${escHtml(pf.machine)}
                 · ${pf.cpu_count} 核 · ${pf.memory_gb || '—'} GB<br>
+                存储：${escHtml(pf.storage_info || '未识别到')}${pf.expansion_slots ? ' · ' + escHtml(pf.expansion_slots) : ''}<br>
                 摄像头：${escHtml((pf.camera || []).slice(0, 4).join('、') || '未识别到')}<br>
                 录音输入：${escHtml((pf.microphone || []).slice(0, 4).join('、') || '未识别到')}
             </div>`;
@@ -446,9 +451,11 @@ async function loadDeviceHardware(deviceId) {
                 <strong>采集硬件与模态</strong>
                 <span class="badge ${data.local ? 'text-bg-success' : 'text-bg-secondary'}">${data.local ? '本机直连' : '远程设备'}</span>
             </div>
-            <div class="small text-muted mb-2">左侧勾选表示这台设备登记了该硬件；右侧是${data.local ? '本机实时探测' : '登记状态'}。模态引擎见「模型可用性」。</div>
-            <table class="table table-sm align-middle"><thead><tr><th>硬件</th><th class="text-center" style="width:80px">登记</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table>
-            <button class="btn btn-sm btn-primary" onclick="saveDeviceHardware()">保存硬件登记</button>
+            <div class="small text-muted mb-2">${data.local
+                ? '本机硬件由系统实时探测，不需要手工登记；状态来自当前驱动与设备节点。'
+                : '云端无法直接探测远程设备。勾选表示现场确实安装了该硬件，仅用于判断模态能否采集，不会远程启动设备；保存后作为该设备的硬件清单。'}</div>
+            <table class="table table-sm align-middle"><thead><tr><th>硬件</th>${data.local ? '' : '<th class="text-center" style="width:90px">现场已装</th>'}<th>状态</th></tr></thead><tbody>${rows}</tbody></table>
+            ${data.local ? '' : '<button class="btn btn-sm btn-primary" onclick="saveDeviceHardware()">保存硬件清单</button>'}
             <h6 class="mt-4">模态采集条件</h6>
             <table class="table table-sm align-middle"><thead><tr><th>模态</th><th>依赖硬件</th><th>状态</th></tr></thead><tbody>${modRows}</tbody></table>
             ${tests}${profileHtml}`;

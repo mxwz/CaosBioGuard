@@ -44,10 +44,73 @@
     <div class="row">
         <div class="col-md-12">
             <div class="card">
-                <div class="card-header">系统状态</div>
+                <div class="card-header d-flex justify-content-between align-items-center">
+                    <span>系统状态</span>
+                    <span class="badge text-bg-success">运行正常</span>
+                </div>
                 <div class="card-body">
-                    <p>系统运行正常。</p>
-                    <p><strong>数据库地址 (MySQL):</strong> {{ mysql_host }}</p>
+                    <div class="row g-3 mb-3">
+                        <div class="col-md-3 col-6">
+                            <div class="border rounded p-3 h-100">
+                                <div class="small text-secondary mb-1">CPU 使用率</div>
+                                <div class="fs-4 fw-semibold">{{ system_status.cpu_percent if system_status.cpu_percent is not none else '—' }}{% if system_status.cpu_percent is not none %}%{% endif %}</div>
+                                <div class="progress mt-2" style="height:6px">
+                                    <div class="progress-bar bg-primary" style="width: {{ system_status.cpu_percent or 0 }}%"></div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="col-md-3 col-6">
+                            <div class="border rounded p-3 h-100">
+                                <div class="small text-secondary mb-1">内存</div>
+                                <div class="fs-4 fw-semibold">{{ system_status.memory_percent if system_status.memory_percent is not none else '—' }}{% if system_status.memory_percent is not none %}%{% endif %}</div>
+                                <div class="small text-secondary">{{ system_status.memory_used_gb or '—' }} / {{ system_status.memory_total_gb or '—' }} GB</div>
+                                <div class="progress mt-2" style="height:6px">
+                                    <div class="progress-bar bg-info" style="width: {{ system_status.memory_percent or 0 }}%"></div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="col-md-3 col-6">
+                            <div class="border rounded p-3 h-100">
+                                <div class="small text-secondary mb-1">系统盘</div>
+                                <div class="fs-4 fw-semibold">{{ system_status.storage_percent if system_status.storage_percent is not none else '—' }}{% if system_status.storage_percent is not none %}%{% endif %}</div>
+                                <div class="small text-secondary">{{ system_status.storage_used_gb or '—' }} / {{ system_status.storage_total_gb or '—' }} GB</div>
+                                <div class="progress mt-2" style="height:6px">
+                                    <div class="progress-bar bg-warning" style="width: {{ system_status.storage_percent or 0 }}%"></div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="col-md-3 col-6">
+                            <div class="border rounded p-3 h-100">
+                                <div class="small text-secondary mb-1">服务运行</div>
+                                <div class="fs-4 fw-semibold">{{ system_status.process_uptime or '—' }}</div>
+                                <div class="small text-secondary">自进程启动</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="row g-3">
+                        <div class="col-lg-7">
+                            <table class="table table-sm mb-0">
+                                <tbody>
+                                    <tr><th class="text-secondary fw-normal" style="width:35%">运行模式</th><td>{{ system_status.mode }}</td></tr>
+                                    <tr><th class="text-secondary fw-normal">数据库</th><td>{{ system_status.database }}</td></tr>
+                                    <tr><th class="text-secondary fw-normal">云端同步</th><td>{{ system_status.cloud }}</td></tr>
+                                    <tr><th class="text-secondary fw-normal">在线设备</th><td>{{ system_status.online }}</td></tr>
+                                    <tr><th class="text-secondary fw-normal">运行平台</th><td>{{ system_status.platform }}</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="col-lg-5">
+                            <table class="table table-sm mb-0">
+                                <tbody>
+                                    <tr><th class="text-secondary fw-normal" style="width:40%">Python</th><td>{{ system_status.python }}</td></tr>
+                                    <tr><th class="text-secondary fw-normal">主机启动</th><td>{{ system_status.boot_time or '—' }}</td></tr>
+                                    <tr><th class="text-secondary fw-normal">最近检查</th><td>{{ system_status.checked_at }}</td></tr>
+                                    <tr><th class="text-secondary fw-normal">Web 后台</th><td><span class="badge text-bg-success">运行中</span></td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
                 </div>
             </div>
         </div>
