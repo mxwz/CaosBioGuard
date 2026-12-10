@@ -199,11 +199,19 @@ def _disk_info() -> Optional[Dict[str, Any]]:
     """系统盘容量；本机 shell 就能取到，不依赖设备上报。"""
     try:
         root = os.path.abspath(os.sep)
-        usage = shutil.disk_usage(root)
-        total = usage.total / (1024 ** 3)
-        free = usage.free / (1024 ** 3)
-        used = usage.used / (1024 ** 3)
-        percent = round(used / total * 100) if total else 0
+        try:
+            import psutil
+            usage = psutil.disk_usage(root)
+            total = usage.total / (1024 ** 3)
+            used = usage.used / (1024 ** 3)
+            free = usage.free / (1024 ** 3)
+            percent = round(usage.percent)
+        except Exception:
+            usage = shutil.disk_usage(root)
+            total = usage.total / (1024 ** 3)
+            free = usage.free / (1024 ** 3)
+            used = (usage.total - usage.free) / (1024 ** 3)
+            percent = round(used / total * 100) if total else 0
         return {
             'total_gb': round(total, 1),
             'used_gb': round(used, 1),
