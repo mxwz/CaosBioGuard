@@ -16,8 +16,7 @@ from flask import (Blueprint, Response, jsonify, render_template, request,
                    session, url_for)
 
 from biometrics import BioSample, BioTemplateStore, CaptureRepository
-from biometrics.hardware import (grab_camera_frame, probe_all, record_microphone,
-                                 system_profile)
+from biometrics.hardware import grab_camera_frame, probe_all, record_microphone
 from biometrics.registry import BiometricRegistry
 from biometrics.service import BiometricService
 
@@ -87,6 +86,25 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         from web_admin import app as app_module
         return app_module.db_manager
 
+    def _is_local_device(device_id: str) -> bool:
+        """判断这台设备是不是当前 Web 后台所在的机器（只有本机才能直接测硬件）。"""
+        db = _db()
+        details = db.get_device_details(device_id) or {}
+        try:
+            local = db.get_local_device_info() or {}
+            if device_id and device_id == local.get('device_id'):
+                return True
+        except Exception:
+            pass
+        ip = str(details.get('ip_address') or '').split(':')[0].strip()
+        if ip in ('127.0.0.1', 'localhost', '::1'):
+            return True
+        try:
+            from managers import detect_lan_ip
+            return bool(ip) and ip == detect_lan_ip()
+        except Exception:
+            return False
+
     def _specs() -> List[dict]:
         return registry.specs(with_availability=True)
 
@@ -115,14 +133,22 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         for name, faces in (db.database or {}).items():
             item = merged.setdefault(name, {'subject': name, 'modalities': [], 'devices': set()})
             for face in faces:
+                face_device_id = face.get('device_id') or 'admin'
+                quality = None
+                try:
+                    entry = store.get_entry(name, 'face', face_device_id)
+                    if entry is not None:
+                        quality = round(float(entry.template.quality or 0), 3)
+                except Exception:
+                    quality = None
                 item['modalities'].append({
                     'modality': 'face',
-                    'device_id': face.get('device_id') or 'admin',
-                    'quality': None,
+                    'device_id': face_device_id,
+                    'quality': quality,
                     'updated_at': None,
                     'source': 'face',
                 })
-                item['devices'].add(face.get('device_id') or 'admin')
+                item['devices'].add(face_device_id)
         for name, entries in _bio_subjects().items():
             item = merged.setdefault(name, {'subject': name, 'modalities': [], 'devices': set()})
             for entry in entries:
@@ -136,11 +162,42 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         out = []
         for name, item in merged.items():
             modalities = sorted({m['modality'] for m in item['modalities']})
+            faces = list((db.database or {}).get(name, []) or [])
+            groups = set()
+            list_type = 'white'
+            metadata = {}
+            is_admin = False
+            face_device = ''
+            for face in faces:
+                raw_groups = str(face.get('groups') or 'all')
+                if raw_groups and raw_groups != 'all':
+                    groups.update(g.strip() for g in raw_groups.split(',') if g.strip())
+                list_type = face.get('list_type') or list_type
+                if not face_device and face.get('device_id'):
+                    face_device = face.get('device_id')
+                if not metadata and face.get('metadata'):
+                    meta = face.get('metadata')
+                    if isinstance(meta, str):
+                        try:
+                            meta = json.loads(meta)
+                        except Exception:
+                            meta = {}
+                    if isinstance(meta, dict):
+                        metadata = meta
+                if isinstance(face.get('metadata'), dict) and (face.get('metadata') or {}).get('is_admin'):
+                    is_admin = True
+            has_image = bool(face_device) and db.check_face_image_exists(name, face_device)
             out.append({
                 'subject': name,
                 'modalities': item['modalities'],
                 'modality_keys': modalities,
                 'devices': sorted(d for d in item['devices'] if d),
+                'groups': ','.join(sorted(groups)) if groups else 'all',
+                'list_type': list_type,
+                'is_admin': is_admin,
+                'metadata': metadata,
+                'face_device_id': face_device,
+                'has_image': has_image,
             })
         return sorted(out, key=lambda x: x['subject'])
 
@@ -167,8 +224,28 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
 
     @bp.get('/features')
     def features_page():
-        return render_template('features.html', subjects=_subjects_payload(),
-                               specs=_specs())
+        subjects = _subjects_payload()
+        search = (request.args.get('search_name') or '').strip().lower()
+        group = (request.args.get('filter_group') or 'all').strip()
+        list_type = (request.args.get('filter_list_type') or 'all').strip()
+        device = (request.args.get('device_id') or 'all').strip()
+        if search:
+            subjects = [s for s in subjects if search in s['subject'].lower()]
+        if group != 'all':
+            subjects = [s for s in subjects
+                        if s['groups'] == 'all' or group in s['groups'].split(',')]
+        if list_type != 'all':
+            subjects = [s for s in subjects if s['list_type'] == list_type]
+        if device != 'all':
+            subjects = [s for s in subjects if device in s['devices']]
+        all_devices = sorted({str(d.get('device_id')) for d in (_db().get_all_devices() or [])
+                              if d.get('device_id')})
+        all_devices = ['admin'] + all_devices
+        return render_template('features.html', subjects=subjects, specs=_specs(),
+                               all_devices=all_devices,
+                               search_name=request.args.get('search_name', ''),
+                               filter_group=group, filter_list_type=list_type,
+                               selected_device=device)
 
     @bp.get('/feature_compare')
     def compare_page():
@@ -176,21 +253,8 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
 
     @bp.get('/modality_availability')
     def availability_page():
-        db = _db()
-        devices = []
-        for d in (db.get_all_devices() or []):
-            device_id = d.get('device_id')
-            devices.append({'device_id': device_id, 'status': d.get('status'),
-                            'last_seen': d.get('last_seen'),
-                            'hardware': db.get_device_hardware(device_id) if device_id else {}})
-        probe = _probe_with_live()
-        modalities = []
-        for spec in _specs():
-            hardware = probe['modalities'].get(spec['name'], {})
-            modalities.append({**spec, 'hardware': hardware})
-        return render_template('modality_availability.html', modalities=modalities,
-                               probe=probe, devices=devices,
-                               profile=probe.get('platform') or system_profile())
+        """只回答“这台部署的模型引擎能不能用”；采集硬件属于具体设备，见设备详情。"""
+        return render_template('modality_availability.html', modalities=_specs())
 
     @bp.get('/api/features/subjects')
     def api_subjects():
@@ -205,7 +269,6 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         if guard:
             return guard
         name = str(request.form.get('name') or '').strip()
-        device_id = str(request.form.get('device_id') or 'WEB').strip() or 'WEB'
         raw_modalities = request.form.get('modalities') or '[]'
         try:
             modalities = [str(m).strip() for m in json.loads(raw_modalities) if str(m).strip()]
@@ -216,87 +279,121 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         if not modalities:
             return jsonify({'ok': False, 'message': '至少选择一个模态'}), 400
 
+        raw_devices = request.form.get('device_ids') or request.form.get('device_id') or ''
+        try:
+            if str(raw_devices).strip().startswith('['):
+                device_ids = [str(d).strip() for d in json.loads(raw_devices) if str(d).strip()]
+            else:
+                device_ids = [d.strip() for d in str(raw_devices).split(',') if d.strip()]
+        except Exception:
+            device_ids = []
+        if not device_ids or 'admin' in device_ids:
+            device_ids = ['admin']
+
+        raw_groups = request.form.get('groups') or '[]'
+        try:
+            groups = [str(g).strip() for g in json.loads(raw_groups) if str(g).strip()] \
+                if str(raw_groups).strip().startswith('[') else \
+                [g.strip() for g in str(raw_groups).split(',') if g.strip()]
+        except Exception:
+            groups = []
+        groups_str = ','.join(groups) if groups else 'all'
+        list_type = str(request.form.get('list_type') or 'white').strip() or 'white'
+        is_admin = str(request.form.get('is_admin') or '').lower() in ('1', 'true', 'on', 'yes')
+
         saved: List[dict] = []
         failed: List[dict] = []
-        for modality in modalities:
-            upload = request.files.get(f'file_{modality}')
-            if upload is None or not upload.filename:
-                failed.append({'modality': modality, 'reason': '未选择样本文件'})
-                continue
-            raw = upload.read()
-            sample = None
-            image_for_face = None
-            try:
-                if modality == 'voiceprint':
-                    wav = _read_wav(raw)
-                    if wav is None:
-                        raise ValueError('WAV 解析失败')
-                    sample = BioSample.audio(*wav)
-                elif modality == 'gait':
-                    tmp = os.path.join(str(base), 'dd', f'_gait_{int(time.time() * 1000)}.mp4')
-                    with open(tmp, 'wb') as fh:
-                        fh.write(raw)
-                    try:
-                        frames = _read_video_frames(tmp)
-                    finally:
-                        try:
-                            os.unlink(tmp)
-                        except Exception:
-                            pass
-                    if not frames:
-                        raise ValueError('视频解析失败')
-                    sample = BioSample.frames(frames)
-                elif modality == 'signature':
-                    strokes = request.form.get('strokes') or ''
-                    sample = BioSample.strokes(json.loads(strokes) if strokes else [], image=_decode_image(raw))
-                else:
-                    image = _decode_image(raw)
-                    if image is None:
-                        raise ValueError('图片解析失败')
-                    image_for_face = image
-                    sample = BioSample.image(image)
-            except Exception as exc:  # noqa: BLE001
-                failed.append({'modality': modality, 'reason': f'样本无法解析：{exc}'})
-                continue
-
-            try:
-                result = service.enroll(name, modality, [sample], device_id=device_id,
-                                        min_samples=1, min_quality=0.35 if modality != 'face' else 0.3,
-                                        use_liveness=False)
-                # 证件照/自拍常见“脸占满整幅”，检测器会漏；补一圈边再试一次
-                if not result.ok and modality == 'face' and image_for_face is not None:
-                    import cv2
-                    padded = cv2.copyMakeBorder(image_for_face, 200, 200, 200, 200, cv2.BORDER_REPLICATE)
-                    result = service.enroll(name, modality, [BioSample.image(padded)],
-                                            device_id=device_id, min_samples=1,
-                                            min_quality=0.3, use_liveness=False)
-            except Exception as exc:  # noqa: BLE001
-                failed.append({'modality': modality, 'reason': f'注册异常：{exc}'})
-                continue
-            if not result.ok:
-                failed.append({'modality': modality,
-                               'reason': '；'.join(result.issues) or '未通过校验'})
-                continue
-            saved.append({'modality': modality, 'quality': round(float(result.quality or 0), 3)})
-            # 人脸镜像进旧人脸库，保证人脸名单/记录页仍能看到
-            if modality in FACE_MODALITIES and image_for_face is not None:
+        for device_id in device_ids:
+            for modality in modalities:
+                upload = request.files.get(f'file_{modality}')
+                if upload is None or not upload.filename:
+                    failed.append({'modality': modality, 'device_id': device_id,
+                                   'reason': '未选择样本文件'})
+                    continue
+                upload.seek(0)
+                raw = upload.read()
+                sample = None
+                image_for_face = None
                 try:
-                    entry = store.get_entry(name, 'face', device_id)
-                    embedding = None
-                    if entry is not None:
-                        embedding = entry.template.arrays.get('embedding')
-                    if embedding is not None:
-                        _db().add_face(name, np.asarray(embedding, dtype=np.float32),
-                                       face_image=image_for_face, device_id=device_id,
-                                       proxy=False)
+                    if modality == 'voiceprint':
+                        wav = _read_wav(raw)
+                        if wav is None:
+                            raise ValueError('WAV 解析失败')
+                        sample = BioSample.audio(*wav)
+                    elif modality == 'gait':
+                        tmp = os.path.join(str(base), 'dd', f'_gait_{int(time.time() * 1000)}.mp4')
+                        with open(tmp, 'wb') as fh:
+                            fh.write(raw)
+                        try:
+                            frames = _read_video_frames(tmp)
+                        finally:
+                            try:
+                                os.unlink(tmp)
+                            except Exception:
+                                pass
+                        if not frames:
+                            raise ValueError('视频解析失败')
+                        sample = BioSample.frames(frames)
+                    elif modality == 'signature':
+                        strokes = request.form.get('strokes') or ''
+                        sample = BioSample.strokes(json.loads(strokes) if strokes else [],
+                                                   image=_decode_image(raw))
+                    else:
+                        image = _decode_image(raw)
+                        if image is None:
+                            raise ValueError('图片解析失败')
+                        image_for_face = image
+                        sample = BioSample.image(image)
                 except Exception as exc:  # noqa: BLE001
-                    failed.append({'modality': 'face(镜像)', 'reason': str(exc)})
-            try:
-                captures.save_capture(name, modality, raw,
-                                      store.get_entry(name, modality, device_id).template,
-                                      device_id=device_id, meta={'source': 'web_features'})
-            except Exception:
-                pass
+                    failed.append({'modality': modality, 'device_id': device_id,
+                                   'reason': f'样本无法解析：{exc}'})
+                    continue
+
+                try:
+                    result = service.enroll(name, modality, [sample], device_id=device_id,
+                                            min_samples=1, min_quality=0.35 if modality != 'face' else 0.3,
+                                            use_liveness=False)
+                    # 证件照/自拍常见“脸占满整幅”，检测器会漏；补一圈边再试一次
+                    if not result.ok and modality == 'face' and image_for_face is not None:
+                        import cv2
+                        padded = cv2.copyMakeBorder(image_for_face, 200, 200, 200, 200,
+                                                    cv2.BORDER_REPLICATE)
+                        result = service.enroll(name, modality, [BioSample.image(padded)],
+                                                device_id=device_id, min_samples=1,
+                                                min_quality=0.3, use_liveness=False)
+                except Exception as exc:  # noqa: BLE001
+                    failed.append({'modality': modality, 'device_id': device_id,
+                                   'reason': f'注册异常：{exc}'})
+                    continue
+                if not result.ok:
+                    failed.append({'modality': modality, 'device_id': device_id,
+                                   'reason': '；'.join(result.issues) or '未通过校验'})
+                    continue
+                saved.append({'modality': modality, 'device_id': device_id,
+                              'quality': round(float(result.quality or 0), 3)})
+                # 人脸镜像进旧人脸库，名单/分组/管理员等既有能力继续可用
+                if modality in FACE_MODALITIES and image_for_face is not None:
+                    try:
+                        entry = store.get_entry(name, 'face', device_id)
+                        embedding = None
+                        if entry is not None:
+                            embedding = entry.template.arrays.get('embedding')
+                        if embedding is not None:
+                            _db().add_face(name, np.asarray(embedding, dtype=np.float32),
+                                           face_image=image_for_face, device_id=device_id,
+                                           groups=groups_str, list_type=list_type,
+                                           metadata={'is_admin': is_admin}, proxy=False)
+                    except Exception as exc:  # noqa: BLE001
+                        failed.append({'modality': 'face(镜像)', 'device_id': device_id,
+                                       'reason': str(exc)})
+                try:
+                    captures.save_capture(name, modality, raw,
+                                          store.get_entry(name, modality, device_id).template,
+                                          device_id=device_id,
+                                          meta={'source': 'web_features', 'groups': groups_str,
+                                                'list_type': list_type})
+                except Exception:
+                    pass
 
         message = f'已保存 {len(saved)} 项' + (f'；{len(failed)} 项未通过' if failed else '')
         return jsonify({'ok': bool(saved), 'saved': saved, 'failed': failed,
@@ -324,6 +421,27 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             except Exception:
                 pass
         return jsonify({'ok': True, 'deleted': deleted})
+
+    @bp.get('/api/device_hardware/<device_id>')
+    def api_device_hardware_get(device_id):
+        guard = _login_required()
+        if guard:
+            return guard
+        db = _db()
+        details = db.get_device_details(device_id) or {}
+        hardware = db.get_device_hardware(device_id)
+        local = _is_local_device(device_id)
+        probe = _probe_with_live() if local else None
+        return jsonify({
+            'ok': True,
+            'device_id': device_id,
+            'local': local,
+            'hardware': hardware,
+            'ip_address': details.get('ip_address'),
+            'last_seen': details.get('last_seen'),
+            'probe': probe,
+            'profile': (probe or {}).get('platform') if probe else None,
+        })
 
     @bp.post('/api/features/device_hardware')
     def api_device_hardware():

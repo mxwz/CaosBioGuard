@@ -221,7 +221,7 @@
                 <i class="fas fa-people-arrows me-2"></i> 特征比对
             </a>
             <a href="{{ url_for('features.availability_page') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'features.availability_page' else '' }}">
-                <i class="fas fa-heartbeat me-2"></i> 模态可用性
+                <i class="fas fa-microchip me-2"></i> 模型可用性
             </a>
         </div>
         <a href="{{ url_for('records') }}" class="nav-link {{ 'active' if request.endpoint == 'records' else '' }}">
@@ -270,19 +270,6 @@
             <a href="{{ url_for('settings_about') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'settings_about' else '' }}">
                 <i class="fas fa-info-circle me-2"></i> 关于系统
             </a>
-        </div>
-
-        {% set registry_active = request.endpoint in ('settings_registry', 'settings_registry_view') %}
-        <a href="#registrySubmenu" class="nav-link {{ 'active' if registry_active else '' }}" data-bs-toggle="collapse" aria-expanded="{{ 'true' if registry_active else 'false' }}">
-            <span><i class="fas fa-cubes me-2"></i> 注册中心</span>
-            <i class="fas fa-chevron-down"></i>
-        </a>
-        <div class="collapse submenu {{ 'show' if registry_active else '' }}" id="registrySubmenu">
-            {% for r in registry_nav %}
-            <a href="{{ url_for('settings_registry_view', registry_name=r.name) }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'settings_registry_view' and request.view_args.get('registry_name') == r.name else '' }}">
-                <i class="fas fa-layer-group me-2"></i> {{ r.label }}
-            </a>
-            {% endfor %}
         </div>
     </div>
 </div>

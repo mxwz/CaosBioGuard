@@ -1204,69 +1204,8 @@ def clear_logs():
 
 @app.route('/faces')
 def faces():
-    """Face Management Page"""
-    names = db_manager.get_all_names()
-    users = []
-    
-    # Get Templates and Enums
-    templates = config_manager.get_templates()
-    enums = config_manager.get_enums()
-    current_template = request.args.get('template', 'company')
-    
-    selected_device = request.args.get('device_id', 'all')
-    search_name = request.args.get('search_name', '').strip()
-    filter_group = request.args.get('filter_group', 'all')
-    filter_list_type = request.args.get('filter_list_type', 'all')
-    cloud_devices = db_manager.get_all_devices()
-    
-    for name in names:
-        user_faces = db_manager.database.get(name, [])
-        for face_data in user_faces:
-            groups = face_data.get('groups', 'all')
-            list_type = face_data.get('list_type', 'white')
-            metadata = face_data.get('metadata', {})
-            device_id = face_data.get('device_id')
-            has_image = db_manager.check_face_image_exists(name, device_id)
-            is_admin = metadata.get('is_admin', False)
-            
-            # Apply search and filters
-            if search_name and search_name.lower() not in name.lower():
-                continue
-                
-            if filter_group != 'all':
-                if groups != 'all' and filter_group not in [g.strip() for g in groups.split(',')]:
-                    continue
-                    
-            if filter_list_type != 'all':
-                if list_type != filter_list_type:
-                    continue
-
-            # Filter by selected device for normal list
-            if selected_device == 'admin':
-                if device_id != 'admin':
-                    continue
-            elif selected_device != 'all':
-                if selected_device != device_id:
-                    continue
-
-            users.append({
-                'name': name,
-                'is_admin': is_admin,
-                'has_image': has_image,
-                'groups': groups,
-                'list_type': list_type,
-                'metadata': metadata,
-                'device_id': device_id
-            })
-        
-    return render_template('faces.html', users=users, admins=getattr(db_manager, 'admin_users', []),
-                           templates=templates, enums=enums, 
-                           current_template=current_template,
-                           cloud_devices=cloud_devices,
-                           selected_device=selected_device,
-                           search_name=search_name,
-                           filter_group=filter_group,
-                           filter_list_type=filter_list_type)
+    """旧人脸库入口已并入特征管理，保留跳转兼容书签。"""
+    return redirect(url_for('features.features_page'))
 
 @app.route('/faces/add', methods=['POST'])
 def add_face():
@@ -1544,14 +1483,14 @@ def face_image(name):
 
 @app.route('/face_compare', methods=['GET'])
 def face_compare():
-    """Face Comparison Page"""
-    return render_template('face_compare.html')
+    """旧人脸比对入口已并入特征比对。"""
+    return redirect(url_for('features.compare_page'))
 
 
 @app.route('/biometrics')
 def biometrics():
-    """多生物特征管理页（非人脸模态；人脸仍走 /faces）"""
-    return render_template('biometrics.html')
+    """旧「多模态识别」入口已并入特征管理。"""
+    return redirect(url_for('features.features_page'))
 
 
 MOBILE_DIR = os.path.join(BASE_DIR, 'mobile')
@@ -2311,41 +2250,17 @@ def settings_notify():
     return render_template('settings/notify.html', channels=channels, rules=rules, event_types=event_types)
 
 @app.route('/settings/registry')
-def settings_registry():
-    """注册中心入口：跳转到第一个注册器。"""
-    center = get_registry_center()
-    if not center:
-        flash('注册中心未初始化', 'error')
-        return redirect(url_for('index'))
-    registries = center.list()
-    if not registries:
-        return render_template('settings/registry.html', registry=None, registries=[], all_tags=[])
-    return redirect(url_for('settings_registry_view', registry_name=registries[0]['name']))
-
-
 @app.route('/settings/registry/<registry_name>')
-def settings_registry_view(registry_name):
-    """注册中心：查看单个注册器及其插件（含无效插件爆红提示）。"""
-    center = get_registry_center()
-    if not center:
-        flash('注册中心未初始化', 'error')
-        return redirect(url_for('index'))
-    registries = center.list()
-    registry = next((r for r in registries if r['name'] == registry_name), None)
-    if registry is None:
-        flash('注册器不存在', 'error')
-        return redirect(url_for('settings_registry'))
-    all_tags = sorted({t for it in registry['items'] for t in it.get('tags', [])})
-    return render_template('settings/registry.html', registry=registry, registries=registries, all_tags=all_tags)
+def settings_registry(registry_name=None):
+    """注册中心已下线：它只展示内部注册器，对现场没有可操作价值。"""
+    flash('注册中心已下线，相关配置在「系统设置」和「设备管理」中维护', 'info')
+    return redirect(url_for('settings_general'))
 
 
 @app.route('/api/registry')
 def api_registry_list():
-    """返回注册中心全量元信息。"""
-    center = get_registry_center()
-    if not center:
-        return jsonify({'status': 'error', 'error': '注册中心未初始化'}), 500
-    return jsonify({'status': 'ok', 'registries': center.list()})
+    """兼容旧接口：不再暴露内部注册器清单。"""
+    return jsonify({'status': 'gone', 'message': '注册中心已下线'}), 410
 
 
 @app.route('/settings/about')

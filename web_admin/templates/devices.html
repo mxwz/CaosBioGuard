@@ -186,6 +186,7 @@
                     <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#network">网络配置</a></li>
                     <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#location">设备位置</a></li>
                     <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#hardware">硬件规格</a></li>
+                    <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#modalhw">硬件与模态</a></li>
                     <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#status">运行状态</a></li>
                     <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#software">软件信息</a></li>
                     <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#camera">摄像头（只读）</a></li>
@@ -250,6 +251,12 @@
 </div>
 
 <script>
+let currentHardwareDevice = null;
+const HARDWARE_LABELS = {
+    camera: '摄像头', microphone: '麦克风', fingerprint: '指纹采集器',
+    ir_camera: 'IR 摄像头', fundus_camera: '眼底相机', touch_panel: '触控/签字板'
+};
+
 function viewDetails(deviceId) {
     var modal = new bootstrap.Modal(document.getElementById('detailsModal'));
     modal.show();
@@ -318,6 +325,7 @@ function renderDetails(d) {
     const fields = {
         'basic': [
             ['设备ID', d.device_id], ['机器码', d.machine_code], ['型号', d.model],
+            ['设备类型', d.device_type], ['在线状态', d.status], ['最近在线', d.last_seen],
             ['序列号', d.serial_number], ['制造商', d.manufacturer], ['生产日期', d.production_date]
         ],
         'network': [
@@ -351,15 +359,123 @@ function renderDetails(d) {
         let activeClass = tab === 'basic' ? 'show active' : '';
         contentHtml += `<div class="tab-pane fade ${activeClass}" id="${tab}"><table class="table table-bordered">`;
         fields[tab].forEach(item => {
-            contentHtml += `<tr><th style="width:30%">${item[0]}</th><td>${item[1] || '-'}</td></tr>`;
+            contentHtml += `<tr><th style="width:30%">${item[0]}</th><td>${item[1] || '未上报'}</td></tr>`;
         });
         contentHtml += `</table></div>`;
     }
     contentHtml += cameraHtml();
+    contentHtml += `<div class="tab-pane fade" id="modalhw">
+        <div class="text-center text-muted py-4"><i class="fas fa-spinner fa-spin me-2"></i>正在读取硬件信息…</div>
+    </div>`;
 
     document.getElementById('detailsContent').innerHTML = contentHtml;
     currentCameraDevice = d.device_id;
     resetCameraPane();
+    loadDeviceHardware(d.device_id);
+}
+
+function escHtml(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, ch => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[ch]));
+}
+
+async function loadDeviceHardware(deviceId) {
+    currentHardwareDevice = deviceId;
+    const pane = document.getElementById('modalhw');
+    if (!pane) return;
+    try {
+        const resp = await fetch('/api/device_hardware/' + encodeURIComponent(deviceId));
+        const data = await resp.json();
+        if (!data.ok) throw new Error(data.message || '读取失败');
+        const hw = data.hardware || {};
+        const probe = (data.probe && data.probe.hardware) || {};
+        let rows = '';
+        Object.keys(HARDWARE_LABELS).forEach(key => {
+            const p = probe[key];
+            let status = '<span class="text-muted small">远程设备，需在设备端自检</span>';
+            if (data.local) {
+                status = p && p.ok
+                    ? `<span class="badge text-bg-success">检测到</span> <span class="text-muted small">${escHtml(p.detail || '')}</span>`
+                    : `<span class="badge text-bg-warning">未检测到</span> <span class="text-muted small">${escHtml((p && p.detail) || '')}</span>`;
+            }
+            rows += `<tr>
+                <td>${HARDWARE_LABELS[key]}</td>
+                <td class="text-center"><input class="form-check-input hw-check" type="checkbox" value="${key}" ${hw[key] ? 'checked' : ''}></td>
+                <td>${status}</td>
+            </tr>`;
+        });
+        let profileHtml = '';
+        if (data.local && data.profile) {
+            const pf = data.profile;
+            profileHtml = `<div class="alert alert-light border small mt-3 mb-0">
+                <strong>本机：</strong>${escHtml(pf.system)} ${escHtml(pf.release)} · ${escHtml(pf.machine)}
+                · ${pf.cpu_count} 核 · ${pf.memory_gb || '—'} GB<br>
+                摄像头：${escHtml((pf.camera || []).slice(0, 4).join('、') || '未识别到')}<br>
+                录音输入：${escHtml((pf.microphone || []).slice(0, 4).join('、') || '未识别到')}
+            </div>`;
+        }
+        const tests = data.local ? `<div class="mt-3">
+            <button class="btn btn-sm btn-outline-primary" onclick="testDeviceCamera(this)">测试拍照</button>
+            <button class="btn btn-sm btn-outline-primary ms-2" onclick="testDeviceMic(this)">测试录音</button>
+            <div id="hwTestResult" class="mt-2"></div>
+        </div>` : '';
+        pane.innerHTML = `<div class="d-flex justify-content-between align-items-center mb-2">
+                <strong>采集硬件与模态</strong>
+                <span class="badge ${data.local ? 'text-bg-success' : 'text-bg-secondary'}">${data.local ? '本机直连' : '远程设备'}</span>
+            </div>
+            <div class="small text-muted mb-2">左侧勾选表示这台设备登记了该硬件；右侧是${data.local ? '本机实时探测' : '登记状态'}。模态引擎见「模型可用性」。</div>
+            <table class="table table-sm align-middle"><thead><tr><th>硬件</th><th class="text-center" style="width:80px">登记</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table>
+            <button class="btn btn-sm btn-primary" onclick="saveDeviceHardware()">保存硬件登记</button>
+            ${tests}${profileHtml}`;
+    } catch (e) {
+        pane.innerHTML = `<div class="alert alert-warning mb-0">硬件信息读取失败：${escHtml(e.message)}</div>`;
+    }
+}
+
+async function saveDeviceHardware() {
+    const hardware = {};
+    document.querySelectorAll('#modalhw .hw-check').forEach(cb => { hardware[cb.value] = cb.checked ? 1 : 0; });
+    const resp = await fetch('/api/features/device_hardware', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({device_id: currentHardwareDevice, hardware})
+    });
+    const data = await resp.json();
+    if (data.ok) alert('硬件登记已保存'); else alert(data.message || '保存失败');
+}
+
+async function testDeviceCamera(btn) {
+    const box = document.getElementById('hwTestResult');
+    btn.disabled = true;
+    box.innerHTML = '<span class="text-muted">抓拍中…</span>';
+    try {
+        const resp = await fetch('/api/hardware/test/camera', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+        if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.message || '抓拍失败');
+        }
+        const url = URL.createObjectURL(await resp.blob());
+        box.innerHTML = `<img src="${url}" class="img-fluid rounded border" style="max-height:240px">`;
+    } catch (e) {
+        box.innerHTML = `<div class="alert alert-warning mb-0">${escHtml(e.message)}</div>`;
+    } finally { btn.disabled = false; }
+}
+
+async function testDeviceMic(btn) {
+    const box = document.getElementById('hwTestResult');
+    btn.disabled = true;
+    box.innerHTML = '<span class="text-muted">录音 2 秒…</span>';
+    try {
+        const resp = await fetch('/api/hardware/test/microphone', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{"seconds":2}'});
+        if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.message || '录音失败');
+        }
+        const url = URL.createObjectURL(await resp.blob());
+        box.innerHTML = `<audio controls autoplay src="${url}" class="w-100"></audio>`;
+    } catch (e) {
+        box.innerHTML = `<div class="alert alert-warning mb-0">${escHtml(e.message)}</div>`;
+    } finally { btn.disabled = false; }
 }
 
 // ---------------------------------------------------------------- 摄像头（只读）
