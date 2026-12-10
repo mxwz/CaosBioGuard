@@ -1877,6 +1877,16 @@ def _schedule_web_restart(debug: bool, delay: float = 1.5) -> None:
         try:
             desired = _web_debug_enabled()
             os.environ['FLASK_ENV'] = 'development' if desired else 'production'
+            if os.environ.get('CAOS_SUPERVISED') == '1':
+                # 交给启动器重启：直接退出最干净，execv 会把 dev server 的监听 fd 带进新进程，
+                # 新进程自己占着端口又绑不上，表现为 Address already in use。
+                try:
+                    (BASE_DIR / 'dd').mkdir(parents=True, exist_ok=True)
+                    (BASE_DIR / 'dd' / '.web_restart_requested').write_text('1', encoding='utf-8')
+                except Exception as exc:
+                    logger.warning('写重启标记失败（不影响退出重启）: %s', exc)
+                logger.warning('运行模式切换，退出由启动器重启：%s', os.environ['FLASK_ENV'])
+                os._exit(0)
             if __package__:
                 args = [sys.executable, '-m', 'web_admin.app']
             else:

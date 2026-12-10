@@ -110,6 +110,7 @@ def start_web_admin(port: int) -> subprocess.Popen | None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log = open(LOG_DIR / 'web_admin.log', 'a', encoding='utf-8', buffering=1)
     env = dict(os.environ)
+    env['CAOS_SUPERVISED'] = '1'
     # 运行模式跟配置走：[WebAdmin] debug=1 用 Flask 调试服务器，否则 Waitress 生产模式
     debug_mode = _value(_read_cloud_config(), 'WebAdmin', 'debug', '0').strip().lower() in {
         '1', 'true', 'yes', 'on'
@@ -158,6 +159,17 @@ def _watch_web_admin(port: int, holder: dict, stop: "threading.Event") -> None:
         if proc.poll() is None:
             continue
         now = time.time()
+        # Web 后台自己请求的重启（如切换开发/生产模式）：不算崩溃，不做退避
+        marker = ROOT / 'dd' / '.web_restart_requested'
+        if marker.exists():
+            try:
+                marker.unlink()
+            except OSError:
+                pass
+            fails = []
+            print('[launch] Web 后台请求重启（切换运行模式），立即拉起', flush=True)
+            holder['proc'] = start_web_admin(port)
+            continue
         fails = [t for t in fails if now - t < FAIL_WINDOW]
         fails.append(now)
         if len(fails) >= WEB_MAX_FAILS:
