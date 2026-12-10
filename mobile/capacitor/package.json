@@ -14,5 +14,9 @@
     "@capacitor/assets": "^4.0.0",
     "@capacitor/cli": "^8.6.2",
     "@capacitor/core": "^8.6.2"
+  },
+  "overrides": {
+    "tar": "^8.1.7",
+    "css-what": "^8.1.0"
   }
 }
