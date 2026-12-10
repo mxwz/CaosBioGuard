@@ -1,5 +1,6 @@
 const SESSION_KEY = 'caos-mobile-session-v2';
 const API_BASE_KEY = 'caos-api-base-v2';
+const SCHEMA_KEY = 'caos-mobile-schema-v3';
 
 function readConfigBase() {
   try {
@@ -19,7 +20,14 @@ export const state = {
 export function initApi() {
   state.native = Boolean(window.Capacitor) || location.protocol === 'capacitor:' ||
     (location.protocol === 'https:' && location.hostname === 'localhost');
-  const savedBase = localStorage.getItem(API_BASE_KEY) || '';
+  let savedBase = localStorage.getItem(API_BASE_KEY) || '';
+  // 旧 APK 的地址与会话格式已失效；第一次运行新包时做一次干净迁移。
+  if (!localStorage.getItem(SCHEMA_KEY)) {
+    localStorage.removeItem(API_BASE_KEY);
+    localStorage.removeItem(SESSION_KEY);
+    localStorage.setItem(SCHEMA_KEY, '1');
+    savedBase = '';
+  }
   state.apiBase = (savedBase || readConfigBase() || '').replace(/\/+$/, '');
   try {
     const raw = localStorage.getItem(SESSION_KEY);
