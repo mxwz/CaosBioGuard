@@ -42,6 +42,8 @@
 
 <img src="docs/screenshots/readme/web-records.png" alt="Record search" width="100%" />
 
+> Screenshots use demo data. People, devices, and records are examples, and device identifiers are redacted.
+
 ## What it is
 
 Caos BioGuard brings access control and attendance into one system. The edge handles capture, recognition, liveness, and door control; the backend manages people, biometric templates, records, devices, and permissions. When the network is down the edge keeps recognizing and unlocking, then backfills events once connectivity returns. Multiple edge terminals can report to a single cloud.
@@ -50,15 +52,20 @@ Face recognition runs local inference and does not depend on a cloud service. Th
 
 ## Capabilities
 
+A pass is organized as five steps: capture, recognition, decision, action, and audit. The edge captures the image or feature, checks quality and liveness, then applies the device's lists, time windows, and multi-factor policy to decide whether to unlock. The result is written to the local database and synced to the cloud when connectivity is available. Attendance reuses the same recognition result and is decided on the edge against shifts and check-in rules, so a backend outage does not block clock-in.
+
 | Capability | Description |
 |---|---|
 | Recognition | Nine modalities used alone or combined, with quality adaptation, multi-frame aggregation, and fusion |
 | Access | White / black / group / time-window / multi-factor rules, door unlock on match, event logging |
 | Attendance | Check-in and check-out, late/early rules, worked hours, shifts, decided offline on the edge |
 | Management | Web console for people, templates, records, devices, lists, permissions, and system settings |
-| Cloud-edge | Many terminals to one cloud, event outbox backfill, bidirectional template sync || Clients | Mobile PWA, WeChat mini program, APK, and an AI agent over MCP |
+| Cloud-edge | Many terminals to one cloud, event outbox backfill, bidirectional template sync |
+| Clients | Mobile PWA, WeChat mini program, APK, and an AI agent over MCP |
 
 ## Nine modalities
+
+All nine modalities share one template store, quality assessment, and comparison interface; they differ in capture method, feature extractor, and suitable scene. Face is the default path. Voiceprint, fingerprint, iris, palmprint, vein, gait, retina, and signature can be enabled per terminal, or combined into a multi-factor policy such as face plus fingerprint or face plus voiceprint. More modalities mean stricter capture conditions and on-site calibration; real accuracy should be confirmed on the target hardware.
 
 | Modality | Features / engine | Typical use |
 |---|---|---|
@@ -75,6 +82,8 @@ Face recognition runs local inference and does not depend on a cloud service. Th
 > Face runs on InsightFace + ONNX Runtime locally. The other modalities have working offline interfaces, template storage, and synthetic-data pipelines; real-world accuracy must be evaluated after connecting the matching hardware and vendor SDK.
 
 ## Architecture
+
+The runtime has four layers: edge, service, clients, and hardware. The edge is a PySide6 kiosk process with a local SQLite database and recognition engines; it keeps recognizing, unlocking, and recording attendance when the network is down. The service layer runs Flask + Waitress; the cloud aggregates multiple edge terminals in MySQL, while a single-machine deployment can stay on SQLite. Sync uses an event outbox: the edge writes each event locally first and backfills in order, so a flaky network does not silently drop records.
 
 <img src="docs/architecture-diagram_en.svg" alt="System architecture" width="100%" />
 
@@ -93,6 +102,8 @@ Deployment is defined by the services enabled on the machine, in one config bloc
 [Deployment]
 services = cloud,edge
 ```
+
+The three values map to three common layouts: `cloud` only puts the backend on a server or cloud host and runs edge terminals elsewhere; `edge` only runs a standalone terminal, which is convenient for a pilot; `cloud,edge` makes one machine play both roles, suitable for a demo or a small site. In every layout there is exactly one cloud, and it can serve multiple edge terminals.
 
 | Value | Role |
 |---|---|
@@ -126,7 +137,7 @@ python deploy/start.py --check
 python deploy/start.py
 ```
 
-The first start creates `cloud.ini` and `edge.ini`; the default is `services=cloud,edge`. Replace the default tokens, HMAC secret, and admin PIN before production, and enable HTTPS for public access.
+The first start creates `cloud.ini` and `edge.ini`; the default is `services=cloud,edge`. `install.py` installs the project dependencies, `start.py --check` validates configuration and ports, and `start.py` starts the services; startup reads both local config files and uses `services` to decide which role to run. Replace the default tokens, HMAC secret, and admin PIN before production, and enable HTTPS for public access.
 
 **Containers and packaging**: start the cloud with `docker compose up -d --build web`; build the Windows edge executable with `packaging/build_windows.ps1` and the installer with `packaging/build_installer.ps1`. See [Docker and CI](docs/docker-cicd_en.md).
 

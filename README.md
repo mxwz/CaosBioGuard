@@ -42,6 +42,8 @@
 
 <img src="docs/screenshots/readme/web-records.png" alt="记录查询" width="100%" />
 
+> 截图使用演示数据，人员、设备和记录均为示例；设备标识已做脱敏处理。
+
 ## 这是什么
 
 Caos BioGuard 把门禁和考勤做进同一套系统：端侧负责采集、识别、活体和开门，后台负责特征库、通行记录、设备和权限。断网时端侧照常识别和开门，网络恢复后自动补传；多台端侧可以汇入同一个云端统一管理。
@@ -49,6 +51,8 @@ Caos BioGuard 把门禁和考勤做进同一套系统：端侧负责采集、识
 人脸识别走本地推理，不依赖云服务；其余模态已经打通接口、模板存储和同步链路，接入对应采集设备与厂商 SDK 后仍需现场验收。
 
 ## 核心能力
+
+系统把一次通行拆成采集、识别、决策、执行和留痕五步：端侧负责取图和特征提取，做质量检查与活体判断，再按设备上配置的名单、时段和多因子策略决定是否开门；结果同时写入本地记录，网络可用时再同步到云端。考勤复用同一套识别结果，按班次和签到规则在本地判定，所以后台断线不会阻塞上下班打卡。
 
 | 能力 | 说明 |
 |---|---|
@@ -60,6 +64,8 @@ Caos BioGuard 把门禁和考勤做进同一套系统：端侧负责采集、识
 | 多端 | 手机 PWA、微信小程序、APK，AI Agent 通过 MCP 查询和操作 |
 
 ## 九种模态
+
+九种模态共用一套特征模板、质量评估和比对接口，差别在采集方式、特征提取器和适用场景。人脸是默认主链路；声纹、指纹、虹膜、掌纹、静脉、步态、视网膜和签名可以按终端硬件单独启用，也可以在同一台设备上组合成多因子策略，例如人脸加指纹、人脸加声纹。模态越多，对采集条件和现场标定的要求越高，实际精度应以真机验收为准。
 
 | 模态 | 特征 / 引擎 | 典型场景 |
 |---|---|---|
@@ -76,6 +82,8 @@ Caos BioGuard 把门禁和考勤做进同一套系统：端侧负责采集、识
 > 人脸链路使用 InsightFace + ONNX Runtime 本地推理；其余模态已完成离线接口、模板存储和合成数据链路，真实精度需要接入对应硬件和厂商 SDK 后评估。
 
 ## 架构
+
+运行时分为端侧、服务、多端和硬件四层。端侧是一个 PySide6 kiosk 进程，内部带本地 SQLite 和识别引擎，断网时仍能完成识别、开门和考勤；服务层用 Flask + Waitress，云端以 MySQL 汇总多台端侧的数据，单机部署也可以只用 SQLite。同步采用事件 outbox：端侧先把事件写进本地库，再按顺序补传，网络抖动不会直接丢记录。
 
 <img src="docs/architecture-diagram.svg" alt="系统架构" width="100%" />
 
@@ -94,6 +102,8 @@ Caos BioGuard 把门禁和考勤做进同一套系统：端侧负责采集、识
 [Deployment]
 services = cloud,edge
 ```
+
+三种取值对应三种常见落地方式：只开 `cloud`，后台放在服务器或云主机，端侧另机部署；只开 `edge`，单台终端独立运行，适合先做试点；`cloud,edge` 让一台机器同时承担两个角色，适合单机演示或小型点位。无论哪种方式，全局云端只有一个，端侧可以有多台。
 
 | 取值 | 角色 |
 |---|---|
@@ -127,7 +137,7 @@ python deploy/start.py --check
 python deploy/start.py
 ```
 
-首次启动会生成 `cloud.ini` 和 `edge.ini`，默认 `services=cloud,edge`。生产环境请替换默认 token、HMAC secret 和管理员 PIN，公网访问启用 HTTPS。
+首次启动会生成 `cloud.ini` 和 `edge.ini`，默认 `services=cloud,edge`。`install.py` 负责安装项目依赖，`start.py --check` 先做配置和端口自检，确认无误后再由 `start.py` 拉起服务；启动时读取本机的两个配置文件，按 `services` 的取值决定角色。生产环境请替换默认 token、HMAC secret 和管理员 PIN，公网访问启用 HTTPS。
 
 **容器与打包**：云端可用 `docker compose up -d --build web` 启动；Windows 端侧用 `packaging/build_windows.ps1` 构建可执行文件、`packaging/build_installer.ps1` 生成安装包。详见 [Docker 与 CI](docs/docker-cicd.md)。
 

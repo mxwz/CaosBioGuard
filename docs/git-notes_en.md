@@ -691,7 +691,7 @@ git gc --prune=now --aggressive        # garbage collect, physically deleting un
    git config gpg.program "F:/GnuPG/bin/gpg.exe"
    git config user.signingkey FD3B17135D9F9A5A
    git config commit.gpgsign true
-   git config user.email "hakanyang@qq.com"   # must match the GPG UID for GitHub to show Verified
+   git config user.email "you@example.com"   # must match the GPG UID for GitHub to show Verified
    ```
 
 4. **Never commit sensitive files**: `config.ini` and `web_admin/.env` contain keys/passwords and are already in `.gitignore`. Always run `git status` before committing to confirm no sensitive file slipped in.

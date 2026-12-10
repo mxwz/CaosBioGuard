@@ -698,7 +698,7 @@ git gc --prune=now --aggressive        # 垃圾回收，物理删除无引用的
    git config gpg.program "F:/GnuPG/bin/gpg.exe"
    git config user.signingkey FD3B17135D9F9A5A
    git config commit.gpgsign true
-   git config user.email "hakanyang@qq.com"   # 必须与 GPG UID 一致，GitHub 才显示 Verified
+   git config user.email "you@example.com"   # 必须与 GPG UID 一致，GitHub 才显示 Verified
    ```
 
 4. **敏感文件绝不能提交**：`config.ini`、`web_admin/.env` 含密钥/密码，已在 `.gitignore` 中。

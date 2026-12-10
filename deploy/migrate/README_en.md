@@ -21,10 +21,10 @@ python -m deploy.migrate inspect migrations/caos-migrate-xxx.tar.gz
 python -m deploy.migrate restore migrations/caos-migrate-xxx.tar.gz --yes
 
 # Push to a target machine and restore remotely (the target needs the same code and deploy/migrate)
-python -m deploy.migrate push hakan@192.168.0.20 --apply
+python -m deploy.migrate push pi@192.168.1.20 --apply
 
 # Stop the target first, then restore (Linux target with deploy/pi/stop_all.sh)
-python -m deploy.migrate push hakan@192.168.0.20 --apply --stop-remote --target-dir /home/hakan/venvs
+python -m deploy.migrate push pi@192.168.1.20 --apply --stop-remote --target-dir /home/pi/venvs
 
 # Windows target, where the Python command may just be python
 python -m deploy.migrate push user@192.168.0.30 --apply --remote-python python --target-dir C:/CaosBioGuard

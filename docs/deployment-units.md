@@ -21,8 +21,8 @@
 启动：
 
 ```bash
-cd /home/hakan/venvs
-DISPLAY=:0 XAUTHORITY=/home/hakan/.Xauthority \
+cd /home/pi/venvs
+DISPLAY=:0 XAUTHORITY=/home/pi/.Xauthority \
   setsid nohup python deploy/launch.py >> logs/launcher.log 2>&1 < /dev/null &
 ```
 
@@ -79,7 +79,7 @@ app = kiosk
 
 ## 3. 地址与网络
 
-- `[Sync] endpoint` 支持 IP 和域名：`http://192.168.0.20:6100/...`、`https://guard.example.com/...` 均可。
+- `[Sync] endpoint` 支持 IP 和域名：`http://192.168.1.20:6100/...`、`https://guard.example.com/...` 均可。
 - 公网建议用域名 + TLS；直接用公网 IP 配 HTTPS 会遇到证书 SAN 不匹配，通常需要反代或域名。
 - 内网可信环境可以用 HTTP；跨公网必须 HTTPS + HMAC。
 - 同步方向是边缘主动外连云端；但摄像头快照/应用目前是云端主动连边缘，需要云端能路由到边缘

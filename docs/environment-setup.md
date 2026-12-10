@@ -27,7 +27,7 @@
 Windows PowerShell：
 
 ```powershell
-cd C:\Users\18229\Documents\work\py\CaosBioGuard
+cd C:\Users\yourname\Documents\work\py\CaosBioGuard
 .\scripts\install_deps.ps1              # 边缘 Kiosk（默认角色）
 .\scripts\install_deps.ps1 -Role web    # Web 服务端
 .\scripts\install_deps.ps1 -Role all    # 全部依赖

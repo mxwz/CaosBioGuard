@@ -35,6 +35,8 @@ mobile/capacitor/android/local.properties
 # ===== 本地配置 / 隐私 =====
 config.ini
 config.local.ini
+cloud.ini
+edge.ini
 .env
 web_admin/.env
 *.db-journal

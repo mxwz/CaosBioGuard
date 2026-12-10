@@ -506,7 +506,7 @@ For example `http://192.168.1.50:6100/`.
 The console admin password is **not a fixed default**. Only when `Token` / `Salt` under `[WebAdmin]` are empty and the backend starts for the first time does it generate a random 24-hex-character password and print it to the log:
 
 ```text
-WEB ADMIN INITIAL PASSWORD: 3f9c2a7b1e8d4c6a5b0f
+WEB ADMIN INITIAL PASSWORD: 0123456789abcdef01234567
 ```
 
 The configuration file stores a hash, not the plaintext, so **the password can never be read from `config.ini`**. If this machine was migrated from an old one, `Token` / `Salt` come along, nothing is regenerated at startup and no new initial password is printed; keep using the pre-migration password.
@@ -528,7 +528,7 @@ Get-Content .\logs\web_admin.log -Tail 80
 #### Linux / Raspberry Pi
 
 ```bash
-cd /path/to/CaosBioGuard          # on Raspberry Pi usually /home/hakan/venvs
+cd /path/to/CaosBioGuard          # on Raspberry Pi usually /home/pi/venvs
 grep -n "WEB ADMIN INITIAL PASSWORD" logs/web_admin.log | tail -1
 ```
 
@@ -1370,7 +1370,7 @@ python -m deploy.migrate inspect migrations/caos-migrate-xxx.tar.gz
 python -m deploy.migrate restore migrations/caos-migrate-xxx.tar.gz --yes
 
 # 4. Push to the target machine and restore remotely
-python -m deploy.migrate push hakan@192.168.0.20 --apply --target-dir /home/hakan/venvs
+python -m deploy.migrate push pi@192.168.1.20 --apply --target-dir /home/pi/venvs
 ```
 
 `push` order is "package locally first, then scp". So when the target's SSH/SCP is unreachable, there is no network, or the target's code is too old, a complete migration package still remains locally — there is never a "migration failed and no backup" situation. Failure output includes the manual restore command.

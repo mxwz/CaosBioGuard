@@ -5,7 +5,7 @@
     python -m deploy.migrate backup
     python -m deploy.migrate inspect migrations/xxx.tar.gz
     python -m deploy.migrate restore migrations/xxx.tar.gz --yes
-    python -m deploy.migrate push hakan@192.168.0.20 --apply
+    python -m deploy.migrate push pi@192.168.1.20 --apply
 """
 
 from __future__ import annotations

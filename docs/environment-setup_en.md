@@ -27,7 +27,7 @@ The project ships install scripts that detect the OS and CPU architecture, creat
 Windows PowerShell:
 
 ```powershell
-cd C:\Users\18229\Documents\work\py\CaosBioGuard
+cd C:\Users\yourname\Documents\work\py\CaosBioGuard
 .\scripts\install_deps.ps1              # edge kiosk (default role)
 .\scripts\install_deps.ps1 -Role web    # web server
 .\scripts\install_deps.ps1 -Role all    # all dependencies

@@ -21,8 +21,8 @@ There are two edge Qt interfaces, and **only the production edition starts by de
 Start:
 
 ```bash
-cd /home/hakan/venvs
-DISPLAY=:0 XAUTHORITY=/home/hakan/.Xauthority \
+cd /home/pi/venvs
+DISPLAY=:0 XAUTHORITY=/home/pi/.Xauthority \
   setsid nohup python deploy/launch.py >> logs/launcher.log 2>&1 < /dev/null &
 ```
 
@@ -73,7 +73,7 @@ Restart `launch.py` to apply. Not recommended for production.
 
 ## 3. Addresses and networking
 
-- `[Sync] endpoint` accepts IPs and domains: `http://192.168.0.20:6100/...` and `https://guard.example.com/...` both work.
+- `[Sync] endpoint` accepts IPs and domains: `http://192.168.1.20:6100/...` and `https://guard.example.com/...` both work.
 - For public access prefer a domain + TLS; using a bare public IP with HTTPS hits certificate SAN mismatch, so a reverse proxy or domain is usually required.
 - HTTP is acceptable on a trusted intranet; anything across the public network must use HTTPS + HMAC.
 - Sync is edge-initiated outbound to the cloud; camera snapshots/applying a position are currently cloud-initiated connections to the edge, so the cloud must be able to route to the edge (public IP or a tunnel).

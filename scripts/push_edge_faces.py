@@ -2,7 +2,7 @@
 
 用法：
     .venv/bin/python scripts/push_edge_faces.py            # 全部补推
-    .venv/bin/python scripts/push_edge_faces.py --name 杨海琦
+    .venv/bin/python scripts/push_edge_faces.py --name 张三
     .venv/bin/python scripts/push_edge_faces.py --dry-run
 """
 from __future__ import annotations
