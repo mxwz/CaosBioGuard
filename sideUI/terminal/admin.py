@@ -1417,7 +1417,7 @@ class AdminConsole(QWidget):
                              ('门禁 Access Control', 'Access Control'),
                              ('测试 Test', 'Test')):
             self.business_mode.addItem(label, value)
-        current_business = str(self.config.get_mode() or 'Test')
+        current_business = str(self.config.get('General', 'Mode', 'Test') or 'Test')
         idx = self.business_mode.findData(current_business)
         self.business_mode.setCurrentIndex(idx if idx >= 0 else self.business_mode.count() - 1)
         run_row.addWidget(self.business_mode, 1)
@@ -1425,7 +1425,7 @@ class AdminConsole(QWidget):
         self.startup_mode = QComboBox()
         for label, value in (('同步 Sync', 'Sync'), ('异步 Async', 'Async')):
             self.startup_mode.addItem(label, value)
-        current_startup = str(self.config.get_start_mode() or 'Sync')
+        current_startup = str(self.config.get('General', 'StartMode', 'Sync') or 'Sync')
         idx = self.startup_mode.findData(current_startup)
         self.startup_mode.setCurrentIndex(idx if idx >= 0 else 0)
         run_row.addWidget(self.startup_mode, 1)
@@ -1789,8 +1789,8 @@ class AdminConsole(QWidget):
         try:
             business = str(self.business_mode.currentData() or 'Test')
             startup = str(self.startup_mode.currentData() or 'Sync')
-            self.config.set_mode(business)
-            self.config.set_start_mode(startup)
+            self.config.set('General', 'Mode', business)
+            self.config.set('General', 'StartMode', startup)
             self.message.emit('运行配置已保存：' + business + ' / ' + startup, 'ok')
         except Exception as exc:
             self.message.emit(f'运行配置保存失败：{exc}', 'danger')
