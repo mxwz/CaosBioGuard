@@ -10,3 +10,4 @@ psutil>=5.9
 pillow>=10.0
 pyttsx3>=2.90
 pyserial>=3.5
+sounddevice>=0.4

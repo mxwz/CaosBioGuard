@@ -1,0 +1,241 @@
+{% extends "layout.html" %}
+{% block title %}特征管理{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <div>
+        <h5 class="mb-1"><i class="fas fa-fingerprint me-2"></i>特征管理</h5>
+        <div class="text-muted small">人脸与多模态特征统一管理；一个主体可以注册多种特征。</div>
+    </div>
+    <div class="d-flex gap-2">
+        <a class="btn btn-outline-secondary btn-sm" href="{{ url_for('faces') }}">
+            <i class="fas fa-users me-1"></i>人脸名单与权限
+        </a>
+        <button class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#enrollModal">
+            <i class="fas fa-plus me-1"></i>添加特征
+        </button>
+    </div>
+</div>
+
+<div class="row g-3 mb-3">
+    <div class="col-6 col-md-3"><div class="card stat-card"><div class="card-body">
+        <div class="text-muted small">主体</div><div class="stat-value" id="statSubjects">{{ subjects|length }}</div>
+    </div></div></div>
+    <div class="col-6 col-md-3"><div class="card stat-card"><div class="card-body">
+        <div class="text-muted small">已用模态</div><div class="stat-value" id="statModalities">—</div>
+    </div></div></div>
+    <div class="col-6 col-md-3"><div class="card stat-card"><div class="card-body">
+        <div class="text-muted small">模板数</div><div class="stat-value" id="statTemplates">—</div>
+    </div></div></div>
+    <div class="col-6 col-md-3"><div class="card stat-card"><div class="card-body">
+        <div class="text-muted small">可用引擎</div><div class="stat-value" id="statEngines">—</div>
+    </div></div></div>
+</div>
+
+<div class="card">
+    <div class="card-header d-flex flex-wrap gap-2 align-items-center">
+        <span class="me-auto"><i class="fas fa-list me-2"></i>主体与特征</span>
+        <input class="form-control form-control-sm" style="max-width:200px" id="searchBox" placeholder="搜索姓名">
+        <select class="form-select form-select-sm" style="max-width:180px" id="deviceFilter">
+            <option value="all">全部设备</option>
+            {% set devices = [] %}
+            {% for s in subjects %}{% for d in s.devices %}{% if d not in devices %}{% set _ = devices.append(d) %}{% endif %}{% endfor %}{% endfor %}
+            {% for d in devices|sort %}<option value="{{ d }}">{{ d }}</option>{% endfor %}
+        </select>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0" id="subjectTable">
+            <thead><tr><th style="width:180px">主体</th><th>特征</th><th style="width:180px">设备</th><th style="width:110px" class="text-end">操作</th></tr></thead>
+            <tbody>
+            {% for s in subjects %}
+            <tr data-name="{{ s.subject|lower }}" data-devices="{{ s.devices|join(',') }}">
+                <td><i class="fas fa-user-circle me-2 text-muted"></i>{{ s.subject }}</td>
+                <td>
+                    {% for m in s.modalities %}
+                    <span class="badge rounded-pill text-bg-light border me-1 mb-1 feature-chip"
+                          data-subject="{{ s.subject }}" data-modality="{{ m.modality }}" data-device="{{ m.device_id }}"
+                          title="{{ m.device_id }}{% if m.quality %} · 质量 {{ m.quality }}{% endif %}">
+                        {{ m.modality }}{% if m.quality %} <span class="text-muted">{{ '%.2f'|format(m.quality) }}</span>{% endif %}
+                        <a href="#" class="text-danger ms-1 feature-del" title="删除该模态">&times;</a>
+                    </span>
+                    {% endfor %}
+                </td>
+                <td class="small text-muted">{{ s.devices|join(', ') }}</td>
+                <td class="text-end">
+                    <button class="btn btn-sm btn-outline-danger delete-subject" data-subject="{{ s.subject }}">删除</button>
+                </td>
+            </tr>
+            {% else %}
+            <tr><td colspan="4" class="text-center text-muted py-4">还没有注册任何特征</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<div class="modal fade" id="enrollModal" tabindex="-1">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">添加特征</h5>
+                <button class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="row g-3 mb-2">
+                    <div class="col-md-6">
+                        <label class="form-label">姓名 <span class="text-danger">*</span></label>
+                        <input class="form-control" id="enrollName" placeholder="与设备上显示的名字一致">
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">归属设备</label>
+                        <input class="form-control" id="enrollDevice" list="deviceOptions" placeholder="留空则记到 WEB">
+                        <datalist id="deviceOptions">
+                            {% for d in devices|sort %}<option value="{{ d }}">{% endfor %}
+                        </datalist>
+                    </div>
+                </div>
+                <label class="form-label">选择模态 <span class="text-danger">*</span></label>
+                <div class="row g-2 mb-2" id="modalityGrid">
+                    {% for spec in specs %}
+                    <div class="col-6 col-md-4">
+                        <label class="border rounded p-2 d-flex gap-2 align-items-start h-100 modality-card" data-modality="{{ spec.name }}">
+                            <input class="form-check-input mt-1 modality-check" type="checkbox" value="{{ spec.name }}">
+                            <span>
+                                <span class="d-block fw-semibold">{{ spec.label }}</span>
+                                <span class="text-muted small">{{ spec.description }}</span>
+                                {% if not spec.available %}<span class="badge text-bg-warning ms-1">引擎不可用</span>{% endif %}
+                            </span>
+                        </label>
+                    </div>
+                    {% endfor %}
+                </div>
+                <div id="sampleFields" class="vstack gap-2"></div>
+                <div class="alert alert-info mt-3 mb-0 d-none" id="enrollResult"></div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-outline-secondary" data-bs-dismiss="modal">取消</button>
+                <button class="btn btn-primary" id="enrollSubmit"><i class="fas fa-upload me-1"></i>提交</button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const SPECS = {{ specs|tojson }};
+const SPEC_MAP = Object.fromEntries(SPECS.map(s => [s.name, s]));
+const SAMPLE_HINT = {
+    face: '人脸图片（jpg/png）', palmprint: '掌纹图片', fingerprint: '指纹图片',
+    vein: '静脉图片', iris: '虹膜图片', retina: '眼底图片',
+    voiceprint: 'WAV 音频', gait: '短视频（mp4）', signature: '签名图片'
+};
+const SAMPLE_ACCEPT = {
+    voiceprint: 'audio/wav,audio/x-wav', gait: 'video/mp4,video/*', signature: 'image/*'
+};
+
+function refreshStats() {
+    const rowMods = new Set();
+    document.querySelectorAll('.feature-chip').forEach(el => rowMods.add(el.dataset.modality));
+    document.getElementById('statModalities').textContent = rowMods.size;
+    document.getElementById('statTemplates').textContent = document.querySelectorAll('.feature-chip').length;
+    fetch('/api/biometrics/modalities', {headers: {'Accept': 'application/json'}})
+        .then(r => r.json()).then(j => {
+            const list = (j.data || []);
+            document.getElementById('statEngines').textContent = list.filter(s => s.available).length + '/' + list.length;
+        }).catch(() => {});
+}
+
+function renderSampleFields() {
+    const box = document.getElementById('sampleFields');
+    const checked = [...document.querySelectorAll('.modality-check:checked')].map(c => c.value);
+    box.innerHTML = checked.map(m => `
+        <div class="border rounded p-2" data-sample="${m}">
+            <div class="d-flex justify-content-between">
+                <span class="fw-semibold">${SPEC_MAP[m] ? SPEC_MAP[m].label : m} 样本 <span class="text-danger">*</span></span>
+                <span class="text-muted small">${SAMPLE_HINT[m] || '样本文件'}</span>
+            </div>
+            <input class="form-control form-control-sm mt-1 sample-input" type="file"
+                   data-modality="${m}" accept="${SAMPLE_ACCEPT[m] || 'image/*'}">
+        </div>`).join('');
+}
+
+document.querySelectorAll('.modality-check').forEach(cb => cb.addEventListener('change', () => {
+    cb.closest('.modality-card').classList.toggle('border-primary', cb.checked);
+    renderSampleFields();
+}));
+
+document.getElementById('enrollSubmit').addEventListener('click', async () => {
+    const name = document.getElementById('enrollName').value.trim();
+    const device = document.getElementById('enrollDevice').value.trim() || 'WEB';
+    const checked = [...document.querySelectorAll('.modality-check:checked')].map(c => c.value);
+    const box = document.getElementById('enrollResult');
+    const show = (cls, text) => { box.className = 'alert mt-3 mb-0 ' + cls; box.textContent = text; };
+    if (!name) return show('alert-warning', '请填写姓名');
+    if (!checked.length) return show('alert-warning', '至少选择一个模态');
+    const form = new FormData();
+    form.append('name', name);
+    form.append('device_id', device);
+    form.append('modalities', JSON.stringify(checked));
+    for (const m of checked) {
+        const input = document.querySelector(`.sample-input[data-modality="${m}"]`);
+        if (!input || !input.files.length) return show('alert-warning', `请为「${SPEC_MAP[m]?.label || m}」选择样本`);
+        form.append(`file_${m}`, input.files[0]);
+    }
+    const btn = document.getElementById('enrollSubmit');
+    btn.disabled = true;
+    show('alert-info', '正在校验并注册…');
+    try {
+        const resp = await fetch('/api/features/enroll', {method: 'POST', body: form});
+        const data = await resp.json();
+        if (data.saved && data.saved.length) {
+            const okNames = data.saved.map(s => SPEC_MAP[s.modality]?.label || s.modality).join('、');
+            const failText = (data.failed || []).map(f => `${SPEC_MAP[f.modality]?.label || f.modality}：${f.reason}`).join('；');
+            show(data.failed && data.failed.length ? 'alert-warning' : 'alert-success',
+                 `已保存：${okNames}` + (failText ? `。未通过：${failText}` : '。'));
+            setTimeout(() => location.reload(), 1600);
+        } else {
+            show('alert-danger', '没有特征通过校验：' + (data.failed || []).map(f => f.reason).join('；'));
+        }
+    } catch (e) {
+        show('alert-danger', '提交失败：' + e.message);
+    } finally {
+        btn.disabled = false;
+    }
+});
+
+document.querySelectorAll('.feature-del').forEach(a => a.addEventListener('click', async ev => {
+    ev.preventDefault();
+    const chip = a.closest('.feature-chip');
+    if (!confirm(`删除 ${chip.dataset.subject} 的「${chip.dataset.modality}」特征？`)) return;
+    const resp = await fetch('/api/features/delete', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({subject: chip.dataset.subject, modality: chip.dataset.modality, device_id: chip.dataset.device})
+    });
+    const data = await resp.json();
+    if (data.ok) location.reload(); else alert(data.message || '删除失败');
+}));
+
+document.querySelectorAll('.delete-subject').forEach(btn => btn.addEventListener('click', async () => {
+    const subject = btn.dataset.subject;
+    if (!confirm(`删除 ${subject} 的全部特征（含人脸）？`)) return;
+    const resp = await fetch('/api/features/delete', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({subject})
+    });
+    const data = await resp.json();
+    if (data.ok) location.reload(); else alert(data.message || '删除失败');
+}));
+
+function applyFilter() {
+    const q = document.getElementById('searchBox').value.trim().toLowerCase();
+    const d = document.getElementById('deviceFilter').value;
+    document.querySelectorAll('#subjectTable tbody tr[data-name]').forEach(tr => {
+        const nameOk = !q || tr.dataset.name.includes(q);
+        const devOk = d === 'all' || (tr.dataset.devices || '').split(',').includes(d);
+        tr.style.display = nameOk && devOk ? '' : 'none';
+    });
+}
+document.getElementById('searchBox').addEventListener('input', applyFilter);
+document.getElementById('deviceFilter').addEventListener('change', applyFilter);
+refreshStats();
+</script>
+{% endblock %}

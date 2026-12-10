@@ -1,0 +1,117 @@
+{% extends "layout.html" %}
+{% block title %}特征比对{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+    <div>
+        <h5 class="mb-1"><i class="fas fa-people-arrows me-2"></i>特征比对</h5>
+        <div class="text-muted small">人脸做 1:1 两张图比对；其他模态用样本在已注册模板里做 1:N 检索。</div>
+    </div>
+</div>
+
+<div class="row g-3">
+    <div class="col-lg-5">
+        <div class="card">
+            <div class="card-header"><i class="fas fa-sliders-h me-2"></i>比对条件</div>
+            <div class="card-body">
+                <label class="form-label">模态</label>
+                <select class="form-select mb-3" id="modality">
+                    <option value="face">人脸（1:1）</option>
+                    {% for s in specs if s.name != 'face' %}
+                    <option value="{{ s.name }}" {{ 'disabled' if not s.available else '' }}>{{ s.label }}{{ '（引擎不可用）' if not s.available else '' }}</option>
+                    {% endfor %}
+                </select>
+                <div class="mb-2">
+                    <label class="form-label">归属设备（可选）</label>
+                    <input class="form-control" id="deviceId" placeholder="留空=WEB">
+                </div>
+                <div id="faceInputs">
+                    <label class="form-label">图片 A <span class="text-danger">*</span></label>
+                    <input type="file" class="form-control mb-2" id="faceA" accept="image/*">
+                    <label class="form-label">图片 B <span class="text-danger">*</span></label>
+                    <input type="file" class="form-control mb-2" id="faceB" accept="image/*">
+                </div>
+                <div id="probeInputs" class="d-none">
+                    <label class="form-label">探针样本 <span class="text-danger">*</span></label>
+                    <input type="file" class="form-control mb-2" id="probeFile">
+                    <label class="form-label">判定阈值（可选）</label>
+                    <input type="number" step="0.01" min="0" max="1" class="form-control" id="threshold" placeholder="默认按引擎推荐">
+                </div>
+                <button class="btn btn-primary w-100 mt-3" id="runCompare"><i class="fas fa-play me-1"></i>开始比对</button>
+            </div>
+        </div>
+    </div>
+    <div class="col-lg-7">
+        <div class="card h-100">
+            <div class="card-header"><i class="fas fa-clipboard-check me-2"></i>结果</div>
+            <div class="card-body" id="resultBox">
+                <div class="text-muted">尚未比对</div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const ACCEPT = {voiceprint: 'audio/wav,audio/x-wav', gait: 'video/mp4,video/*', signature: 'image/*'};
+const modalitySel = document.getElementById('modality');
+
+function syncInputs() {
+    const face = modalitySel.value === 'face';
+    document.getElementById('faceInputs').classList.toggle('d-none', !face);
+    document.getElementById('probeInputs').classList.toggle('d-none', face);
+    const probe = document.getElementById('probeFile');
+    probe.accept = ACCEPT[modalitySel.value] || 'image/*';
+}
+modalitySel.addEventListener('change', syncInputs);
+syncInputs();
+
+function show(html) { document.getElementById('resultBox').innerHTML = html; }
+
+document.getElementById('runCompare').addEventListener('click', async () => {
+    const modality = modalitySel.value;
+    const device = document.getElementById('deviceId').value.trim();
+    const btn = document.getElementById('runCompare');
+    btn.disabled = true;
+    show('<span class="text-muted">比对中…</span>');
+    try {
+        if (modality === 'face') {
+            const a = document.getElementById('faceA').files[0];
+            const b = document.getElementById('faceB').files[0];
+            if (!a || !b) throw new Error('请选择两张图片');
+            const form = new FormData();
+            form.append('image1', a); form.append('image2', b);
+            const resp = await fetch('/api/face_compare', {method: 'POST', body: form});
+            const data = await resp.json();
+            if (!data.success) throw new Error(data.message || '比对失败');
+            const sim = (data.similarity ?? data.score ?? 0);
+            show(`<div class="display-6">${(sim * 100).toFixed(1)}%</div>
+                  <div class="mt-2">${data.match || data.is_match ? '<span class="badge text-bg-success">判定为同一人</span>' : '<span class="badge text-bg-secondary">不是同一人</span>'}</div>
+                  <pre class="small text-muted mt-3 mb-0">${JSON.stringify(data, null, 2)}</pre>`);
+        } else {
+            const file = document.getElementById('probeFile').files[0];
+            if (!file) throw new Error('请选择探针样本');
+            const form = new FormData();
+            form.append('modality', modality);
+            form.append('file', file);
+            if (device) form.append('device_id', device);
+            const th = document.getElementById('threshold').value;
+            if (th) form.append('threshold', th);
+            const resp = await fetch('/api/biometrics/verify', {method: 'POST', body: form});
+            const data = await resp.json();
+            if (data.status !== 'ok') throw new Error(data.error || '比对失败');
+            const d = data.data || {};
+            const matched = d.matched ?? d.ok;
+            show(`${matched ? '<span class="badge text-bg-success">命中</span>' : '<span class="badge text-bg-secondary">未命中</span>'}
+                  <div class="display-6 mt-2">${((d.score ?? 0) * 100).toFixed(1)}%</div>
+                  <div class="mt-1">主体：<strong>${d.subject || '—'}</strong> · 阈值 ${d.threshold ?? '—'}</div>
+                  <pre class="small text-muted mt-3 mb-0">${JSON.stringify(d, null, 2)}</pre>`);
+        }
+    } catch (e) {
+        show(`<div class="alert alert-danger mb-0">${e.message}</div>`);
+    } finally {
+        btn.disabled = false;
+    }
+});
+</script>
+{% endblock %}

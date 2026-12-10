@@ -208,15 +208,22 @@
         <a href="{{ url_for('index') }}" class="nav-link {{ 'active' if request.endpoint == 'index' else '' }}">
             <i class="fas fa-tachometer-alt me-2"></i> 仪表盘
         </a>
-        <a href="{{ url_for('faces') }}" class="nav-link {{ 'active' if request.endpoint == 'faces' else '' }}">
-            <i class="fas fa-users me-2"></i> 人脸管理
+        {% set multimodal_active = request.endpoint in ('features.features_page', 'features.compare_page', 'features.availability_page') %}
+        <a href="#multimodalSubmenu" class="nav-link {{ 'active' if multimodal_active else '' }}" data-bs-toggle="collapse" aria-expanded="{{ 'true' if multimodal_active else 'false' }}">
+            <span><i class="fas fa-fingerprint me-2"></i> 多模态管理</span>
+            <i class="fas fa-chevron-down"></i>
         </a>
-        <a href="{{ url_for('face_compare') }}" class="nav-link {{ 'active' if request.endpoint == 'face_compare' else '' }}">
-            <i class="fas fa-people-arrows me-2"></i> 人脸比对
-        </a>
-        <a href="{{ url_for('biometrics') }}" class="nav-link {{ 'active' if request.endpoint == 'biometrics' else '' }}">
-            <i class="fas fa-fingerprint me-2"></i> 多模态识别
-        </a>
+        <div class="collapse submenu {{ 'show' if multimodal_active else '' }}" id="multimodalSubmenu">
+            <a href="{{ url_for('features.features_page') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'features.features_page' else '' }}">
+                <i class="fas fa-id-badge me-2"></i> 特征管理
+            </a>
+            <a href="{{ url_for('features.compare_page') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'features.compare_page' else '' }}">
+                <i class="fas fa-people-arrows me-2"></i> 特征比对
+            </a>
+            <a href="{{ url_for('features.availability_page') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'features.availability_page' else '' }}">
+                <i class="fas fa-heartbeat me-2"></i> 模态可用性
+            </a>
+        </div>
         <a href="{{ url_for('records') }}" class="nav-link {{ 'active' if request.endpoint == 'records' else '' }}">
             <i class="fas fa-list-alt me-2"></i> 记录查询
         </a>

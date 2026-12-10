@@ -210,6 +210,9 @@ app.register_blueprint(mcp_bp)
 # 多生物特征 API：Web / 手机 PWA / 微信小程序共用（Bearer token 或管理员 session）
 from web_admin.biometric_api import create_biometric_blueprint
 app.register_blueprint(create_biometric_blueprint(config_manager, BASE_DIR))
+
+from web_admin.features_api import create_features_blueprint
+app.register_blueprint(create_features_blueprint(config_manager, BASE_DIR))
 from web_admin.mobile_api import create_mobile_blueprint
 app.register_blueprint(create_mobile_blueprint(config_manager, db_manager, BASE_DIR))
 # 边缘机位只读服务：云端远程「检测机位 + 看快照」的数据来源，由边缘单元提供
