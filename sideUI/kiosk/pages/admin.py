@@ -3,8 +3,8 @@
 所有设置集中在这里，未解锁时导航项不可见；识别主页不再暴露任何配置项。
 
 注意：本界面已定位为「演示 / 兼容」形态，不再新增功能页。设备类参数（例如
-摄像头机位）只在终端管理台（sideUI/terminal）写入，本页只做只读展示，避免
-同一份配置出现两个写入口互相覆盖。
+摄像头机位）只在终端管理台（sideUI/terminal）写入，本页只做只读展示；运行配置
+（业务模式 / 启动方式）例外，需要与云端设备设置下发保持一致。
 """
 
 from __future__ import annotations
@@ -307,6 +307,26 @@ class AdminPage(QWidget):
         auto_row.addWidget(self.autostart_box)
         auto_row.addWidget(self.autostart_hint, 1)
         layout.addLayout(auto_row)
+
+        run_row = QHBoxLayout()
+        run_row.setSpacing(10)
+        run_row.addWidget(QLabel('业务模式'))
+        self.business_mode = QComboBox()
+        for label, value in (('考勤 Attendance', 'Attendance'),
+                             ('门禁 Access Control', 'Access Control'),
+                             ('测试 Test', 'Test')):
+            self.business_mode.addItem(label, value)
+        run_row.addWidget(self.business_mode, 1)
+        run_row.addWidget(QLabel('启动方式'))
+        self.startup_mode = QComboBox()
+        for label, value in (('同步 Sync', 'Sync'), ('异步 Async', 'Async')):
+            self.startup_mode.addItem(label, value)
+        run_row.addWidget(self.startup_mode, 1)
+        save_runtime = QPushButton('保存运行配置')
+        save_runtime.setMaximumWidth(140)
+        save_runtime.clicked.connect(self._save_runtime_config)
+        run_row.addWidget(save_runtime)
+        layout.addLayout(run_row)
         self.pin_edit = QLineEdit()
         self.pin_edit.setPlaceholderText('修改管理员 PIN（留空则不修改）')
         self.pin_edit.setEchoMode(QLineEdit.Password)
@@ -346,6 +366,14 @@ class AdminPage(QWidget):
         except Exception:
             self.sys_labels['版本'].setText('未知')
         self.sys_labels['设备 ID'].setText(self.config.get('Kiosk', 'device_id', 'EDGE-KIOSK-01'))
+        current_business = self.config.get('General', 'Mode', 'Test')
+        idx = self.business_mode.findData(current_business)
+        if idx >= 0:
+            self.business_mode.setCurrentIndex(idx)
+        current_startup = self.config.get('General', 'StartMode', 'Sync')
+        idx = self.startup_mode.findData(current_startup)
+        if idx >= 0:
+            self.startup_mode.setCurrentIndex(idx)
         self.sys_labels['运行模式'].setText('Kiosk' if self.config.get_bool('Kiosk', 'fullscreen', True) else '窗口')
         self.sys_labels['人脸引擎'].setText('InsightFace buffalo_l（惰性加载）')
         self.sys_labels['模板库'].setText(str(self.repo.bio_store is not None))
@@ -389,6 +417,16 @@ class AdminPage(QWidget):
             self.autostart_box.blockSignals(True)
             self.autostart_box.setChecked(not checked)
             self.autostart_box.blockSignals(False)
+
+    def _save_runtime_config(self) -> None:
+        try:
+            business = str(self.business_mode.currentData() or 'Test')
+            startup = str(self.startup_mode.currentData() or 'Sync')
+            self.config.set('General', 'Mode', business)
+            self.config.set('General', 'StartMode', startup)
+            self.message.emit('运行配置已保存：' + business + ' / ' + startup, 'ok')
+        except Exception as exc:
+            self.message.emit(f'运行配置保存失败：{exc}', 'danger')
 
     def set_today(self, total: int) -> None:
         self.tile_today.set_value(str(total))

@@ -6,29 +6,48 @@
     <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
         <span><i class="fas fa-fingerprint me-2"></i>特征管理</span>
         <div class="d-flex align-items-center flex-wrap gap-2">
-            <form method="get" class="d-flex align-items-center gap-2 m-0">
-                <input type="text" name="search_name" class="form-control form-control-sm"
-                       placeholder="按名字搜索..." value="{{ search_name }}" style="width:150px;">
-                <select name="filter_group" class="form-select form-select-sm" style="width:auto;">
-                    <option value="all" {{ 'selected' if filter_group == 'all' }}>全部分组</option>
-                    <option value="attendance" {{ 'selected' if filter_group == 'attendance' }}>考勤</option>
-                    <option value="access" {{ 'selected' if filter_group == 'access' }}>门禁</option>
-                </select>
-                <select name="filter_list_type" class="form-select form-select-sm" style="width:auto;">
-                    <option value="all" {{ 'selected' if filter_list_type == 'all' }}>全部名单</option>
-                    <option value="white" {{ 'selected' if filter_list_type == 'white' }}>白名单</option>
-                    <option value="black" {{ 'selected' if filter_list_type == 'black' }}>黑名单</option>
-                </select>
-                <select name="device_id" class="form-select form-select-sm" style="width:auto;">
-                    <option value="all" {{ 'selected' if selected_device == 'all' }}>所有设备 (All)</option>
-                    {% for d in all_devices %}
-                    <option value="{{ d }}" {{ 'selected' if selected_device == d }}>
-                        {{ '全局设备' if d == 'admin' else d }}
-                    </option>
-                    {% endfor %}
-                </select>
-                <button class="btn btn-secondary btn-sm" type="submit"><i class="fas fa-search"></i> 筛选</button>
-            </form>
+            <div class="input-group input-group-sm" style="width:220px">
+                <span class="input-group-text"><i class="fas fa-search"></i></span>
+                <input type="text" id="featureSearch" class="form-control"
+                       placeholder="姓名 / 拼音 / 首字母，如 zhangfeng" autocomplete="off">
+            </div>
+            <div class="dropdown">
+                <button class="btn btn-outline-secondary btn-sm dropdown-toggle" type="button"
+                        data-bs-toggle="dropdown" data-bs-auto-close="outside" id="filterGroupsBtn">
+                    分组 <span class="badge text-bg-secondary filter-count" data-count-for="groups">0</span>
+                </button>
+                <div class="dropdown-menu p-2" id="filterGroupsMenu" onclick="event.stopPropagation()"></div>
+            </div>
+            <div class="dropdown">
+                <button class="btn btn-outline-secondary btn-sm dropdown-toggle" type="button"
+                        data-bs-toggle="dropdown" data-bs-auto-close="outside" id="filterListsBtn">
+                    名单 <span class="badge text-bg-secondary filter-count" data-count-for="lists">0</span>
+                </button>
+                <div class="dropdown-menu p-2" id="filterListsMenu" onclick="event.stopPropagation()"></div>
+            </div>
+            <div class="dropdown">
+                <button class="btn btn-outline-secondary btn-sm dropdown-toggle" type="button"
+                        data-bs-toggle="dropdown" data-bs-auto-close="outside" id="filterDevicesBtn">
+                    设备 <span class="badge text-bg-secondary filter-count" data-count-for="devices">0</span>
+                </button>
+                <div class="dropdown-menu p-2" id="filterDevicesMenu" onclick="event.stopPropagation()"></div>
+            </div>
+            <div class="dropdown">
+                <button class="btn btn-outline-secondary btn-sm dropdown-toggle" type="button"
+                        data-bs-toggle="dropdown" data-bs-auto-close="outside" id="filterModalitiesBtn">
+                    特征 <span class="badge text-bg-secondary filter-count" data-count-for="modalities">0</span>
+                </button>
+                <div class="dropdown-menu p-2" id="filterModalitiesMenu" onclick="event.stopPropagation()"></div>
+            </div>
+            <div class="dropdown">
+                <button class="btn btn-outline-secondary btn-sm dropdown-toggle" type="button"
+                        data-bs-toggle="dropdown" data-bs-auto-close="outside" id="filterRolesBtn">
+                    角色 <span class="badge text-bg-secondary filter-count" data-count-for="roles">0</span>
+                </button>
+                <div class="dropdown-menu p-2" id="filterRolesMenu" onclick="event.stopPropagation()"></div>
+            </div>
+            <button class="btn btn-link btn-sm text-secondary px-1" id="clearFilters" type="button">清空</button>
+            <span class="small text-secondary ms-1" id="filterSummary"></span>
             <button class="btn btn-outline-info btn-sm" data-bs-toggle="modal" data-bs-target="#sampleGuideModal">
                 <i class="fas fa-circle-question"></i> 样本规范
             </button>
@@ -54,7 +73,14 @@
                 </tr></thead>
                 <tbody>
                 {% for s in subjects %}
-                <tr>
+                <tr class="subject-row"
+                    data-subject="{{ s.subject }}"
+                    data-groups="{{ s.groups }}"
+                    data-devices="{{ s.devices|join('|') }}"
+                    data-modalities="{{ s.modality_keys|join('|') }}"
+                    data-list="{{ s.list_type }}"
+                    data-role="{{ 'super' if s.is_super else ('admin' if s.is_admin else 'user') }}"
+                    data-search="{{ (s.subject ~ ' ' ~ (s.pinyin or '') ~ ' ' ~ (s.pinyin_initials or ''))|lower }}">
                     <td>
                         {% if s.has_image and s.face_image_device %}
                         <img src="{{ url_for('face_image', name=s.subject, device_id=s.face_image_device) }}"
@@ -107,8 +133,9 @@
                     </td>
                 </tr>
                 {% else %}
-                <tr><td colspan="9" class="text-center text-muted py-4">还没有注册任何特征</td></tr>
+                <tr id="emptyRow"><td colspan="9" class="text-center text-muted py-4">还没有注册任何特征</td></tr>
                 {% endfor %}
+                <tr id="noMatchRow" class="d-none"><td colspan="9" class="text-center text-muted py-4">没有符合筛选条件的人员</td></tr>
                 </tbody>
             </table>
         </div>
@@ -139,13 +166,19 @@
                     </tbody>
                 </table>
                 <div class="small text-muted">声纹示例文本：<b>“1、2、3、4、5，今天天气很好。”</b> 签名示例：完整签写本人常用签名 1 次。</div>
+                <div class="alert alert-light border small mt-3 mb-0 d-flex justify-content-between align-items-center flex-wrap gap-2">
+                    <span>模板 ZIP 的 <code>样本示例/</code> 里已经放了人脸、声纹、签名和各模态图片；也可以单独下载。</span>
+                    <a class="btn btn-sm btn-outline-primary" href="{{ url_for('features.download_samples') }}">
+                        <i class="fas fa-download me-1"></i>下载样本文件
+                    </a>
+                </div>
             </div>
         </div>
     </div>
 </div>
 
 <div class="modal fade" id="featureDetailModal" tabindex="-1">
-    <div class="modal-dialog modal-lg">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
         <div class="modal-content">
             <div class="modal-header">
                 <h5 class="modal-title">特征详情</h5>
@@ -267,6 +300,8 @@
 <script>
 const SPECS = {{ specs|tojson }};
 const SUBJECTS = {{ subjects|tojson }};
+const ALL_DEVICES = {{ all_devices|tojson }};
+const BUSINESS_TEMPLATES = {{ business_templates|tojson }};
 const SPEC_MAP = Object.fromEntries(SPECS.map(s => [s.name, s]));
 const SAMPLE_HINT = {
     face: '人脸图片（jpg/png）', palmprint: '掌纹图片', fingerprint: '指纹图片',
@@ -276,12 +311,140 @@ const SAMPLE_HINT = {
 const SAMPLE_ACCEPT = {
     voiceprint: 'audio/wav,audio/x-wav', gait: 'video/mp4,video/*', signature: 'image/*'
 };
-const INFO_FIELDS = {
-    attendance: [['employee_no', '工号'], ['department', '部门'], ['shift', '班次']],
-    access: [['department', '部门'], ['valid_until', '有效期至'], ['area', '通行区域']]
-};
 const ADMIN_KEY_LABELS = {face: '人脸', voiceprint: '声纹', signature: '签名'};
 const IS_SUPER = {{ 'true' if is_super_admin else 'false' }};
+const MOD_LABELS = {face: '人脸', voiceprint: '声纹', fingerprint: '指纹', palmprint: '掌纹',
+                    vein: '指静脉', iris: '虹膜', retina: '视网膜', gait: '步态', signature: '签名'};
+const GROUP_LABELS = {attendance: '考勤', access: '门禁'};
+const LIST_LABELS = {white: '白名单', black: '黑名单'};
+const ROLE_LABELS = {super: '超级管理员', admin: '云端管理员', user: '普通人员'};
+
+// ---------------------------------------------------------------------------
+// 多选筛选 + 姓名模糊搜索（子序列 / 拼音 / 首字母）
+// ---------------------------------------------------------------------------
+const FILTER_MENUS = {
+    groups: 'filterGroupsMenu', lists: 'filterListsMenu', devices: 'filterDevicesMenu',
+    modalities: 'filterModalitiesMenu', roles: 'filterRolesMenu'
+};
+const SELECTED = {groups: new Set(), lists: new Set(), devices: new Set(),
+                  modalities: new Set(), roles: new Set()};
+
+function escHtml(value) {
+    return String(value).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;',
+                                                     '"': '&quot;', "'": '&#39;'}[c]));
+}
+
+function renderFilterMenu(kind, options) {
+    const menu = document.getElementById(FILTER_MENUS[kind]);
+    if (!menu) return;
+    if (!options.length) {
+        menu.innerHTML = '<span class="text-muted small px-2">没有可选项</span>';
+        return;
+    }
+    menu.innerHTML = options.map(([value, label]) => `
+        <label class="dropdown-item d-flex align-items-center gap-2 rounded">
+            <input class="form-check-input mt-0 filter-check" type="checkbox"
+                   data-filter-kind="${kind}" value="${escHtml(value)}">
+            <span>${escHtml(label)}</span>
+        </label>`).join('');
+}
+
+function buildFilters() {
+    const groups = new Set(['attendance', 'access']);
+    const devices = new Set(ALL_DEVICES || []);
+    const modalities = new Set(SPECS.map(s => s.name));
+    SUBJECTS.forEach(row => {
+        (row.groups || '').split(',').forEach(g => { if (g && g !== 'all') groups.add(g); });
+        (row.devices || []).forEach(d => { if (d) devices.add(d); });
+        (row.modality_keys || []).forEach(m => { if (m) modalities.add(m); });
+    });
+    renderFilterMenu('groups', [...groups].map(g => [g, GROUP_LABELS[g] || g]));
+    renderFilterMenu('lists', [['white', '白名单'], ['black', '黑名单']]);
+    renderFilterMenu('devices', [...devices].map(d => [d, d === 'admin' ? '全局设备' : d]));
+    renderFilterMenu('modalities', [...modalities].map(m => [m, SPEC_MAP[m]?.label || MOD_LABELS[m] || m]));
+    renderFilterMenu('roles', [['super', '超级管理员'], ['admin', '云端管理员'], ['user', '普通人员']]);
+    document.querySelectorAll('.filter-check').forEach(cb => {
+        cb.addEventListener('change', () => {
+            const kind = cb.dataset.filterKind;
+            if (cb.checked) SELECTED[kind].add(cb.value); else SELECTED[kind].delete(cb.value);
+            applyFilters();
+        });
+    });
+}
+
+function normalizeSearch(value) {
+    return String(value || '').toLowerCase().replace(/[\s\-_·.·]/g, '');
+}
+
+function isSubsequence(query, text) {
+    if (!query) return true;
+    let pos = 0;
+    for (const ch of text) {
+        if (ch === query[pos]) pos += 1;
+        if (pos >= query.length) return true;
+    }
+    return false;
+}
+
+function matchesName(row, query) {
+    if (!query) return true;
+    const name = normalizeSearch(row.dataset.subject);
+    const hay = normalizeSearch(row.dataset.search);
+    return name.includes(query) || hay.includes(query) || isSubsequence(query, hay);
+}
+
+function matchesFilter(row, kind) {
+    const selected = SELECTED[kind];
+    if (!selected.size) return true;
+    const values = String(row.dataset[kind] || '').split('|').filter(Boolean);
+    if (kind === 'groups') {
+        return values.includes('all') || values.some(v => selected.has(v));
+    }
+    if (kind === 'devices') {
+        return values.includes('admin') || values.some(v => selected.has(v));
+    }
+    return values.some(v => selected.has(v));
+}
+
+function updateFilterCounts() {
+    Object.entries(SELECTED).forEach(([kind, set]) => {
+        const badge = document.querySelector(`[data-count-for="${kind}"]`);
+        if (!badge) return;
+        badge.textContent = set.size;
+        badge.className = 'badge filter-count ' + (set.size ? 'text-bg-primary' : 'text-bg-secondary');
+    });
+}
+
+function applyFilters() {
+    const query = normalizeSearch(document.getElementById('featureSearch').value);
+    const rows = [...document.querySelectorAll('.subject-row')];
+    let visible = 0;
+    rows.forEach(row => {
+        const show = matchesName(row, query)
+            && matchesFilter(row, 'groups') && matchesFilter(row, 'lists')
+            && matchesFilter(row, 'devices') && matchesFilter(row, 'modalities')
+            && matchesFilter(row, 'roles');
+        row.classList.toggle('d-none', !show);
+        if (show) visible += 1;
+    });
+    const emptyRow = document.getElementById('emptyRow');
+    if (emptyRow) emptyRow.classList.toggle('d-none', rows.length > 0);
+    const noMatch = document.getElementById('noMatchRow');
+    if (noMatch) noMatch.classList.toggle('d-none', !(rows.length > 0 && visible === 0));
+    document.getElementById('filterSummary').textContent =
+        rows.length ? `显示 ${visible} / ${rows.length} 人` : '';
+    updateFilterCounts();
+}
+
+document.getElementById('featureSearch').addEventListener('input', applyFilters);
+document.getElementById('clearFilters').addEventListener('click', () => {
+    document.getElementById('featureSearch').value = '';
+    Object.values(SELECTED).forEach(set => set.clear());
+    document.querySelectorAll('.filter-check').forEach(cb => { cb.checked = false; });
+    applyFilters();
+});
+buildFilters();
+applyFilters();
 
 function syncDeviceChecks(changed) {
     const admin = document.getElementById('dev_admin');
@@ -312,23 +475,64 @@ function selectedGroups() {
     return [...document.querySelectorAll('.group-check:checked')].map(cb => cb.value);
 }
 
+function fieldControl(templateKey, field) {
+    const key = field.name;
+    const id = `info_${templateKey}_${key}`;
+    const label = `${field.label || key}${field.required ? ' <span class="text-danger">*</span>' : ''}`;
+    let control = '';
+    if (field.type === 'enum') {
+        control = `<select class="form-select form-select-sm info-field" id="${id}" data-info-key="${key}">
+            <option value="">请选择</option>
+            ${(field.options || []).map(opt => `<option value="${escHtml(opt)}">${escHtml(opt)}</option>`).join('')}
+        </select>`;
+    } else if (field.type === 'multiselect') {
+        control = `<select class="form-select form-select-sm info-field" id="${id}" data-info-key="${key}" multiple size="4">
+            ${(field.options || []).map(opt => `<option value="${escHtml(opt)}">${escHtml(opt)}</option>`).join('')}
+        </select>`;
+    } else {
+        const type = field.type === 'date' ? 'date' : (field.type === 'datetime' ? 'datetime-local' : 'text');
+        control = `<input class="form-control form-control-sm info-field" id="${id}"
+            data-info-key="${key}" type="${type}" placeholder="${escHtml(field.label || key)}">`;
+    }
+    return `<div class="col-md-6"><label class="form-label small mb-1" for="${id}">${label}</label>${control}</div>`;
+}
+
 function renderInfoTemplate() {
     const groups = selectedGroups();
     const panel = document.getElementById('infoTemplatePanel');
     const box = document.getElementById('infoTemplateFields');
     if (!groups.length) { panel.classList.add('d-none'); box.innerHTML = ''; return; }
+    const templates = BUSINESS_TEMPLATES.filter(t => !t.group || groups.includes(t.group));
+    if (!templates.length) {
+        panel.classList.add('d-none');
+        box.innerHTML = '';
+        return;
+    }
     panel.classList.remove('d-none');
-    const seen = new Set();
-    let html = '';
-    groups.forEach(group => {
-        (INFO_FIELDS[group] || []).forEach(([key, label]) => {
-            if (seen.has(key)) return;
-            seen.add(key);
-            html += `<div class="col-md-6"><label class="form-label small mb-1">${label}</label>
-                <input class="form-control form-control-sm info-field" data-info-key="${key}" placeholder="${label}"></div>`;
-        });
+    box.innerHTML = templates.map(t => `
+        <div class="col-12 info-template-block border rounded p-2 bg-light-subtle"
+             data-template-key="${escHtml(t.key)}">
+            <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+                <div>
+                    <span class="fw-semibold">${escHtml(t.label)}</span>
+                    <span class="badge text-bg-light border ms-1">${escHtml(t.group_label || '业务信息')}</span>
+                </div>
+                <label class="form-check form-switch mb-0">
+                    <input class="form-check-input info-template-enabled" type="checkbox" checked>
+                    <span class="form-check-label small">启用该模板</span>
+                </label>
+            </div>
+            <div class="row g-2 info-template-fields">${(t.fields || []).filter(f => f.name !== 'name').map(f => fieldControl(t.key, f)).join('')}</div>
+        </div>`).join('');
+    box.querySelectorAll('.info-template-block').forEach(block => {
+        const toggle = block.querySelector('.info-template-enabled');
+        const setEnabled = () => {
+            block.querySelectorAll('.info-field').forEach(el => { el.disabled = !toggle.checked; });
+            block.classList.toggle('opacity-50', !toggle.checked);
+        };
+        toggle.addEventListener('change', setEnabled);
+        setEnabled();
     });
-    box.innerHTML = html || '<div class="text-muted small">该分组没有额外信息模板。</div>';
 }
 document.querySelectorAll('.group-check').forEach(cb => cb.addEventListener('change', renderInfoTemplate));
 
@@ -379,18 +583,38 @@ document.querySelectorAll('.feature-detail').forEach(btn => btn.addEventListener
     }).join('');
     const roleText = row.is_super ? '超级管理员' : (row.is_admin ? '云端管理员' : '普通人员');
     const keys = row.is_admin ? (row.admin_modalities || []).map(k => ADMIN_KEY_LABELS[k] || k).join('、') : '—';
-    const info = row.info_template || {};
-    const infoText = Object.keys(info).length
-        ? Object.entries(info).map(([k, v]) => `${k}：${v}`).join('；') : '—';
+    const sections = row.info_sections || [];
+    const infoHtml = sections.length ? sections.map(sec => {
+        const badgeClass = sec.status === '已启用' ? 'text-bg-success'
+            : (sec.status === '未启用' ? 'text-bg-secondary' : 'text-bg-warning');
+        let rows = '';
+        for (let i = 0; i < sec.fields.length; i += 2) {
+            const a = sec.fields[i];
+            const b = sec.fields[i + 1];
+            rows += `<tr><th class="text-secondary fw-normal" style="width:18%">${escHtml(a.label)}</th>
+                <td style="width:32%">${a.value ? escHtml(a.value) : '—'}</td>
+                <th class="text-secondary fw-normal" style="width:18%">${b ? escHtml(b.label) : ''}</th>
+                <td style="width:32%">${b ? (b.value ? escHtml(b.value) : '—') : ''}</td></tr>`;
+        }
+        return `<div class="mb-3">
+            <div class="d-flex align-items-center gap-2 mb-1">
+                <span class="fw-semibold">${escHtml(sec.label)}</span>
+                <span class="badge ${badgeClass}">${escHtml(sec.status)}</span>
+                ${sec.group_label ? `<span class="badge text-bg-light border">${escHtml(sec.group_label)}</span>` : ''}
+            </div>
+            <table class="table table-sm table-bordered mb-0"><tbody>${rows}</tbody></table>
+        </div>`;
+    }).join('') : '<span class="text-muted">—</span>';
     body.innerHTML = `<table class="table table-bordered mb-0">
-        <tr><th style="width:30%">姓名</th><td>${row.subject}</td></tr>
+        <tr><th style="width:30%">姓名</th><td>${escHtml(row.subject)}</td></tr>
         <tr><th>所属设备</th><td>${(row.devices || []).join('、') || '—'}</td></tr>
         <tr><th>分组</th><td>${row.groups === 'all' ? '全部' : row.groups}</td></tr>
         <tr><th>名单类型</th><td>${row.list_type === 'black' ? '黑名单' : '白名单'}</td></tr>
         <tr><th>角色</th><td>${roleText}</td></tr>
         <tr><th>后台登录钥匙</th><td>${keys}</td></tr>
-        <tr><th>信息模板</th><td>${infoText}</td></tr>
     </table>
+    <h6 class="mt-3">业务信息模板</h6>
+    ${infoHtml}
     <h6 class="mt-3">已注册特征</h6>
     <table class="table table-sm table-bordered mb-0"><thead><tr><th>模态</th><th>设备</th><th>质量</th></tr></thead>
     <tbody>${modalities || '<tr><td colspan="3" class="text-muted">无</td></tr>'}</tbody></table>`;
@@ -410,8 +634,20 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
     const adminChecked = document.getElementById('enrollAdmin').checked;
     const adminKeys = [...document.querySelectorAll('.admin-key-check:checked')].map(cb => cb.value);
     const infoTemplate = {};
-    document.querySelectorAll('.info-field').forEach(input => {
-        if (input.value.trim()) infoTemplate[input.dataset.infoKey] = input.value.trim();
+    document.querySelectorAll('.info-template-block').forEach(block => {
+        const key = block.dataset.templateKey;
+        const enabled = block.querySelector('.info-template-enabled')?.checked ?? false;
+        const values = {enabled};
+        block.querySelectorAll('.info-field').forEach(input => {
+            if (input.multiple) {
+                const picked = [...input.selectedOptions].map(o => o.value).filter(Boolean);
+                if (picked.length) values[input.dataset.infoKey] = picked;
+            } else if (input.value.trim()) {
+                values[input.dataset.infoKey] = input.value.trim();
+            }
+        });
+        // 未启用也写 enabled:false，详情里能明确看出“这套模板没启用”
+        infoTemplate[key] = values;
     });
     const box = document.getElementById('enrollResult');
     const show = (cls, text) => { box.className = 'alert mt-3 mb-0 ' + cls; box.textContent = text; };

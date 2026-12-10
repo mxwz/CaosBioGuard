@@ -661,6 +661,7 @@ def runtime_metrics() -> Dict[str, Any]:
     """仪表盘用的轻量运行指标；psutil 缺失时返回空值，不影响页面。"""
     metrics = {
         'cpu_percent': None,
+        'cpu_count': None,
         'memory_percent': None,
         'memory_used_gb': None,
         'memory_total_gb': None,
@@ -668,6 +669,8 @@ def runtime_metrics() -> Dict[str, Any]:
         'storage_used_gb': None,
         'storage_total_gb': None,
         'process_uptime': '',
+        'process_memory_mb': None,
+        'thread_count': None,
         'boot_time': '',
     }
     try:
@@ -676,6 +679,7 @@ def runtime_metrics() -> Dict[str, Any]:
         return metrics
     try:
         metrics['cpu_percent'] = round(psutil.cpu_percent(interval=0.15), 1)
+        metrics['cpu_count'] = psutil.cpu_count(logical=True) or 0
         mem = psutil.virtual_memory()
         metrics['memory_percent'] = round(mem.percent, 1)
         metrics['memory_used_gb'] = round(mem.used / (1024 ** 3), 1)
@@ -692,6 +696,11 @@ def runtime_metrics() -> Dict[str, Any]:
         metrics['process_uptime'] = (
             f'{days} 天 {hours} 小时 {minutes} 分' if days else f'{hours} 小时 {minutes} 分'
         )
+        try:
+            metrics['process_memory_mb'] = round(proc.memory_info().rss / (1024 ** 2), 1)
+            metrics['thread_count'] = int(proc.num_threads())
+        except Exception:
+            pass
         metrics['boot_time'] = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(psutil.boot_time()))
     except Exception:
         pass

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import io
-import csv
 import configparser
 import os
 import time
@@ -26,7 +25,166 @@ from biometrics.service import BiometricService
 from web_admin.admin_roles import (DEFAULT_ADMIN_MODALITIES, get_role,
                                    remove_role, set_role)
 
+try:
+    from pypinyin import Style, lazy_pinyin
+except Exception:  # 拼音库缺失时搜索自动退回中文子串
+    Style = None
+    lazy_pinyin = None
+
 FACE_MODALITIES = {'face'}
+
+# 云端配置缺失时的兜底模板，字段与现场 cloud.ini 保持一致。
+DEFAULT_BUSINESS_TEMPLATES = {
+    'company': [
+        {'name': 'name', 'type': 'text', 'label': '姓名', 'required': False},
+        {'name': 'gender', 'type': 'enum', 'label': '性别', 'required': False},
+        {'name': 'id_card', 'type': 'text', 'label': '身份证号', 'required': False},
+        {'name': 'phone', 'type': 'text', 'label': '联系电话', 'required': False},
+        {'name': 'email', 'type': 'text', 'label': '电子邮箱', 'required': False},
+        {'name': 'employee_id', 'type': 'text', 'label': '工号', 'required': False},
+        {'name': 'department', 'type': 'text', 'label': '部门', 'required': False},
+        {'name': 'position', 'type': 'text', 'label': '职位', 'required': False},
+        {'name': 'hire_date', 'type': 'date', 'label': '入职日期', 'required': False},
+        {'name': 'status', 'type': 'enum', 'label': '员工状态', 'required': False},
+        {'name': 'access_level', 'type': 'enum', 'label': '门禁权限级别', 'required': False},
+        {'name': 'validity_period', 'type': 'datetime', 'label': '有效期', 'required': False},
+        {'name': 'note', 'type': 'text', 'label': '备注', 'required': False},
+    ],
+    'community': [
+        {'name': 'name', 'type': 'text', 'label': '姓名', 'required': False},
+        {'name': 'gender', 'type': 'enum', 'label': '性别', 'required': False},
+        {'name': 'id_card', 'type': 'text', 'label': '身份证号', 'required': False},
+        {'name': 'phone', 'type': 'text', 'label': '联系电话', 'required': False},
+        {'name': 'email', 'type': 'text', 'label': '电子邮箱', 'required': False},
+        {'name': 'building_no', 'type': 'text', 'label': '楼栋号', 'required': False},
+        {'name': 'unit_no', 'type': 'text', 'label': '单元号', 'required': False},
+        {'name': 'room_no', 'type': 'text', 'label': '房号', 'required': False},
+        {'name': 'property_type', 'type': 'enum', 'label': '房产性质', 'required': False},
+        {'name': 'owner_name', 'type': 'text', 'label': '业主姓名', 'required': False},
+        {'name': 'resident_type', 'type': 'enum', 'label': '人员类型', 'required': False},
+        {'name': 'access_areas', 'type': 'multiselect', 'label': '通行区域', 'required': False},
+        {'name': 'validity_period', 'type': 'datetime', 'label': '有效期', 'required': False},
+        {'name': 'note', 'type': 'text', 'label': '备注', 'required': False},
+    ],
+}
+
+DEFAULT_BUSINESS_ENUMS = {
+    'gender': ['男', '女', '其他'],
+    'status': ['在职', '离职', '休假', '调岗', '实习', '待入职', '停薪留职', '退休'],
+    'access_level': ['1-普通员工', '2-管理层', '3-受限区域', '4-临时员工',
+                     '5-承包商', '6-访客', '7-实习生', '8-其他'],
+    'property_type': ['自有', '租赁', '国有', '集体所有', '联营企业', '股份制企业',
+                      '港澳台投资', '涉外房产', '其他'],
+    'resident_type': ['业主', '家属', '租客', '访客', '物业', '施工', '其他'],
+    'access_areas': ['大门', '单元门', '地下室'],
+}
+
+TEMPLATE_META = {
+    'company': {'label': '公司考勤信息', 'group': 'attendance', 'group_label': '考勤'},
+    'community': {'label': '社区门禁信息', 'group': 'access', 'group_label': '门禁'},
+}
+
+
+def _pinyin_hints(text: str) -> Tuple[str, str]:
+    if lazy_pinyin is None or not text:
+        return '', ''
+    try:
+        full = ''.join(lazy_pinyin(text)).lower()
+        initials = ''.join(lazy_pinyin(text, style=Style.FIRST_LETTER)).lower()
+        return full, initials
+    except Exception:
+        return '', ''
+
+
+def _normalize_info_template(raw: Any, defs: Dict[str, List[dict]]) -> Dict[str, dict]:
+    """把新旧两种信息模板统一成 {模板键: {enabled: bool, 字段: 值}}。
+
+    新格式（推荐）::
+
+        {"company": {"enabled": true, "employee_id": "E001"},
+         "community": {"enabled": false}}
+
+    旧格式是扁平字典，会按字段名自动归到 company/community。
+    """
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    structured = any(isinstance(v, dict) and (k in defs or 'enabled' in v)
+                     for k, v in raw.items())
+    out: Dict[str, dict] = {}
+    if structured:
+        for key, value in raw.items():
+            if not isinstance(value, dict):
+                continue
+            payload = value.get('fields') if isinstance(value.get('fields'), dict) else value
+            clean = {k: v for k, v in payload.items()
+                     if k not in ('enabled', 'fields') and v not in (None, '', [])}
+            out[str(key)] = {'enabled': bool(value.get('enabled', True)), **clean}
+        return out
+
+    aliases = {'employee_no': 'employee_id', 'valid_until': 'validity_period',
+               'area': 'access_areas'}
+    flat = {aliases.get(k, k): v for k, v in raw.items() if v not in (None, '', [])}
+    matched_keys = set()
+    for key, fields in defs.items():
+        names = {f.get('name') for f in fields}
+        matched = {k: v for k, v in flat.items() if k in names}
+        if matched:
+            matched_keys |= set(matched)
+            out[key] = {'enabled': True, **matched}
+    rest = {k: v for k, v in flat.items() if k not in matched_keys}
+    if rest:
+        out['other'] = {'enabled': True, **rest}
+    return out
+
+
+def _info_sections(raw: Any, defs: Dict[str, List[dict]], groups: str = 'all',
+                   subject: str = '') -> List[dict]:
+    """把模板值渲染成详情弹窗可直接展示的分组字段。"""
+    normalized = _normalize_info_template(raw, defs)
+    wanted_groups = {'all'} if not groups or groups == 'all' else set(groups.split(','))
+    sections = []
+    for key, fields in defs.items():
+        meta = TEMPLATE_META.get(key, {'label': key, 'group': '', 'group_label': ''})
+        if wanted_groups != {'all'} and meta.get('group') and meta['group'] not in wanted_groups:
+            continue
+        data = normalized.get(key) or {}
+        enabled = bool(data.get('enabled'))
+        values = {k: v for k, v in data.items() if k != 'enabled'}
+        rendered = []
+        for field in fields:
+            value = values.get(field.get('name'))
+            if field.get('name') == 'name' and not value:
+                value = subject
+            if isinstance(value, (list, tuple)):
+                value = '、'.join(str(v) for v in value if str(v).strip())
+            rendered.append({
+                'key': field.get('name'),
+                'label': field.get('label') or field.get('name'),
+                'type': field.get('type') or 'text',
+                'value': '' if value is None else str(value),
+            })
+        sections.append({
+            'key': key,
+            'label': meta['label'],
+            'group': meta.get('group') or '',
+            'group_label': meta.get('group_label') or '',
+            'enabled': enabled,
+            'status': ('已启用' if enabled else '未启用') if values else '未填写',
+            'fields': rendered,
+        })
+    # 配置里没有定义、但导入时保留的自定义模板也展示出来
+    for key, data in normalized.items():
+        if key in defs:
+            continue
+        values = {k: v for k, v in data.items() if k != 'enabled'}
+        sections.append({
+            'key': key, 'label': key, 'group': '', 'group_label': '',
+            'enabled': bool(data.get('enabled')),
+            'status': '已启用' if data.get('enabled') else '未启用',
+            'fields': [{'key': k, 'label': k, 'type': 'text', 'value': str(v)}
+                       for k, v in values.items()],
+        })
+    return sections
 
 
 def _decode_image(raw: bytes):
@@ -102,6 +260,44 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
     def _db():
         from web_admin import app as app_module
         return app_module.db_manager
+
+    def _business_templates() -> Dict[str, List[dict]]:
+        """读取 cloud.ini 的两套业务模板；配置为空时用内置兜底。"""
+        defs: Dict[str, List[dict]] = {}
+        try:
+            raw = config_manager.get_templates() or {}
+        except Exception:
+            raw = {}
+        if not raw:
+            raw = DEFAULT_BUSINESS_TEMPLATES
+        for key, fields in raw.items():
+            if isinstance(fields, list) and fields:
+                defs[str(key)] = fields
+        if not defs:
+            defs = DEFAULT_BUSINESS_TEMPLATES
+        return defs
+
+    def _business_enums() -> Dict[str, List[str]]:
+        try:
+            enums = config_manager.get_enums() or {}
+        except Exception:
+            enums = {}
+        return {**DEFAULT_BUSINESS_ENUMS, **enums}
+
+    def _template_payload() -> List[dict]:
+        enums = _business_enums()
+        out = []
+        for key, fields in _business_templates().items():
+            meta = TEMPLATE_META.get(key, {'label': key, 'group': '', 'group_label': ''})
+            out.append({
+                'key': key,
+                'label': meta['label'],
+                'group': meta.get('group') or '',
+                'group_label': meta.get('group_label') or '',
+                'fields': [{**field, 'options': enums.get(field.get('name'), [])}
+                           for field in fields],
+            })
+        return out
 
     def _is_local_device(device_id: str) -> bool:
         """判断这台设备是不是当前 Web 后台所在的机器（只有本机才能直接测硬件）。"""
@@ -323,19 +519,25 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                                 if m['modality'] == 'face'), '')
             can_manage = bool(name and name != 'admin' and name != current_user and
                               (current_user == 'admin' or not is_admin))
+            group_text = ','.join(sorted(groups)) if groups else 'all'
+            info_raw = metadata.get('info_template') or {}
+            pinyin_full, pinyin_initials = _pinyin_hints(str(name))
             out.append({
                 'subject': name,
                 'modalities': sorted(item['modalities'], key=lambda x: x['modality']),
                 'modality_keys': modalities,
                 'devices': sorted(d for d in item['devices'] if d),
-                'groups': ','.join(sorted(groups)) if groups else 'all',
+                'groups': group_text,
                 'list_type': list_type,
                 'is_admin': is_admin,
                 'is_super': is_super,
                 'admin_modalities': admin_modalities,
                 'can_manage': can_manage,
                 'metadata': metadata,
-                'info_template': metadata.get('info_template') or {},
+                'info_template': info_raw,
+                'info_sections': _info_sections(info_raw, _business_templates(), group_text, str(name)),
+                'pinyin': pinyin_full,
+                'pinyin_initials': pinyin_initials,
                 'face_device_id': face_device,
                 'face_image_device': face_image_device,
                 'has_image': bool(face_image_device),
@@ -365,31 +567,17 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
 
     @bp.get('/features')
     def features_page():
+        # 筛选全部交给前端多选下拉，服务端一次返回全量，避免旧 URL 参数把选项裁掉。
         subjects = _subjects_payload()
-        search = (request.args.get('search_name') or '').strip().lower()
-        group = (request.args.get('filter_group') or 'all').strip()
-        list_type = (request.args.get('filter_list_type') or 'all').strip()
-        device = (request.args.get('device_id') or 'all').strip()
-        if search:
-            subjects = [s for s in subjects if search in s['subject'].lower()]
-        if group != 'all':
-            subjects = [s for s in subjects
-                        if s['groups'] == 'all' or group in s['groups'].split(',')]
-        if list_type != 'all':
-            subjects = [s for s in subjects if s['list_type'] == list_type]
-        if device != 'all':
-            subjects = [s for s in subjects if device in s['devices']]
         all_devices = sorted({_canonical_device(str(d.get('device_id'))) for d in (_db().get_all_devices() or [])
                               if d.get('device_id')})
         all_devices = ['admin'] + all_devices
         current_user = str(session.get('user') or '')
         return render_template('features.html', subjects=subjects, specs=_specs(),
                                all_devices=all_devices,
+                               business_templates=_template_payload(),
                                current_user=current_user,
-                               is_super_admin=(current_user == 'admin'),
-                               search_name=request.args.get('search_name', ''),
-                               filter_group=group, filter_list_type=list_type,
-                               selected_device=device)
+                               is_super_admin=(current_user == 'admin'))
 
     @bp.get('/feature_compare')
     def compare_page():
@@ -543,6 +731,7 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         info_template = _parse_json_field('info_template', {})
         if not isinstance(info_template, dict):
             info_template = {}
+        info_template = _normalize_info_template(info_template, _business_templates())
         overwrite = str(request.form.get('overwrite') or '').lower() in ('1', 'true', 'on', 'yes')
         current_user = str(session.get('user') or '')
         is_super = current_user == 'admin'
@@ -737,81 +926,208 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         guard = _login_required()
         if guard:
             return guard
-        readme = """CaosBioGuard 多模态批量导入模板
+
+        defs = _business_templates()
+        enums = _business_enums()
+
+        def example_value(field):
+            name = field.get('name') or ''
+            mapping = {
+                'name': '张三', 'gender': '男', 'id_card': '440300199001011234',
+                'phone': '13800138000', 'email': 'zhangsan@example.com',
+                'employee_id': 'E001', 'department': '生产部', 'position': '操作员',
+                'hire_date': '2024-03-01', 'status': '在职',
+                'access_level': '1-普通员工', 'validity_period': '2027-12-31T23:59',
+                'note': '模板示例，可留空', 'building_no': '3栋', 'unit_no': '2单元',
+                'room_no': '501', 'property_type': '租赁', 'owner_name': '李业主',
+                'resident_type': '租客',
+            }
+            if name == 'access_areas':
+                return ['大门', '单元门']
+            if field.get('type') == 'enum':
+                options = enums.get(name) or []
+                return options[0] if options else ''
+            return mapping.get(name, '')
+
+        readme = """CaosBioGuard 多模态批量导入模板（每人一个文件夹，不再使用业务总模板）
 
 一、目录结构
-  多模态导入模板/
+  CaosBioGuard_多模态导入模板/
     说明.txt
-    业务总模板.csv                 可选：所有人的公共字段
+    模板/
+      公司考勤模板.json          仅作字段参考，不参与导入
+      社区门禁模板.json          仅作字段参考，不参与导入
+    样本示例/
+      face_sample.jpg            人脸样例（合成图，仅示意格式）
+      voiceprint_sample.wav      声纹样例（合成语音，仅示意格式）
+      signature_sample.png       签名样例（合成签名，仅示意格式）
+      fingerprint_sample.png     指纹示意图
+      palmprint_sample.png       掌纹示意图
+      vein_sample.png            指静脉示意图
+      iris_sample.png            虹膜示意图
+      retina_sample.png          视网膜示意图
+      gait_sample.mp4            步态示意图
+      说明.txt                   样本说明
     张三/
-      信息.json                    可选：覆盖业务总模板里的字段
-      face.jpg                     人脸（文件名固定）
-      voiceprint.wav               声纹
-      fingerprint.png              指纹
-      palmprint.png                掌纹
-      vein.png                     指静脉
-      iris.png                     虹膜
-      retina.png                   视网膜
-      gait.mp4                     步态
-      signature.png                签名
+      信息.json                  必需，这个人的全部业务信息
+      face.jpg                   人脸（文件名固定）
+      voiceprint.wav             声纹
+      fingerprint.png            指纹
+      palmprint.png              掌纹
+      vein.png                   指静脉
+      iris.png                   虹膜
+      retina.png                 视网膜
+      gait.mp4                   步态
+      signature.png              签名
+    李四/
+      信息.json
+      ...
 
-二、最少需要什么
-  每个人一个文件夹，文件夹名就是姓名；文件夹里至少放一个特征文件。
-  不用的模态直接不放文件，不会报错。
+二、导入以什么为准
+  只读取每个人文件夹里的「信息.json」。根目录没有业务总模板，
+  也不需要 CSV/XLSX；文件夹名就是姓名，信息.json 里的 name 可覆盖它。
+  没有「信息.json」的文件夹（例如 模板/、样本示例/）会被直接忽略，不会建人。
 
-三、信息.json 字段
+三、信息.json 的两套业务模板
   {
     "name": "张三",
-    "device_ids": ["admin"],       // admin=全局；也可填具体设备号
+    "device_ids": ["admin"],
     "groups": ["attendance", "access"],
-    "list_type": "white",         // white 白名单 / black 黑名单
+    "list_type": "white",
     "is_admin": false,
-    "admin_modalities": ["face"], // 仅 face/voiceprint/signature
-    "info_template": {"employee_no": "E001", "department": "生产部", "shift": "白班"}
+    "admin_modalities": ["face"],
+    "templates": {
+      "company": {
+        "enabled": true,
+        "employee_id": "E001",
+        "department": "生产部"
+      },
+      "community": {
+        "enabled": false,
+        "building_no": "3栋",
+        "room_no": "501"
+      }
+    }
   }
 
-四、业务总模板.csv
-  表头：姓名,所属设备,业务分组,名单类型,是否管理员,登录特征,工号,部门,班次,有效期,通行区域
-  每行一个人；文件夹里的信息.json 优先级更高。
+  company   = 公司考勤信息，对应“考勤”分组。
+  community = 社区门禁信息，对应“门禁”分组。
+  两个模板可以同时 enabled=true，也可以只启用其中一个。
+  enabled 为 true 才导入并显示该模板；为 false 时字段留空即可。
+  启用 company 会自动补上 attendance 分组，启用 community 会自动补上 access 分组；
+  也可以在 groups 里显式写全。模板字段名、类型、枚举值见「模板/」下的两个 JSON。
 
-五、样本要求
-  人脸：正脸、无口罩墨镜、光线均匀，JPG/PNG。
-  声纹：安静环境朗读 3-8 秒，建议念“1、2、3、4、5，今天天气很好”，WAV。
-  指纹/掌纹/静脉/虹膜/视网膜：对应采集器导出的图，不要手机拍屏幕。
+四、样本要求
+  人脸：正脸、无口罩墨镜、光线均匀，人脸占画面 1/3 以上，JPG/PNG。
+  声纹：安静环境自然朗读 3-8 秒，建议念“1、2、3、4、5，今天天气很好”，WAV。
+  指纹/掌纹/静脉/虹膜/视网膜：对应采集器导出的原图，不要手机拍屏幕。
   步态：正面走向镜头 3-5 秒，全身入镜，MP4。
-  签名：白纸黑字完整签名后拍照/扫描，PNG/JPG。
+  签名：白纸黑字完整手写签名后拍照/扫描，PNG/JPG；不要打印体，不要只写一个字。
+  「样本示例/」里的文件是合成样例，只用来看格式，不要当真实人员入库；
+  正式导入前请替换成本人的真实样本。
 
-六、导入规则
-  同名人员默认跳过并提示，不会无感覆盖；需要覆盖时在页面勾选覆盖或先删除旧记录。
-  黑名单人员不能设为管理员；只有超级管理员可以导入管理员。
+五、导入规则
+  同名人员默认跳过并提示，不会无感覆盖；需要覆盖时先在页面删除旧记录。
+  黑名单人员不能设为管理员；只有超级管理员 admin 可以导入管理员。
+  管理员登录钥匙只允许 face / voiceprint / signature。
+  一个模态文件可以不放；不放就不会注册该模态，不会报错。
 """
-        csv_text = (
-            '姓名,所属设备,业务分组,名单类型,是否管理员,登录特征,工号,部门,班次,有效期,通行区域\n'
-            '张三,admin,attendance|access,white,否,face,E001,生产部,白班,2027-12-31,A区\n'
-            '李四,admin,attendance,white,否,face,E002,质检部,白班,2027-12-31,-\n'
-        )
+        template_schema = {}
+        file_labels = {'company': '公司考勤', 'community': '社区门禁'}
+        for key, fields in defs.items():
+            meta = TEMPLATE_META.get(key, {'label': key, 'group': '', 'group_label': ''})
+            schema = {'template': key, 'label': meta['label'],
+                      'group': meta.get('group') or '', 'enabled': True}
+            for field in fields:
+                schema[field.get('name')] = example_value(field)
+            file_label = file_labels.get(key, meta['label'])
+            template_schema[f'模板/{file_label}模板.json'] = json.dumps(
+                schema, ensure_ascii=False, indent=2)
+
+        company_values = {f['name']: example_value(f) for f in defs.get('company', [])}
+        community_values = {f['name']: example_value(f) for f in defs.get('community', [])}
         info_zhang = json.dumps({
             'name': '张三', 'device_ids': ['admin'],
             'groups': ['attendance', 'access'], 'list_type': 'white',
             'is_admin': False, 'admin_modalities': ['face'],
-            'info_template': {'employee_no': 'E001', 'department': '生产部',
-                              'shift': '白班', 'valid_until': '2027-12-31', 'area': 'A区'}
+            'templates': {
+                'company': {'enabled': True, **company_values},
+                'community': {'enabled': True, **community_values},
+            },
         }, ensure_ascii=False, indent=2)
         info_li = json.dumps({
             'name': '李四', 'device_ids': ['admin'],
-            'groups': ['attendance'], 'list_type': 'white',
+            'groups': ['access'], 'list_type': 'white',
             'is_admin': False, 'admin_modalities': ['face'],
-            'info_template': {'employee_no': 'E002', 'department': '质检部', 'shift': '白班'}
+            'templates': {
+                'company': {'enabled': False},
+                'community': {'enabled': True, **community_values},
+            },
         }, ensure_ascii=False, indent=2)
+
+        sample_dir = Path(__file__).resolve().parent / 'static' / 'import_samples'
+        sample_map = {
+            '样本示例/face_sample.jpg': 'face_sample.jpg',
+            '样本示例/voiceprint_sample.wav': 'voiceprint_sample.wav',
+            '样本示例/signature_sample.png': 'signature_sample.png',
+            '样本示例/fingerprint_sample.png': 'fingerprint_sample.png',
+            '样本示例/palmprint_sample.png': 'palmprint_sample.png',
+            '样本示例/vein_sample.png': 'vein_sample.png',
+            '样本示例/iris_sample.png': 'iris_sample.png',
+            '样本示例/retina_sample.png': 'retina_sample.png',
+            '样本示例/gait_sample.mp4': 'gait_sample.mp4',
+        }
+        sample_readme = (
+            '样本示例说明\n'
+            '============\n'
+            '这些文件是合成样例，只用于说明“应该提交什么格式”，不是真实人员生物特征。\n'
+            '正式导入时，请把每个人文件夹里的固定文件名替换成本人的真实样本。\n\n'
+            'face_sample.jpg        对应 face.jpg，正脸证件照式构图。\n'
+            'voiceprint_sample.wav  对应 voiceprint.wav，朗读“1、2、3、4、5，今天天气很好”。\n'
+            'signature_sample.png   对应 signature.png，白纸黑字完整签名。\n'
+            'fingerprint_sample.png 对应 fingerprint.png，指纹采集器导出图。\n'
+            'palmprint_sample.png   对应 palmprint.png，掌纹采集图。\n'
+            'vein_sample.png        对应 vein.png，近红外指静脉图。\n'
+            'iris_sample.png        对应 iris.png，虹膜特写。\n'
+            'retina_sample.png      对应 retina.png，眼底相机图。\n'
+            'gait_sample.mp4        对应 gait.mp4，正面全身行走剪影。\n'
+        )
+
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
             z.writestr('说明.txt', readme)
-            z.writestr('业务总模板.csv', '\ufeff' + csv_text)
+            for path, text in template_schema.items():
+                z.writestr(path, text)
+            z.writestr('样本示例/说明.txt', sample_readme)
+            for path, filename in sample_map.items():
+                source = sample_dir / filename
+                if source.exists():
+                    z.write(source, path)
             z.writestr('张三/信息.json', info_zhang)
             z.writestr('李四/信息.json', info_li)
         buf.seek(0)
         return send_file(buf, mimetype='application/zip', as_attachment=True,
                          download_name='CaosBioGuard_多模态导入模板.zip')
+
+    @bp.get('/api/features/samples.zip')
+    def download_samples():
+        """单独下载样本文件，方便用户不打开模板包也能看格式。"""
+        guard = _login_required()
+        if guard:
+            return guard
+        sample_dir = Path(__file__).resolve().parent / 'static' / 'import_samples'
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+            for source in sorted(sample_dir.glob('*')):
+                if source.is_file():
+                    z.write(source, f'样本示例/{source.name}')
+            z.writestr('样本示例/说明.txt', (
+                '这些是合成样例，只说明格式；正式录入请使用本人真实样本。\n'
+                'face_sample.jpg / voiceprint_sample.wav / signature_sample.png 是最常用的三个。\n'
+            ))
+        buf.seek(0)
+        return send_file(buf, mimetype='application/zip', as_attachment=True,
+                         download_name='CaosBioGuard_多模态样本示例.zip')
 
     @bp.post('/api/features/import')
     def api_import():
@@ -836,26 +1152,14 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             names.append(norm)
         file_set = set(names)
 
-        # 根目录业务总模板（可选）
-        defaults = {}
-        root_csv = next((n for n in names if n.lower().endswith('业务总模板.csv')), None)
-        if root_csv:
-            try:
-                text = zf.read(root_csv).decode('utf-8-sig', errors='ignore')
-                for row in csv.DictReader(io.StringIO(text)):
-                    key = str(row.get('姓名') or '').strip()
-                    if key:
-                        defaults[key] = row
-            except Exception:
-                pass
-
+        # 只认每个人文件夹里的 信息.json；根目录不再有业务总模板。
+        # 模板/ 和 样本示例/ 没有 信息.json，会被自然忽略。
         modality_files = {
             'face': 'face.jpg', 'voiceprint': 'voiceprint.wav',
             'fingerprint': 'fingerprint.png', 'palmprint': 'palmprint.png',
             'vein': 'vein.png', 'iris': 'iris.png', 'retina': 'retina.png',
             'gait': 'gait.mp4', 'signature': 'signature.png',
         }
-        known = set(modality_files.values()) | {'信息.json', 'info.json', '业务信息.csv'}
         folders = []
         for n in names:
             parts = Path(n).parts
@@ -863,40 +1167,31 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 folders.append(parts[0])
             elif len(parts) >= 2 and not n.startswith('__MACOSX/'):
                 folders.append(parts[0])
-        folders = sorted({f for f in folders if f and not f.startswith('.')})
+        ignored = {'模板', '样本示例', '__MACOSX'}
+        folders = sorted({f for f in folders
+                          if f and not f.startswith('.') and f not in ignored})
 
         saved, failed = [], []
         current_user = str(session.get('user') or '')
         is_super = current_user == 'admin'
         for folder in folders:
-            folder_files = [n for n in names if n.startswith(folder + '/')]
-            media = {n.split('/')[-1]: n for n in folder_files
-                     if n.split('/')[-1] in modality_files.values()}
-            if not media:
+            meta_path = next((f'{folder}/{meta_name}' for meta_name in ('信息.json', 'info.json')
+                              if f'{folder}/{meta_name}' in file_set), None)
+            if not meta_path:
                 continue
-            info = {}
-            for meta_name in ('信息.json', 'info.json'):
-                meta_path = f'{folder}/{meta_name}'
-                if meta_path in file_set:
-                    try:
-                        info = json.loads(zf.read(meta_path).decode('utf-8-sig'))
-                    except Exception as exc:
-                        failed.append({'name': folder, 'modality': '信息', 'reason': f'JSON 解析失败: {exc}'})
-                    break
-            csv_path = f'{folder}/业务信息.csv'
-            if not info and csv_path in file_set:
-                try:
-                    rows = list(csv.DictReader(io.StringIO(zf.read(csv_path).decode('utf-8-sig', errors='ignore'))))
-                    info = {str(r.get('字段') or r.get('key') or '').strip(): str(r.get('值') or r.get('value') or '').strip()
-                            for r in rows if (r.get('字段') or r.get('key'))}
-                except Exception:
-                    pass
-            default = defaults.get(folder, {})
-            name = str(info.get('name') or default.get('姓名') or folder).strip()
+            try:
+                info = json.loads(zf.read(meta_path).decode('utf-8-sig'))
+            except Exception as exc:
+                failed.append({'name': folder, 'modality': '信息', 'reason': f'JSON 解析失败: {exc}'})
+                continue
+            if not isinstance(info, dict):
+                failed.append({'name': folder, 'modality': '信息', 'reason': '信息.json 必须是对象'})
+                continue
+            name = str(info.get('name') or folder).strip()
             if not name:
                 failed.append({'name': folder, 'modality': '姓名', 'reason': '姓名为空'})
                 continue
-            raw_devices = info.get('device_ids') or default.get('所属设备') or 'admin'
+            raw_devices = info.get('device_ids') or 'admin'
             if isinstance(raw_devices, str):
                 devices = [d.strip() for d in raw_devices.replace('|', ',').split(',') if d.strip()]
             else:
@@ -904,37 +1199,40 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             if not devices or 'admin' in devices:
                 devices = ['admin']
             devices = list(dict.fromkeys(_canonical_device(d) for d in devices))
-            raw_groups = info.get('groups') or default.get('业务分组') or []
+            raw_groups = info.get('groups') or []
             if isinstance(raw_groups, str):
                 groups = [g.strip() for g in raw_groups.replace('|', ',').split(',') if g.strip()]
             else:
                 groups = [str(g).strip() for g in raw_groups if str(g).strip()]
-            groups_str = ','.join(groups) if groups else 'all'
-            list_type = str(info.get('list_type') or default.get('名单类型') or 'white').strip().lower()
+            list_type = str(info.get('list_type') or 'white').strip().lower()
             if list_type in ('白名单', 'white'):
                 list_type = 'white'
             elif list_type in ('黑名单', 'black'):
                 list_type = 'black'
             else:
                 list_type = 'white'
-            is_admin = info.get('is_admin')
-            if is_admin is None:
-                is_admin = str(default.get('是否管理员') or '').lower() in ('1', 'true', 'yes', '是')
-            is_admin = bool(is_admin)
-            admin_modalities = info.get('admin_modalities')
-            if admin_modalities is None:
-                admin_modalities = [m.strip() for m in str(default.get('登录特征') or '').replace('|', ',').split(',') if m.strip()]
-            admin_modalities = [m for m in admin_modalities if m in DEFAULT_ADMIN_MODALITIES]
+            is_admin = bool(info.get('is_admin'))
+            raw_admin_modalities = info.get('admin_modalities') or []
+            if isinstance(raw_admin_modalities, str):
+                raw_admin_modalities = [m.strip() for m in raw_admin_modalities.replace('|', ',').split(',') if m.strip()]
+            admin_modalities = [m for m in raw_admin_modalities if m in DEFAULT_ADMIN_MODALITIES]
             if is_admin and (not is_super or list_type == 'black'):
                 failed.append({'name': name, 'modality': '管理员', 'reason': '黑名单或当前账号无权设置管理员'})
                 is_admin = False
                 admin_modalities = []
-            info_template = info.get('info_template') or {}
-            if not isinstance(info_template, dict):
-                info_template = {}
-            for key in ('工号', '部门', '班次', '有效期', '通行区域'):
-                if default.get(key):
-                    info_template.setdefault(key, default[key])
+            info_template = {}
+            legacy = info.get('info_template')
+            if isinstance(legacy, dict):
+                info_template.update(_normalize_info_template(legacy, _business_templates()))
+            templates_raw = info.get('templates')
+            if isinstance(templates_raw, dict):
+                info_template.update(_normalize_info_template(templates_raw, _business_templates()))
+            # 启用哪个业务模板，就自动补上对应分组，避免“模板有了但分组没勾”
+            if info_template.get('company', {}).get('enabled') and 'attendance' not in groups:
+                groups.append('attendance')
+            if info_template.get('community', {}).get('enabled') and 'access' not in groups:
+                groups.append('access')
+            groups_str = ','.join(dict.fromkeys(groups)) if groups else 'all'
             metadata = {'is_admin': is_admin,
                         'admin_modalities': admin_modalities if is_admin else [],
                         'info_template': info_template}

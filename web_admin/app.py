@@ -846,11 +846,29 @@ def index():
     current_mode = config_manager.get_mode()
     mysql_config = config_manager.get_mysql_config()
     database_backend = config_manager.get_database_backend()
-    cloud_enabled = False
     try:
-        cloud_enabled = bool(config_manager.get_cloud_enabled())
+        services = config_manager.get_services()
     except Exception:
-        pass
+        services = {'cloud', 'edge'}
+    try:
+        web_config = config_manager.get_web_admin_config()
+    except Exception:
+        web_config = {'protocol': 'http', 'host': '0.0.0.0', 'port': 6100}
+    try:
+        pending_devices = len(cloud_devices.by_status('pending'))
+    except Exception:
+        pending_devices = 0
+    edge_last_seen = ''
+    for device in devices:
+        value = str(device.get('last_seen') or '').strip()
+        if value and value > edge_last_seen:
+            edge_last_seen = value
+    if {'cloud', 'edge'} <= services:
+        deployment = '云端 + 边缘一体'
+    elif 'edge' in services:
+        deployment = '仅边缘节点'
+    else:
+        deployment = '仅云端'
     try:
         from biometrics.hardware import runtime_metrics
         runtime = runtime_metrics()
@@ -861,13 +879,19 @@ def index():
         'test': '测试模式',
         'attendance': '考勤模式',
         'access': '门禁模式',
+        'access control': '门禁模式',
         'production': '正式模式',
     }
     system_status = {
+        'scope': '云端服务（Web 后台所在主机）',
+        'deployment': deployment,
         'mode': mode_labels.get(str(current_mode).lower(), str(current_mode or '未设置')),
         'database': ('MySQL · ' + mysql_config['host']) if database_backend == 'mysql'
                     else 'SQLite（本地）',
-        'cloud': '已启用' if cloud_enabled else '未启用',
+        'edge_online': f'{online_devices} / {total_devices}',
+        'edge_last_seen': edge_last_seen or '—',
+        'pending_devices': pending_devices,
+        'web': f"{web_config.get('protocol', 'http')}://{web_config.get('host', '0.0.0.0')}:{web_config.get('port', 6100)}",
         'platform': f"{platform_module.system()} {platform_module.release()} · {platform_module.machine()}",
         'python': platform_module.python_version(),
         'checked_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),

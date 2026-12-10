@@ -1404,6 +1404,43 @@ class AdminConsole(QWidget):
         sl.addLayout(face_row)
         box.addWidget(security)
 
+        runtime = Card()
+        rl = QVBoxLayout(runtime)
+        rl.setContentsMargins(22, 20, 22, 18)
+        rl.setSpacing(12)
+        rl.addWidget(SectionHeader('运行配置', '本机 edge.ini；云端设备设置会同步覆盖这里'))
+        run_row = QHBoxLayout()
+        run_row.setSpacing(12)
+        run_row.addWidget(QLabel('业务模式'))
+        self.business_mode = QComboBox()
+        for label, value in (('考勤 Attendance', 'Attendance'),
+                             ('门禁 Access Control', 'Access Control'),
+                             ('测试 Test', 'Test')):
+            self.business_mode.addItem(label, value)
+        current_business = str(self.config.get_mode() or 'Test')
+        idx = self.business_mode.findData(current_business)
+        self.business_mode.setCurrentIndex(idx if idx >= 0 else self.business_mode.count() - 1)
+        run_row.addWidget(self.business_mode, 1)
+        run_row.addWidget(QLabel('启动方式'))
+        self.startup_mode = QComboBox()
+        for label, value in (('同步 Sync', 'Sync'), ('异步 Async', 'Async')):
+            self.startup_mode.addItem(label, value)
+        current_startup = str(self.config.get_start_mode() or 'Sync')
+        idx = self.startup_mode.findData(current_startup)
+        self.startup_mode.setCurrentIndex(idx if idx >= 0 else 0)
+        run_row.addWidget(self.startup_mode, 1)
+        save_runtime = QPushButton('保存运行配置')
+        save_runtime.setMinimumHeight(34)
+        save_runtime.clicked.connect(self._save_runtime_config)
+        run_row.addWidget(save_runtime)
+        rl.addLayout(run_row)
+        run_tip = QLabel('云端「设备设置」里的业务模式 / 启动方式会通过边缘同步下发；'
+                         '这里保存后写入本机，重启终端或下次同步生效。')
+        run_tip.setProperty('class', 'cap')
+        run_tip.setWordWrap(True)
+        rl.addWidget(run_tip)
+        box.addWidget(runtime)
+
         behavior = Card()
         bl = QVBoxLayout(behavior)
         bl.setContentsMargins(22, 20, 22, 18)
@@ -1747,6 +1784,16 @@ class AdminConsole(QWidget):
         self.new_pin.clear()
         self.confirm_pin.clear()
         self.message.emit('管理员口令已更新', 'ok')
+
+    def _save_runtime_config(self) -> None:
+        try:
+            business = str(self.business_mode.currentData() or 'Test')
+            startup = str(self.startup_mode.currentData() or 'Sync')
+            self.config.set_mode(business)
+            self.config.set_start_mode(startup)
+            self.message.emit('运行配置已保存：' + business + ' / ' + startup, 'ok')
+        except Exception as exc:
+            self.message.emit(f'运行配置保存失败：{exc}', 'danger')
 
     def _save_idle(self) -> None:
         self.config.set('Terminal', 'admin_idle_timeout', str(self.idle_spin.value()))
