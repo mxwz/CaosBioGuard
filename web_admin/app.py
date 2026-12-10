@@ -997,6 +997,24 @@ def device_details(device_id):
     """Get device details JSON"""
     details = db_manager.get_device_details(device_id)
     if details:
+        # 本机详情里没上报的硬件字段，用实时系统信息补上，避免整页都是“未上报”
+        try:
+            from managers import detect_lan_ip
+            ip = str(details.get('ip_address') or '').split(':')[0]
+            local_id = str((db_manager.get_local_device_info() or {}).get('device_id') or '')
+            if (ip and ip == detect_lan_ip()) or (local_id and device_id == local_id):
+                from biometrics.hardware import system_profile
+                pf = system_profile()
+                if not details.get('processor_info'):
+                    details['processor_info'] = '%s (%s 核)' % (pf.get('processor') or pf.get('machine') or '未知', pf.get('cpu_count') or 0)
+                if not details.get('memory_capacity') and pf.get('memory_gb'):
+                    details['memory_capacity'] = '%s GB' % pf.get('memory_gb')
+                if not details.get('os_compatibility'):
+                    details['os_compatibility'] = '%s %s' % (pf.get('system') or '', pf.get('release') or '')
+                if not details.get('arch'):
+                    details['arch'] = pf.get('machine') or ''
+        except Exception as exc:
+            logger.debug('本机详情补充系统信息失败: %s', exc)
         return jsonify({'success': True, 'data': details})
     return jsonify({'success': False, 'message': 'Device not found'})
 
