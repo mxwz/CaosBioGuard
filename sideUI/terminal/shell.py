@@ -667,20 +667,6 @@ class TerminalWindow(QMainWindow):
         except Exception as exc:
             print(f'[sync] 入队失败：{exc}', flush=True)
 
-    def _fallback_demo(self) -> None:
-        """等不到画面才切演示流；CSI 初始化要 2s+，不能 1.6s 就判死。"""
-        if self._frame_count > 0:
-            return
-        camera = self._camera
-        if camera is not None and camera.isRunning() and getattr(camera, 'info', None) is None:
-            self._demo_waits = getattr(self, '_demo_waits', 0) + 1
-            if self._demo_waits <= 6:
-                self._demo_fallback.start(1500)
-                return
-        if camera is not None:
-            camera.stop()
-        self._start_demo()
-
     def _ipc_camera_apply(self, cmd: Dict) -> Dict:
         """本机 IPC 入口（跑在 IPC 线程）：派回 UI 线程执行，等它有结果再回复。
 
@@ -875,10 +861,15 @@ class TerminalWindow(QMainWindow):
                 self._camera.stop()
             except Exception:
                 pass
+            self._camera = None
+        if self._live_feed is not None:
+            # 演示画面不是真实摄像头画面：让云端知道当前是 demo，别把它当成 live 快照
+            self._live_feed.set_mode('demo')
         self._demo = DemoStreamWorker()
         self._demo.frameReady.connect(self._on_frame)
         self._demo.statusChanged.connect(self._on_camera_status)
         self._demo.start()
+        print('[camera] 未获取到摄像头画面，切换到演示流', flush=True)
         if self._loading is not None:
             self._set_loading_status('未检测到摄像头 · 使用演示画面')
             QTimer.singleShot(700, self._finish_loading)
@@ -886,13 +877,17 @@ class TerminalWindow(QMainWindow):
     def _fallback_demo(self) -> None:
         if self._frame_count > 0:
             return
-        # 摄像头还在打开（CSI 初始化 2s+ / USB 首帧慢）就先再等一轮，别把还在启动的线程停掉
+        # 摄像头还在打开（CSI 初始化 2s+ / USB 首帧慢）就先再等一轮，别把还在启动的线程停掉。
+        # 只有系统明确判定“没有摄像头”才较快切演示；否则给 30s，避免后台重启/模型加载时误杀。
         camera = self._camera
-        if camera is not None and camera.isRunning() and getattr(camera, 'info', None) is None:
+        if camera is not None and camera.isRunning():
+            detected = getattr(camera, 'detected', None)
+            limit = 4 if detected is False else 20
             self._demo_waits = getattr(self, '_demo_waits', 0) + 1
-            if self._demo_waits <= 6:
+            if self._demo_waits <= limit:
                 self._demo_fallback.start(1500)
                 return
+            print(f'[camera] 等待首帧超时（{limit * 1.5:.0f}s），切换演示流', flush=True)
         if camera is not None:
             camera.stop()
         self._start_demo()
@@ -904,6 +899,19 @@ class TerminalWindow(QMainWindow):
         sender = self.sender()
         if sender is self._camera and self._demo is not None and not ok and '停止' in text:
             return
+        if ok and sender is self._camera:
+            # 把实际打开的后端写进快照元数据：配置 auto 时实际可能是 CSI，
+            # 不能一直对外报 USB #0，否则云端“应用机位”会拿错当前机位。
+            info = getattr(sender, 'info', None)
+            if info is not None:
+                actual = 'csi' if getattr(info, 'backend', '') == 'csi' else 'usb'
+                index = 0 if actual == 'csi' else int(getattr(sender, 'index', 0))
+                if self._live_feed is not None:
+                    self._live_feed.set_camera(actual, index)
+                    self._live_feed.set_mode('live')
+                self._camera_key = (actual, index)
+        if sender is self._camera:
+            print(f'[camera] {"OK" if ok else "FAIL"} {text}', flush=True)
         if ok:
             state = 'ok'
         else:
