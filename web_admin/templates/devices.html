@@ -326,6 +326,11 @@ function saveSettings() {
     });
 }
 
+function detailValue(value) {
+    const text = value == null ? '' : String(value).trim();
+    return (!text || text === '未上报') ? '-' : text;
+}
+
 function renderDetails(d) {
     const fields = {
         'basic': [
@@ -344,7 +349,7 @@ function renderDetails(d) {
         ],
         'hardware': [
             ['处理器', d.processor_info], ['内存', d.memory_capacity], 
-            ['存储', d.storage_info], ['扩展槽', d.expansion_slots]
+            ['存储', d.storage_info], ['扩展接口', d.expansion_slots]
         ],
         'status': [
             ['固件版本', d.firmware_version], ['电源状态', d.power_status],
@@ -366,7 +371,7 @@ function renderDetails(d) {
         let activeClass = tab === 'basic' ? 'show active' : '';
         contentHtml += `<div class="tab-pane fade ${activeClass}" id="${tab}"><table class="table table-bordered">`;
         fields[tab].forEach(item => {
-            contentHtml += `<tr><th style="width:30%">${item[0]}</th><td>${escHtml(item[1] || '-')}</td></tr>`;
+            contentHtml += `<tr><th style="width:30%">${item[0]}</th><td>${escHtml(detailValue(item[1]))}</td></tr>`;
         });
         contentHtml += `</table></div>`;
     }
@@ -472,7 +477,7 @@ async function saveDeviceHardware() {
         body: JSON.stringify({device_id: currentHardwareDevice, hardware})
     });
     const data = await resp.json();
-    if (data.ok) alert('硬件登记已保存'); else alert(data.message || '保存失败');
+    if (data.ok) alert('硬件清单已保存'); else alert(data.message || '保存失败');
 }
 
 async function testDeviceCamera(btn) {
