@@ -79,17 +79,52 @@ class NotifyCenter(Registry):
         return result
 
     # -- 渠道启用（添加式，未启用的渠道不渲染、不校验） -----------------
+    def _cfg_get(self, section, key, default=''):
+        """兼容不同 config 管理器：优先 get_section，其次 get()。"""
+        cm = self.config_manager
+        if not cm:
+            return default
+        try:
+            get_section = getattr(cm, 'get_section', None)
+            if callable(get_section):
+                data = get_section(section) or {}
+                for k in (key, key.lower(), key.capitalize()):
+                    if k in data:
+                        return data[k]
+                return default
+            getter = getattr(cm, 'get', None)
+            if callable(getter):
+                return getter(section, key, default)
+        except Exception as e:
+            logger.warning(f"读取配置 {section}/{key} 失败: {e}")
+        return default
+
+    def _cfg_set(self, section, key, value):
+        cm = self.config_manager
+        if not cm:
+            return False
+        try:
+            set_section = getattr(cm, 'set_section', None)
+            if callable(set_section):
+                set_section(section, {key: value})
+                return True
+            setter = getattr(cm, 'set', None)
+            if callable(setter):
+                setter(section, key, value)
+                return True
+        except Exception as e:
+            logger.error(f"写入配置 {section}/{key} 失败: {e}")
+        return False
+
     def get_enabled(self) -> list:
         """当前启用的渠道名。未配置过时，把“已有有效配置”的渠道视为启用。"""
-        names = []
-        if self.config_manager:
-            try:
-                raw = str(self.config_manager.get('Notify', 'enabled', '') or '')
-            except Exception:
-                raw = ''
-            names = [n for n in self._parse_channels(raw) if n in self._items]
+        raw = str(self._cfg_get('Notify', 'enabled', '') or '')
+        names = [n for n in self._parse_channels(raw) if n in self._items]
         if names:
             return names
+        if raw.strip():
+            # 显式配置过但被全部移除，就不要用旧配置把渠道“复活”
+            return []
         legacy = []
         for name, info in self._items.items():
             config = self._channel_config(info.entry)
@@ -99,8 +134,7 @@ class NotifyCenter(Registry):
 
     def set_enabled(self, names) -> list:
         valid = [n for n in dict.fromkeys(names or []) if n in self._items]
-        if self.config_manager:
-            self.config_manager.set('Notify', 'enabled', ','.join(valid))
+        self._cfg_set('Notify', 'enabled', ','.join(valid))
         return valid
 
     def enable(self, name: str) -> list:

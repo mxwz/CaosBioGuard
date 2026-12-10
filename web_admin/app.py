@@ -2053,8 +2053,9 @@ def settings_notify():
                 flash(f'已添加渠道 {name}，填好凭据后保存', 'success')
             else:
                 flash('渠道不存在', 'error')
-        elif action == 'remove_channel':
-            name = (request.form.get('channel') or '').strip()
+        elif action == 'remove_channel' or str(action or '').startswith('remove_channel:'):
+            # 带冒号时直接从按钮值取渠道名，避免多个渠道共用一个隐藏字段串号
+            name = str(action).split(':', 1)[1].strip() if ':' in str(action) else (request.form.get('channel') or '').strip()
             if name and name in center._items:
                 center.disable(name)
                 db_manager.add_admin_log(user, 'settings_update', 'notify', f'remove channel {name}', 'normal')

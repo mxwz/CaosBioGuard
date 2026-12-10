@@ -17,16 +17,16 @@
                 {% set enabled_channels = channels | selectattr('enabled') | list %}
                 {% set available_channels = channels | rejectattr('enabled') | list %}
                 {% if enabled_channels %}
+                <h6 class="text-muted mb-3">已启用的渠道</h6>
                 <form method="post" action="{{ url_for('settings_notify') }}">
                     {% for ch in enabled_channels %}
                     <div class="mb-4 border rounded p-3">
-                        <input type="hidden" name="channel" value="{{ ch.name }}">
                         <div class="d-flex justify-content-between align-items-center mb-3">
                             <h6 class="mb-0 text-primary">
                                 <i class="fas fa-plug me-2"></i>
                                 {{ ch.display_name }} <span class="text-muted small">({{ ch.name }})</span>
                             </h6>
-                            <button type="submit" name="action" value="remove_channel" formnovalidate
+                            <button type="submit" name="action" value="remove_channel:{{ ch.name }}" formnovalidate
                                     class="btn btn-sm btn-outline-danger"
                                     onclick="return confirm('移除后该渠道的配置项将不再校验，确定？');">移除</button>
                         </div>
