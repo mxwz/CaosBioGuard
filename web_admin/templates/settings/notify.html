@@ -14,15 +14,22 @@
                 <span class="text-muted ms-2 small">凭据保存在 config.ini，新增渠道无需改代码</span>
             </div>
             <div class="card-body">
-                {% if channels %}
+                {% set enabled_channels = channels | selectattr('enabled') | list %}
+                {% set available_channels = channels | rejectattr('enabled') | list %}
+                {% if enabled_channels %}
                 <form method="post" action="{{ url_for('settings_notify') }}">
-                    <input type="hidden" name="action" value="save_channel">
-                    {% for ch in channels %}
+                    {% for ch in enabled_channels %}
                     <div class="mb-4 border rounded p-3">
-                        <h6 class="mb-3 text-primary">
-                            <i class="fas fa-{{ 'envelope' if ch.name == 'email' else 'link' }} me-2"></i>
-                            {{ ch.display_name }} <span class="text-muted small">({{ ch.name }})</span>
-                        </h6>
+                        <input type="hidden" name="channel" value="{{ ch.name }}">
+                        <div class="d-flex justify-content-between align-items-center mb-3">
+                            <h6 class="mb-0 text-primary">
+                                <i class="fas fa-plug me-2"></i>
+                                {{ ch.display_name }} <span class="text-muted small">({{ ch.name }})</span>
+                            </h6>
+                            <button type="submit" name="action" value="remove_channel" formnovalidate
+                                    class="btn btn-sm btn-outline-danger"
+                                    onclick="return confirm('移除后该渠道的配置项将不再校验，确定？');">移除</button>
+                        </div>
                         {% for f in ch.config_fields %}
                         <div class="mb-3">
                             {% if f.type == 'checkbox' %}
@@ -44,11 +51,36 @@
                         {% endfor %}
                     </div>
                     {% endfor %}
-                    <button type="submit" class="btn btn-primary">
+                    <button type="submit" name="action" value="save_channel" class="btn btn-primary">
                         <i class="fas fa-save me-2"></i> 保存渠道配置
                     </button>
                 </form>
                 {% else %}
+                <div class="alert alert-info mb-3">还没有添加任何通知渠道。从下面的列表里添加需要的渠道即可。</div>
+                {% endif %}
+
+                {% if channels and available_channels %}
+                <hr>
+                <h6 class="text-muted mb-3">可添加的渠道</h6>
+                <div class="list-group">
+                    {% for ch in available_channels %}
+                    <div class="list-group-item d-flex justify-content-between align-items-center">
+                        <div>
+                            <strong>{{ ch.display_name }}</strong>
+                            <span class="text-muted small ms-1">({{ ch.name }})</span>
+                            {% if ch.description %}<div class="text-muted small">{{ ch.description }}</div>{% endif %}
+                        </div>
+                        <form method="post" action="{{ url_for('settings_notify') }}" class="d-inline">
+                            <input type="hidden" name="action" value="add_channel">
+                            <input type="hidden" name="channel" value="{{ ch.name }}">
+                            <button type="submit" class="btn btn-sm btn-outline-primary">
+                                <i class="fas fa-plus me-1"></i> 添加
+                            </button>
+                        </form>
+                    </div>
+                    {% endfor %}
+                </div>
+                {% elif not channels %}
                 <div class="alert alert-warning">暂无已注册的通知渠道。</div>
                 {% endif %}
             </div>
@@ -73,12 +105,15 @@
                     </div>
                     <div class="mb-3">
                         <label class="form-label">通知渠道</label>
-                        {% for ch in channels %}
+                        {% for ch in channels if ch.enabled %}
                         <div class="form-check">
                             <input class="form-check-input" type="checkbox" name="channels" value="{{ ch.name }}" id="rule_ch_{{ ch.name }}">
                             <label class="form-check-label" for="rule_ch_{{ ch.name }}">{{ ch.display_name }}</label>
                         </div>
                         {% endfor %}
+                        {% if not (channels | selectattr('enabled') | list) %}
+                        <div class="text-muted small">尚未添加通知渠道，先去左侧添加。</div>
+                        {% endif %}
                     </div>
                     <div class="form-check mb-3">
                         <input class="form-check-input" type="checkbox" name="enabled" id="rule_enabled" checked>

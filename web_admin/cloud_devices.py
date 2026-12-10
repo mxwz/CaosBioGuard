@@ -225,3 +225,10 @@ def all_devices() -> List[dict]:
         item['board_short'] = str(item.get('board') or '')[:16]
     rows.sort(key=lambda row: str(row.get('last_seen') or ''), reverse=True)
     return rows
+
+
+def by_status(status: str) -> List[dict]:
+    """按名单取设备：pending / approved(白) / blocked(黑) / silent(静默)。"""
+    want = (status or 'pending').strip().lower()
+    return [row for row in all_devices() if str(row.get('status')) == want]
+

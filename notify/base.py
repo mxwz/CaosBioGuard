@@ -62,6 +62,7 @@ class NotifyCenter(Registry):
 
     def list_channels(self):
         """返回已注册渠道的元信息（含配置项定义），供后台渲染。"""
+        enabled = set(self.get_enabled())
         result = []
         for name, info in self._items.items():
             channel = info.entry
@@ -73,8 +74,40 @@ class NotifyCenter(Registry):
                 'config_section': channel.config_section,
                 'config_fields': channel.config_fields,
                 'config': self._channel_config(channel),
+                'enabled': name in enabled,
             })
         return result
+
+    # -- 渠道启用（添加式，未启用的渠道不渲染、不校验） -----------------
+    def get_enabled(self) -> list:
+        """当前启用的渠道名。未配置过时，把“已有有效配置”的渠道视为启用。"""
+        names = []
+        if self.config_manager:
+            try:
+                raw = str(self.config_manager.get('Notify', 'enabled', '') or '')
+            except Exception:
+                raw = ''
+            names = [n for n in self._parse_channels(raw) if n in self._items]
+        if names:
+            return names
+        legacy = []
+        for name, info in self._items.items():
+            config = self._channel_config(info.entry)
+            if any(str(v or '').strip() for v in config.values()):
+                legacy.append(name)
+        return legacy
+
+    def set_enabled(self, names) -> list:
+        valid = [n for n in dict.fromkeys(names or []) if n in self._items]
+        if self.config_manager:
+            self.config_manager.set('Notify', 'enabled', ','.join(valid))
+        return valid
+
+    def enable(self, name: str) -> list:
+        return self.set_enabled(self.get_enabled() + [name])
+
+    def disable(self, name: str) -> list:
+        return self.set_enabled([n for n in self.get_enabled() if n != name])
 
     def _channel_config(self, channel: NotifyChannel) -> dict:
         if not self.config_manager or not channel.config_section:
@@ -105,7 +138,12 @@ class NotifyCenter(Registry):
             return results
 
         channel_names = self._parse_channels(matched.get('channels'))
+        enabled = set(self.get_enabled())
         for name in channel_names:
+            if name not in enabled:
+                # 渠道没启用就当没订阅，避免拿半截配置去发消息
+                logger.debug(f"渠道 {name} 未启用，跳过")
+                continue
             info = self._items.get(name)
             channel = info.entry if info else None
             if not channel:

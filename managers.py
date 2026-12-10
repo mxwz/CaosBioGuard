@@ -1351,6 +1351,10 @@ class DatabaseManagerBase:
         # Initialize Device ID
         self.device_id = self.get_or_create_device_id(cursor)
 
+        # 已注册设备：last_seen 由边缘同步事件刷新；uid 是稳定身份
+        add_column_if_not_exists('device_info', 'last_seen', 'DATETIME')
+        add_column_if_not_exists('device_info', 'uid', 'TEXT')
+
         # Attendance Record Table
         cursor.execute('''
         CREATE TABLE IF NOT EXISTS attendance_records (
@@ -1809,12 +1813,14 @@ class DatabaseManagerBase:
             return None
 
     def get_all_devices(self):
-        """Get all registered devices from MySQL"""
-        if not pymysql:
-            return []
-        conn = self.get_mysql_connection()
+        """已注册设备列表。
+
+        MySQL 只是可选后端：配置了且连通就用 MySQL，否则读本地 SQLite 的
+        ``device_info``（默认路径）。单机部署不再因为“没配 MySQL”而看到空列表。
+        """
+        conn = self.get_mysql_connection() if pymysql else None
         if not conn:
-            return []
+            return self._get_local_devices()
         try:
             with conn.cursor() as cursor:
                 cursor.execute("SELECT device_id, machine_code, last_seen, registered_at FROM device_info ORDER BY last_seen DESC")
@@ -1845,6 +1851,106 @@ class DatabaseManagerBase:
             return []
         finally:
             conn.close()
+
+    # ---- 已注册设备（本地库） -------------------------------------------
+    def _get_local_devices(self):
+        """读本地 SQLite 的 device_info 作为已注册设备列表。"""
+        try:
+            conn = sqlite3.connect(self.sqlite_path, timeout=10)
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT device_id, machine_code, last_seen, registered_at, uid "
+                "FROM device_info ORDER BY COALESCE(last_seen, registered_at) DESC"
+            ).fetchall()
+            conn.close()
+        except Exception as e:
+            logger.error(f"Failed to get local devices: {e}")
+            return []
+        now = datetime.now()
+        result = []
+        for row in rows:
+            device_id = row['device_id']
+            if not device_id:
+                continue
+            last_seen = row['last_seen']
+            is_online = False
+            if last_seen:
+                try:
+                    ts = datetime.strptime(str(last_seen), '%Y-%m-%d %H:%M:%S')
+                    is_online = (now - ts).total_seconds() < 90
+                except Exception:
+                    is_online = False
+            result.append({
+                'device_id': device_id,
+                'machine_code': row['machine_code'],
+                'last_seen': last_seen,
+                'registered_at': row['registered_at'],
+                'uid': row['uid'],
+                'is_online': is_online,
+            })
+        return result
+
+    def register_device(self, device_id, machine_code='', uid='', last_seen=None):
+        """登记/更新已注册设备（写本地库，不依赖 MySQL）。"""
+        device_id = (device_id or '').strip()
+        if not device_id:
+            return False
+        stamp = last_seen or datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        try:
+            conn = sqlite3.connect(self.sqlite_path, timeout=10)
+            conn.execute(
+                "INSERT INTO device_info (device_id, machine_code, uid, last_seen, registered_at) "
+                "VALUES (?, ?, ?, ?, COALESCE((SELECT registered_at FROM device_info WHERE device_id=?), CURRENT_TIMESTAMP)) "
+                "ON CONFLICT(device_id) DO UPDATE SET "
+                "machine_code=COALESCE(NULLIF(excluded.machine_code, ''), device_info.machine_code), "
+                "uid=COALESCE(NULLIF(excluded.uid, ''), device_info.uid), "
+                "last_seen=excluded.last_seen",
+                (device_id, machine_code or None, uid or None, stamp, device_id),
+            )
+            conn.commit()
+            conn.close()
+            return True
+        except Exception as e:
+            logger.error(f"Failed to register device: {e}")
+            return False
+
+    def touch_device(self, device_id, last_seen=None):
+        """刷新设备最后在线时间；设备尚未登记时顺带登记。"""
+        return self.register_device(device_id, last_seen=last_seen)
+
+    def add_sync_record(self, device_id, event_type, payload):
+        """把边缘同步事件投影成记录查询里的行（幂等由 sync_inbox 保证）。"""
+        payload = payload or {}
+        user_name = str(payload.get('subject') or '未注册人员')
+        passed = bool(payload.get('passed'))
+        detail = str(payload.get('detail') or '')
+        ts = payload.get('ts')
+        try:
+            stamp = datetime.fromtimestamp(float(ts)).strftime('%Y-%m-%d %H:%M:%S')
+        except (TypeError, ValueError):
+            stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        device_id = (device_id or str(payload.get('device_id') or '')).strip()
+        table = 'attendance_records' if str(event_type) == 'attendance' else 'access_records'
+        try:
+            conn = sqlite3.connect(self.sqlite_path, timeout=10)
+            if table == 'attendance_records':
+                conn.execute(
+                    "INSERT INTO attendance_records (user_name, status, timestamp, device_id, sync_status, remarks) "
+                    "VALUES (?, ?, ?, ?, 'synced', ?)",
+                    (user_name, 'Normal' if passed else 'Abnormal', stamp, device_id, detail),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO access_records (user_name, direction, status, timestamp, device_id, sync_status, remarks) "
+                    "VALUES (?, ?, ?, ?, ?, 'synced', ?)",
+                    (user_name, 'In', 'Allowed' if passed else 'Denied', stamp, device_id, detail),
+                )
+            conn.commit()
+            conn.close()
+            return True
+        except Exception as e:
+            logger.error(f"Failed to project sync record: {e}")
+            return False
 
     def get_statistics(self, start_date=None, end_date=None, device_id=None):
         """Aggregate statistics for dashboard with optional date and device filtering"""
@@ -2049,22 +2155,28 @@ class DatabaseManagerBase:
         return stats
 
     def delete_device(self, device_id):
-        """Unbind/Delete device from MySQL"""
-        if not pymysql:
-            return False
-        conn = self.get_mysql_connection()
-        if not conn:
-            return False
+        """解绑设备：MySQL（若启用）与本地 device_info 都要删。"""
+        ok = False
+        conn = self.get_mysql_connection() if pymysql else None
+        if conn:
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute("DELETE FROM device_info WHERE device_id = %s", (device_id,))
+                conn.commit()
+                ok = True
+            except Exception as e:
+                logger.error(f"Failed to delete device from MySQL: {e}")
+            finally:
+                conn.close()
         try:
-            with conn.cursor() as cursor:
-                cursor.execute("DELETE FROM device_info WHERE device_id = %s", (device_id,))
-            conn.commit()
-            return True
+            local = sqlite3.connect(self.sqlite_path, timeout=10)
+            cur = local.execute("DELETE FROM device_info WHERE device_id = ?", (device_id,))
+            local.commit()
+            local.close()
+            ok = ok or bool(cur.rowcount)
         except Exception as e:
-            logger.error(f"Failed to delete device: {e}")
-            return False
-        finally:
-            conn.close()
+            logger.error(f"Failed to delete local device: {e}")
+        return ok
 
     def get_device_details(self, device_id):
         """Get detailed device info"""

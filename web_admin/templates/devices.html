@@ -18,9 +18,21 @@
     </div>
 
     <div class="card mb-4">
-        <div class="card-header">边缘接入审批</div>
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <span>边缘接入审批</span>
+            <div class="btn-group btn-group-sm" role="group">
+                <a class="btn {{ 'btn-primary' if list_filter == 'pending' else 'btn-outline-secondary' }}"
+                   href="{{ url_for('device_management', list='pending') }}">待审批</a>
+                <a class="btn {{ 'btn-primary' if list_filter == 'white' else 'btn-outline-secondary' }}"
+                   href="{{ url_for('device_management', list='white') }}">白名单</a>
+                <a class="btn {{ 'btn-primary' if list_filter == 'black' else 'btn-outline-secondary' }}"
+                   href="{{ url_for('device_management', list='black') }}">黑名单</a>
+                <a class="btn {{ 'btn-primary' if list_filter == 'silent' else 'btn-outline-secondary' }}"
+                   href="{{ url_for('device_management', list='silent') }}">静默名单</a>
+            </div>
+        </div>
         <div class="card-body">
-            <p class="text-muted mb-3">边缘第一次请求云端后进入待审批；白名单允许同步，拒绝进入 24 小时静默名单，黑名单需人工移出。白名单和黑名单互斥，一台设备同一时间只处于一种名单。</p>
+            <p class="text-muted mb-3">只有待审批的设备会出现在这里；批准后进入下方「已注册设备」。白名单允许同步，拒绝进入 24 小时静默名单，黑名单需人工移出。一台设备同一时间只处于一种名单。</p>
             <div class="table-responsive">
                 <table class="table table-striped align-middle">
                     <thead>
@@ -30,7 +42,6 @@
                             <th>公钥指纹</th>
                             <th>机器指纹</th>
                             <th>主板哈希</th>
-                            <th>状态</th>
                             <th>首次请求</th>
                             <th>最后请求</th>
                             <th>操作</th>
@@ -44,54 +55,48 @@
                             <td><code class="small">{{ item.pubkey_short or '—' }}</code></td>
                             <td><code class="small">{{ item.hardware_short or '—' }}</code></td>
                             <td><code class="small">{{ item.board_short or '—' }}</code></td>
-                            <td>
-                                {% if item.status == 'approved' %}
-                                <span class="badge bg-success">白名单</span>
-                                {% elif item.status == 'silent' %}
-                                <span class="badge bg-warning text-dark">静默中</span>
-                                {% if item.silent_until_text %}<div class="small text-muted">至 {{ item.silent_until_text }}</div>{% endif %}
-                                {% elif item.status == 'blocked' %}
-                                <span class="badge bg-danger">黑名单</span>
-                                {% else %}
-                                <span class="badge bg-secondary">待审批</span>
-                                {% endif %}
-                            </td>
                             <td>{{ item.first_seen }}</td>
                             <td>{{ item.last_seen }}</td>
                             <td>
-                                {% if item.status == 'pending' %}
+                                {% if list_status == 'pending' %}
                                 <form action="{{ url_for('decide_device_access', device_id=item.key, action='approve') }}" method="post" class="d-inline">
                                     <button type="submit" class="btn btn-sm btn-success">批准接入</button>
                                 </form>
                                 <form action="{{ url_for('decide_device_access', device_id=item.key, action='reject') }}" method="post" class="d-inline">
                                     <button type="submit" class="btn btn-sm btn-outline-warning">拒绝（静默 1 天）</button>
                                 </form>
-                                {% elif item.status == 'silent' %}
-                                <form action="{{ url_for('decide_device_access', device_id=item.key, action='release') }}" method="post" class="d-inline">
-                                    <button type="submit" class="btn btn-sm btn-outline-secondary">解除静默 / 重新申请</button>
+                                <form action="{{ url_for('decide_device_access', device_id=item.key, action='block') }}" method="post" class="d-inline" onsubmit="return confirm('拉入黑名单后必须人工移出，确定？');">
+                                    <button type="submit" class="btn btn-sm btn-outline-danger">拉黑</button>
                                 </form>
-                                {% elif item.status == 'approved' %}
+                                {% elif list_status == 'approved' %}
                                 <form action="{{ url_for('decide_device_access', device_id=item.key, action='release') }}" method="post" class="d-inline">
                                     <button type="submit" class="btn btn-sm btn-outline-secondary">移出白名单</button>
                                 </form>
-                                {% elif item.status == 'blocked' %}
+                                {% elif list_status == 'blocked' %}
                                 <form action="{{ url_for('decide_device_access', device_id=item.key, action='release') }}" method="post" class="d-inline">
                                     <button type="submit" class="btn btn-sm btn-outline-secondary">移出黑名单</button>
                                 </form>
-                                {% endif %}
-                                {% if item.status != 'approved' and item.status != 'blocked' %}
+                                {% elif list_status == 'silent' %}
+                                <form action="{{ url_for('decide_device_access', device_id=item.key, action='release') }}" method="post" class="d-inline">
+                                    <button type="submit" class="btn btn-sm btn-outline-secondary">解除静默 / 重新申请</button>
+                                </form>
                                 <form action="{{ url_for('decide_device_access', device_id=item.key, action='block') }}" method="post" class="d-inline" onsubmit="return confirm('拉入黑名单后必须人工移出，确定？');">
                                     <button type="submit" class="btn btn-sm btn-outline-danger">拉黑</button>
                                 </form>
                                 {% endif %}
-                                {% if item.status == 'blocked' %}
+                                {% if list_status == 'blocked' %}
                                 <span class="small text-muted">需人工移出后才能重新申请</span>
+                                {% endif %}
+                                {% if list_status == 'silent' and item.silent_until_text %}
+                                <span class="small text-muted">静默至 {{ item.silent_until_text }}</span>
                                 {% endif %}
                             </td>
                         </tr>
                         {% else %}
                         <tr>
-                            <td colspan="9" class="text-center text-muted">暂无边缘接入请求</td>
+                            <td colspan="8" class="text-center text-muted">
+                                {% if list_status == 'pending' %}暂无待审批设备{% else %}该名单为空{% endif %}
+                            </td>
                         </tr>
                         {% endfor %}
                     </tbody>
@@ -102,7 +107,7 @@
 
     <div class="card">
         <div class="card-header d-flex justify-content-between align-items-center">
-            <span>云端已注册设备 (MySQL)</span>
+            <span>已注册设备</span>
             <button class="btn btn-outline-secondary btn-sm" onclick="location.reload()">
                 <i class="fas fa-sync"></i> 刷新列表
             </button>
@@ -157,7 +162,7 @@
                         </tr>
                         {% else %}
                         <tr>
-                            <td colspan="6" class="text-center">暂无云端数据或未连接数据库</td>
+                            <td colspan="6" class="text-center text-muted">暂无已注册设备</td>
                         </tr>
                         {% endfor %}
                     </tbody>

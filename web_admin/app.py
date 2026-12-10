@@ -107,6 +107,20 @@ capture_repo = CaptureRepository(
 )
 
 
+def _project_sync_event(device_id: str, event_type: str, payload: dict,
+                        created_at: float) -> None:
+    """把边缘同步事件落成可查询的数据：刷新设备在线状态 + 写记录表。"""
+    device_id = (device_id or '').strip()
+    if device_id:
+        db_manager.touch_device(device_id)
+    if event_type in ('attendance', 'access'):
+        db_manager.add_sync_record(device_id, event_type, payload)
+
+
+# 同步接收端只负责收件去重，投影到业务表由这里挂上去
+sync_inbox.project = _project_sync_event
+
+
 def _edge_apply_conflict_command(command: dict) -> tuple[bool, str]:
     """执行云端下发的冲突裁决：use_remote 删本地，keep_local 重新推云端。"""
     from managers import send_signed_request  # 延迟导入，避免模块循环
@@ -856,10 +870,24 @@ def statistics():
 def device_management():
     """Device Management Page"""
     local_device = db_manager.get_local_device_info()
+    # 已批准 = 已注册：每次打开顺手补登一次，老部署不用重新点批准
+    for row in cloud_devices.by_status('approved'):
+        db_manager.register_device(
+            row.get('device_id') or row.get('key'),
+            machine_code=str(row.get('board') or '')[:32],
+            uid=row.get('uid') or '',
+            last_seen=row.get('last_seen') or None,
+        )
     device_rows = db_manager.get_all_devices()
-    pending_devices = cloud_devices.all_devices()
+    # 审批卡片按名单切换：pending 默认；white/black/silent 对应三个名单按钮
+    list_filter = (request.args.get('list') or 'pending').strip().lower()
+    status_map = {'pending': 'pending', 'white': 'approved', 'black': 'blocked',
+                  'silent': 'silent', 'approved': 'approved', 'blocked': 'blocked'}
+    status = status_map.get(list_filter, 'pending')
+    pending_devices = cloud_devices.by_status(status)
     return render_template('devices.html', local_device=local_device,
-                           devices=device_rows, pending_devices=pending_devices)
+                           devices=device_rows, pending_devices=pending_devices,
+                           list_filter=list_filter, list_status=status)
 
 
 @app.route('/devices/approval/<device_id>/<action>', methods=['POST'])
@@ -872,6 +900,14 @@ def decide_device_access(device_id, action):
             return redirect(url_for('device_management'))
         cloud_devices.set_status(device_id, 'approved')
         note = '已加入白名单'
+        # 通过审批即进入“已注册设备”，写本地库（MySQL 只是可选后端）
+        record = cloud_devices.get(device_id)
+        db_manager.register_device(
+            record.get('device_id') or device_id,
+            machine_code=str(record.get('board') or '')[:32],
+            uid=record.get('uid') or '',
+            last_seen=record.get('last_seen') or None,
+        )
     elif action == 'reject':
         cloud_devices.set_status(device_id, 'silent')
         note = '已拒绝，进入 24 小时静默名单'
@@ -2009,8 +2045,28 @@ def settings_notify():
 
     if request.method == 'POST':
         action = request.form.get('action')
-        if action == 'save_channel':
+        if action == 'add_channel':
+            name = (request.form.get('channel') or '').strip()
+            if name and name in center._items:
+                center.enable(name)
+                db_manager.add_admin_log(user, 'settings_update', 'notify', f'add channel {name}', 'normal')
+                flash(f'已添加渠道 {name}，填好凭据后保存', 'success')
+            else:
+                flash('渠道不存在', 'error')
+        elif action == 'remove_channel':
+            name = (request.form.get('channel') or '').strip()
+            if name and name in center._items:
+                center.disable(name)
+                db_manager.add_admin_log(user, 'settings_update', 'notify', f'remove channel {name}', 'normal')
+                flash(f'已移除渠道 {name}', 'success')
+            else:
+                flash('渠道不存在', 'error')
+        elif action == 'save_channel':
+            # 只处理已启用的渠道：没添加的渠道不渲染、不校验，也不覆盖它的配置
+            errors = []
             for ch in center.list_channels():
+                if not ch.get('enabled'):
+                    continue
                 values = {}
                 for f in ch['config_fields']:
                     field_key = f"{ch['name']}_{f['name']}"
@@ -2018,9 +2074,17 @@ def settings_notify():
                         values[f['name']] = 'true' if request.form.get(field_key) else 'false'
                     else:
                         values[f['name']] = (request.form.get(field_key) or '').strip()
+                channel_obj = center._items[ch['name']].entry
+                missing = channel_obj.validate(values)
+                if missing:
+                    errors.append(f"{ch['display_name']}：缺少 {'、'.join(missing)}")
+                    continue
                 config_manager.set_section(ch['config_section'], values)
             db_manager.add_admin_log(user, 'settings_update', 'notify', 'Updated notify channels', 'high')
-            flash('通知渠道配置已保存', 'success')
+            if errors:
+                flash('部分渠道未保存 —— ' + '；'.join(errors), 'error')
+            else:
+                flash('通知渠道配置已保存', 'success')
         elif action == 'save_rule':
             event_type = request.form.get('event_type', '').strip()
             channels = request.form.getlist('channels')

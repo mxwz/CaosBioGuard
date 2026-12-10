@@ -132,6 +132,9 @@ class SyncInbox:
         self.db_path = db_path
         os.makedirs(os.path.dirname(os.path.abspath(db_path)) or '.', exist_ok=True)
         self._lock = threading.RLock()
+        # 事件投影回调：accept 成功后把事件写进业务表（记录/设备在线状态）。
+        # 由 web_admin/app.py 在 db_manager 就绪后注入，签名 (device_id, event_type, payload, created_at)。
+        self.project = None
         with self._conn() as conn:
             conn.executescript(_SCHEMA)
 
@@ -165,6 +168,17 @@ class SyncInbox:
                 )
                 if cur.rowcount:
                     accepted.append(key)
+                    # 幂等键命中才投影，重放不会重复写业务表
+                    if self.project is not None:
+                        try:
+                            self.project(
+                                device_id or str(item.get('device_id') or ''),
+                                str(item.get('type') or ''),
+                                payload if isinstance(payload, dict) else {},
+                                float(item.get('created_at') or now),
+                            )
+                        except Exception as exc:  # 投影失败不影响收件
+                            logger.warning(f'同步事件投影失败 {key}: {exc}')
                 else:
                     duplicates.append(key)
         return {'accepted': accepted, 'duplicates': duplicates}
