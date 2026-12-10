@@ -85,7 +85,7 @@
                 {% if has_edge %}
                 <form method="post" action="{{ url_for('settings_general') }}">
                     <div class="row">
-                        <div class="col-md-6 mb-3">
+                        <div class="col-md-4 mb-3">
                             <label class="form-label fw-bold" for="infer_fps">识别帧率</label>
                             <select class="form-select" id="infer_fps" name="infer_fps">
                                 {% for value, label in [(0, '每帧（默认，最耗 CPU）'), (15, '15 fps'), (10, '10 fps'), (5, '5 fps'), (3, '3 fps')] %}
@@ -96,7 +96,18 @@
                                 限制每秒推理次数，<strong>保存即热生效</strong>；调低可显著降 CPU，代价是刷脸响应略慢。
                             </div>
                         </div>
-                        <div class="col-md-6 mb-3">
+                        <div class="col-md-4 mb-3">
+                            <label class="form-label fw-bold" for="idle_fps">无人时帧率</label>
+                            <select class="form-select" id="idle_fps" name="idle_fps">
+                                {% for value, label in [(1, '1 fps（推荐）'), (2, '2 fps'), (3, '3 fps'), (0, '不降频')] %}
+                                <option value="{{ value }}" {{ 'selected' if idle_fps == value }}>{{ label }}</option>
+                                {% endfor %}
+                            </select>
+                            <div class="form-text">
+                                画面连续 10 秒没有人脸时降到该帧率，有人靠近自动恢复；<strong>保存即热生效</strong>。
+                            </div>
+                        </div>
+                        <div class="col-md-4 mb-3">
                             <label class="form-label fw-bold" for="ort_threads">推理线程数</label>
                             <select class="form-select" id="ort_threads" name="ort_threads">
                                 <option value="0" {{ 'selected' if ort_threads == 0 }}>自动（推荐 {{ recommended_threads }} 线程）</option>

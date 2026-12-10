@@ -54,6 +54,7 @@ class KioskConfig:
             'liveness_mode': 'strict',
             'liveness_threshold': '0.60',
             'infer_fps': '0',
+            'idle_fps': '1',
             'ort_threads': '0',
             'cooldown': '3.0',
             'device_id': 'EDGE-KIOSK-01',

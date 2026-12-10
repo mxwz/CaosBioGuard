@@ -742,6 +742,19 @@ class AdminConsole(QWidget):
         grid.addWidget(QLabel('识别帧率'), 4, 0)
         grid.addWidget(self.infer_combo, 4, 1)
 
+        # 无人降频：10 秒没有检测到人脸后按这个帧率慢跑，有人靠近立即恢复
+        self.idle_combo = QComboBox()
+        for label, value in (('1 fps（推荐）', '1'), ('2 fps', '2'),
+                             ('3 fps', '3'), ('不降频', '0')):
+            self.idle_combo.addItem(label, value)
+        current_idle = str(int(self.config.get_float('Kiosk', 'idle_fps', 1) or 0))
+        idle_index = self.idle_combo.findData(current_idle)
+        if idle_index >= 0:
+            self.idle_combo.setCurrentIndex(idle_index)
+        self.idle_combo.setToolTip('画面连续 10 秒没有人时降到该帧率，减少空载发热与占用。')
+        grid.addWidget(QLabel('无人时帧率'), 5, 0)
+        grid.addWidget(self.idle_combo, 5, 1)
+
         # 推理线程数：按 CPU 核数给上限与推荐值；会话级设置，重启后生效
         self.threads_combo = QComboBox()
         try:
@@ -759,15 +772,15 @@ class AdminConsole(QWidget):
             self.threads_combo.setCurrentIndex(index)
         self.threads_combo.setToolTip(
             f'本机 {cores} 核，上限 {max_threads}。线程越多单次推理越快，但越挤占后台；重启后生效。')
-        grid.addWidget(QLabel('推理线程数'), 5, 0)
-        grid.addWidget(self.threads_combo, 5, 1)
+        grid.addWidget(QLabel('推理线程数'), 6, 0)
+        grid.addWidget(self.threads_combo, 6, 1)
 
         # 摄像头序号不再手填：下面「摄像头机位」卡片负责检测、预览与切换，
         # 手填编号既不直观，也容易和 [Camera] index 打架。
         self.mirror_check = QCheckBox('前置摄像头镜像画面')
         self.mirror_check.setChecked(self.config.get_bool('Terminal', 'mirror', False))
-        grid.addWidget(QLabel('画面方向'), 6, 0)
-        grid.addWidget(self.mirror_check, 6, 1)
+        grid.addWidget(QLabel('画面方向'), 7, 0)
+        grid.addWidget(self.mirror_check, 7, 1)
         layout.addLayout(grid)
         self.param_pill = StatusPill('参数未修改', 'idle')
         layout.addWidget(self.param_pill, alignment=Qt.AlignLeft)
@@ -1712,6 +1725,7 @@ class AdminConsole(QWidget):
                         f'{self.live_threshold.value() / 100:.2f}')
         self.config.set('Kiosk', 'cooldown', f'{self.cooldown_spin.value():.1f}')
         self.config.set('Kiosk', 'infer_fps', self.infer_combo.currentData() or '0')
+        self.config.set('Kiosk', 'idle_fps', self.idle_combo.currentData() or '1')
         self.config.set('Kiosk', 'ort_threads', self.threads_combo.currentData() or '0')
         self.config.set('Terminal', 'mirror', '1' if self.mirror_check.isChecked() else '0')
         self.param_pill.set_state('ok', '已保存')

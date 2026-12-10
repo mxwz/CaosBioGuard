@@ -1942,7 +1942,7 @@ def settings_general():
                  pass
 
         # 推理负载：帧率热生效，线程数下次启动端侧程序生效
-        if 'infer_fps' in request.form or 'ort_threads' in request.form:
+        if 'infer_fps' in request.form or 'ort_threads' in request.form or 'idle_fps' in request.form:
             saved, errors = _save_edge_tuning(request.form)
             if saved:
                 db_manager.add_admin_log(user, 'settings_update', 'inference',
@@ -1987,6 +1987,7 @@ def _edge_tuning_context() -> dict:
         'recommended_threads': recommended,
         'effective_threads': resolve_ort_threads(),
         'infer_fps': 0,
+        'idle_fps': 1,
         'ort_threads': 0,
         'edge_config': '',
         'has_edge': False,
@@ -1997,6 +1998,7 @@ def _edge_tuning_context() -> dict:
         ctx['has_edge'] = True
         ctx['edge_config'] = str(cfg.path)
         ctx['infer_fps'] = int(float(cfg.get('Kiosk', 'infer_fps', '0') or 0))
+        ctx['idle_fps'] = int(float(cfg.get('Kiosk', 'idle_fps', '1') or 0))
         ctx['ort_threads'] = int(float(cfg.get('Kiosk', 'ort_threads', '0') or 0))
     except Exception as exc:
         logger.warning(f"读取端侧推理配置失败: {exc}")
@@ -2025,6 +2027,19 @@ def _save_edge_tuning(form) -> tuple[bool, list]:
                 errors.append('识别帧率需要是 0（每帧）或 ≥1')
             else:
                 cfg.set('Kiosk', 'infer_fps', str(fps))
+                saved = True
+
+    raw_idle = (form.get('idle_fps') or '').strip()
+    if raw_idle != '':
+        try:
+            idle = int(float(raw_idle))
+        except ValueError:
+            errors.append(f'无人时帧率不合法：{raw_idle}')
+        else:
+            if idle < 0 or (0 < idle < 1):
+                errors.append('无人时帧率需要是 0（不降频）或 ≥1')
+            else:
+                cfg.set('Kiosk', 'idle_fps', str(idle))
                 saved = True
 
     raw_threads = (form.get('ort_threads') or '').strip()

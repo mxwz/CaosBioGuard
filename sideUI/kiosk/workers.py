@@ -192,6 +192,7 @@ class InferenceWorker(QThread):
         self._gate = self._build_gate()
         self._names: list = []
         self._matrix: Optional[np.ndarray] = None
+        self._last_person_ts = time.time()
         self._refresh()
 
     def _build_gate(self) -> FacePadGate:
@@ -248,6 +249,11 @@ class InferenceWorker(QThread):
         # 识别帧率上限：0 表示每帧都跑（默认）。调低可明显降低 CPU，
         # 但会牺牲响应速度；配置在管理台「参数 → 识别帧率」热生效。
         fps = self.config.get_float('Kiosk', 'infer_fps', 0.0)
+        # 无人时降频：画面里连续 10 秒没有合格人脸，就按 idle_fps 慢跑，
+        # 有人靠近会被下一帧检出并立即恢复，避免“没人也满载推理”。
+        idle_fps = self.config.get_float('Kiosk', 'idle_fps', 1.0)
+        if idle_fps > 0 and time.time() - self._last_person_ts > 10.0:
+            fps = min(fps, idle_fps) if fps > 0 else idle_fps
         if fps > 0:
             gap = 1.0 / fps
             if job[2] - getattr(self, '_last_infer_ts', 0.0) < gap:
@@ -326,6 +332,8 @@ class InferenceWorker(QThread):
                 res = FaceResult(reason=f'推理异常: {exc}')
                 traceback.print_exc()
             res.seq = int(seq)
+            if getattr(res, 'faces', 0):
+                self._last_person_ts = time.time()
             if job_ts:
                 res.ts = float(job_ts)
             res.latency_ms = (time.perf_counter() - t0) * 1000
