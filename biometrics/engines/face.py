@@ -35,6 +35,51 @@ FACE_SPEC = ModalitySpec(
     security_level=2,
 )
 
+_ORT_TUNED = False
+
+
+def tune_onnxruntime_threads() -> None:
+    """限制 ONNX Runtime 的线程数并关闭自旋等待（幂等）。
+
+    InsightFace 建会话时不给 SessionOptions，ORT 默认按物理核数开线程且允许自旋：
+    4 核边缘盒子上即使推理频率很低，4 个线程也会一直空转，把 CPU 吃满导致
+    Web 后台点击变慢。这里在首次加载前打一次补丁，统一成
+    ``CAOS_ORT_THREADS``（默认 2）线程 + 非自旋。
+    """
+    global _ORT_TUNED
+    if _ORT_TUNED:
+        return
+    try:
+        import onnxruntime as ort
+    except Exception:
+        return
+    init = getattr(ort.InferenceSession, '__init__', None)
+    if init is None or getattr(ort.InferenceSession, '_caos_tuned', False):
+        _ORT_TUNED = True
+        return
+
+    threads = max(1, int(os.environ.get('CAOS_ORT_THREADS', '2')))
+
+    def _patched(self, path_or_bytes, sess_options=None, providers=None,
+                 provider_options=None, **kwargs):
+        if sess_options is None:
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = threads
+            so.inter_op_num_threads = 1
+            try:
+                so.add_session_config_entry('session.intra_op.allow_spinning', '0')
+                so.add_session_config_entry('session.inter_op.allow_spinning', '0')
+            except Exception:
+                pass
+            sess_options = so
+        return init(self, path_or_bytes, sess_options, providers,
+                    provider_options, **kwargs)
+
+    _patched._caos_tuned = True
+    ort.InferenceSession.__init__ = _patched
+    ort.InferenceSession._caos_tuned = True
+    _ORT_TUNED = True
+
 
 class FaceEngine(ImageEngine):
     """InsightFace 引擎（惰性加载，避免 import 即占用显存）。"""
@@ -96,6 +141,7 @@ class FaceEngine(ImageEngine):
             except Exception as exc:  # pragma: no cover - 环境相关
                 self._load_error = f'未安装 insightface: {exc}'
                 raise RuntimeError(self._load_error) from exc
+            tune_onnxruntime_threads()  # 建会话前限线程、关自旋，避免边缘机 CPU 被吃满
             ctx = self._ctx_id
             if ctx is None:
                 try:
