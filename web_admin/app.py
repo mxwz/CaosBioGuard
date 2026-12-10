@@ -2708,6 +2708,19 @@ def inject_onboarding_flag():
     return {'onboarding_seen': seen, 'theme_v': theme_v}
 
 
+def _run_waitress(port: int) -> None:
+    """生产模式：自建监听 socket（带 SO_REUSEADDR），避免模式切换后端口释放延迟导致绑定失败。"""
+    import socket
+    from waitress import create_server
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(('0.0.0.0', port))
+    sock.listen(1024)
+    server = create_server(app, sockets=[sock], threads=4)
+    server.run()
+
+
 def _serve_with_retry(runner, port: int, attempts: int = 5, wait: float = 2.0) -> None:
     """启动 HTTP 服务；端口刚被上一个进程释放时（模式切换/原地重启）等待重试。"""
     for i in range(1, attempts + 1):
@@ -2748,12 +2761,8 @@ if __name__ == '__main__':
             flask_port,
         )
     else:   # production
-        from waitress import serve
         import logging
         logging.getLogger('waitress').setLevel(logging.INFO)
         print(f"Starting PRODUCTION server on http://0.0.0.0:{flask_port} using Waitress")
-        _serve_with_retry(
-            lambda: serve(app, host='0.0.0.0', port=flask_port, threads=4),
-            flask_port,
-        )
+        _serve_with_retry(lambda: _run_waitress(flask_port), flask_port)
 
