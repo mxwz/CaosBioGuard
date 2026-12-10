@@ -1,119 +1,199 @@
 <div align="center">
 
-<img src="logo.png" alt="Caos BioGuard" width="120" />
+<img src="logo.png" alt="Caos BioGuard" width="112" />
 
 # Caos BioGuard
 
-**多生物识别门禁与考勤系统**
+**面向现场的多生物识别门禁与考勤平台**
 
-9 种识别模态 · 端侧离线通行 · 云边同步 · Web / 手机 / Agent 统一管理
+9 种生物模态 · 端侧离线运行 · 云边协同 · Web / 移动端 / Agent 统一管理
 
-[![Python](https://img.shields.io/badge/python-3.10%2B-blue?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![Flask](https://img.shields.io/badge/flask-%23000.svg?style=for-the-badge&logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
-[![PySide6](https://img.shields.io/badge/PySide6-41CD52?style=for-the-badge&logo=qt&logoColor=white)](https://www.qt.io/)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue?style=for-the-badge)](LICENSE)
+[![CI](https://github.com/mxwz/CaosBioGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/mxwz/CaosBioGuard/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Flask](https://img.shields.io/badge/Flask-3.x-000000?logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
+[![PySide6](https://img.shields.io/badge/PySide6-6.6%2B-41CD52?logo=qt&logoColor=white)](https://doc.qt.io/qtforpython/)
+[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/compose/)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-[**简体中文**](README.md) | [**English**](README_en.md)
+[**简体中文**](README.md) · [**English**](README_en.md) · [部署指南](docs/小白部署与使用指南.md) · [架构说明](docs/architecture.md)
 
 </div>
 
-## 界面一览
+---
 
-**管理后台**：特征库、今日考勤、今日门禁和终端在线状态，一屏看完。
+Caos BioGuard 是一套面向园区、工地、机房、实验室等现场的门禁与考勤系统。它把生物特征采集、质量评估、活体判断、1:N 识别、门锁联动、考勤判定、设备管理和云边同步放在同一套代码中：端侧负责实时识别与开门，云端负责全局人员与模板、设备审批、记录汇总、权限和审计。网络中断时端侧继续本地运行，网络恢复后通过事件 outbox 按顺序补传。
 
-<img src="docs/screenshots/readme/web-dashboard.png" alt="管理后台仪表盘" width="100%" />
+项目采用**单一代码库 + 运行角色配置**。同一份代码可以只运行云端、只运行边缘，或在一台机器上同时承担两种角色；角色由 `[Deployment] services` 决定，而不是维护两套分支。人脸识别使用 InsightFace + ONNX Runtime 本地推理，不依赖公有云；其余八种模态已经打通引擎接口、模板存储和同步链路，接入对应采集设备与厂商 SDK 后仍需完成现场验收。
 
-**设备管理**：边缘设备接入审批、白名单 / 黑名单 / 静默名单，以及每台终端的在线状态和独立设置。
+> **项目定位**：工程实践与自用部署，按 Apache License 2.0 开源。默认配置面向受控网络，不宣称企业级安全加固；投入真实业务前，请完成安全评估、个人信息保护影响评估和现场验收。详见 [免责与使用条款](DISCLAIMER.md)。
 
-<img src="docs/screenshots/readme/web-devices.png" alt="设备管理" width="100%" />
+## 项目特点
 
-**端侧终端**：待机刷脸和通行结果在同一块屏上完成，考勤签到复用同一套界面，横屏大屏和 7 寸竖屏都能适配。
+- **端侧自治**：识别、开门、考勤都在本地完成；断网时业务不中断，事件进入 outbox，恢复后自动补传。
+- **九种模态，一套模板**：人脸是当前生产主链路，其余模态共享质量门控、特征存储、融合策略和同步通道，可按点位逐步启用。
+- **云边一致**：云端负责全局视图和跨设备协调，边缘保留本地决策；同字段冲突进入审计表，不直接覆盖现场数据。
+- **多端管理**：Web 后台、PWA、微信小程序、Android APK 和 MCP Agent 共用同一套服务端接口。
 
-<p>
-<img src="docs/screenshots/terminal/02-stage-pure-idle.png" alt="端侧待机" width="49%" />
-<img src="docs/screenshots/terminal/01-stage-hidden-pass.png" alt="端侧通行成功" width="49%" />
+## 目录
+
+- [项目特点](#项目特点)
+- [界面预览](#界面预览)
+- [核心能力](#核心能力)
+- [生物识别模态](#生物识别模态)
+- [系统架构](#系统架构)
+- [部署形态](#部署形态)
+- [快速开始](#快速开始)
+- [配置说明](#配置说明)
+- [项目结构](#项目结构)
+- [硬件与终端](#硬件与终端)
+- [接口与集成](#接口与集成)
+- [安全与合规](#安全与合规)
+- [上线前检查清单](#上线前检查清单)
+- [文档](#文档)
+- [贡献](#贡献)
+- [许可证](#许可证)
+- [致谢](#致谢)
+
+## 界面预览
+
+管理后台覆盖特征库、考勤、门禁、设备、名单、权限和系统状态；端侧终端覆盖待机、识别、通行结果、考勤和管理页。下面的截图使用演示数据，人员、设备和记录均为示例，设备标识已做脱敏处理。
+
+| 管理后台 | 设备管理 |
+| :---: | :---: |
+| <img src="docs/screenshots/readme/web-dashboard.png" alt="管理后台仪表盘" width="100%" /> | <img src="docs/screenshots/readme/web-devices.png" alt="设备管理" width="100%" /> |
+
+| 多模态引擎 | 记录查询 |
+| :---: | :---: |
+| <img src="docs/screenshots/readme/web-modality.png" alt="多模态模型可用性" width="100%" /> | <img src="docs/screenshots/readme/web-records.png" alt="记录查询" width="100%" /> |
+
+| 端侧待机（横屏） | 端侧考勤签到（横屏） |
+| :---: | :---: |
+| <img src="docs/screenshots/terminal/02-stage-pure-idle.png" alt="端侧待机" width="100%" /> | <img src="docs/screenshots/terminal/10-attendance-stage-checkin.png" alt="端侧考勤签到" width="100%" /> |
+
+<p align="center">
+  <img src="docs/screenshots/terminal/03-portrait-hidden-pass.png" alt="竖屏通行" width="42%" />
 </p>
 
-**多模态能力**：九种模态的引擎可用性一目了然，可按设备逐台配置采集硬件。
-
-<img src="docs/screenshots/readme/web-modality.png" alt="多模态模型可用性" width="100%" />
-
-**记录查询**：考勤、门禁、操作、系统四类日志统一检索，支持按人员、时间和设备筛选。
-
-<img src="docs/screenshots/readme/web-records.png" alt="记录查询" width="100%" />
-
-> 截图使用演示数据，人员、设备和记录均为示例；设备标识已做脱敏处理。
-
-## 这是什么
-
-Caos BioGuard 把门禁和考勤做进同一套系统：端侧负责采集、识别、活体和开门，后台负责特征库、通行记录、设备和权限。断网时端侧照常识别和开门，网络恢复后自动补传；多台端侧可以汇入同一个云端统一管理。
-
-人脸识别走本地推理，不依赖云服务；其余模态已经打通接口、模板存储和同步链路，接入对应采集设备与厂商 SDK 后仍需现场验收。
+端侧 UI 使用 PySide6 实现，同时适配横屏大屏和竖屏面板：横屏用于门岗、前台和桌面终端，竖屏用于窄边通道、7 寸门禁机和立式闸机。界面按“待机—识别—结果—复位”组织，通行成功、拒绝、活体失败和未注册人员都有明确的状态反馈；考勤签到与门禁通行复用同一套识别链路。
 
 ## 核心能力
 
-系统把一次通行拆成采集、识别、决策、执行和留痕五步：端侧负责取图和特征提取，做质量检查与活体判断，再按设备上配置的名单、时段和多因子策略决定是否开门；结果同时写入本地记录，网络可用时再同步到云端。考勤复用同一套识别结果，按班次和签到规则在本地判定，所以后台断线不会阻塞上下班打卡。
-
 | 能力 | 说明 |
 |---|---|
-| 识别 | 9 种模态单独或组合使用，支持质量自适应、多帧聚合与多模态融合 |
-| 通行 | 白名单 / 黑名单 / 分组 / 时段 / 多因子，识别通过联动门锁并记录事件 |
-| 考勤 | 签到签退、迟到早退、工时和班次，端侧离线判定，不依赖后台在线 |
-| 管理 | Web 后台管人员、模板、记录、设备、名单、权限和系统设置 |
-| 云边 | 多台端侧汇入一个云端，事件 outbox 补传，特征模板双向同步 |
-| 多端 | 手机 PWA、微信小程序、APK，AI Agent 通过 MCP 查询和操作 |
+| 多模态识别 | 9 种模态可单独或组合使用；统一质量门控、多帧聚合、分数融合和引擎故障容错，支持加权、任一通过、全部通过三种融合策略 |
+| 通行控制 | 白名单、黑名单、分组、时段、多因子规则；识别通过后联动继电器开门，或向 Wiegand26 控制器输出通行结果，并记录事件与拒绝原因 |
+| 考勤管理 | 签到、签退、迟到、早退、工时和班次；端侧按本地规则判定，后台断线不影响打卡，恢复后补传 |
+| 设备与边缘 | 设备接入审批、白名单/黑名单/静默名单、设备别名、逐台模态配置、远程参数下发和在线状态监测 |
+| 云边同步 | 本地事务写 outbox，HMAC-SHA256 签名，幂等键去重，指数退避与死信重放；模板走独立加密通道 |
+| 管理与审计 | Web 后台管人员、模板、记录、设备、名单、角色和系统设置；考勤/门禁/操作/系统日志统一检索 |
+| 多端接入 | 手机 PWA、微信小程序、Capacitor Android APK，以及通过 MCP 接入的 AI Agent |
+| 扩展能力 | 通知渠道、人脸存储后端、Agent 工具均通过插件注册；厂商 SDK 通过 adapters 统一为内部接口 |
 
-## 九种模态
+系统把一次通行拆成五个阶段：采集、识别、决策、执行和留痕。端侧负责采集与本地判定，云端负责全局视图和跨设备协同；两端都可以写，非冲突字段自动合并，同字段冲突进入 `conflict_audit` 由管理员裁决。
 
-九种模态共用一套特征模板、质量评估和比对接口，差别在采集方式、特征提取器和适用场景。人脸是默认主链路；声纹、指纹、虹膜、掌纹、静脉、步态、视网膜和签名可以按终端硬件单独启用，也可以在同一台设备上组合成多因子策略，例如人脸加指纹、人脸加声纹。模态越多，对采集条件和现场标定的要求越高，实际精度应以真机验收为准。
+## 生物识别模态
 
-| 模态 | 特征 / 引擎 | 典型场景 |
-|---|---|---|
-| 人脸 `face` | InsightFace 512 维特征，质量自适应 + 多帧聚合 | 门禁与考勤主链路 |
-| 声纹 `voiceprint` | MFCC 统计池化，可接 ECAPA-TDNN 深度嵌入 | 对讲、电话二次核验 |
-| 指纹 `fingerprint` | 方向场增强 + 细节点匹配，支持 500dpi 图像 | 指纹仪通行 |
-| 虹膜 `iris` | Daugman 定位 + Log-Gabor 相位编码，容忍旋转 | 高安全区域 |
-| 掌纹 `palmprint` | Gabor 竞争编码，支持 ±4 像素平移 | 非接触掌纹 / 掌静脉 |
-| 静脉 `vein` | Frangi 管状增强 + 多视角纹理 | 指静脉、掌静脉近红外 |
-| 步态 `gait` | GEI + HOG 步态特征 | 远距离、非配合通行 |
-| 视网膜 `retina` | 血管分割 + 密度 / 方向 / 分叉 / 盒维数 | 最高安全等级 |
-| 签名 `signature` | 静态笔迹 + 动态书写过程（速度 / 压力 / DTW） | 签字板、纸面扫描 |
+九种模态共用一套特征模板、质量评估、比对和同步接口，差异在采集方式、特征提取器和适用场景。人脸是默认主链路；其余模态可以按终端硬件单独启用，也可以在同一台设备上组合成多因子策略，例如人脸 + 指纹、人脸 + 声纹。
 
-> 人脸链路使用 InsightFace + ONNX Runtime 本地推理；其余模态已完成离线接口、模板存储和合成数据链路，真实精度需要接入对应硬件和厂商 SDK 后评估。
+| 模态 | 特征 / 引擎 | 采集输入 | 典型场景 | 状态 |
+|---|---|---|---|---|
+| 人脸 `face` | InsightFace 512 维特征，质量自适应 + 多帧聚合 | UVC 摄像头 | 门禁与考勤主链路 | 生产主链路 |
+| 声纹 `voiceprint` | MFCC 统计池化，可接 ECAPA-TDNN 深度嵌入 | WAV / 麦克风 | 对讲、电话二次核验 | 软件链路就绪 |
+| 指纹 `fingerprint` | 方向场增强 + 细节点匹配，支持 500 dpi | 指纹仪图像 | 指纹仪通行 | 软件链路就绪 |
+| 虹膜 `iris` | Daugman 定位 + Log-Gabor 相位编码，容忍旋转 | 近红外虹膜图像 | 高安全区域 | 软件链路就绪 |
+| 掌纹 `palmprint` | Gabor 竞争编码，支持 ±4 像素平移 | 掌纹 / 掌静脉图像 | 非接触掌纹通行 | 软件链路就绪 |
+| 静脉 `vein` | Frangi 管状增强 + 多视角纹理 | 近红外指静脉 / 掌静脉 | 指静脉、掌静脉门禁 | 软件链路就绪 |
+| 步态 `gait` | GEI + HOG 步态特征 | 步态视频 | 远距离、非配合通行 | 软件链路就绪 |
+| 视网膜 `retina` | 血管分割 + 密度 / 方向 / 分叉 / 盒维数 | 眼底图像 | 最高安全等级 | 软件链路就绪 |
+| 签名 `signature` | 静态笔迹 + 动态书写过程（速度 / 压力 / DTW） | 签字板 / 纸面扫描 | 签字确认、审批留痕 | 软件链路就绪 |
 
-## 架构
+> “软件链路就绪”表示引擎接口、模板存储、质量评估和同步链路已经可用，合成数据验证只证明软件路径可运行，不代表真实硬件精度。指纹、虹膜、掌纹、静脉、视网膜等模态需要真实采集设备和厂商 SDK，并完成现场标定与验收。
 
-运行时分为端侧、服务、多端和硬件四层。端侧是一个 PySide6 kiosk 进程，内部带本地 SQLite 和识别引擎，断网时仍能完成识别、开门和考勤；服务层用 Flask + Waitress，云端以 MySQL 汇总多台端侧的数据，单机部署也可以只用 SQLite。同步采用事件 outbox：端侧先把事件写进本地库，再按顺序补传，网络抖动不会直接丢记录。
+## 系统架构
 
-<img src="docs/architecture-diagram.svg" alt="系统架构" width="100%" />
+<img src="docs/architecture-diagram.svg" alt="Caos BioGuard 系统架构" width="100%" />
+
+系统按四层组织，所有端最终调用同一个生物识别服务层，避免在 Kiosk、Web 和移动端重复实现质量门控与比对逻辑。
 
 | 层 | 主要组件 | 职责 |
 |---|---|---|
-| 端侧 | PySide6 Kiosk、ONNX Runtime、SQLite | 采集、识别、活体、门锁控制、离线考勤 |
-| 服务 | Flask + Waitress、SQLite / MySQL | 模板与记录、设备审批、名单、云边同步 |
-| 多端 | PWA、微信小程序、APK、Agent（MCP） | 查询记录、采集特征、远程管理 |
-| 硬件 | 串口继电器、Wiegand26、门磁、出门按钮 | 开门动作与门状态回读 |
+| 端侧 | PySide6 Terminal、ONNX Runtime、SQLite、本地 outbox | 采集、质量评估、活体、识别、门锁控制、离线考勤 |
+| 服务 | Flask + Waitress、SQLite / MySQL、同步接收端 | 模板与记录、设备审批、名单、权限、云边同步、移动端 API |
+| 多端 | Web 后台、PWA、微信小程序、APK、Agent（MCP） | 查询、录入、远程管理、自动化编排 |
+| 硬件 | 串口继电器、Wiegand26、门磁、出门按钮、报警器 | 开门动作、门状态回读、异常告警 |
 
-## 部署
+一次人脸通行的典型数据流：
 
-部署由本机启用的服务决定，配置项只有一处：
+1. 端侧摄像头取流，检测人脸并做质量评估；质量不足时提示重新对准，不进入比对。
+2. 活体检测与特征提取在本地完成，生成 512 维特征。
+3. 生物识别服务在本地模板库中做 1:N 比对，按阈值和融合策略给出通过/拒绝。
+4. 通过后写入本地业务记录和 `sync_outbox`，同一事务提交，避免“开了门但没记录”。
+5. 端侧调用硬件抽象层开门；网络可用时，后台线程按顺序把事件推送到云端。
+6. 云端验签、按幂等键去重并入库；冲突字段进入审计表，不覆盖现场数据。
+
+云边同步的关键机制：
+
+- **Outbox**：业务写入与事件入队在同一个 SQLite 事务中完成，断网只累积，不阻塞 UI。
+- **完整性**：请求携带 `X-Caos-Device`、`X-Caos-Timestamp` 和 HMAC-SHA256 签名，时间戳允许 ±300 秒偏移。
+- **幂等**：每条事件有 `idempotency_key`，云端唯一索引去重，超时重试不会产生重复考勤。
+- **退避与死信**：指数退避叠加抖动，超过最大重试次数标记为 `dead`，保留在 outbox 供人工重放。
+- **模板边界**：事件 payload 不含原始生物特征模板；模板同步走独立的 Fernet + 设备公钥加密通道。
+
+## 部署形态
+
+部署由本机启用的服务决定，配置项集中在 `[Deployment]`：
 
 ```ini
 [Deployment]
 services = cloud,edge
 ```
 
-三种取值对应三种常见落地方式：只开 `cloud`，后台放在服务器或云主机，端侧另机部署；只开 `edge`，单台终端独立运行，适合先做试点；`cloud,edge` 让一台机器同时承担两个角色，适合单机演示或小型点位。无论哪种方式，全局云端只有一个，端侧可以有多台。
+| 形态 | `services` | 运行内容 | 适用场景 |
+|---|---|---|---|
+| 仅云端 | `cloud` | Flask + Waitress、全局库、同步接收、移动端 API，无终端 UI | 机房服务器、云主机，多台边缘汇入 |
+| 仅边缘 | `edge` | PySide6 终端 + 本地后台 + 本地 SQLite | 单点门禁、临时工地、无外网场景 |
+| 同机兼任 | `cloud,edge` | 上述两者同机，云端调用走回环 | 单机一体机、PoC、小型点位 |
+| 混合部署 | 主机器 `cloud,edge`，其余 `edge` | 一个云端 + 多台边缘，各自本地自治 | 园区、多入口、跨楼栋 |
 
-| 取值 | 角色 |
+全局云端始终只有一个，可以接多台边缘；不要在多台机器上同时写 `services=cloud`。边缘即使配置了远程云端，断网时仍按本地库运行，事件进入 outbox，恢复后补传。
+
+常用端口：
+
+| 端口 | 用途 |
 |---|---|
-| `cloud` | 云端后台：主库、记录汇总、同步接收、多终端管理，无终端 UI |
-| `edge` | 端侧：终端 UI + 本地库 + 本地后台，断网可离线通行与考勤 |
-| `cloud,edge` | 单机：同一台机器兼任云端和端侧 |
+| `6100` | Web 管理后台、`/api/health`、同步接收端和移动端 API |
+| `6101` | 边缘容器内的本地后台（仅容器化边缘） |
+| `3306` | MySQL，默认只在 Compose 内部网络暴露，不发布到宿主机 |
 
-全局云端始终只有一个，可以接多台端侧。启动前可用 `python deployment.py` 校验配置。完整步骤见[从零部署与使用指南](docs/小白部署与使用指南.md)，文件与端口边界见[部署模式说明](docs/deployment-modes.md)。
+启动前建议先校验配置：
+
+```bash
+python deployment.py
+```
+
+输出会给出 `services`、`cloud_enabled`、`sync_endpoint` 和当前能力集合；运行态可以用 `GET /api/health` 交叉确认。
 
 ## 快速开始
+
+### 环境要求
+
+- Python 3.10+，64 位系统；Windows 10/11、Linux x86_64 或 ARM64 单板机。
+- 边缘端建议 4 核 CPU、4 GB 内存起步；真实人脸 + 终端 UI + 本地后台建议 8 GB。
+- 云端 2 核 / 4 GB 可启动，多人使用或多边缘汇入建议 4 核 / 8 GB。
+- 人脸推理默认走 CPU，不要求独立显卡；边缘需要 UVC 摄像头和显示设备。
+- 可选：MySQL 8.0（云端大库）、Docker + Compose（容器部署）、串口继电器 / Wiegand26 控制器。
+
+### 方式一：Docker 部署云端
+
+```bash
+cp .env.example .env
+# 修改 .env 中的 MySQL 密码、CAOS_* 密钥和 Fernet key
+docker compose up -d --build web
+```
+
+默认只绑定 `127.0.0.1:6100`；需要局域网访问时，把 `.env` 里的 `WEB_BIND_ADDRESS` 改为 `0.0.0.0`，并配置防火墙或反向代理。MySQL 不向宿主机发布 3306，Web 容器通过内部网络访问。
+
+### 方式二：源码部署
 
 Windows PowerShell：
 
@@ -126,7 +206,7 @@ python deploy\start.py --check
 python deploy\start.py
 ```
 
-Linux / 树莓派：
+Linux / Raspberry Pi：
 
 ```bash
 python3 -m venv .venv
@@ -137,30 +217,159 @@ python deploy/start.py --check
 python deploy/start.py
 ```
 
-首次启动会生成 `cloud.ini` 和 `edge.ini`，默认 `services=cloud,edge`。`install.py` 负责安装项目依赖，`start.py --check` 先做配置和端口自检，确认无误后再由 `start.py` 拉起服务；启动时读取本机的两个配置文件，按 `services` 的取值决定角色。生产环境请替换默认 token、HMAC secret 和管理员 PIN，公网访问启用 HTTPS。
+首次启动会生成 `cloud.ini` 和 `edge.ini`，默认 `services=cloud,edge`。`install.py` 安装依赖，`start.py --check` 做配置与端口预检，`start.py` 按 `services` 拉起对应进程。
 
-**容器与打包**：云端可用 `docker compose up -d --build web` 启动；Windows 端侧用 `packaging/build_windows.ps1` 构建可执行文件、`packaging/build_installer.ps1` 生成安装包。详见 [Docker 与 CI](docs/docker-cicd.md)。
+### 首次登录
 
-## 硬件联动
+首次启动且 `[WebAdmin]` 的 `Token` / `Salt` 为空时，系统会随机生成管理员密码并打印到日志：
 
-`hardware/` 提供仿真继电器、串口继电器、Wiegand26 编码、门磁、出门按钮和报警器抽象。没有硬件时可用仿真模式联调，识别通过后自动触发开门命令。配置与接线说明见[硬件端设计说明](docs/hardware-design.md)。
+```text
+WEB ADMIN INITIAL PASSWORD: <generated-password>
+```
+
+配置文件只保存哈希，不能从 `cloud.ini` 读回明文。迁移机器时 `Token` / `Salt` 会一起迁移，不会重新生成密码。生产环境请立即替换默认 token、HMAC secret、终端管理员 PIN，并为公网访问启用 HTTPS。
+
+### 验证
+
+```bash
+curl http://127.0.0.1:6100/api/health
+python deployment.py
+```
+
+`/api/health` 返回实际运行的服务、版本和 `services`；`deployment.py` 只读配置。两者一致，才说明当前机器确实在跑目标角色。
+
+## 配置说明
+
+| 文件 | 用途 |
+|---|---|
+| `cloud.ini` | 云端角色：MySQL / S3、WebAdmin、同步接收、开放端口 |
+| `edge.ini` | 边缘角色：设备 ID、摄像头、硬件、本地库、同步 endpoint |
+
+两个文件都由首次启动生成，已加入 `.gitignore`，不应提交真实密钥。常用配置节：
+
+| 配置节 | 主要用途 |
+|---|---|
+| `[Deployment]` | `services=cloud/edge/cloud,edge`、`cloud_id`、网络范围 |
+| `[Cloud]` | 是否连接远程云端，以及 MySQL / S3 的启用状态 |
+| `[Sync]` | `endpoint`、`secret`、`device_id`、批量大小与重试参数 |
+| `[Hardware]` | `simulator` / `serial` 模式、继电器指令、Wiegand26、开门时长 |
+| `[WebAdmin]` | 监听地址与端口、API token、CORS 白名单 |
+| `[Security]` | 模板加密 Fernet key、Flask secret |
+| `[MySQL]` / `[S3]` | 云端主库与对象存储 |
+| `[Kiosk]` / `[Terminal]` | 摄像头、阈值、活体模式、终端管理员 PIN |
+
+容器部署可以直接用环境变量注入密钥，完整键名见 [`.env.example`](.env.example)；各配置节的默认值与说明见 [`deploy/config.docker.ini.example`](deploy/config.docker.ini.example)。
+
+## 项目结构
+
+```text
+CaosBioGuard/
+├─ sideUI/
+│  ├─ terminal/          # 生产端侧 UI（PySide6）
+│  └─ kiosk/             # 演示 / 联调 UI
+├─ web_admin/            # Flask 管理后台、Biometrics / Mobile / Agent API
+├─ biometrics/
+│  ├─ engines/           # 9 种模态的识别引擎
+│  ├─ adapters/          # 厂商 SDK 适配层
+│  ├─ plugins/           # 引擎插件加载与清单
+│  ├─ service.py         # 注册、验证、多因子认证
+│  ├─ fusion.py          # 分数融合（weighted / any / all）
+│  ├─ liveness.py        # 活体检测
+│  ├─ store.py           # 加密模板存储
+│  └─ sync.py            # Outbox、HMAC、重试与死信
+├─ hardware/             # 继电器、Wiegand26、门磁、出门按钮、报警器
+├─ x2000/                # X2000 人脸 / 掌静脉模组串口协议
+├─ agent_tools/          # MCP 与 Agent 工具层
+├─ mobile/               # PWA、小程序、Capacitor Android
+├─ deploy/               # install / start / launch、Dockerfile、systemd
+├─ models/               # InsightFace / YuNet ONNX 模型
+├─ requirements/         # edge / web / build / vendor 分角色依赖
+├─ docs/                 # 架构、部署、同步、API、硬件文档
+├─ tests/                # pytest 测试
+├─ cloud.ini / edge.ini  # 本机配置（首次启动生成，gitignore）
+└─ dd/ logs/             # 运行时数据与日志（每台机器独立）
+```
+
+代码不按角色分叉：所有机器拉取同一份仓库，靠 `services` 决定启动哪些进程。`dd/`、`logs/`、`cloud.ini`、`edge.ini` 属于机器本地状态，不要用网络盘共享。
+
+## 硬件与终端
+
+`hardware/` 提供统一的硬件抽象：仿真继电器、串口 / USB 继电器、Wiegand26 编码、门磁、出门按钮和报警器。没有真实门锁时，可以把 `[Hardware] mode` 设为 `simulator` 做端到端联调；识别通过后会触发开门命令并记录事件，但不会产生真实电气动作。
+
+端侧终端基于 PySide6，支持：
+
+- 横屏大屏、竖屏、7 寸屏和紧凑布局，按屏幕尺寸自动切换信息密度。
+- 待机、识别、通行结果、考勤签到 / 签退、管理页和授权弹窗。
+- 本地 SQLite、本地模板、离线考勤和同步状态指示。
+- 可选 X2000 人脸 / 掌静脉模组，通过 UART 接入；摄像头、继电器和门磁仍由本机管理。
+
+接线、串口参数、Wiegand26 时序和现场安装要求见[硬件端设计说明](docs/hardware-design.md)与[终端部署](docs/terminal-deployment.md)。
+
+## 接口与集成
+
+| 接口 | 路径 | 说明 |
+|---|---|---|
+| 健康检查 | `GET /api/health` | 运行服务、版本、`services`，无需登录 |
+| 多生物特征 | `/api/biometrics/*` | 模态规格、主体、质量评估、注册、1:N 验证 |
+| 云边同步 | `POST /api/sync/events` | HMAC 验签、幂等入库；`GET /api/sync/stats` 查看统计 |
+| 移动端 | `/api/mobile/*` | PWA、小程序和 APK 的人员、记录、采集接口 |
+| Agent MCP | `POST /api/agent/mcp` | Stateless JSON，支持 Claude Desktop、Cursor、Dify 等 MCP 客户端 |
+| 设备与摄像头 | `/api/device_*`、`/api/edge/*` | 设备详情、远程设置、边缘摄像头预览与参数下发 |
+
+多生物特征 API 使用管理员 session，或请求头 `Authorization: Bearer <[WebAdmin] token>`；也接受 `X-Auth-Token`。人脸模态继续使用 `/faces` 与 `/api/face_compare`，避免和通用 `/api/biometrics/enroll|verify` 双写。完整请求格式见[多模态 API](docs/biometrics-api.md)。
+
+移动端包含 PWA、微信小程序和 Capacitor Android 工程；小程序真机上线需要 AppID、HTTPS 域名和合法服务器域名。Agent 工具层同时提供 JSON Schema 工具清单和 MCP 适配，插件可以注册通知渠道、人脸存储后端和 Agent 工具。
+
+## 安全与合规
+
+生物特征属于敏感个人信息，系统按“默认加密、最小暴露、可审计”设计：
+
+- **模板加密**：`biometrics/store.py` 强制加密写入，未配置 Fernet key 时拒绝明文落盘；采集样本同样加密，并保留“当前 + 上一版”两个版本。
+- **传输完整性**：云边同步使用 HMAC-SHA256 签名、时间戳窗口和幂等键；生产环境应全链路 HTTPS，内网也不建议关闭签名。
+- **身份与权限**：后台支持密码 / 人脸登录和管理员角色；终端有管理员 PIN；首次管理员密码随机生成，数据库中只存哈希。
+- **设备边界**：边缘接入需要审批，支持白名单、黑名单和静默名单；云端不直接修改边缘文件，跨端动作走 `sync_commands` 并等待 ack。
+- **同意与审计**：`biometrics/consent.py` 记录生物识别单独同意与撤回；操作日志、通行记录和同步死信均可追溯。
+- **密钥管理**：`cloud.ini`、`edge.ini`、`.env` 不应入库；生产密钥优先放环境变量、系统密钥库或容器 secret。
+
+部署方需要自行确认采集告知、单独同意、最小必要、保存期限、访问控制和跨境传输等要求，具体参考[同意与个人信息保护影响评估](docs/consent-and-pia.md)和[免责与使用条款](DISCLAIMER.md)。
+
+## 上线前检查清单
+
+- [ ] 替换默认 `[WebAdmin]` token / salt、HMAC secret、终端管理员 PIN。
+- [ ] 配置独立的 Fernet key，并验证模板与采集样本均为密文。
+- [ ] 公网或跨网访问启用 HTTPS、反向代理和访问控制；管理后台不要直接暴露到公网。
+- [ ] 配置 MySQL 备份、日志轮转、磁盘监控和 NTP 时间同步，并做一次恢复演练。
+- [ ] 对启用的每种模态做真实设备验收；非人脸模态不要只凭合成数据上线。
+- [ ] 评估活体检测能力，高风险场景增加专用 PAD、双目或 3D 防伪设备。
+- [ ] 完成继电器、门磁、出门按钮和断电/断网失败策略的现场测试。
+- [ ] 小程序准备 AppID、HTTPS 域名和合法服务器域名；APK 配置正确的 API 地址。
+- [ ] 完成隐私告知、单独同意、保存期限和删除机制；必要时开展 PIA。
+- [ ] 强电接线、消防联动和现场安装由具备资质的人员实施。
 
 ## 文档
 
 | 主题 | 入口 |
 |---|---|
-| 部署与使用 | [从零部署与使用指南](docs/小白部署与使用指南.md) · [环境安装](docs/environment-setup.md) · [运行模式](docs/run-modes.md) · [应用说明](docs/application-guide.md) |
-| 端侧终端 | [终端 UI](docs/terminal-ui.md) · [终端选型](docs/terminal-ui-selection.md) · [终端部署](docs/terminal-deployment.md) · [硬件设计](docs/hardware-design.md) |
-| 云边与服务 | [云边同步协议](docs/cloud-edge-sync.md) · [部署模式](docs/deployment-modes.md) · [Web 服务端](web_admin/README.md) |
-| 开发与集成 | [架构说明](docs/architecture.md) · [多模态 API](docs/biometrics-api.md) · [Agent 部署](docs/agent-deployment.md) · [插件 SDK](docs/plugin-sdk.md) |
+| 部署与使用 | [从零部署与使用指南](docs/小白部署与使用指南.md) · [环境安装](docs/environment-setup.md) · [部署要求](docs/deployment-requirements.md) · [部署模式](docs/deployment-modes.md) |
+| 架构与同步 | [架构说明](docs/architecture.md) · [云边同步协议](docs/cloud-edge-sync.md) · [同步架构](docs/sync-architecture.md) |
+| 端侧与硬件 | [终端 UI](docs/terminal-ui.md) · [终端选型](docs/terminal-ui-selection.md) · [终端部署](docs/terminal-deployment.md) · [硬件设计](docs/hardware-design.md) |
+| 接口与扩展 | [多模态 API](docs/biometrics-api.md) · [Agent 部署](docs/agent-deployment.md) · [插件 SDK](docs/plugin-sdk.md) |
+| 运维与发布 | [Docker 与 CI](docs/docker-cicd.md) · [发布指南](docs/release-guide.md) · [Web 服务端](web_admin/README.md) |
+| 安全与合规 | [同意与 PIA](docs/consent-and-pia.md) · [安全策略](.github/SECURITY.md) · [免责声明](DISCLAIMER.md) |
 
-## 能力边界
+## 贡献
 
-- 非人脸模态的合成数据验证只证明软件链路可运行，不代表真实硬件精度；指纹、虹膜、掌纹、静脉、视网膜需要真实采集设备和厂商 SDK。
-- 启发式活体不能替代专用 PAD 模型、双目或 3D 防伪设备。
-- 仿真继电器不会产生真实开门动作，生产前必须完成真机验收。
-- 小程序真机上线需要 AppID、HTTPS 域名和合法服务器域名；强电接线、消防联动和现场安装应由具备资质的人员实施。
+欢迎提交 Issue 和 Pull Request。新增功能建议先开 Issue 讨论边界和接口，避免在未对齐的情况下投入大量实现。
 
-## 许可
+- 提交前运行 `pytest -q`，确保现有测试通过；涉及部署、同步或硬件抽象的改动，请补充对应测试或验收说明。
+- 提交 Pull Request 即表示同意 [CLA](CLA.md)；请在 PR 中回复：`I have read the CLA Document and I hereby sign the CLA`。
+- 安全漏洞不要公开提 Issue，按[安全策略](.github/SECURITY.md)中的方式私密报告。
+- 文档、接线说明和现场验收记录同样欢迎补充。
 
-Apache License 2.0，见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。使用前请阅读[免责与使用条款](DISCLAIMER.md)。
+## 许可证
+
+本项目采用 [Apache License 2.0](LICENSE)。分发或修改时请保留 [NOTICE](NOTICE) 中的版权与商标声明，并在使用前阅读[免责与使用条款](DISCLAIMER.md)。"Caos BioGuard" 名称和 Logo 未经书面授权不得用于商业宣传或暗示官方背书。
+
+## 致谢
+
+感谢 InsightFace、ONNX Runtime、PySide6 / Qt、Flask / Waitress、Capacitor 等开源项目，以及所有参与测试、部署和问题反馈的贡献者。

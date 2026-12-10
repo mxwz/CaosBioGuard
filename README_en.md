@@ -1,100 +1,145 @@
 <div align="center">
 
-<img src="logo.png" alt="Caos BioGuard" width="120" />
+<img src="logo.png" alt="Caos BioGuard" width="112" />
 
 # Caos BioGuard
 
-**Multi-Biometric Access Control & Attendance**
+**Multi-biometric access control and attendance for on-site deployments**
 
-9 biometric modalities · Offline edge recognition · Cloud-edge sync · Web / mobile / agent management
+9 biometric modalities · Offline edge operation · Cloud-edge sync · Web / mobile / agent management
 
-[![Python](https://img.shields.io/badge/python-3.10%2B-blue?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![Flask](https://img.shields.io/badge/flask-%23000.svg?style=for-the-badge&logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
-[![PySide6](https://img.shields.io/badge/PySide6-41CD52?style=for-the-badge&logo=qt&logoColor=white)](https://www.qt.io/)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue?style=for-the-badge)](LICENSE)
+[![CI](https://github.com/mxwz/CaosBioGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/mxwz/CaosBioGuard/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Flask](https://img.shields.io/badge/Flask-3.x-000000?logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
+[![PySide6](https://img.shields.io/badge/PySide6-6.6%2B-41CD52?logo=qt&logoColor=white)](https://doc.qt.io/qtforpython/)
+[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/compose/)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-[**简体中文**](README.md) | [**English**](README_en.md)
+[**简体中文**](README.md) · [**English**](README_en.md) · [Deployment guide](docs/beginner-deployment-and-usage-guide_en.md) · [Architecture](docs/architecture_en.md)
 
 </div>
 
+---
+
+Caos BioGuard is an access control and attendance platform for sites such as campuses, construction sites, server rooms, and laboratories. It combines biometric capture, quality assessment, liveness detection, 1:N matching, door control, attendance rules, device management, and cloud-edge synchronization in one codebase. The edge handles real-time recognition and unlocking; the cloud maintains the global people and template view, device enrollment, record aggregation, permissions, and audit. When the network is unavailable, the edge keeps operating locally and backfills events through an outbox once connectivity returns.
+
+The project uses a **single codebase with role-based runtime configuration**. The same source can run as cloud only, edge only, or both on one machine; the role is selected by `[Deployment] services` rather than maintained as separate branches. Face recognition runs locally with InsightFace + ONNX Runtime and does not depend on a public cloud. The other eight modalities already have engine interfaces, template storage, and sync paths; production accuracy still requires the matching capture hardware and vendor SDK, followed by on-site acceptance.
+
+> **Project scope**: an engineering and self-hosted deployment project released under Apache License 2.0. The default configuration targets controlled networks and does not claim enterprise-grade hardening. Before using it in a real business, complete a security review, a privacy impact assessment, and on-site acceptance. See the [disclaimer](DISCLAIMER_en.md).
+
+## Highlights
+
+- **Edge autonomy**: recognition, door control, and attendance run locally. An outage does not stop operations; events queue in the outbox and backfill when connectivity returns.
+- **Nine modalities, one template store**: face is the current production path; the other modalities share the quality gate, feature storage, fusion policies, and sync channel, so they can be enabled site by site.
+- **Cloud-edge consistency**: the cloud owns the global view and cross-device coordination while the edge keeps local decisions. Same-field conflicts go to an audit table instead of overwriting live data.
+- **Multi-client management**: web console, PWA, WeChat mini program, Android APK, and MCP agents share the same service APIs.
+
+## Contents
+
+- [Highlights](#highlights)
+- [Screens](#screens)
+- [Capabilities](#capabilities)
+- [Biometric modalities](#biometric-modalities)
+- [Architecture](#architecture)
+- [Deployment topologies](#deployment-topologies)
+- [Quick start](#quick-start)
+- [Configuration](#configuration)
+- [Project layout](#project-layout)
+- [Hardware and terminal](#hardware-and-terminal)
+- [APIs and integrations](#apis-and-integrations)
+- [Security and compliance](#security-and-compliance)
+- [Production checklist](#production-checklist)
+- [Documentation](#documentation)
+- [Contributing](#contributing)
+- [License](#license)
+- [Acknowledgements](#acknowledgements)
+
 ## Screens
 
-**Admin console**: template gallery, today's attendance, access events, and terminal status at a glance.
+The admin console covers the template gallery, attendance, access events, devices, lists, permissions, and system status. The edge terminal covers standby, recognition, access result, attendance, and admin pages. The screenshots below use demo data; people, devices, and records are examples, and device identifiers are redacted.
 
-<img src="docs/screenshots/readme/web-dashboard.png" alt="Admin dashboard" width="100%" />
+| Admin dashboard | Device management |
+| :---: | :---: |
+| <img src="docs/screenshots/readme/web-dashboard.png" alt="Admin dashboard" width="100%" /> | <img src="docs/screenshots/readme/web-devices.png" alt="Device management" width="100%" /> |
 
-**Device management**: edge enrollment approval, white / black / silent lists, per-terminal online status and settings.
+| Modality availability | Record search |
+| :---: | :---: |
+| <img src="docs/screenshots/readme/web-modality.png" alt="Modality availability" width="100%" /> | <img src="docs/screenshots/readme/web-records.png" alt="Record search" width="100%" /> |
 
-<img src="docs/screenshots/readme/web-devices.png" alt="Device management" width="100%" />
+| Terminal standby (landscape) | Attendance check-in (landscape) |
+| :---: | :---: |
+| <img src="docs/screenshots/terminal/02-stage-pure-idle.png" alt="Terminal standby" width="100%" /> | <img src="docs/screenshots/terminal/10-attendance-stage-checkin.png" alt="Attendance check-in" width="100%" /> |
 
-**Edge terminal**: standby and access result on one screen; attendance reuses the same layout, and the UI scales from landscape displays to 7-inch portrait panels.
-
-<p>
-<img src="docs/screenshots/terminal/02-stage-pure-idle.png" alt="Terminal standby" width="49%" />
-<img src="docs/screenshots/terminal/01-stage-hidden-pass.png" alt="Access granted" width="49%" />
+<p align="center">
+  <img src="docs/screenshots/terminal/03-portrait-hidden-pass.png" alt="Access granted on a portrait terminal" width="42%" />
 </p>
 
-**Nine modalities**: engine availability for every modality, with per-device capture hardware configuration.
-
-<img src="docs/screenshots/readme/web-modality.png" alt="Modality availability" width="100%" />
-
-**Record search**: attendance, access, operation, and system logs in one place, filtered by person, time, or device.
-
-<img src="docs/screenshots/readme/web-records.png" alt="Record search" width="100%" />
-
-> Screenshots use demo data. People, devices, and records are examples, and device identifiers are redacted.
-
-## What it is
-
-Caos BioGuard brings access control and attendance into one system. The edge handles capture, recognition, liveness, and door control; the backend manages people, biometric templates, records, devices, and permissions. When the network is down the edge keeps recognizing and unlocking, then backfills events once connectivity returns. Multiple edge terminals can report to a single cloud.
-
-Face recognition runs local inference and does not depend on a cloud service. The other modalities ship with working interfaces, template storage, and sync paths; production accuracy requires the matching capture hardware and vendor SDK.
+The terminal UI is built with PySide6 and adapts to both landscape displays and portrait panels: landscape for gatehouses, reception desks, and desktop terminals; portrait for narrow lanes, 7-inch access terminals, and floor-standing turnstiles. It follows a standby → recognition → result → reset flow, with explicit states for granted, denied, liveness failure, and unregistered users. Attendance check-in and check-out reuse the same recognition pipeline as access control.
 
 ## Capabilities
 
-A pass is organized as five steps: capture, recognition, decision, action, and audit. The edge captures the image or feature, checks quality and liveness, then applies the device's lists, time windows, and multi-factor policy to decide whether to unlock. The result is written to the local database and synced to the cloud when connectivity is available. Attendance reuses the same recognition result and is decided on the edge against shifts and check-in rules, so a backend outage does not block clock-in.
-
 | Capability | Description |
 |---|---|
-| Recognition | Nine modalities used alone or combined, with quality adaptation, multi-frame aggregation, and fusion |
-| Access | White / black / group / time-window / multi-factor rules, door unlock on match, event logging |
-| Attendance | Check-in and check-out, late/early rules, worked hours, shifts, decided offline on the edge |
-| Management | Web console for people, templates, records, devices, lists, permissions, and system settings |
-| Cloud-edge | Many terminals to one cloud, event outbox backfill, bidirectional template sync |
-| Clients | Mobile PWA, WeChat mini program, APK, and an AI agent over MCP |
+| Multi-modal recognition | Nine modalities, alone or combined; shared quality gate, multi-frame aggregation, score fusion, and engine fault tolerance; weighted, any-pass, and all-pass policies |
+| Access control | White / black / group / time-window / multi-factor rules; relay unlock or Wiegand26 controller output on match; event and rejection reasons recorded |
+| Attendance | Check-in, check-out, late/early rules, worked hours, and shifts; decided on the edge, so a backend outage does not block clock-in |
+| Devices and edge | Enrollment approval, white / black / silent lists, device aliases, per-device modality configuration, remote settings, and online status |
+| Cloud-edge sync | Transactional outbox, HMAC-SHA256 signatures, idempotency keys, exponential backoff, dead-letter replay, and a separate encrypted template channel |
+| Management and audit | Web console for people, templates, records, devices, lists, roles, and settings; unified search across attendance, access, operation, and system logs |
+| Clients | Mobile PWA, WeChat mini program, Capacitor Android APK, and AI agents over MCP |
+| Extensibility | Plugin registry for notification channels, face storage backends, and agent tools; vendor SDKs normalized through adapters |
 
-## Nine modalities
+A pass is organized into five stages: capture, recognition, decision, action, and audit. The edge owns capture and local decisions; the cloud owns the global view and cross-device coordination. Both sides can write; non-conflicting fields merge automatically, and same-field conflicts go to `conflict_audit` for administrator review.
 
-All nine modalities share one template store, quality assessment, and comparison interface; they differ in capture method, feature extractor, and suitable scene. Face is the default path. Voiceprint, fingerprint, iris, palmprint, vein, gait, retina, and signature can be enabled per terminal, or combined into a multi-factor policy such as face plus fingerprint or face plus voiceprint. More modalities mean stricter capture conditions and on-site calibration; real accuracy should be confirmed on the target hardware.
+## Biometric modalities
 
-| Modality | Features / engine | Typical use |
-|---|---|---|
-| Face `face` | InsightFace 512-d embedding, quality adaptation + multi-frame aggregation | Primary access and attendance |
-| Voiceprint `voiceprint` | MFCC statistics pooling, optional ECAPA-TDNN embeddings | Intercom and phone re-verification |
-| Fingerprint `fingerprint` | Orientation-field enhancement + minutiae matching, 500 dpi | Fingerprint reader access |
-| Iris `iris` | Daugman localization + Log-Gabor phase coding, rotation tolerant | High-security areas |
-| Palmprint `palmprint` | Gabor competitive coding, ±4 px shift tolerant | Contactless palmprint / palm vein |
-| Vein `vein` | Frangi vessel enhancement + multi-view texture | Finger and palm vein under NIR |
-| Gait `gait` | GEI + HOG gait features | Long-range, non-cooperative passage |
-| Retina `retina` | Vessel segmentation + density / orientation / bifurcation / box-counting | Highest security tier |
-| Signature `signature` | Static handwriting + dynamic process (speed / pressure / DTW) | Signature pads and paper scans |
+All nine modalities share one template store, quality assessment, comparison interface, and sync path. They differ in capture method, feature extractor, and suitable scene. Face is the default path; the others can be enabled per terminal or combined into a multi-factor policy such as face + fingerprint or face + voiceprint.
 
-> Face runs on InsightFace + ONNX Runtime locally. The other modalities have working offline interfaces, template storage, and synthetic-data pipelines; real-world accuracy must be evaluated after connecting the matching hardware and vendor SDK.
+| Modality | Features / engine | Capture input | Typical use | Status |
+|---|---|---|---|---|
+| Face `face` | InsightFace 512-d embedding, quality adaptation + multi-frame aggregation | UVC camera | Primary access and attendance | Production path |
+| Voiceprint `voiceprint` | MFCC statistics pooling, optional ECAPA-TDNN embeddings | WAV / microphone | Intercom and phone re-verification | Software path ready |
+| Fingerprint `fingerprint` | Orientation-field enhancement + minutiae matching, 500 dpi | Fingerprint reader image | Fingerprint access | Software path ready |
+| Iris `iris` | Daugman localization + Log-Gabor phase coding, rotation tolerant | NIR iris image | High-security areas | Software path ready |
+| Palmprint `palmprint` | Gabor competitive coding, ±4 px shift tolerant | Palmprint / palm-vein image | Contactless palm access | Software path ready |
+| Vein `vein` | Frangi vessel enhancement + multi-view texture | NIR finger / palm vein | Finger-vein and palm-vein access | Software path ready |
+| Gait `gait` | GEI + HOG gait features | Gait video | Long-range, non-cooperative passage | Software path ready |
+| Retina `retina` | Vessel segmentation + density / orientation / bifurcation / box-counting | Fundus image | Highest security tier | Software path ready |
+| Signature `signature` | Static handwriting + dynamic process (speed / pressure / DTW) | Signature pad / paper scan | Sign-off and approval trails | Software path ready |
+
+> “Software path ready” means the engine interface, template storage, quality assessment, and sync path are implemented. Synthetic-data validation proves the software path, not real hardware accuracy. Fingerprint, iris, palmprint, vein, and retina require real capture devices and vendor SDKs, followed by on-site calibration and acceptance.
 
 ## Architecture
 
-The runtime has four layers: edge, service, clients, and hardware. The edge is a PySide6 kiosk process with a local SQLite database and recognition engines; it keeps recognizing, unlocking, and recording attendance when the network is down. The service layer runs Flask + Waitress; the cloud aggregates multiple edge terminals in MySQL, while a single-machine deployment can stay on SQLite. Sync uses an event outbox: the edge writes each event locally first and backfills in order, so a flaky network does not silently drop records.
+<img src="docs/architecture-diagram_en.svg" alt="Caos BioGuard architecture" width="100%" />
 
-<img src="docs/architecture-diagram_en.svg" alt="System architecture" width="100%" />
+The system is organized into four layers. Every client ultimately calls the same biometric service layer, so the kiosk, web console, and mobile clients do not reimplement quality gates or matching logic.
 
 | Layer | Main components | Responsibility |
 |---|---|---|
-| Edge | PySide6 kiosk, ONNX Runtime, SQLite | Capture, recognition, liveness, door control, offline attendance |
-| Service | Flask + Waitress, SQLite / MySQL | Templates and records, device approval, lists, cloud-edge sync |
-| Clients | PWA, WeChat mini program, APK, Agent (MCP) | Record lookup, biometric capture, remote management |
-| Hardware | Serial relay, Wiegand26, door sensor, exit button | Unlock actions and door-state feedback |
+| Edge | PySide6 terminal, ONNX Runtime, SQLite, local outbox | Capture, quality assessment, liveness, recognition, door control, offline attendance |
+| Service | Flask + Waitress, SQLite / MySQL, sync receiver | Templates and records, device approval, lists, permissions, cloud-edge sync, mobile API |
+| Clients | Web console, PWA, WeChat mini program, APK, Agent (MCP) | Queries, enrollment, remote management, automation |
+| Hardware | Serial relay, Wiegand26, door sensor, exit button, alarm | Unlock actions, door-state feedback, alerts |
 
-## Deployment
+A typical face access flow:
+
+1. The edge camera captures a frame; face detection and quality assessment run locally. Low-quality frames are rejected before matching.
+2. Liveness detection and feature extraction produce a 512-d embedding on the edge.
+3. The biometric service performs 1:N matching against the local template store and applies the threshold and fusion policy.
+4. On success, the business record and `sync_outbox` entry are committed in one local transaction, so an unlock cannot happen without a record.
+5. The edge calls the hardware abstraction to unlock; a background thread pushes events to the cloud when connectivity is available.
+6. The cloud verifies the signature, deduplicates by idempotency key, and stores the event. Conflicting fields go to the audit table instead of overwriting local data.
+
+Key cloud-edge mechanisms:
+
+- **Outbox**: the business write and event enqueue share one SQLite transaction; offline mode accumulates events without blocking the UI.
+- **Integrity**: requests carry `X-Caos-Device`, `X-Caos-Timestamp`, and an HMAC-SHA256 signature; the timestamp window is ±300 seconds.
+- **Idempotency**: each event has an `idempotency_key` with a unique index in the cloud, so retries do not duplicate attendance.
+- **Backoff and dead letters**: exponential backoff with jitter; events beyond the retry limit are marked `dead` and kept for manual replay.
+- **Template boundary**: event payloads do not contain raw biometric templates; template sync uses a separate Fernet + device-public-key channel.
+
+## Deployment topologies
 
 Deployment is defined by the services enabled on the machine, in one config block:
 
@@ -103,17 +148,52 @@ Deployment is defined by the services enabled on the machine, in one config bloc
 services = cloud,edge
 ```
 
-The three values map to three common layouts: `cloud` only puts the backend on a server or cloud host and runs edge terminals elsewhere; `edge` only runs a standalone terminal, which is convenient for a pilot; `cloud,edge` makes one machine play both roles, suitable for a demo or a small site. In every layout there is exactly one cloud, and it can serve multiple edge terminals.
+| Topology | `services` | What runs | Typical use |
+|---|---|---|---|
+| Cloud only | `cloud` | Flask + Waitress, global database, sync receiver, mobile API; no terminal UI | Server or cloud host receiving multiple edges |
+| Edge only | `edge` | PySide6 terminal + local backend + local SQLite | Single-door access, temporary sites, offline sites |
+| All-in-one | `cloud,edge` | Both roles on one machine, cloud calls over loopback | Single-box appliance, PoC, small site |
+| Hybrid | Main machine `cloud,edge`; additional `edge` nodes | One cloud + multiple autonomous edges | Campus, multiple entrances, multiple buildings |
 
-| Value | Role |
+There is always exactly one cloud, and it can serve multiple edges. Do not set `services=cloud` on multiple machines. An edge configured with a remote cloud still runs from its local database when the network is down; events queue in the outbox and backfill later.
+
+Common ports:
+
+| Port | Purpose |
 |---|---|
-| `cloud` | Cloud backend: primary database, record aggregation, sync intake, multi-terminal management, no terminal UI |
-| `edge` | Edge: terminal UI + local database + local backend, offline access and attendance |
-| `cloud,edge` | Single machine acting as both cloud and edge |
+| `6100` | Web console, `/api/health`, sync receiver, mobile API |
+| `6101` | Local backend inside an edge container (containerized edge only) |
+| `3306` | MySQL, exposed only on the Compose internal network by default |
 
-There is always exactly one cloud, and it can serve many edge terminals. Run `python deployment.py` to validate the configuration. See the [deployment guide](docs/beginner-deployment-and-usage-guide_en.md) for full steps and [deployment modes](docs/deployment-modes_en.md) for file and port boundaries.
+Validate the configuration before starting:
+
+```bash
+python deployment.py
+```
+
+The output reports `services`, `cloud_enabled`, `sync_endpoint`, and the enabled capability set. Cross-check the running process with `GET /api/health`.
 
 ## Quick start
+
+### Requirements
+
+- Python 3.10+, 64-bit; Windows 10/11, Linux x86_64, or ARM64 single-board computers.
+- Edge: 4 CPU cores and 4 GB RAM minimum; 8 GB recommended for real face recognition + terminal UI + local backend.
+- Cloud: 2 cores / 4 GB to start; 4 cores / 8 GB for multiple users or multiple edges.
+- Face inference runs on CPU by default; no discrete GPU is required. An edge needs a UVC camera and a display.
+- Optional: MySQL 8.0 for a larger cloud database, Docker + Compose, serial relay or Wiegand26 controller.
+
+### Option 1: Docker for the cloud
+
+```bash
+cp .env.example .env
+# Set MySQL passwords, CAOS_* secrets, and the Fernet key in .env
+docker compose up -d --build web
+```
+
+The web service binds to `127.0.0.1:6100` by default. For LAN access, set `WEB_BIND_ADDRESS=0.0.0.0` in `.env` and add a firewall or reverse proxy. MySQL is not published to the host; the web container reaches it over the internal network.
+
+### Option 2: Source install
 
 Windows PowerShell:
 
@@ -137,30 +217,159 @@ python deploy/start.py --check
 python deploy/start.py
 ```
 
-The first start creates `cloud.ini` and `edge.ini`; the default is `services=cloud,edge`. `install.py` installs the project dependencies, `start.py --check` validates configuration and ports, and `start.py` starts the services; startup reads both local config files and uses `services` to decide which role to run. Replace the default tokens, HMAC secret, and admin PIN before production, and enable HTTPS for public access.
+The first start creates `cloud.ini` and `edge.ini`, with `services=cloud,edge` by default. `install.py` installs dependencies, `start.py --check` validates configuration and ports, and `start.py` starts the roles selected by `services`.
 
-**Containers and packaging**: start the cloud with `docker compose up -d --build web`; build the Windows edge executable with `packaging/build_windows.ps1` and the installer with `packaging/build_installer.ps1`. See [Docker and CI](docs/docker-cicd_en.md).
+### First login
 
-## Hardware
+On first start, when `[WebAdmin]` `Token` / `Salt` are empty, the system generates an administrator password and prints it to the log:
 
-`hardware/` provides simulator and serial relays, Wiegand26 encoding, door sensors, exit buttons, and alarm abstractions. The simulator lets you integrate without hardware; a successful match triggers the unlock command. Wiring and configuration are covered in the [hardware design](docs/hardware-design_en.md).
+```text
+WEB ADMIN INITIAL PASSWORD: <generated-password>
+```
+
+Only a hash is stored in the config; the plaintext cannot be read back from `cloud.ini`. When a machine is migrated, `Token` / `Salt` move with it and no new password is generated. Replace the default token, HMAC secret, and terminal admin PIN before production, and enable HTTPS for public access.
+
+### Verify
+
+```bash
+curl http://127.0.0.1:6100/api/health
+python deployment.py
+```
+
+`/api/health` reports the running service, version, and `services`; `deployment.py` only reads configuration. The two must agree before you treat the machine as running the intended role.
+
+## Configuration
+
+| File | Purpose |
+|---|---|
+| `cloud.ini` | Cloud role: MySQL / S3, WebAdmin, sync receiver, listening ports |
+| `edge.ini` | Edge role: device ID, camera, hardware, local database, sync endpoint |
+
+Both files are generated on first start and are listed in `.gitignore`; never commit real secrets. Common sections:
+
+| Section | Purpose |
+|---|---|
+| `[Deployment]` | `services=cloud/edge/cloud,edge`, `cloud_id`, network scope |
+| `[Cloud]` | Whether to connect to a remote cloud; MySQL / S3 enablement |
+| `[Sync]` | `endpoint`, `secret`, `device_id`, batch size, retry parameters |
+| `[Hardware]` | `simulator` / `serial` mode, relay commands, Wiegand26, unlock duration |
+| `[WebAdmin]` | Listen address and port, API token, CORS allowlist |
+| `[Security]` | Fernet template key, Flask secret |
+| `[MySQL]` / `[S3]` | Cloud database and object storage |
+| `[Kiosk]` / `[Terminal]` | Camera, thresholds, liveness mode, terminal admin PIN |
+
+Container deployments can inject secrets through environment variables; see [`.env.example`](.env.example) for the full key list and [`deploy/config.docker.ini.example`](deploy/config.docker.ini.example) for defaults and comments.
+
+## Project layout
+
+```text
+CaosBioGuard/
+├─ sideUI/
+│  ├─ terminal/          # Production edge UI (PySide6)
+│  └─ kiosk/             # Demo / integration UI
+├─ web_admin/            # Flask console, Biometrics / Mobile / Agent APIs
+├─ biometrics/
+│  ├─ engines/           # Recognition engines for nine modalities
+│  ├─ adapters/          # Vendor SDK adapters
+│  ├─ plugins/           # Engine plugin loading and manifests
+│  ├─ service.py         # Enrollment, verification, multi-factor auth
+│  ├─ fusion.py          # Score fusion (weighted / any / all)
+│  ├─ liveness.py        # Liveness detection
+│  ├─ store.py           # Encrypted template store
+│  └─ sync.py            # Outbox, HMAC, retry, dead letters
+├─ hardware/             # Relay, Wiegand26, door sensor, exit button, alarm
+├─ x2000/                # X2000 face / palm-vein serial protocol
+├─ agent_tools/          # MCP and agent tool layer
+├─ mobile/               # PWA, mini program, Capacitor Android
+├─ deploy/               # install / start / launch, Dockerfiles, systemd
+├─ models/               # InsightFace / YuNet ONNX models
+├─ requirements/         # edge / web / build / vendor dependency sets
+├─ docs/                 # Architecture, deployment, sync, API, hardware docs
+├─ tests/                # pytest suite
+├─ cloud.ini / edge.ini  # Local config (generated on first start, gitignored)
+└─ dd/ logs/             # Runtime data and logs (per machine)
+```
+
+The code does not fork by role: every machine clones the same repository, and `services` decides which processes start. `dd/`, `logs/`, `cloud.ini`, and `edge.ini` are machine-local state; do not share them over a network drive.
+
+## Hardware and terminal
+
+`hardware/` provides a common abstraction for simulator and serial / USB relays, Wiegand26 encoding, door sensors, exit buttons, and alarms. Without a physical lock, set `[Hardware] mode=simulator` for end-to-end integration; a successful match triggers the unlock command and records the event, but no electrical action occurs.
+
+The edge terminal is built with PySide6 and supports:
+
+- Landscape displays, portrait panels, 7-inch screens, and compact layouts, with information density adapted to the screen.
+- Standby, recognition, access result, attendance check-in / check-out, admin pages, and authorization dialogs.
+- Local SQLite, local templates, offline attendance, and sync-status indicators.
+- Optional X2000 face / palm-vein module over UART; the camera, relay, and door sensor remain local.
+
+Wiring, serial parameters, Wiegand26 timing, and installation requirements are covered in the [hardware design](docs/hardware-design_en.md) and [terminal deployment](docs/terminal-deployment_en.md) guides.
+
+## APIs and integrations
+
+| API | Path | Description |
+|---|---|---|
+| Health | `GET /api/health` | Running service, version, and `services`; no login required |
+| Biometrics | `/api/biometrics/*` | Modality specs, subjects, quality, enrollment, 1:N verification |
+| Cloud-edge sync | `POST /api/sync/events` | HMAC verification and idempotent ingestion; `GET /api/sync/stats` for metrics |
+| Mobile | `/api/mobile/*` | People, records, and capture endpoints for PWA, mini program, and APK |
+| Agent MCP | `POST /api/agent/mcp` | Stateless JSON; works with Claude Desktop, Cursor, Dify, and other MCP clients |
+| Devices and cameras | `/api/device_*`, `/api/edge/*` | Device details, remote settings, edge camera preview and configuration |
+
+The biometrics API accepts an administrator session or `Authorization: Bearer <[WebAdmin] token>`; `X-Auth-Token` is also accepted. Face continues to use `/faces` and `/api/face_compare` to avoid double-writing through the generic `/api/biometrics/enroll|verify` endpoints. See the [biometrics API](docs/biometrics-api_en.md) for request formats.
+
+The mobile clients include a PWA, a WeChat mini program, and a Capacitor Android project; a production mini program needs an AppID, an HTTPS domain, and allow-listed server domains. The agent tool layer exposes both a JSON Schema tool list and an MCP adapter. Plugins can register notification channels, face storage backends, and agent tools.
+
+## Security and compliance
+
+Biometric data is sensitive personal information. The system follows a default of encryption at rest, minimal exposure, and auditability:
+
+- **Template encryption**: `biometrics/store.py` requires encrypted writes and refuses plaintext when no Fernet key is configured. Capture samples are encrypted too, with current and previous versions retained.
+- **Transport integrity**: cloud-edge sync uses HMAC-SHA256, a timestamp window, and idempotency keys. Use HTTPS end to end in production; do not disable signatures just because traffic is on a LAN.
+- **Identity and permissions**: the console supports password / face login and administrator roles; the terminal has an admin PIN; the initial administrator password is random and only its hash is stored.
+- **Device boundary**: edge enrollment requires approval, with white / black / silent lists. The cloud does not edit edge files directly; cross-device actions use `sync_commands` and wait for an ack.
+- **Consent and audit**: `biometrics/consent.py` records separate consent and withdrawal for biometric processing; operation logs, access records, and dead letters are traceable.
+- **Secret management**: `cloud.ini`, `edge.ini`, and `.env` must not be committed. Prefer environment variables, OS key stores, or container secrets in production.
+
+Deployers are responsible for notice, separate consent, data minimization, retention, access control, and cross-border transfer requirements. See [consent and PIA](docs/consent-and-pia_en.md) and the [disclaimer](DISCLAIMER_en.md).
+
+## Production checklist
+
+- [ ] Replace the default `[WebAdmin]` token / salt, HMAC secret, and terminal admin PIN.
+- [ ] Configure a dedicated Fernet key and verify that templates and capture samples are encrypted.
+- [ ] Put HTTPS, a reverse proxy, and access control in front of any public or cross-network endpoint; never expose the console directly to the internet.
+- [ ] Configure MySQL backups, log rotation, disk monitoring, and NTP; run a restore drill.
+- [ ] Run real-device acceptance for every enabled modality; do not ship non-face modalities based only on synthetic data.
+- [ ] Evaluate liveness performance; add dedicated PAD, stereo, or 3D anti-spoofing hardware for high-risk sites.
+- [ ] Test relay, door sensor, exit button, and power/network failure behavior on site.
+- [ ] Prepare the mini-program AppID, HTTPS domain, and allow-listed server domains; set the correct API address in the APK.
+- [ ] Implement privacy notice, separate consent, retention, and deletion; conduct a PIA where required.
+- [ ] Mains wiring, fire-alarm integration, and on-site installation must be performed by qualified personnel.
 
 ## Documentation
 
 | Topic | Entry points |
 |---|---|
-| Deployment and usage | [Deployment guide](docs/beginner-deployment-and-usage-guide_en.md) · [Environment setup](docs/environment-setup_en.md) · [Run modes](docs/run-modes_en.md) · [Application guide](docs/application-guide_en.md) |
-| Edge terminal | [Terminal UI](docs/terminal-ui_en.md) · [Terminal selection](docs/terminal-ui-selection_en.md) · [Terminal deployment](docs/terminal-deployment_en.md) · [Hardware design](docs/hardware-design_en.md) |
-| Cloud and service | [Cloud-edge sync](docs/cloud-edge-sync_en.md) · [Deployment modes](docs/deployment-modes_en.md) · [Web service](web_admin/README.md) |
-| Development | [Architecture](docs/architecture_en.md) · [Biometrics API](docs/biometrics-api_en.md) · [Agent deployment](docs/agent-deployment_en.md) · [Plugin SDK](docs/plugin-sdk_en.md) |
+| Deployment and usage | [Deployment guide](docs/beginner-deployment-and-usage-guide_en.md) · [Environment setup](docs/environment-setup_en.md) · [Requirements](docs/deployment-requirements_en.md) · [Deployment modes](docs/deployment-modes_en.md) |
+| Architecture and sync | [Architecture](docs/architecture_en.md) · [Cloud-edge sync](docs/cloud-edge-sync_en.md) · [Sync architecture](docs/sync-architecture_en.md) |
+| Edge and hardware | [Terminal UI](docs/terminal-ui_en.md) · [Terminal selection](docs/terminal-ui-selection_en.md) · [Terminal deployment](docs/terminal-deployment_en.md) · [Hardware design](docs/hardware-design_en.md) |
+| APIs and extensions | [Biometrics API](docs/biometrics-api_en.md) · [Agent deployment](docs/agent-deployment_en.md) · [Plugin SDK](docs/plugin-sdk_en.md) |
+| Operations and release | [Docker and CI](docs/docker-cicd_en.md) · [Release guide](docs/release-guide_en.md) · [Web service](web_admin/README_en.md) |
+| Security and compliance | [Consent and PIA](docs/consent-and-pia_en.md) · [Security policy](.github/SECURITY_en.md) · [Disclaimer](DISCLAIMER_en.md) |
 
-## Boundaries
+## Contributing
 
-- Synthetic-data validation for non-face modalities proves the software path, not real hardware accuracy; fingerprints, iris, palmprint, vein, and retina need real capture devices and vendor SDKs.
-- Heuristic liveness is not a substitute for a dedicated PAD model, stereo cameras, or 3D anti-spoofing hardware.
-- The simulator relay does not physically unlock a door; a real-device acceptance test is required before production.
-- A production mini program needs an AppID, an HTTPS domain, and allow-listed server domains. Mains wiring, fire-alarm integration, and on-site installation must be handled by qualified personnel.
+Issues and pull requests are welcome. For new features, open an issue first to align on scope and interfaces before investing in a large implementation.
+
+- Run `pytest -q` before submitting; add tests or acceptance notes for deployment, sync, or hardware-abstraction changes.
+- Submitting a pull request means you agree to the [CLA](CLA.md). Please comment: `I have read the CLA Document and I hereby sign the CLA`.
+- Do not report security vulnerabilities in a public issue; follow the [security policy](.github/SECURITY_en.md).
+- Documentation, wiring notes, and field acceptance records are welcome as contributions too.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE), and read the [disclaimer](DISCLAIMER_en.md) before use.
+Released under the [Apache License 2.0](LICENSE). When redistributing or modifying, retain the copyright and trademark notices in [NOTICE](NOTICE), and read the [disclaimer](DISCLAIMER_en.md) before use. The "Caos BioGuard" name and logo may not be used for commercial promotion or to imply official endorsement without written permission.
+
+## Acknowledgements
+
+Thanks to InsightFace, ONNX Runtime, PySide6 / Qt, Flask / Waitress, Capacitor, and the other open-source projects that make this system possible, as well as everyone who contributed testing, deployments, and issue reports.
