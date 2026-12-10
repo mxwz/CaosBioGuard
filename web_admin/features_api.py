@@ -1032,13 +1032,14 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         if guard:
             return guard
         db = _db()
-        details = db.get_device_details(device_id) or {}
-        hardware = db.get_device_hardware(device_id)
-        local = _is_local_device(device_id)
+        canonical = _canonical_device(device_id)
+        details = db.get_device_details(canonical) or db.get_device_details(device_id) or {}
+        hardware = db.get_device_hardware(canonical) or db.get_device_hardware(device_id) or {}
+        local = _is_local_device(canonical)
         probe = _probe_with_live() if local else None
         return jsonify({
             'ok': True,
-            'device_id': device_id,
+            'device_id': canonical,
             'local': local,
             'hardware': hardware,
             'ip_address': details.get('ip_address'),
@@ -1059,6 +1060,7 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             return jsonify({'ok': False, 'message': '缺少 device_id'}), 400
         if not isinstance(hardware, dict):
             return jsonify({'ok': False, 'message': 'hardware 必须是对象'}), 400
+        device_id = _canonical_device(device_id)
         ok = _db().set_device_hardware(device_id, hardware)
         return jsonify({'ok': bool(ok), 'message': '' if ok else '设备不存在或写入失败'})
 

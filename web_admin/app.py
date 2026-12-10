@@ -5,6 +5,7 @@ import hmac
 import secrets
 import hashlib
 import base64
+import configparser
 import time
 from typing import List, Optional
 from functools import wraps
@@ -1037,6 +1038,7 @@ def delete_device(device_id):
 def device_settings_api(device_id):
     if 'user' not in session:
         return jsonify({'success': False, 'message': 'Unauthorized'}), 401
+    device_id = _canonical_device_id(device_id)
         
     if request.method == 'GET':
         details = db_manager.get_device_details(device_id)
@@ -1060,9 +1062,43 @@ def device_settings_api(device_id):
             return jsonify({'success': True, 'message': 'Settings updated'})
         return jsonify({'success': False, 'message': 'Failed to update settings'}), 500
 
+def _canonical_device_id(device_id: str) -> str:
+    """把端侧 Kiosk 编号映射到上云 Sync 编号，详情/设置按同一台机器查询。"""
+    device_id = str(device_id or '').strip()
+    if not device_id:
+        return device_id
+    pairs = []
+    try:
+        pairs.append((config_manager.get_section('Kiosk') or {},
+                      config_manager.get_section('Sync') or {}))
+    except Exception:
+        pass
+    for filename in ('edge.ini', 'cloud.ini', 'config.ini'):
+        path = os.path.join(BASE_DIR, filename)
+        if not os.path.exists(path):
+            continue
+        try:
+            parser = configparser.ConfigParser()
+            parser.read(path, encoding='utf-8')
+            kiosk = dict(parser['Kiosk']) if parser.has_section('Kiosk') else {}
+            sync = dict(parser['Sync']) if parser.has_section('Sync') else {}
+            pairs.append((kiosk, sync))
+        except Exception:
+            continue
+    aliases = {}
+    for kiosk_sec, sync_sec in pairs:
+        kiosk = str(kiosk_sec.get('device_id') or '').strip()
+        sync = str(sync_sec.get('device_id') or '').strip()
+        if kiosk and sync:
+            aliases[kiosk] = sync
+            aliases[sync] = sync
+    return aliases.get(device_id, device_id)
+
+
 @app.route('/api/device_details/<device_id>')
 def device_details(device_id):
     """Get device details JSON"""
+    device_id = _canonical_device_id(device_id)
     details = db_manager.get_device_details(device_id)
     if details:
         # 本机详情里没上报的硬件字段，用实时系统信息补上，避免整页都是“未上报”
