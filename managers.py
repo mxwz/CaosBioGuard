@@ -1354,6 +1354,10 @@ class DatabaseManagerBase:
         # 已注册设备：last_seen 由边缘同步事件刷新；uid 是稳定身份
         add_column_if_not_exists('device_info', 'last_seen', 'DATETIME')
         add_column_if_not_exists('device_info', 'uid', 'TEXT')
+        # 设备设置（详情弹窗/设置弹窗用；本地库也要有，否则单机部署取不到详情）
+        add_column_if_not_exists('device_info', 'business_mode', "TEXT DEFAULT 'Test'")
+        add_column_if_not_exists('device_info', 'startup_mode', "TEXT DEFAULT 'Sync'")
+        add_column_if_not_exists('device_info', 'config_updated_at', 'DOUBLE DEFAULT 0')
 
         # Attendance Record Table
         cursor.execute('''
@@ -1890,7 +1894,7 @@ class DatabaseManagerBase:
             })
         return result
 
-    def register_device(self, device_id, machine_code='', uid='', last_seen=None):
+    def register_device(self, device_id, machine_code='', uid='', last_seen=None, ip=''):
         """登记/更新已注册设备（写本地库，不依赖 MySQL）。"""
         device_id = (device_id or '').strip()
         if not device_id:
@@ -1899,13 +1903,14 @@ class DatabaseManagerBase:
         try:
             conn = sqlite3.connect(self.sqlite_path, timeout=10)
             conn.execute(
-                "INSERT INTO device_info (device_id, machine_code, uid, last_seen, registered_at) "
-                "VALUES (?, ?, ?, ?, COALESCE((SELECT registered_at FROM device_info WHERE device_id=?), CURRENT_TIMESTAMP)) "
+                "INSERT INTO device_info (device_id, machine_code, uid, last_seen, ip_address, registered_at) "
+                "VALUES (?, ?, ?, ?, ?, COALESCE((SELECT registered_at FROM device_info WHERE device_id=?), CURRENT_TIMESTAMP)) "
                 "ON CONFLICT(device_id) DO UPDATE SET "
                 "machine_code=COALESCE(NULLIF(excluded.machine_code, ''), device_info.machine_code), "
                 "uid=COALESCE(NULLIF(excluded.uid, ''), device_info.uid), "
+                "ip_address=COALESCE(NULLIF(excluded.ip_address, ''), device_info.ip_address), "
                 "last_seen=excluded.last_seen",
-                (device_id, machine_code or None, uid or None, stamp, device_id),
+                (device_id, machine_code or None, uid or None, stamp, ip or None, device_id),
             )
             conn.commit()
             conn.close()
@@ -1914,9 +1919,9 @@ class DatabaseManagerBase:
             logger.error(f"Failed to register device: {e}")
             return False
 
-    def touch_device(self, device_id, last_seen=None):
-        """刷新设备最后在线时间；设备尚未登记时顺带登记。"""
-        return self.register_device(device_id, last_seen=last_seen)
+    def touch_device(self, device_id, last_seen=None, ip=''):
+        """刷新设备最后在线时间（顺带记录上报 IP）；设备尚未登记时自动登记。"""
+        return self.register_device(device_id, last_seen=last_seen, ip=ip)
 
     def add_sync_record(self, device_id, event_type, payload):
         """把边缘同步事件投影成记录查询里的行（幂等由 sync_inbox 保证）。"""
@@ -2179,42 +2184,89 @@ class DatabaseManagerBase:
         return ok
 
     def get_device_details(self, device_id):
-        """Get detailed device info"""
-        if not pymysql:
-            return None
-        conn = self.get_mysql_connection()
-        if not conn:
-            return None
+        """设备详情：MySQL 可用时读云端表，否则回退本地 SQLite。
+
+        单机/本地库部署没有 MySQL，旧实现直接返回 None，详情弹窗就报
+        「Device not found」，因此这里补一个本地回退。
+        """
+        if pymysql:
+            conn = self.get_mysql_connection()
+            if conn:
+                try:
+                    with conn.cursor() as cursor:
+                        cursor.execute("SELECT * FROM device_info WHERE device_id = %s", (device_id,))
+                        row = cursor.fetchone()
+                        if row:
+                            return row
+                except Exception as e:
+                    logger.error(f"Failed to get device details from MySQL: {e}")
+                finally:
+                    conn.close()
+        return self._get_local_device_details(device_id)
+
+    def _get_local_device_details(self, device_id):
+        """本地 device_info + 云端准入记录拼出详情字段，缺的字段由前端显示为空。"""
         try:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT * FROM device_info WHERE device_id = %s", (device_id,))
-                return cursor.fetchone()
-        except Exception as e:
-            logger.error(f"Failed to get device details: {e}")
-            return None
-        finally:
+            conn = sqlite3.connect(self.sqlite_path, timeout=10)
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT * FROM device_info WHERE device_id = ?", (device_id,)
+            ).fetchone()
             conn.close()
+        except Exception as e:
+            logger.error(f"Failed to get local device details: {e}")
+            return None
+        if not row:
+            return None
+        details = dict(row)
+        details.setdefault('business_mode', None)
+        details.setdefault('startup_mode', None)
+        details['device_id'] = details.get('device_id') or device_id
+        details['business_mode'] = details.get('business_mode') or 'Test'
+        details['startup_mode'] = details.get('startup_mode') or 'Sync'
+        # 云端准入记录里的稳定 UID / 状态 / 最后请求时间，补进详情
+        try:
+            from web_admin import cloud_devices
+            record = cloud_devices.get(device_id) or cloud_devices.get(details.get('uid') or '')
+            if record:
+                details['uid'] = details.get('uid') or record.get('uid')
+                details['last_seen'] = details.get('last_seen') or record.get('last_seen')
+                details['machine_code'] = details.get('machine_code') or record.get('board')
+                details.setdefault('status', record.get('status'))
+        except Exception as exc:
+            logger.debug(f"补充云端准入记录失败: {exc}")
+        return details
 
     def update_device_config(self, device_id, business_mode, startup_mode, updated_at):
-        """Update device configuration in MySQL"""
-        if not pymysql:
-            return False
-        conn = self.get_mysql_connection()
-        if not conn:
-            return False
+        """Update device configuration (MySQL when available, otherwise local SQLite)."""
+        if pymysql:
+            conn = self.get_mysql_connection()
+            if conn:
+                try:
+                    with conn.cursor() as cursor:
+                        cursor.execute(
+                            "UPDATE device_info SET business_mode=%s, startup_mode=%s, config_updated_at=%s WHERE device_id=%s",
+                            (business_mode, startup_mode, updated_at, device_id),
+                        )
+                        conn.commit()
+                        return True
+                except Exception as e:
+                    logger.error(f"Error updating device config: {e}")
+                finally:
+                    conn.close()
         try:
-            with conn.cursor() as cursor:
-                cursor.execute(
-                    "UPDATE device_info SET business_mode=%s, startup_mode=%s, config_updated_at=%s WHERE device_id=%s",
-                    (business_mode, startup_mode, updated_at, device_id)
-                )
-                conn.commit()
-                return True
-        except Exception as e:
-            logger.error(f"Error updating device config: {e}")
-            return False
-        finally:
+            conn = sqlite3.connect(self.sqlite_path, timeout=10)
+            cur = conn.execute(
+                "UPDATE device_info SET business_mode=?, startup_mode=?, config_updated_at=? WHERE device_id=?",
+                (business_mode, startup_mode, updated_at, device_id),
+            )
+            conn.commit()
+            changed = cur.rowcount
             conn.close()
+            return bool(changed)
+        except Exception as e:
+            logger.error(f"Error updating local device config: {e}")
+            return False
 
     def collect_system_info(self):
         """Collect dynamic system information"""

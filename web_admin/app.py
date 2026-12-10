@@ -112,7 +112,14 @@ def _project_sync_event(device_id: str, event_type: str, payload: dict,
     """把边缘同步事件落成可查询的数据：刷新设备在线状态 + 写记录表。"""
     device_id = (device_id or '').strip()
     if device_id:
-        db_manager.touch_device(device_id)
+        client_ip = ''
+        try:
+            from flask import has_request_context, request
+            if has_request_context():
+                client_ip = (request.headers.get('X-Forwarded-For') or request.remote_addr or '').split(',')[0].strip()
+        except Exception:
+            client_ip = ''
+        db_manager.touch_device(device_id, ip=client_ip)
     if event_type in ('attendance', 'access'):
         db_manager.add_sync_record(device_id, event_type, payload)
 

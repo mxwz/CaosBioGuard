@@ -254,20 +254,25 @@ function viewDetails(deviceId) {
     var modal = new bootstrap.Modal(document.getElementById('detailsModal'));
     modal.show();
     
-    fetch('/api/device_details/' + deviceId)
+    fetch('/api/device_details/' + encodeURIComponent(deviceId))
         .then(response => response.json())
         .then(data => {
             if(data.success) {
                 renderDetails(data.data);
             } else {
-                alert('加载失败: ' + data.message);
+                modal.hide();
+                alert('加载失败: ' + (data.message || '未知错误'));
             }
+        })
+        .catch(err => {
+            modal.hide();
+            alert('加载失败: ' + err);
         });
 }
 
 function openSettings(deviceId) {
     document.getElementById('settingDeviceId').value = deviceId;
-    fetch('/api/device_settings/' + deviceId)
+    fetch('/api/device_settings/' + encodeURIComponent(deviceId))
         .then(response => response.json())
         .then(data => {
             if(data.success) {
@@ -276,9 +281,10 @@ function openSettings(deviceId) {
                 var modal = new bootstrap.Modal(document.getElementById('settingsModal'));
                 modal.show();
             } else {
-                alert('获取设置失败: ' + data.message);
+                alert('获取设置失败: ' + (data.message || '未知错误'));
             }
-        });
+        })
+        .catch(err => alert('获取设置失败: ' + err));
 }
 
 function saveSettings() {
