@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import io
 import csv
+import configparser
 import os
 import time
 import zipfile
@@ -143,17 +144,65 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             out[name] = items
         return out
 
+    _alias_cache: Dict[str, Any] = {}
+
     def _device_alias_map() -> Dict[str, str]:
         """同一台机器在端侧叫 Kiosk ID、上云后叫 Sync ID，展示时合并成一个设备。"""
+        cached = _alias_cache.get('value')
+        if cached is not None and time.time() - float(_alias_cache.get('at') or 0) < 2.0:
+            return cached
         aliases: Dict[str, str] = {}
+        pairs = []
         try:
-            kiosk = str((config_manager.get_section('Kiosk') or {}).get('device_id') or '').strip()
-            sync = str((config_manager.get_section('Sync') or {}).get('device_id') or '').strip()
+            pairs.append((config_manager.get_section('Kiosk') or {},
+                          config_manager.get_section('Sync') or {}))
+        except Exception:
+            pass
+        # ConfigManager 在树莓派上默认读 cloud.ini，Kiosk 段通常在 edge.ini；
+        # 这里把项目根目录几份配置都读一遍，避免页面把同一台机器拆成两台。
+        for filename in ('edge.ini', 'cloud.ini', 'config.ini'):
+            path = base / filename
+            if not path.exists():
+                continue
+            try:
+                parser = configparser.ConfigParser()
+                parser.read(path, encoding='utf-8')
+                kiosk = dict(parser['Kiosk']) if parser.has_section('Kiosk') else {}
+                sync = dict(parser['Sync']) if parser.has_section('Sync') else {}
+                pairs.append((kiosk, sync))
+            except Exception:
+                continue
+        for kiosk_sec, sync_sec in pairs:
+            kiosk = str(kiosk_sec.get('device_id') or '').strip()
+            sync = str(sync_sec.get('device_id') or '').strip()
             if kiosk and sync:
                 aliases[kiosk] = sync
                 aliases[sync] = sync
+        # 云端没有 edge.ini 时，用已登记设备做兜底：同一个人的脸同时出现在
+        # “已登记设备”和“未登记的历史 Kiosk 号”上，多半是同一台机器的两个编号。
+        try:
+            known = {str(d.get('device_id')).strip()
+                     for d in (_db().get_all_devices() or []) if d.get('device_id')}
+            for name, faces in (_db().database or {}).items():
+                registered = [str(f.get('device_id')).strip() for f in faces
+                              if str(f.get('device_id') or '').strip() in known]
+                if not registered:
+                    continue
+                target = registered[0]
+                for face in faces:
+                    dev = str(face.get('device_id') or '').strip()
+                    if dev and dev not in known:
+                        aliases.setdefault(dev, target)
+                try:
+                    entry = store.get_entry(name, 'face')
+                    if entry is not None and entry.device_id and entry.device_id not in known:
+                        aliases.setdefault(str(entry.device_id), target)
+                except Exception:
+                    pass
         except Exception:
             pass
+        _alias_cache['value'] = aliases
+        _alias_cache['at'] = time.time()
         return aliases
 
     def _canonical_device(device_id: str) -> str:
