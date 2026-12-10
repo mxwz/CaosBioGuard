@@ -87,8 +87,8 @@
         </div>
         <hr>
         <div class="row g-3">
-            <div class="col-md-6"><div class="text-muted small mb-1">摄像头（{{ profile.camera|length }}）</div>
-                <div class="small">{{ profile.camera|join('、') if profile.camera else '未识别到' }}</div></div>
+            <div class="col-md-6"><div class="text-muted small mb-1">{{ profile.camera_label or '摄像头' }}（{{ profile.camera|length }}）</div>
+                <div class="small">{% if profile.camera %}{{ profile.camera[:6]|join('、') }}{% if profile.camera|length > 6 %} 等 {{ profile.camera|length }} 个节点{% endif %}{% else %}未识别到{% endif %}</div></div>
             <div class="col-md-6"><div class="text-muted small mb-1">录音输入（{{ profile.microphone|length }}）</div>
                 <div class="small">{{ profile.microphone|join('、') if profile.microphone else '未识别到' }}</div></div>
         </div>

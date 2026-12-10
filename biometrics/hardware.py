@@ -469,6 +469,7 @@ def system_profile() -> Dict[str, Any]:
         'cpu_count': os.cpu_count() or 0,
         'memory_gb': _memory_gb(),
         'camera': _camera_devices(),
+        'camera_label': '视频节点' if system == 'Linux' else '摄像头',
         'microphone': _mic_devices(),
         'serial': _serial_ports(),
     }
