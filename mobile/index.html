@@ -1,104 +1,81 @@
-<!DOCTYPE html>
-<html lang="zh-CN" data-theme="obsidian">
+<!doctype html>
+<html lang="zh-CN">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Caos BioGuard · 移动端</title>
-<meta name="theme-color" content="#070c12">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<link rel="manifest" href="/m/manifest.json">
-<link rel="stylesheet" href="/m/styles.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#070c12">
+  <meta name="description" content="CaosBioGuard 移动管理工作台：考勤、门禁、特征与边缘设备。">
+  <title>CaosBioGuard · 移动工作台</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<div class="bg-orb"></div>
-
-<!-- 登录 -->
-<section id="loginView" class="login">
-  <div class="ring"></div>
-  <div class="login-card">
-    <div class="brand"><span class="brand-mark">C</span><div><h1>CAOS BIOGUARD</h1><p>多模态门禁 · 移动管理端</p></div></div>
-    <div class="seg">
-      <button class="seg-btn active" data-mode="admin">管理员</button>
-      <button class="seg-btn" data-mode="user">员工</button>
-    </div>
-    <div id="adminFields">
-      <label>API Token</label>
-      <input id="tokenInput" type="password" placeholder="WebAdmin [WebAdmin] token" autocomplete="off">
-    </div>
-    <div id="userFields" class="hide">
-      <label>工号 / 姓名</label>
-      <input id="subjectInput" type="text" placeholder="例如：张三 / A1001" autocomplete="off">
-    </div>
-    <button id="loginBtn" class="primary">进入工作台</button>
-    <p class="login-tip">管理员可注册模板、查看全部记录；员工仅查看本人记录并提交采集申请。</p>
+  <div class="bg-orb" aria-hidden="true"></div>
+  <div id="boot" class="boot">
+    <div class="boot-mark">C</div>
+    <p>正在连接 CaosBioGuard</p>
   </div>
-</section>
 
-<!-- 应用 -->
-<div id="appView" class="app hide">
-  <header class="topbar">
-    <div class="brand small"><span class="brand-mark">C</span><div><h1>CAOS</h1><p id="roleText">移动工作台</p></div></div>
-    <div class="top-actions"><button id="refreshBtn" class="icon-btn" title="刷新">↻</button><button id="logoutBtn" class="icon-btn" title="退出">⏻</button></div>
-  </header>
-
-  <main>
-    <section class="panel active" id="tab-overview">
-      <div class="hero">
-        <div><div class="eyebrow">TODAY</div><h2><span id="todayCount">0</span> <small>人次打卡</small></h2></div>
-        <div class="pulse"><i></i>在线</div>
+  <section id="loginView" class="login hidden">
+    <div class="login-card">
+      <div class="brand">
+        <div class="brand-mark">C</div>
+        <div><h1>CAOS BIOGUARD</h1><p>移动管理工作台</p></div>
       </div>
-      <div class="stat-grid">
-        <div class="stat"><label>人员</label><b id="statUsers">—</b></div>
-        <div class="stat"><label>设备</label><b id="statDevices">—</b></div>
-        <div class="stat"><label>模板</label><b id="statTemplates">—</b></div>
-        <div class="stat"><label>待审申请</label><b id="statRequests">—</b></div>
+      <div class="login-heading">
+        <p class="eyebrow">SECURE OPERATIONS</p>
+        <h2>把云端后台，装进口袋。</h2>
+        <p>考勤、门禁、特征与边缘设备，一处处理。</p>
       </div>
-      <div class="section-title">设备状态</div>
-      <div id="deviceList" class="list"></div>
-      <div class="section-title">最近通行</div>
-      <div id="recentList" class="list"></div>
-    </section>
-
-    <section class="panel" id="tab-records">
-      <div class="section-title row-between"><span>考勤记录</span><span class="muted" id="recordCount"></span></div>
-      <div id="recordSearchWrap" class="search hide"><input id="recordSearch" placeholder="按姓名筛选"><button id="recordSearchBtn">查询</button></div>
-      <div id="recordsList" class="list"></div>
-    </section>
-
-    <section class="panel" id="tab-enroll">
-      <div class="section-title">注册 / 采集</div>
-      <div class="form-card">
-        <label>主体</label><input id="enrollSubject" placeholder="姓名 / 工号">
-        <label>模态</label><select id="enrollModality"></select>
-        <div id="enrollHint" class="hint"></div>
-        <label>样本</label><input id="enrollFile" type="file">
-        <div id="strokeWrap" class="hide"><label>签名轨迹 JSON</label><textarea id="enrollStrokes" rows="3" placeholder='[[[x,y,t],...]]'></textarea></div>
-        <button id="enrollBtn" class="primary">提交</button>
-        <div id="enrollResult" class="result"></div>
+      <div class="segment login-seg" id="loginRoles">
+        <button class="segment-btn active" data-role="admin">管理员</button>
+        <button class="segment-btn" data-role="user">员工</button>
       </div>
-      <div id="requestsBlock" class="section-title hide">采集申请</div>
-      <div id="requestsList" class="list"></div>
-    </section>
+      <form id="adminForm" class="login-form">
+        <label>管理员 Token
+          <input id="adminToken" type="password" placeholder="Web 后台访问 Token" autocomplete="current-password" required>
+        </label>
+        <label>服务端地址 <span class="optional">可选</span>
+          <input id="serverBase" type="url" placeholder="留空使用当前站点" autocomplete="url">
+        </label>
+        <button class="btn primary block" id="adminLogin" type="submit">进入工作台</button>
+      </form>
+      <form id="userForm" class="login-form hidden">
+        <label>姓名 / 工号
+          <input id="userSubject" type="text" placeholder="例如：林知远" autocomplete="username" required>
+        </label>
+        <label>PIN
+          <input id="userPin" type="password" inputmode="numeric" placeholder="个人 PIN" autocomplete="current-password" required>
+        </label>
+        <label>服务端地址 <span class="optional">可选</span>
+          <input id="userServerBase" type="url" placeholder="留空使用当前站点" autocomplete="url">
+        </label>
+        <button class="btn primary block" id="userLogin" type="submit">进入员工工作台</button>
+      </form>
+      <p class="login-foot">Token 由 Web 后台「系统设置 → 安全」生成。移动端不会保存明文 PIN。</p>
+    </div>
+  </section>
 
-    <section class="panel" id="tab-profile">
-      <div class="profile-head"><div class="avatar" id="avatar">C</div><div><h2 id="profileName">—</h2><p id="profileSub">多模态身份</p></div></div>
-      <div class="section-title">已注册模态</div>
-      <div id="profileModalities" class="chips"></div>
-      <div class="section-title">最近记录</div>
-      <div id="profileRecent" class="list"></div>
-    </section>
-  </main>
+  <div id="appView" class="app hidden">
+    <header class="topbar">
+      <button class="brand small" data-nav="dashboard" aria-label="回到首页">
+        <div class="brand-mark">C</div>
+        <div><h1>CAOS</h1><p>BIOGUARD</p></div>
+      </button>
+      <div class="top-actions">
+        <span class="conn-dot" id="connDot" title="连接状态"></span>
+        <button class="icon-btn" id="refreshBtn" aria-label="刷新">↻</button>
+        <button class="avatar top-avatar" id="topAvatar" data-nav="more" aria-label="更多">A</button>
+      </div>
+    </header>
+    <main id="page" class="page"></main>
+    <nav id="tabbar" class="tabbar" aria-label="主导航"></nav>
+  </div>
 
-  <nav class="tabbar">
-    <button class="tab-btn active" data-tab="overview"><span>⌂</span>概览</button>
-    <button class="tab-btn" data-tab="records"><span>▤</span>记录</button>
-    <button class="tab-btn" data-tab="enroll"><span>✚</span>注册</button>
-    <button class="tab-btn" data-tab="profile"><span>◉</span>我的</button>
-  </nav>
-</div>
+  <div id="sheetRoot" class="sheet-root" aria-hidden="true"></div>
+  <div id="toast" class="toast" role="status"></div>
 
-<div id="toast" class="toast"></div>
-<script src="/m/app.js"></script>
+  <script src="config.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>

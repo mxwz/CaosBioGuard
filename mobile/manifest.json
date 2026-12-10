@@ -1,15 +1,15 @@
 {
-  "name": "Caos BioGuard 移动端",
+  "name": "CaosBioGuard 移动工作台",
   "short_name": "CaosGuard",
-  "description": "多模态门禁与考勤移动管理端",
-  "start_url": "/m/",
-  "scope": "/m/",
+  "description": "多模态门禁、考勤、特征与边缘设备移动管理端",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#070c12",
-  "theme_color": "#070c12",
+  "background_color": "#070b11",
+  "theme_color": "#070b11",
   "lang": "zh-CN",
   "icons": [
-    { "src": "/m/icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
   ]
 }

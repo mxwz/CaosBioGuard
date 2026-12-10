@@ -439,8 +439,14 @@ else:
 def apply_cors(response):
     """按白名单返回 CORS；默认空表示仅同源访问。"""
     origin = request.headers.get('Origin')
-    raw = config_manager.get_section('WebAdmin').get('cors_origins', '')
-    allowed = [item.strip() for item in str(raw).split(',') if item.strip()]
+    try:
+        raw = (config_manager.get_section('WebAdmin') or {}).get('cors_origins', '')
+    except Exception:
+        raw = ''
+    if isinstance(raw, (list, tuple, set)):
+        allowed = [str(item).strip() for item in raw if str(item).strip()]
+    else:
+        allowed = [item.strip() for item in str(raw).split(',') if item.strip()]
     if origin and origin in allowed:
         response.headers['Access-Control-Allow-Origin'] = origin
         response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, PATCH, DELETE, OPTIONS'
@@ -870,7 +876,7 @@ def index():
         user_faces = db_manager.database.get(name, [])
         total_users += len(user_faces)
     
-    # Get device stats
+    # Get device stats（只统计已注册边缘终端，云端 Web 主机本身不算设备）
     devices = db_manager.get_all_devices()
     online_devices = sum(1 for d in devices if d.get('is_online'))
     total_devices = len(devices)
