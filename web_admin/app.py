@@ -2465,7 +2465,6 @@ def api_face_sync_push():
 
         if file:
             # Read image for face detection
-            import numpy as np
             import cv2
             
             # Reset pointer
