@@ -122,7 +122,8 @@ def _project_sync_event(device_id: str, event_type: str, payload: dict,
         # 端侧常把云端地址写成 127.0.0.1（同一台机器），回环地址对详情/摄像头没用，换成本机局域网 IP
         if client_ip in ('127.0.0.1', '::1', 'localhost'):
             try:
-                client_ip = (db_manager.get_local_device_info() or {}).get('ip_address') or ''
+                from managers import detect_lan_ip
+                client_ip = detect_lan_ip()
             except Exception:
                 client_ip = ''
         db_manager.touch_device(device_id, ip=client_ip)
