@@ -16,7 +16,8 @@ from flask import (Blueprint, Response, jsonify, render_template, request,
                    session, url_for)
 
 from biometrics import BioSample, BioTemplateStore, CaptureRepository
-from biometrics.hardware import grab_camera_frame, probe_all, record_microphone
+from biometrics.hardware import (grab_camera_frame, probe_all, record_microphone,
+                                 system_profile)
 from biometrics.registry import BiometricRegistry
 from biometrics.service import BiometricService
 
@@ -188,7 +189,8 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             hardware = probe['modalities'].get(spec['name'], {})
             modalities.append({**spec, 'hardware': hardware})
         return render_template('modality_availability.html', modalities=modalities,
-                               probe=probe, devices=devices)
+                               probe=probe, devices=devices,
+                               profile=probe.get('platform') or system_profile())
 
     @bp.get('/api/features/subjects')
     def api_subjects():

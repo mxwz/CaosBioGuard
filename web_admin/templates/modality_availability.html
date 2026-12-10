@@ -75,6 +75,28 @@
 </div>
 
 <div class="card mt-3">
+    <div class="card-header"><i class="fas fa-info-circle me-2"></i>本机硬件详情
+        <span class="text-muted small ms-2">{{ profile.system }} {{ profile.release }} · {{ profile.machine }}</span>
+    </div>
+    <div class="card-body">
+        <div class="row g-3">
+            <div class="col-md-3"><div class="text-muted small">处理器</div><div>{{ profile.processor or '—' }}</div></div>
+            <div class="col-md-3"><div class="text-muted small">逻辑核心</div><div>{{ profile.cpu_count }} 核</div></div>
+            <div class="col-md-3"><div class="text-muted small">内存</div><div>{{ profile.memory_gb or '—' }} GB</div></div>
+            <div class="col-md-3"><div class="text-muted small">串口设备</div><div class="small">{{ profile.serial|join('、') if profile.serial else '无' }}</div></div>
+        </div>
+        <hr>
+        <div class="row g-3">
+            <div class="col-md-6"><div class="text-muted small mb-1">摄像头（{{ profile.camera|length }}）</div>
+                <div class="small">{{ profile.camera|join('、') if profile.camera else '未识别到' }}</div></div>
+            <div class="col-md-6"><div class="text-muted small mb-1">录音输入（{{ profile.microphone|length }}）</div>
+                <div class="small">{{ profile.microphone|join('、') if profile.microphone else '未识别到' }}</div></div>
+        </div>
+        <div class="form-text mt-3">这是运行 Web 后台这台机器的信息；Windows/macOS 用系统设备接口枚举，Linux 读 sysfs。硬件是否真的能采集，以右边「就绪/未就绪」和测试结果为准。</div>
+    </div>
+</div>
+
+<div class="card mt-3">
     <div class="card-header"><i class="fas fa-desktop me-2"></i>设备硬件上报</div>
     <div class="table-responsive">
         <table class="table mb-0">
