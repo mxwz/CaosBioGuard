@@ -1840,6 +1840,40 @@ def records():
                            device_id_filter=device_id_filter,
                            start_time=form_start_time, end_time=form_end_time)
 
+def _web_debug_enabled() -> bool:
+    """[WebAdmin] debug=1 表示以开发模式（Flask debug）运行。"""
+    try:
+        raw = str(config_manager.get_section('WebAdmin').get('debug', '0') or '')
+    except Exception:
+        raw = '0'
+    return raw.strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _web_running_mode() -> str:
+    """当前进程实际跑的服务器：development（Flask debug）/ production（Waitress）。"""
+    return 'development' if os.environ.get('FLASK_ENV', '').strip().lower() == 'development' else 'production'
+
+
+def _schedule_web_restart(debug: bool, delay: float = 1.5) -> None:
+    """原地重启 Web 进程，让开发/生产模式切换生效（PID 不变，仍由启动器托管）。"""
+    import threading
+
+    def _run() -> None:
+        time.sleep(delay)
+        try:
+            os.environ['FLASK_ENV'] = 'development' if debug else 'production'
+            if __package__:
+                args = [sys.executable, '-m', 'web_admin.app']
+            else:
+                args = [sys.executable] + sys.argv
+            logger.warning('运行模式切换，正在重启 Web 服务：%s', os.environ['FLASK_ENV'])
+            os.execv(sys.executable, args)
+        except Exception as exc:  # pragma: no cover - 极端环境
+            logger.error('重启 Web 服务失败: %s', exc)
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 @app.route('/settings/general', methods=['GET', 'POST'])
 def settings_general():
     """General Settings Page"""
@@ -1865,6 +1899,18 @@ def settings_general():
             if errors:
                 flash('；'.join(errors), 'error')
 
+        # 运行模式（开发/生产）：改了才重启，重启期间页面短暂中断
+        if request.form.get('mode_form'):
+            desired = '1' if request.form.get('debug_mode') else '0'
+            current = '1' if _web_debug_enabled() else '0'
+            config_manager.set_section('WebAdmin', {'debug': desired})
+            if desired != current:
+                db_manager.add_admin_log(user, 'settings_update', 'web_mode',
+                                         f"debug={desired}", 'high')
+                flash('运行模式已切换为「%s」，Web 服务正在重启（约 3–8 秒），稍后刷新页面即可'
+                      % ('开发模式' if desired == '1' else '生产模式'), 'warning')
+                _schedule_web_restart(desired == '1')
+
         if sync_interval is not None:
             db_manager.add_admin_log(user, 'settings_update', 'general', f'Sync: {sync_interval}', 'medium')
             flash('General settings updated successfully', 'success')
@@ -1873,6 +1919,8 @@ def settings_general():
     sync_interval = config_manager.get_sync_interval()
     return render_template('settings/general.html', 
                            sync_interval=sync_interval,
+                           web_debug=_web_debug_enabled(),
+                           web_running_mode=_web_running_mode(),
                            **_edge_tuning_context())
 
 
@@ -2650,8 +2698,9 @@ if __name__ == '__main__':
 
     if flask_env == 'development':
         print(f"Starting DEVELOPMENT server on http://0.0.0.0:{flask_port}")
-        # app.run(host='0.0.0.0', ssl_context=context, port=flask_port, debug=True)
-        app.run(host='0.0.0.0', port=flask_port, debug=True, threaded=True)
+        # use_reloader=False：避免 reloader 起子进程，热重启交给 launch.py / 自身 execv
+        app.run(host='0.0.0.0', port=flask_port, debug=True, threaded=True,
+                use_reloader=False)
     else:   # production
         from waitress import serve
         import logging

@@ -68,7 +68,7 @@ CLOUD_SECTIONS: Dict[str, Dict[str, str]] = {
     'Cloud': {'enabled': 'false'},
     'MySQL': {'host': '', 'port': '3306', 'user': '', 'password': '', 'database': ''},
     'S3': {'endpoint': '', 'bucket': '', 'access_key': '', 'secret_key': ''},
-    'WebAdmin': {'host': '0.0.0.0', 'port': '6100', 'protocol': 'http'},
+    'WebAdmin': {'host': '0.0.0.0', 'port': '6100', 'protocol': 'http', 'debug': '0'},
     'Deployment': {
         'operation_mode': 'online',
         'network_scope': 'lan',

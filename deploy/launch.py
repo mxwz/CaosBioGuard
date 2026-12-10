@@ -110,7 +110,11 @@ def start_web_admin(port: int) -> subprocess.Popen | None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log = open(LOG_DIR / 'web_admin.log', 'a', encoding='utf-8', buffering=1)
     env = dict(os.environ)
-    env.setdefault('FLASK_ENV', 'production')
+    # 运行模式跟配置走：[WebAdmin] debug=1 用 Flask 调试服务器，否则 Waitress 生产模式
+    debug_mode = _value(_read_cloud_config(), 'WebAdmin', 'debug', '0').strip().lower() in {
+        '1', 'true', 'yes', 'on'
+    }
+    env['FLASK_ENV'] = 'development' if debug_mode else 'production'
     env['FLASK_PORT'] = str(port)
     env['PYTHONUNBUFFERED'] = '1'
     from config_paths import cloud_config_path
