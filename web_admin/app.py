@@ -857,8 +857,14 @@ def index():
     except Exception:
         runtime = {}
     import platform as platform_module
+    mode_labels = {
+        'test': '测试模式',
+        'attendance': '考勤模式',
+        'access': '门禁模式',
+        'production': '正式模式',
+    }
     system_status = {
-        'mode': '测试模式' if str(current_mode).lower() == 'test' else str(current_mode or '未设置'),
+        'mode': mode_labels.get(str(current_mode).lower(), str(current_mode or '未设置')),
         'database': ('MySQL · ' + mysql_config['host']) if database_backend == 'mysql'
                     else 'SQLite（本地）',
         'cloud': '已启用' if cloud_enabled else '未启用',
