@@ -51,6 +51,9 @@
             <button class="btn btn-outline-info btn-sm" data-bs-toggle="modal" data-bs-target="#sampleGuideModal">
                 <i class="fas fa-circle-question"></i> 样本规范
             </button>
+            <button class="btn btn-outline-secondary btn-sm" id="importLogsBtn">
+                <i class="fas fa-clock-rotate-left"></i> 导入日志
+            </button>
             <button class="btn btn-outline-success btn-sm" id="importZipBtn">
                 <i class="fas fa-file-import"></i> 导入压缩包
             </button>
@@ -123,13 +126,13 @@
                         </button>
                     </td>
                     <td>
-                        {% if s.is_super %}<span class="badge bg-danger"><i class="fas fa-crown"></i> 超级管理员</span>
+                        {% if s.is_super %}<span class="badge bg-dark"><i class="fas fa-key"></i> 内置管理员</span>
                         {% elif s.is_admin %}<span class="badge bg-success"><i class="fas fa-user-shield"></i> 云端管理员</span>
                         {% else %}<span class="badge bg-secondary">普通人员</span>{% endif %}
                     </td>
                     <td>
                         <button class="btn btn-sm btn-danger delete-subject" data-subject="{{ s.subject }}"
-                                {% if not s.can_manage %}disabled title="不能操作超级管理员、同级管理员或自己"{% endif %}>删除</button>
+                                {% if not s.can_manage %}disabled title="不能操作内置管理员、同级管理员或自己"{% endif %}>删除</button>
                     </td>
                 </tr>
                 {% else %}
@@ -172,6 +175,18 @@
                         <i class="fas fa-download me-1"></i>下载样本文件
                     </a>
                 </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="importLogsModal" tabindex="-1">
+    <div class="modal-dialog modal-xl modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header"><h5 class="modal-title">导入日志</h5>
+                <button class="btn-close" data-bs-dismiss="modal"></button></div>
+            <div class="modal-body" id="importLogsBody">
+                <div class="text-muted">正在读取…</div>
             </div>
         </div>
     </div>
@@ -243,10 +258,10 @@
                                    {% if not is_super_admin %}disabled{% endif %}>
                             <label class="form-check-label" for="enrollAdmin">
                                 设为云端管理员
-                                {% if not is_super_admin %}<span class="text-muted small">（仅超级管理员可设置）</span>{% endif %}
+                                {% if not is_super_admin %}<span class="text-muted small">（仅内置管理员 admin 可设置）</span>{% endif %}
                             </label>
                         </div>
-                        <div class="form-text">黑名单人员不能设为管理员；管理员分为超级管理员与普通管理员。</div>
+                        <div class="form-text">黑名单人员不能设为管理员；管理员分为内置管理员和云端管理员。</div>
                     </div>
                 </div>
 
@@ -271,14 +286,16 @@
 
                 <label class="form-label">选择特征 <span class="text-danger">*</span></label>
                 <div class="row g-2 mb-3" id="modalityGrid">
-                    {% for spec in specs %}
+                    {% for spec in modality_options %}
                     <div class="col-6 col-md-4">
-                        <label class="border rounded p-2 d-flex gap-2 align-items-start h-100 modality-card" data-modality="{{ spec.name }}">
-                            <input class="form-check-input mt-1 modality-check" type="checkbox" value="{{ spec.name }}">
+                        <label class="border rounded p-2 d-flex gap-2 align-items-start h-100 modality-card {{ 'opacity-50' if not spec.available else '' }}"
+                               data-modality="{{ spec.name }}">
+                            <input class="form-check-input mt-1 modality-check" type="checkbox"
+                                   value="{{ spec.name }}" {{ 'disabled' if not spec.available else '' }}>
                             <span>
                                 <span class="d-block fw-semibold">{{ spec.label }}</span>
                                 <span class="text-muted small">{{ spec.description }}</span>
-                                {% if not spec.available %}<span class="badge text-bg-warning ms-1">引擎不可用</span>{% endif %}
+                                {% if not spec.available %}<span class="badge text-bg-warning ms-1" title="{{ spec.unavailable_reason }}">引擎不可用</span>{% endif %}
                             </span>
                         </label>
                     </div>
@@ -317,7 +334,6 @@ const MOD_LABELS = {face: '人脸', voiceprint: '声纹', fingerprint: '指纹',
                     vein: '指静脉', iris: '虹膜', retina: '视网膜', gait: '步态', signature: '签名'};
 const GROUP_LABELS = {attendance: '考勤', access: '门禁'};
 const LIST_LABELS = {white: '白名单', black: '黑名单'};
-const ROLE_LABELS = {super: '超级管理员', admin: '云端管理员', user: '普通人员'};
 
 // ---------------------------------------------------------------------------
 // 多选筛选 + 姓名模糊搜索（子序列 / 拼音 / 首字母）
@@ -352,7 +368,7 @@ function renderFilterMenu(kind, options) {
 function buildFilters() {
     const groups = new Set(['attendance', 'access']);
     const devices = new Set(ALL_DEVICES || []);
-    const modalities = new Set(SPECS.map(s => s.name));
+    const modalities = new Set(Object.keys(MOD_LABELS));
     SUBJECTS.forEach(row => {
         (row.groups || '').split(',').forEach(g => { if (g && g !== 'all') groups.add(g); });
         (row.devices || []).forEach(d => { if (d) devices.add(d); });
@@ -362,7 +378,7 @@ function buildFilters() {
     renderFilterMenu('lists', [['white', '白名单'], ['black', '黑名单']]);
     renderFilterMenu('devices', [...devices].map(d => [d, d === 'admin' ? '全局设备' : d]));
     renderFilterMenu('modalities', [...modalities].map(m => [m, SPEC_MAP[m]?.label || MOD_LABELS[m] || m]));
-    renderFilterMenu('roles', [['super', '超级管理员'], ['admin', '云端管理员'], ['user', '普通人员']]);
+    renderFilterMenu('roles', [['admin', '云端管理员'], ['user', '普通人员']]);
     document.querySelectorAll('.filter-check').forEach(cb => {
         cb.addEventListener('change', () => {
             const kind = cb.dataset.filterKind;
@@ -396,7 +412,9 @@ function matchesName(row, query) {
 function matchesFilter(row, kind) {
     const selected = SELECTED[kind];
     if (!selected.size) return true;
-    const values = String(row.dataset[kind] || '').split('|').filter(Boolean);
+    const dataKey = {groups: 'groups', lists: 'list', devices: 'devices',
+                     modalities: 'modalities', roles: 'role'}[kind] || kind;
+    const values = String(row.dataset[dataKey] || '').split(/[|,]/).filter(Boolean);
     if (kind === 'groups') {
         return values.includes('all') || values.some(v => selected.has(v));
     }
@@ -475,26 +493,93 @@ function selectedGroups() {
     return [...document.querySelectorAll('.group-check:checked')].map(cb => cb.value);
 }
 
+const TEMPLATE_SELECTION = {};
+const TEMPLATE_DRAFT = {};
+
 function fieldControl(templateKey, field) {
     const key = field.name;
     const id = `info_${templateKey}_${key}`;
     const label = `${field.label || key}${field.required ? ' <span class="text-danger">*</span>' : ''}`;
+    const required = field.required ? 'required' : '';
+    const placeholder = escHtml(field.placeholder || field.label || key);
+    const help = field.help ? `<div class="form-text">${escHtml(field.help)}</div>` : '';
     let control = '';
     if (field.type === 'enum') {
-        control = `<select class="form-select form-select-sm info-field" id="${id}" data-info-key="${key}">
+        control = `<select class="form-select form-select-sm info-field" id="${id}" data-info-key="${key}" ${required}>
             <option value="">请选择</option>
             ${(field.options || []).map(opt => `<option value="${escHtml(opt)}">${escHtml(opt)}</option>`).join('')}
         </select>`;
     } else if (field.type === 'multiselect') {
-        control = `<select class="form-select form-select-sm info-field" id="${id}" data-info-key="${key}" multiple size="4">
+        control = `<select class="form-select form-select-sm info-field" id="${id}" data-info-key="${key}" multiple size="4" ${required}>
             ${(field.options || []).map(opt => `<option value="${escHtml(opt)}">${escHtml(opt)}</option>`).join('')}
         </select>`;
+    } else if (field.type === 'textarea') {
+        control = `<textarea class="form-control form-control-sm info-field" id="${id}"
+            data-info-key="${key}" rows="2" placeholder="${placeholder}" ${required}></textarea>`;
+    } else if (field.type === 'checkbox') {
+        control = `<div class="form-check mt-2"><input class="form-check-input info-field" type="checkbox"
+            id="${id}" data-info-key="${key}"><label class="form-check-label small" for="${id}">是</label></div>`;
     } else {
-        const type = field.type === 'date' ? 'date' : (field.type === 'datetime' ? 'datetime-local' : 'text');
+        const typeMap = {date: 'date', datetime: 'datetime-local', number: 'number',
+                         tel: 'tel', email: 'email', url: 'url'};
+        const type = typeMap[field.type] || 'text';
+        const extra = field.type === 'id_card' ? ' maxlength="18" inputmode="text"' : '';
         control = `<input class="form-control form-control-sm info-field" id="${id}"
-            data-info-key="${key}" type="${type}" placeholder="${escHtml(field.label || key)}">`;
+            data-info-key="${key}" type="${type}" placeholder="${placeholder}" ${required}${extra}>`;
     }
-    return `<div class="col-md-6"><label class="form-label small mb-1" for="${id}">${label}</label>${control}</div>`;
+    return `<div class="col-md-6"><label class="form-label small mb-1" for="${id}">${label}</label>${control}${help}</div>`;
+}
+
+function readTemplateValues(block) {
+    const values = {};
+    block.querySelectorAll('.info-field').forEach(input => {
+        if (input.multiple) {
+            const picked = [...input.selectedOptions].map(o => o.value).filter(Boolean);
+            if (picked.length) values[input.dataset.infoKey] = picked;
+        } else if (input.type === 'checkbox') {
+            if (input.checked) values[input.dataset.infoKey] = true;
+        } else if (input.value.trim()) {
+            values[input.dataset.infoKey] = input.value.trim();
+        }
+    });
+    return values;
+}
+
+function collectTemplateDrafts() {
+    document.querySelectorAll('.info-template-block').forEach(block => {
+        TEMPLATE_DRAFT[block.dataset.templateKey] = readTemplateValues(block);
+    });
+}
+
+function missingRequiredInfo() {
+    for (const input of document.querySelectorAll('.info-template-block .info-field[required]')) {
+        const empty = input.multiple ? input.selectedOptions.length === 0
+            : (input.type === 'checkbox' ? !input.checked : !input.value.trim());
+        if (empty) {
+            const label = input.closest('div')?.querySelector('label')?.textContent || '信息模板';
+            return label.replace('*', '').trim();
+        }
+    }
+    return '';
+}
+
+function applyTemplateDraft(block) {
+    const draft = TEMPLATE_DRAFT[block.dataset.templateKey] || {};
+    block.querySelectorAll('.info-field').forEach(input => {
+        const value = draft[input.dataset.infoKey];
+        if (input.multiple) {
+            [...input.options].forEach(o => { o.selected = Array.isArray(value) && value.includes(o.value); });
+        } else if (input.type === 'checkbox') {
+            input.checked = value === true;
+        } else if (value !== undefined && value !== null) {
+            input.value = value;
+        }
+    });
+}
+
+function renderTemplateFields(container, templateKey, fields) {
+    container.innerHTML = (fields || []).filter(f => f.name !== 'name')
+        .map(f => fieldControl(templateKey, f)).join('');
 }
 
 function renderInfoTemplate() {
@@ -502,45 +587,64 @@ function renderInfoTemplate() {
     const panel = document.getElementById('infoTemplatePanel');
     const box = document.getElementById('infoTemplateFields');
     if (!groups.length) { panel.classList.add('d-none'); box.innerHTML = ''; return; }
-    const templates = BUSINESS_TEMPLATES.filter(t => !t.group || groups.includes(t.group));
-    if (!templates.length) {
+    const blockHtml = groups.map(group => {
+        const candidates = BUSINESS_TEMPLATES.filter(t => t.group === group);
+        if (!candidates.length) return '';
+        let selected = TEMPLATE_SELECTION[group];
+        if (!candidates.some(t => t.key === selected)) {
+            selected = (candidates.find(t => t.builtin) || candidates[0]).key;
+            TEMPLATE_SELECTION[group] = selected;
+        }
+        const tpl = candidates.find(t => t.key === selected) || candidates[0];
+        const groupLabel = tpl.group_label || (group === 'attendance' ? '考勤' : '门禁');
+        const selector = candidates.length > 1 ? `
+            <select class="form-select form-select-sm info-template-select" data-group="${escHtml(group)}" style="max-width:220px">
+                ${candidates.map(t => `<option value="${escHtml(t.key)}" ${t.key === selected ? 'selected' : ''}>${escHtml(t.label)}${t.builtin ? '（默认）' : ''}</option>`).join('')}
+            </select>` : '';
+        return `<div class="col-12 info-template-block border rounded p-2 bg-light-subtle"
+                     data-group="${escHtml(group)}" data-template-key="${escHtml(tpl.key)}">
+            <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+                <div>
+                    <span class="fw-semibold">${escHtml(tpl.label)}</span>
+                    <span class="badge text-bg-light border ms-1">${escHtml(groupLabel)}</span>
+                    ${tpl.builtin ? '<span class="badge text-bg-secondary ms-1">默认模板</span>' : '<span class="badge text-bg-info ms-1">自定义模板</span>'}
+                </div>
+                ${selector}
+            </div>
+            <div class="row g-2 info-template-fields"></div>
+        </div>`;
+    }).filter(Boolean);
+    if (!blockHtml.length) {
         panel.classList.add('d-none');
         box.innerHTML = '';
         return;
     }
     panel.classList.remove('d-none');
-    box.innerHTML = templates.map(t => `
-        <div class="col-12 info-template-block border rounded p-2 bg-light-subtle"
-             data-template-key="${escHtml(t.key)}">
-            <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
-                <div>
-                    <span class="fw-semibold">${escHtml(t.label)}</span>
-                    <span class="badge text-bg-light border ms-1">${escHtml(t.group_label || '业务信息')}</span>
-                </div>
-                <label class="form-check form-switch mb-0">
-                    <input class="form-check-input info-template-enabled" type="checkbox" checked>
-                    <span class="form-check-label small">启用该模板</span>
-                </label>
-            </div>
-            <div class="row g-2 info-template-fields">${(t.fields || []).filter(f => f.name !== 'name').map(f => fieldControl(t.key, f)).join('')}</div>
-        </div>`).join('');
+    box.innerHTML = blockHtml.join('');
     box.querySelectorAll('.info-template-block').forEach(block => {
-        const toggle = block.querySelector('.info-template-enabled');
-        const setEnabled = () => {
-            block.querySelectorAll('.info-field').forEach(el => { el.disabled = !toggle.checked; });
-            block.classList.toggle('opacity-50', !toggle.checked);
-        };
-        toggle.addEventListener('change', setEnabled);
-        setEnabled();
+        const tpl = BUSINESS_TEMPLATES.find(t => t.key === block.dataset.templateKey);
+        renderTemplateFields(block.querySelector('.info-template-fields'),
+                             block.dataset.templateKey, tpl ? tpl.fields : []);
+        applyTemplateDraft(block);
+    });
+    box.querySelectorAll('.info-template-select').forEach(sel => {
+        sel.addEventListener('change', () => {
+            collectTemplateDrafts();
+            TEMPLATE_SELECTION[sel.dataset.group] = sel.value;
+            renderInfoTemplate();
+        });
     });
 }
-document.querySelectorAll('.group-check').forEach(cb => cb.addEventListener('change', renderInfoTemplate));
+document.querySelectorAll('.group-check').forEach(cb => cb.addEventListener('change', () => {
+    collectTemplateDrafts();
+    renderInfoTemplate();
+}));
 
 function syncAdminUI() {
     const adminBox = document.getElementById('enrollAdmin');
     const black = document.getElementById('enrollListType').value === 'black';
     if (black) adminBox.checked = false;
-    // 黑名单不能设管理员；非超级管理员也不能设。直接禁用，避免“看似勾上”
+    // 黑名单不能设管理员；非内置管理员也不能设。直接禁用，避免“看似勾上”
     adminBox.disabled = black || !IS_SUPER;
     const isAdmin = adminBox.checked;
     document.getElementById('adminKeyPanel').classList.toggle('d-none', !isAdmin);
@@ -581,12 +685,11 @@ document.querySelectorAll('.feature-detail').forEach(btn => btn.addEventListener
         return `<tr><td>${SPEC_MAP[m.modality]?.label || m.modality}</td><td>${deviceText}</td>
          <td>${m.quality == null ? '—' : Number(m.quality).toFixed(3)}</td></tr>`;
     }).join('');
-    const roleText = row.is_super ? '超级管理员' : (row.is_admin ? '云端管理员' : '普通人员');
+    const roleText = row.is_super ? '内置管理员（唯一）' : (row.is_admin ? '云端管理员' : '普通人员');
     const keys = row.is_admin ? (row.admin_modalities || []).map(k => ADMIN_KEY_LABELS[k] || k).join('、') : '—';
     const sections = row.info_sections || [];
     const infoHtml = sections.length ? sections.map(sec => {
-        const badgeClass = sec.status === '已启用' ? 'text-bg-success'
-            : (sec.status === '未启用' ? 'text-bg-secondary' : 'text-bg-warning');
+        const badgeClass = sec.status === '已填写' ? 'text-bg-success' : 'text-bg-warning';
         let rows = '';
         for (let i = 0; i < sec.fields.length; i += 2) {
             const a = sec.fields[i];
@@ -634,19 +737,10 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
     const adminChecked = document.getElementById('enrollAdmin').checked;
     const adminKeys = [...document.querySelectorAll('.admin-key-check:checked')].map(cb => cb.value);
     const infoTemplate = {};
+    collectTemplateDrafts();
     document.querySelectorAll('.info-template-block').forEach(block => {
         const key = block.dataset.templateKey;
-        const enabled = block.querySelector('.info-template-enabled')?.checked ?? false;
-        const values = {enabled};
-        block.querySelectorAll('.info-field').forEach(input => {
-            if (input.multiple) {
-                const picked = [...input.selectedOptions].map(o => o.value).filter(Boolean);
-                if (picked.length) values[input.dataset.infoKey] = picked;
-            } else if (input.value.trim()) {
-                values[input.dataset.infoKey] = input.value.trim();
-            }
-        });
-        // 未启用也写 enabled:false，详情里能明确看出“这套模板没启用”
+        const values = {enabled: true, ...(TEMPLATE_DRAFT[key] || readTemplateValues(block))};
         infoTemplate[key] = values;
     });
     const box = document.getElementById('enrollResult');
@@ -657,6 +751,8 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
     if (adminChecked && document.getElementById('enrollListType').value === 'black') {
         return show('alert-warning', '黑名单人员不能设为管理员');
     }
+    const missingInfo = missingRequiredInfo();
+    if (missingInfo) return show('alert-warning', `请填写必填项：${missingInfo}`);
     const form = new FormData();
     form.append('name', name);
     form.append('device_ids', JSON.stringify(devices.length ? devices : ['admin']));
@@ -743,15 +839,56 @@ document.getElementById('importZipInput').addEventListener('change', async ev =>
     try {
         const resp = await fetch('/api/features/import', {method: 'POST', body: form});
         const data = await resp.json();
-        const failed = (data.failed || []).map(f => `${f.name || ''}/${f.modality || ''}：${f.reason}`).join('；');
-        box.className = 'alert ' + (data.ok ? (data.failed && data.failed.length ? 'alert-warning' : 'alert-success') : 'alert-danger') + ' mb-3';
-        box.textContent = (data.message || '导入完成') + (failed ? '。失败：' + failed : '');
-        if (data.ok) setTimeout(() => location.reload(), 2200);
+        const failed = (data.failed || []).map(f => `${f.name || ''}/${f.modality || ''}：${f.reason}`);
+        const ignored = (data.ignored || []).map(f => `${f.name || ''}：${f.reason}`);
+        const success = data.success_names || [];
+        box.className = 'alert ' + (data.ok ? (failed.length ? 'alert-warning' : 'alert-success') : 'alert-danger') + ' mb-3';
+        box.innerHTML = `<div class="fw-semibold mb-1">${escHtml(data.message || '导入完成')}</div>
+            ${success.length ? `<div class="small mb-1">成功名单：${success.map(n => `<span class="badge text-bg-success me-1">${escHtml(n)}</span>`).join('')}</div>` : ''}
+            ${failed.length ? `<details class="small"><summary class="text-danger">失败 ${failed.length} 条</summary><ul class="mb-0 mt-1">${failed.map(x => `<li>${escHtml(x)}</li>`).join('')}</ul></details>` : ''}
+            ${ignored.length ? `<details class="small mt-1"><summary class="text-secondary">忽略 ${ignored.length} 个内容</summary><ul class="mb-0 mt-1">${ignored.map(x => `<li>${escHtml(x)}</li>`).join('')}</ul></details>` : ''}`;
+        if (data.ok) setTimeout(() => location.reload(), 3000);
     } catch (e) {
         box.className = 'alert alert-danger mb-3';
         box.textContent = '导入失败：' + e.message;
     } finally {
         ev.target.value = '';
+    }
+});
+
+document.getElementById('importLogsBtn').addEventListener('click', async () => {
+    const body = document.getElementById('importLogsBody');
+    body.innerHTML = '<div class="text-muted">正在读取…</div>';
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('importLogsModal')).show();
+    try {
+        const resp = await fetch('/api/features/import_logs');
+        const data = await resp.json();
+        const logs = data.logs || [];
+        if (!logs.length) {
+            body.innerHTML = '<div class="text-muted">还没有导入记录。</div>';
+            return;
+        }
+        body.innerHTML = logs.map(log => {
+            const failed = log.failed || [];
+            const ignored = log.ignored || [];
+            return `<div class="border rounded p-3 mb-3">
+                <div class="d-flex justify-content-between flex-wrap gap-2 mb-2">
+                    <div><span class="fw-semibold">${escHtml(log.filename || '压缩包')}</span>
+                        <span class="text-secondary small ms-2">${escHtml(log.time || '')} · ${escHtml(log.operator || '')}</span></div>
+                    <div>
+                        <span class="badge text-bg-success">成功 ${log.success_count || 0} 人</span>
+                        <span class="badge text-bg-primary ms-1">${log.saved_count || 0} 项特征</span>
+                        <span class="badge text-bg-warning ms-1">失败 ${failed.length}</span>
+                        <span class="badge text-bg-secondary ms-1">忽略 ${ignored.length}</span>
+                    </div>
+                </div>
+                <div class="small mb-1">成功名单：${(log.success_names || []).map(n => `<span class="badge text-bg-light border me-1">${escHtml(n)}</span>`).join('') || '—'}</div>
+                ${failed.length ? `<details class="small"><summary class="text-danger">失败原因</summary><ul class="mb-0 mt-1">${failed.map(f => `<li>${escHtml(f.name || '')}/${escHtml(f.modality || '')}：${escHtml(f.reason || '')}</li>`).join('')}</ul></details>` : ''}
+                ${ignored.length ? `<details class="small mt-1"><summary class="text-secondary">被忽略内容</summary><ul class="mb-0 mt-1">${ignored.map(f => `<li>${escHtml(f.name || '')}：${escHtml(f.reason || '')}</li>`).join('')}</ul></details>` : ''}
+            </div>`;
+        }).join('');
+    } catch (e) {
+        body.innerHTML = `<div class="text-danger">读取失败：${escHtml(e.message)}</div>`;
     }
 });
 </script>

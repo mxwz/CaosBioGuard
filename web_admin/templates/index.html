@@ -102,11 +102,6 @@
                                     <tr><th class="text-secondary fw-normal" style="width:35%">部署形态</th><td>{{ system_status.deployment }}</td></tr>
                                     <tr><th class="text-secondary fw-normal">云端运行模式</th><td>{{ system_status.mode }}</td></tr>
                                     <tr><th class="text-secondary fw-normal">云端数据库</th><td>{{ system_status.database }}</td></tr>
-                                    <tr><th class="text-secondary fw-normal">边缘设备在线</th><td>
-                                        <a href="{{ url_for('device_management') }}" class="text-decoration-none">{{ system_status.edge_online }}</a>
-                                        {% if system_status.pending_devices %}<span class="badge text-bg-warning ms-1">待审批 {{ system_status.pending_devices }}</span>{% endif %}
-                                    </td></tr>
-                                    <tr><th class="text-secondary fw-normal">最近边缘心跳</th><td>{{ system_status.edge_last_seen }}</td></tr>
                                     <tr><th class="text-secondary fw-normal">Web 后台</th><td><span class="badge text-bg-success">运行中</span> <span class="text-secondary small">{{ system_status.web }}</span></td></tr>
                                 </tbody>
                             </table>

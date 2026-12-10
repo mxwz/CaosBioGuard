@@ -39,6 +39,7 @@ cloud.ini
 edge.ini
 .env
 web_admin/.env
+web_admin/data/
 *.db-journal
 *.sqlite-journal
 *.db

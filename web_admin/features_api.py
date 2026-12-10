@@ -33,6 +33,20 @@ except Exception:  # 拼音库缺失时搜索自动退回中文子串
 
 FACE_MODALITIES = {'face'}
 
+# 产品支持的 9 种模态；即使当前这台机器某个引擎没装起来，也要在下拉框里
+# 显示出来并标注“暂不可用”，不能因为注册器只成功构造了 4 个引擎就少显示。
+CANONICAL_MODALITIES = [
+    ('face', '人脸', '正脸照片，1:1 / 1:N 识别'),
+    ('voiceprint', '声纹', '3-8 秒自然朗读'),
+    ('fingerprint', '指纹', '指纹采集器导出图'),
+    ('palmprint', '掌纹', '掌纹/掌静脉采集图'),
+    ('vein', '指静脉', '近红外指静脉图'),
+    ('iris', '虹膜', '虹膜特写，需 IR 摄像头'),
+    ('retina', '视网膜', '眼底相机图'),
+    ('gait', '步态', '正面行走 3-5 秒视频'),
+    ('signature', '签名', '白纸黑字手写签名'),
+]
+
 # 云端配置缺失时的兜底模板，字段与现场 cloud.ini 保持一致。
 DEFAULT_BUSINESS_TEMPLATES = {
     'company': [
@@ -80,9 +94,194 @@ DEFAULT_BUSINESS_ENUMS = {
 }
 
 TEMPLATE_META = {
-    'company': {'label': '公司考勤信息', 'group': 'attendance', 'group_label': '考勤'},
-    'community': {'label': '社区门禁信息', 'group': 'access', 'group_label': '门禁'},
+    'company': {'label': '公司考勤信息', 'group': 'attendance', 'group_label': '考勤', 'builtin': True},
+    'community': {'label': '社区门禁信息', 'group': 'access', 'group_label': '门禁', 'builtin': True},
 }
+
+# 业务模板自定义：每个业务分组保留一套内置模板（只读）+ 一套自定义模板。
+# 自定义模板保存在 web_admin/data/business_templates.json，不写 cloud.ini，
+# 避免把字段定义和站点配置混在一起，也方便单独备份。
+BUSINESS_GROUP_BASE = {'attendance': 'company', 'access': 'community'}
+BUSINESS_BASE_GROUP = {'company': 'attendance', 'community': 'access'}
+BUSINESS_CUSTOM_SUFFIX = '_custom'
+BUSINESS_FIELD_TYPES = {
+    'text', 'textarea', 'number', 'tel', 'email', 'url', 'date', 'datetime',
+    'enum', 'multiselect', 'checkbox', 'id_card',
+}
+BUSINESS_OPTION_TYPES = {'enum', 'multiselect'}
+
+
+def _business_template_store_path() -> Path:
+    return Path(__file__).resolve().parent / 'data' / 'business_templates.json'
+
+
+def _clean_template_fields(raw_fields: Any) -> List[dict]:
+    """校验并清洗自定义模板字段；非法字段直接报错，避免写入半成品。"""
+    if not isinstance(raw_fields, list):
+        raise ValueError('字段列表必须是数组')
+    if len(raw_fields) > 60:
+        raise ValueError('单个模板最多 60 个字段')
+    out: List[dict] = []
+    seen = set()
+    for index, raw in enumerate(raw_fields, start=1):
+        if not isinstance(raw, dict):
+            raise ValueError(f'第 {index} 个字段不是对象')
+        name = str(raw.get('name') or '').strip()
+        if not name:
+            raise ValueError(f'第 {index} 个字段缺少字段名')
+        if (not name or any(not (ch.isascii() and (ch.isalnum() or ch == '_')) for ch in name)
+                or name[0].isdigit()):
+            raise ValueError(f'字段名「{name}」只能用英文、数字、下划线，且不能以数字开头')
+        if name in seen:
+            raise ValueError(f'字段名「{name}」重复')
+        seen.add(name)
+        label = str(raw.get('label') or '').strip()
+        if not label:
+            raise ValueError(f'字段「{name}」缺少显示名称')
+        if len(label) > 40:
+            raise ValueError(f'字段「{name}」的显示名称不能超过 40 字')
+        ftype = str(raw.get('type') or 'text').strip().lower()
+        if ftype not in BUSINESS_FIELD_TYPES:
+            raise ValueError(f'字段「{name}」类型不支持：{ftype}')
+        options = raw.get('options') or []
+        if isinstance(options, str):
+            options = [line.strip() for line in options.splitlines() if line.strip()]
+        if ftype in BUSINESS_OPTION_TYPES:
+            options = [str(x).strip() for x in options if str(x).strip()]
+            options = list(dict.fromkeys(options))
+            if not options:
+                raise ValueError(f'字段「{name}」是单选/多选，至少需要一个选项')
+            if len(options) > 100:
+                raise ValueError(f'字段「{name}」选项不能超过 100 个')
+        else:
+            options = []
+        item = {
+            'name': name,
+            'label': label,
+            'type': ftype,
+            'required': bool(raw.get('required')),
+            'placeholder': str(raw.get('placeholder') or '').strip()[:100],
+            'help': str(raw.get('help') or '').strip()[:200],
+        }
+        if options:
+            item['options'] = options
+        out.append(item)
+    if not any(f['name'] == 'name' for f in out):
+        out.insert(0, {'name': 'name', 'label': '姓名', 'type': 'text',
+                       'required': True, 'placeholder': '', 'help': ''})
+    # name 固定放第一行，其它字段保持用户顺序
+    out.sort(key=lambda f: 0 if f['name'] == 'name' else 1)
+    return out
+
+
+def load_custom_business_templates() -> Dict[str, dict]:
+    path = _business_template_store_path()
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        return {}
+    templates = payload.get('templates') if isinstance(payload, dict) else None
+    if not isinstance(templates, dict):
+        return {}
+    out = {}
+    for base in BUSINESS_BASE_GROUP:
+        item = templates.get(base)
+        if not isinstance(item, dict):
+            continue
+        try:
+            fields = _clean_template_fields(item.get('fields') or [])
+        except Exception:
+            continue
+        out[base] = {
+            'label': str(item.get('label') or '').strip()[:40] or
+                     ('公司考勤（自定义）' if base == 'company' else '社区门禁（自定义）'),
+            'fields': fields,
+        }
+    return out
+
+
+def save_custom_business_template(group: str, label: str, fields: Any) -> dict:
+    base = BUSINESS_GROUP_BASE.get(group, group)
+    if base not in BUSINESS_BASE_GROUP:
+        raise ValueError('业务分组只能是 attendance 或 access')
+    clean_fields = _clean_template_fields(fields)
+    custom = load_custom_business_templates()
+    custom[base] = {
+        'label': str(label or '').strip()[:40] or
+                 ('公司考勤（自定义）' if base == 'company' else '社区门禁（自定义）'),
+        'fields': clean_fields,
+    }
+    path = _business_template_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'version': 1, 'templates': custom},
+                              ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(path)
+    return custom[base]
+
+
+def delete_custom_business_template(group: str) -> None:
+    base = BUSINESS_GROUP_BASE.get(group, group)
+    custom = load_custom_business_templates()
+    custom.pop(base, None)
+    path = _business_template_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'version': 1, 'templates': custom},
+                              ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(path)
+
+
+def business_template_defs() -> Dict[str, List[dict]]:
+    defs = {key: [dict(f) for f in fields]
+            for key, fields in DEFAULT_BUSINESS_TEMPLATES.items()}
+    for base, item in load_custom_business_templates().items():
+        defs[f'{base}{BUSINESS_CUSTOM_SUFFIX}'] = [dict(f) for f in item['fields']]
+    return defs
+
+
+def business_template_meta() -> Dict[str, dict]:
+    meta = {key: dict(value) for key, value in TEMPLATE_META.items()}
+    for base, item in load_custom_business_templates().items():
+        group = BUSINESS_BASE_GROUP[base]
+        meta[f'{base}{BUSINESS_CUSTOM_SUFFIX}'] = {
+            'label': item['label'],
+            'group': group,
+            'group_label': '考勤' if group == 'attendance' else '门禁',
+            'builtin': False,
+        }
+    return meta
+
+
+def _import_log_path() -> Path:
+    return Path(__file__).resolve().parent / 'data' / 'import_logs.json'
+
+
+def load_import_logs(limit: int = 50) -> List[dict]:
+    path = _import_log_path()
+    if not path.exists():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        return []
+    logs = payload.get('logs') if isinstance(payload, dict) else payload
+    if not isinstance(logs, list):
+        return []
+    return logs[:max(1, int(limit))]
+
+
+def append_import_log(record: dict) -> None:
+    logs = load_import_logs(limit=49)
+    logs.insert(0, record)
+    path = _import_log_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'version': 1, 'logs': logs[:50]},
+                              ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(path)
 
 
 def _pinyin_hints(text: str) -> Tuple[str, str]:
@@ -137,19 +336,67 @@ def _normalize_info_template(raw: Any, defs: Dict[str, List[dict]]) -> Dict[str,
     return out
 
 
-def _info_sections(raw: Any, defs: Dict[str, List[dict]], groups: str = 'all',
-                   subject: str = '') -> List[dict]:
-    """把模板值渲染成详情弹窗可直接展示的分组字段。"""
-    normalized = _normalize_info_template(raw, defs)
-    wanted_groups = {'all'} if not groups or groups == 'all' else set(groups.split(','))
-    sections = []
-    for key, fields in defs.items():
-        meta = TEMPLATE_META.get(key, {'label': key, 'group': '', 'group_label': ''})
-        if wanted_groups != {'all'} and meta.get('group') and meta['group'] not in wanted_groups:
+def _required_template_errors(normalized: Dict[str, dict],
+                              defs: Dict[str, List[dict]], subject: str = '') -> List[str]:
+    """检查自定义模板里的必填字段；姓名字段用主体姓名兜底。"""
+    errors: List[str] = []
+    for key, data in (normalized or {}).items():
+        fields = defs.get(key) or []
+        if not fields:
             continue
+        values = {k: v for k, v in (data or {}).items() if k != 'enabled'}
+        for field in fields:
+            if not field.get('required'):
+                continue
+            name = field.get('name')
+            value = subject if name == 'name' else values.get(name)
+            if value in (None, '', [], {}):
+                errors.append(f'{field.get("label") or name}必填')
+    return errors
+
+
+def _info_sections(raw: Any, defs: Dict[str, List[dict]], groups: str = 'all',
+                   subject: str = '', metas: Optional[Dict[str, dict]] = None) -> List[dict]:
+    """把模板值渲染成详情弹窗可直接展示的分组字段。
+
+    每个业务分组只展示一套模板：优先展示该人员实际填写的那套，
+    没填写时回落到内置模板；不再把同分组的默认模板和自定义模板并排重复。
+    """
+    normalized = _normalize_info_template(raw, defs)
+    meta_map = metas or business_template_meta()
+    wanted_groups = {'all'} if not groups or groups == 'all' else set(groups.split(','))
+
+    chosen: List[str] = []
+    group_order = ['attendance', 'access']
+    for group in group_order:
+        if wanted_groups != {'all'} and group not in wanted_groups:
+            continue
+        keys = [key for key in normalized
+                if (meta_map.get(key) or {}).get('group') == group]
+        # 自定义模板优先于内置模板，避免旧数据里两套都写时重复展示
+        keys.sort(key=lambda key: 1 if (meta_map.get(key) or {}).get('builtin') else 0)
+        if keys:
+            chosen.append(keys[0])
+        else:
+            default_key = next((key for key, meta in meta_map.items()
+                                if meta.get('group') == group and meta.get('builtin')), None)
+            if default_key:
+                chosen.append(default_key)
+    # 未归组的自定义模板 / 旧格式 other 字段仍然展示
+    for key in normalized:
+        if key not in chosen and key not in meta_map:
+            chosen.append(key)
+
+    sections = []
+    for key in chosen:
+        fields = defs.get(key) or []
+        meta = meta_map.get(key, {'label': key, 'group': '', 'group_label': ''})
         data = normalized.get(key) or {}
-        enabled = bool(data.get('enabled'))
         values = {k: v for k, v in data.items() if k != 'enabled'}
+        if not fields and values:
+            # 自定义模板被删除后，旧数据仍要能显示，而不是变成空白“other”
+            fields = [{'name': k, 'label': k, 'type': 'text'}
+                      for k in values if k != 'enabled']
         rendered = []
         for field in fields:
             value = values.get(field.get('name'))
@@ -165,24 +412,12 @@ def _info_sections(raw: Any, defs: Dict[str, List[dict]], groups: str = 'all',
             })
         sections.append({
             'key': key,
-            'label': meta['label'],
+            'label': meta.get('label') or key,
             'group': meta.get('group') or '',
             'group_label': meta.get('group_label') or '',
-            'enabled': enabled,
-            'status': ('已启用' if enabled else '未启用') if values else '未填写',
+            'builtin': bool(meta.get('builtin')),
+            'status': '已填写' if values else '未填写',
             'fields': rendered,
-        })
-    # 配置里没有定义、但导入时保留的自定义模板也展示出来
-    for key, data in normalized.items():
-        if key in defs:
-            continue
-        values = {k: v for k, v in data.items() if k != 'enabled'}
-        sections.append({
-            'key': key, 'label': key, 'group': '', 'group_label': '',
-            'enabled': bool(data.get('enabled')),
-            'status': '已启用' if data.get('enabled') else '未启用',
-            'fields': [{'key': k, 'label': k, 'type': 'text', 'value': str(v)}
-                       for k, v in values.items()],
         })
     return sections
 
@@ -262,20 +497,8 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         return app_module.db_manager
 
     def _business_templates() -> Dict[str, List[dict]]:
-        """读取 cloud.ini 的两套业务模板；配置为空时用内置兜底。"""
-        defs: Dict[str, List[dict]] = {}
-        try:
-            raw = config_manager.get_templates() or {}
-        except Exception:
-            raw = {}
-        if not raw:
-            raw = DEFAULT_BUSINESS_TEMPLATES
-        for key, fields in raw.items():
-            if isinstance(fields, list) and fields:
-                defs[str(key)] = fields
-        if not defs:
-            defs = DEFAULT_BUSINESS_TEMPLATES
-        return defs
+        """内置模板 + 设置页保存的自定义模板。"""
+        return business_template_defs()
 
     def _business_enums() -> Dict[str, List[str]]:
         try:
@@ -286,16 +509,23 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
 
     def _template_payload() -> List[dict]:
         enums = _business_enums()
+        metas = business_template_meta()
         out = []
         for key, fields in _business_templates().items():
-            meta = TEMPLATE_META.get(key, {'label': key, 'group': '', 'group_label': ''})
+            meta = metas.get(key, {'label': key, 'group': '', 'group_label': ''})
+            payload_fields = []
+            for field in fields:
+                item = {**field}
+                if item.get('type') in BUSINESS_OPTION_TYPES and not item.get('options'):
+                    item['options'] = enums.get(field.get('name'), [])
+                payload_fields.append(item)
             out.append({
                 'key': key,
                 'label': meta['label'],
                 'group': meta.get('group') or '',
                 'group_label': meta.get('group_label') or '',
-                'fields': [{**field, 'options': enums.get(field.get('name'), [])}
-                           for field in fields],
+                'builtin': bool(meta.get('builtin')),
+                'fields': payload_fields,
             })
         return out
 
@@ -320,6 +550,20 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
 
     def _specs() -> List[dict]:
         return registry.specs(with_availability=True)
+
+    def _modality_options() -> List[dict]:
+        spec_map = {item.get('name'): item for item in _specs()}
+        out = []
+        for name, label, description in CANONICAL_MODALITIES:
+            spec = spec_map.get(name) or {}
+            out.append({
+                'name': name,
+                'label': spec.get('label') or label,
+                'description': spec.get('description') or description,
+                'available': bool(spec.get('available')),
+                'unavailable_reason': spec.get('unavailable_reason') or '当前设备未安装该模态引擎',
+            })
+        return out
 
     def _bio_subjects() -> Dict[str, List[dict]]:
         out: Dict[str, List[dict]] = {}
@@ -434,6 +678,8 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
 
     def _subjects_payload() -> List[dict]:
         db = _db()
+        template_defs = _business_templates()
+        template_metas = business_template_meta()
         merged: Dict[str, dict] = {}
         for name, faces in (db.database or {}).items():
             item = merged.setdefault(name, {'subject': name, 'modalities': [], 'devices': set()})
@@ -535,7 +781,8 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 'can_manage': can_manage,
                 'metadata': metadata,
                 'info_template': info_raw,
-                'info_sections': _info_sections(info_raw, _business_templates(), group_text, str(name)),
+                'info_sections': _info_sections(info_raw, template_defs, group_text, str(name),
+                                                 metas=template_metas),
                 'pinyin': pinyin_full,
                 'pinyin_initials': pinyin_initials,
                 'face_device_id': face_device,
@@ -574,6 +821,7 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         all_devices = ['admin'] + all_devices
         current_user = str(session.get('user') or '')
         return render_template('features.html', subjects=subjects, specs=_specs(),
+                               modality_options=_modality_options(),
                                all_devices=all_devices,
                                business_templates=_template_payload(),
                                current_user=current_user,
@@ -732,6 +980,9 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         if not isinstance(info_template, dict):
             info_template = {}
         info_template = _normalize_info_template(info_template, _business_templates())
+        required_errors = _required_template_errors(info_template, _business_templates(), name)
+        if required_errors:
+            return jsonify({'ok': False, 'message': '信息模板必填项未填写：' + '、'.join(required_errors)}), 400
         overwrite = str(request.form.get('overwrite') or '').lower() in ('1', 'true', 'on', 'yes')
         current_user = str(session.get('user') or '')
         is_super = current_user == 'admin'
@@ -944,19 +1195,21 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             }
             if name == 'access_areas':
                 return ['大门', '单元门']
-            if field.get('type') == 'enum':
-                options = enums.get(name) or []
+            if field.get('type') in BUSINESS_OPTION_TYPES:
+                options = field.get('options') or enums.get(name) or []
                 return options[0] if options else ''
             return mapping.get(name, '')
 
-        readme = """CaosBioGuard 多模态批量导入模板（每人一个文件夹，不再使用业务总模板）
+        readme = """CaosBioGuard 多模态批量导入模板（每人一个文件夹）
 
 一、目录结构
   CaosBioGuard_多模态导入模板/
     说明.txt
     模板/
-      公司考勤模板.json          仅作字段参考，不参与导入
-      社区门禁模板.json          仅作字段参考，不参与导入
+      公司考勤模板.json          可直接复制成某个人的 信息.json（考勤）
+      社区门禁模板.json          可直接复制成某个人的 信息.json（门禁）
+      [公司考勤-自定义模板.json] 如果云端设置里保存了自定义模板，会多这一份
+      [社区门禁-自定义模板.json]
     样本示例/
       face_sample.jpg            人脸样例（合成图，仅示意格式）
       voiceprint_sample.wav      声纹样例（合成语音，仅示意格式）
@@ -983,41 +1236,46 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
       信息.json
       ...
 
-二、导入以什么为准
-  只读取每个人文件夹里的「信息.json」。根目录没有业务总模板，
-  也不需要 CSV/XLSX；文件夹名就是姓名，信息.json 里的 name 可覆盖它。
-  没有「信息.json」的文件夹（例如 模板/、样本示例/）会被直接忽略，不会建人。
+二、模板/ 里的 JSON 有什么用
+  它不是“总表”，也不会被当成人员导入。它是给你复制用的信息.json 骨架：
+  打开后把姓名、工号、房号等示例值换成真实值，连同本人样本一起放进
+  「姓名/」文件夹，改名为「信息.json」即可。
+  文件里的 "_说明" 和 "_字段说明" 以下划线开头，导入时自动忽略，只用来
+  告诉你每个字段叫什么、该填什么、是否必填、是单选还是多选。
+  每个字段的键名与 信息.json 里的键名完全一致，不会再出现“模板和人员信息对不上”。
 
-三、信息.json 的两套业务模板
+三、分组与模板启用
+  勾选哪个业务分组，就使用哪个分组的模板；不需要额外的 enabled 开关。
+  - 信息.json 里 groups 写 ["attendance"]，就使用考勤模板。
+  - groups 写 ["access"]，就使用门禁模板。
+  - 两个都写，就两套都用。
+  如果 groups 里写了某个分组，但 templates 里没有对应模板，系统会按默认模板
+  显示空字段，不会报错；建议直接用「模板/」里的骨架填写。
+  自定义模板保存在「系统设置 → 业务模板」，默认模板只读，自定义模板可以
+  增删字段、设置必填、单选/多选、占位提示和帮助说明。
+
+四、信息.json 示例
   {
     "name": "张三",
     "device_ids": ["admin"],
-    "groups": ["attendance", "access"],
+    "groups": ["attendance"],
     "list_type": "white",
     "is_admin": false,
     "admin_modalities": ["face"],
     "templates": {
       "company": {
-        "enabled": true,
         "employee_id": "E001",
-        "department": "生产部"
-      },
-      "community": {
-        "enabled": false,
-        "building_no": "3栋",
-        "room_no": "501"
+        "department": "生产部",
+        "position": "操作员"
       }
     }
   }
+  company   = 公司考勤默认模板，对应 attendance 分组。
+  community = 社区门禁默认模板，对应 access 分组。
+  company_custom / community_custom = 设置页保存的自定义模板。
+  只写你需要填的字段即可，空字段可以省略；但 name 必须填写。
 
-  company   = 公司考勤信息，对应“考勤”分组。
-  community = 社区门禁信息，对应“门禁”分组。
-  两个模板可以同时 enabled=true，也可以只启用其中一个。
-  enabled 为 true 才导入并显示该模板；为 false 时字段留空即可。
-  启用 company 会自动补上 attendance 分组，启用 community 会自动补上 access 分组；
-  也可以在 groups 里显式写全。模板字段名、类型、枚举值见「模板/」下的两个 JSON。
-
-四、样本要求
+五、样本要求
   人脸：正脸、无口罩墨镜、光线均匀，人脸占画面 1/3 以上，JPG/PNG。
   声纹：安静环境自然朗读 3-8 秒，建议念“1、2、3、4、5，今天天气很好”，WAV。
   指纹/掌纹/静脉/虹膜/视网膜：对应采集器导出的原图，不要手机拍屏幕。
@@ -1026,44 +1284,69 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
   「样本示例/」里的文件是合成样例，只用来看格式，不要当真实人员入库；
   正式导入前请替换成本人的真实样本。
 
-五、导入规则
+六、导入规则
+  只读取每个人文件夹里的「信息.json」。没有 信息.json 的文件夹、模板/、
+  样本示例/、隐藏文件、__MACOSX 等不符合规范的内容会直接忽略。
   同名人员默认跳过并提示，不会无感覆盖；需要覆盖时先在页面删除旧记录。
-  黑名单人员不能设为管理员；只有超级管理员 admin 可以导入管理员。
+  黑名单人员不能设为管理员；只有内置管理员 admin 可以导入管理员。
   管理员登录钥匙只允许 face / voiceprint / signature。
   一个模态文件可以不放；不放就不会注册该模态，不会报错。
+  一个人至少要有一个特征文件通过校验才会入库；全部失败的人不会创建。
+  每次导入都会生成日志：成功人数、成功名单、失败人员和失败原因。
 """
         template_schema = {}
-        file_labels = {'company': '公司考勤', 'community': '社区门禁'}
+        metas = business_template_meta()
         for key, fields in defs.items():
-            meta = TEMPLATE_META.get(key, {'label': key, 'group': '', 'group_label': ''})
-            schema = {'template': key, 'label': meta['label'],
-                      'group': meta.get('group') or '', 'enabled': True}
-            for field in fields:
-                schema[field.get('name')] = example_value(field)
-            file_label = file_labels.get(key, meta['label'])
+            meta = metas.get(key, {'label': key, 'group': '', 'group_label': ''})
+            values = {field.get('name'): example_value(field)
+                      for field in fields if field.get('name') != 'name'}
+            field_help = {
+                field.get('name'): {
+                    '名称': field.get('label') or field.get('name'),
+                    '类型': field.get('type') or 'text',
+                    '必填': bool(field.get('required')),
+                    **({'选项': field.get('options')} if field.get('options') else {}),
+                }
+                for field in fields
+            }
+            schema = {
+                '_说明': '这是可直接复制为 信息.json 的骨架；下划线开头的键导入时会忽略。'
+                          '把示例值换成真实值，和本人样本放在同一个「姓名/」文件夹。',
+                '_字段说明': field_help,
+                'name': '张三',
+                'device_ids': ['admin'],
+                'groups': [meta.get('group')] if meta.get('group') else [],
+                'list_type': 'white',
+                'is_admin': False,
+                'admin_modalities': ['face'],
+                'templates': {key: values},
+            }
+            label = meta.get('label') or key
+            # 默认模板文件沿用「公司考勤模板.json」；自定义模板加“-自定义”
+            if meta.get('builtin'):
+                file_label = '公司考勤' if meta.get('group') == 'attendance' else '社区门禁'
+            else:
+                base_label = '公司考勤' if meta.get('group') == 'attendance' else '社区门禁'
+                file_label = f'{base_label}-自定义'
             template_schema[f'模板/{file_label}模板.json'] = json.dumps(
                 schema, ensure_ascii=False, indent=2)
 
-        company_values = {f['name']: example_value(f) for f in defs.get('company', [])}
-        community_values = {f['name']: example_value(f) for f in defs.get('community', [])}
-        info_zhang = json.dumps({
-            'name': '张三', 'device_ids': ['admin'],
-            'groups': ['attendance', 'access'], 'list_type': 'white',
-            'is_admin': False, 'admin_modalities': ['face'],
-            'templates': {
-                'company': {'enabled': True, **company_values},
-                'community': {'enabled': True, **community_values},
-            },
-        }, ensure_ascii=False, indent=2)
-        info_li = json.dumps({
-            'name': '李四', 'device_ids': ['admin'],
-            'groups': ['access'], 'list_type': 'white',
-            'is_admin': False, 'admin_modalities': ['face'],
-            'templates': {
-                'company': {'enabled': False},
-                'community': {'enabled': True, **community_values},
-            },
-        }, ensure_ascii=False, indent=2)
+        def person_info(name, groups, template_keys):
+            templates = {}
+            for key in template_keys:
+                fields = defs.get(key) or []
+                templates[key] = {field.get('name'): example_value(field)
+                                  for field in fields if field.get('name') != 'name'}
+            return json.dumps({
+                'name': name, 'device_ids': ['admin'],
+                'groups': groups, 'list_type': 'white',
+                'is_admin': False, 'admin_modalities': ['face'],
+                'templates': templates,
+            }, ensure_ascii=False, indent=2)
+
+        info_zhang = person_info('张三', ['attendance', 'access'],
+                                 ['company', 'community'])
+        info_li = person_info('李四', ['access'], ['community'])
 
         sample_dir = Path(__file__).resolve().parent / 'static' / 'import_samples'
         sample_map = {
@@ -1167,13 +1450,22 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 folders.append(parts[0])
             elif len(parts) >= 2 and not n.startswith('__MACOSX/'):
                 folders.append(parts[0])
-        ignored = {'模板', '样本示例', '__MACOSX'}
-        folders = sorted({f for f in folders
-                          if f and not f.startswith('.') and f not in ignored})
+        ignored_dirs = {'模板', '样本示例', '__MACOSX'}
+        all_folders = sorted({f for f in folders if f and not f.startswith('.')})
+        folders = [f for f in all_folders if f not in ignored_dirs]
+        ignored_items = []
+        for folder in all_folders:
+            if folder in ignored_dirs:
+                ignored_items.append({'name': folder, 'reason': '模板/样本目录，不建人'})
+            elif not any(f'{folder}/{meta_name}' in file_set
+                         for meta_name in ('信息.json', 'info.json')):
+                ignored_items.append({'name': folder, 'reason': '缺少 信息.json'})
 
         saved, failed = [], []
+        success_names = []
         current_user = str(session.get('user') or '')
         is_super = current_user == 'admin'
+        started_at = time.strftime('%Y-%m-%d %H:%M:%S')
         for folder in folders:
             meta_path = next((f'{folder}/{meta_name}' for meta_name in ('信息.json', 'info.json')
                               if f'{folder}/{meta_name}' in file_set), None)
@@ -1204,6 +1496,7 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 groups = [g.strip() for g in raw_groups.replace('|', ',').split(',') if g.strip()]
             else:
                 groups = [str(g).strip() for g in raw_groups if str(g).strip()]
+            groups = [g for g in groups if g in ('attendance', 'access')]
             list_type = str(info.get('list_type') or 'white').strip().lower()
             if list_type in ('白名单', 'white'):
                 list_type = 'white'
@@ -1227,12 +1520,18 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             templates_raw = info.get('templates')
             if isinstance(templates_raw, dict):
                 info_template.update(_normalize_info_template(templates_raw, _business_templates()))
-            # 启用哪个业务模板，就自动补上对应分组，避免“模板有了但分组没勾”
-            if info_template.get('company', {}).get('enabled') and 'attendance' not in groups:
-                groups.append('attendance')
-            if info_template.get('community', {}).get('enabled') and 'access' not in groups:
-                groups.append('access')
+            # 分组是权威开关；旧数据只写了模板没写 groups 时，按模板自动补分组。
+            metas = business_template_meta()
+            for key, data in info_template.items():
+                group = (metas.get(key) or {}).get('group')
+                if group and group not in groups and any(k != 'enabled' for k in data):
+                    groups.append(group)
             groups_str = ','.join(dict.fromkeys(groups)) if groups else 'all'
+            required_errors = _required_template_errors(info_template, _business_templates(), name)
+            if required_errors:
+                failed.append({'name': name, 'modality': '信息模板',
+                               'reason': '必填项未填写：' + '、'.join(required_errors)})
+                continue
             metadata = {'is_admin': is_admin,
                         'admin_modalities': admin_modalities if is_admin else [],
                         'info_template': info_template}
@@ -1240,6 +1539,7 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             if existing:
                 failed.append({'name': name, 'modality': '同名', 'reason': '已存在，已跳过（不覆盖）'})
                 continue
+            person_saved = False
             for modality, filename in modality_files.items():
                 path = f'{folder}/{filename}'
                 if path not in file_set:
@@ -1300,6 +1600,7 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                         continue
                     saved.append({'name': name, 'modality': modality, 'device_id': device_id,
                                   'quality': round(float(result.quality or 0), 3)})
+                    person_saved = True
                     if modality == 'face' and image_for_face is not None:
                         try:
                             entry = store.get_entry(name, 'face', device_id)
@@ -1311,6 +1612,11 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                                                metadata=metadata, proxy=False)
                         except Exception as exc:
                             failed.append({'name': name, 'modality': 'face(镜像)', 'reason': str(exc)})
+            if not person_saved:
+                failed.append({'name': name, 'modality': '人员',
+                               'reason': '没有任何特征通过校验，未创建该人员'})
+                continue
+            success_names.append(name)
             if is_admin:
                 try:
                     set_role(str(base), name, admin_modalities,
@@ -1320,9 +1626,34 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 except Exception as exc:
                     failed.append({'name': name, 'modality': '管理员', 'reason': str(exc)})
 
+        log_record = {
+            'time': started_at,
+            'filename': upload.filename,
+            'total_folders': len(all_folders),
+            'success_count': len(success_names),
+            'success_names': success_names,
+            'saved_count': len(saved),
+            'failed': failed,
+            'ignored': ignored_items,
+            'operator': current_user,
+        }
+        try:
+            append_import_log(log_record)
+        except Exception:
+            pass
         return jsonify({'ok': bool(saved), 'saved': saved, 'failed': failed,
-                        'message': f'导入完成：{len({s["name"] for s in saved})} 人，{len(saved)} 项；'
-                                   f'{len(failed)} 条未导入'})
+                        'success_names': success_names,
+                        'ignored': ignored_items,
+                        'log': log_record,
+                        'message': f'导入完成：成功 {len(success_names)} 人，{len(saved)} 项；'
+                                   f'{len(failed)} 条未导入，{len(ignored_items)} 个内容被忽略'})
+
+    @bp.get('/api/features/import_logs')
+    def api_import_logs():
+        guard = _login_required()
+        if guard:
+            return guard
+        return jsonify({'ok': True, 'logs': load_import_logs(limit=50)})
 
     @bp.get('/api/device_hardware/<device_id>')
     def api_device_hardware_get(device_id):

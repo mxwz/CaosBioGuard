@@ -1,5 +1,6 @@
 import sys
 import os
+import json
 import logging
 import hmac
 import secrets
@@ -218,6 +219,9 @@ from web_admin.admin_roles import (DEFAULT_ADMIN_MODALITIES, get_role, load_role
 app.register_blueprint(create_features_blueprint(config_manager, BASE_DIR))
 from web_admin.mobile_api import create_mobile_blueprint
 app.register_blueprint(create_mobile_blueprint(config_manager, db_manager, BASE_DIR))
+# 移动管理端聚合接口：Web 后台核心运营能力的移动端 JSON 入口
+from web_admin.mobile_admin_api import create_mobile_admin_blueprint
+app.register_blueprint(create_mobile_admin_blueprint(config_manager, db_manager, BASE_DIR))
 # 边缘机位只读服务：云端远程「检测机位 + 看快照」的数据来源，由边缘单元提供
 from web_admin.edge_camera import create_edge_camera_blueprint
 from web_admin import cloud_devices
@@ -563,6 +567,10 @@ def health():
 @app.before_request
 def check_auth():
     """Check authentication before request"""
+    # CORS 预检不携带 Authorization，直接交给 after_request 补响应头。
+    if request.method == 'OPTIONS' and request.path.startswith('/api/'):
+        return None
+
     # Allow API endpoints to bypass session auth (they should use tokens if needed, but for now we open them for client sync)
     allowed_endpoints = ['login', 'static', 'face_image', 'sync_config', 'api_face_sync_push', 'api_face_sync_meta', 'api_face_sync_one', 'api_face_sync_all', 'api_face_delete', 'sync_now', 'mobile_app', 'health', 'api_sync_events', 'api_sync_stats', 'api_sync_conflicts', 'api_sync_commands', 'api_sync_command_ack']
     
@@ -576,6 +584,16 @@ def check_auth():
         if expected and _bearer_token() and hmac.compare_digest(_bearer_token(), expected):
             return None
         return jsonify({'message': 'invalid or missing agent token'}), 401
+
+    # 移动端 / 第三方客户端：Bearer token 逐请求桥接为 Flask session，
+    # 让 /api/features/*、/api/device_* 等既有后台 API 不必各自实现 token 鉴权。
+    if request.path.startswith('/api/') and not session.get('logged_in'):
+        token = _bearer_token() or request.headers.get('X-Auth-Token', '').strip()
+        expected = str((config_manager.get_web_admin_config() or {}).get('token') or '')
+        if token and expected and hmac.compare_digest(token, expected):
+            session['logged_in'] = True
+            session['user'] = 'admin'
+            session['last_active'] = time.time()
 
     # 多模态 API / 手机端 API：Blueprint 内部用 Bearer token 或 session 双向鉴权
     if request.path.startswith('/api/biometrics/') or request.path.startswith('/api/mobile/'):
@@ -603,6 +621,33 @@ def check_auth():
                 flash('登录已超时，请重新登录', 'error')
                 return redirect(url_for('login'))
             session['last_active'] = now
+
+
+@app.after_request
+def add_mobile_cors_headers(response):
+    """给移动端/PWA 的 API 请求补 CORS；Capacitor 的 origin 是 https://localhost。"""
+    if not request.path.startswith('/api/'):
+        return response
+    origin = request.headers.get('Origin', '').strip()
+    if not origin:
+        return response
+    configured = ''
+    try:
+        configured = str((config_manager.get_section('WebAdmin') or {}).get('cors_origins') or '')
+    except Exception:
+        pass
+    allowed = [o.strip() for o in configured.split(',') if o.strip()]
+    defaults = {'https://localhost', 'capacitor://localhost', 'http://localhost',
+                'https://127.0.0.1', 'http://127.0.0.1'}
+    if configured.strip() == '*' or origin in defaults or origin in allowed:
+        response.headers['Access-Control-Allow-Origin'] = origin
+        response.headers['Access-Control-Allow-Credentials'] = 'true'
+        response.headers['Access-Control-Allow-Headers'] = (
+            'Authorization, Content-Type, X-Auth-Token, X-Mobile-Subject')
+        response.headers['Access-Control-Allow-Methods'] = (
+            'GET, POST, PUT, PATCH, DELETE, OPTIONS')
+        response.headers['Vary'] = 'Origin'
+    return response
 
 def _legacy_admin_modalities(name: str) -> List[str]:
     """旧数据兜底：没有 admin_roles.json 时，从人脸记录 metadata 推断登录钥匙。"""
@@ -888,14 +933,10 @@ def index():
         'mode': mode_labels.get(str(current_mode).lower(), str(current_mode or '未设置')),
         'database': ('MySQL · ' + mysql_config['host']) if database_backend == 'mysql'
                     else 'SQLite（本地）',
-        'edge_online': f'{online_devices} / {total_devices}',
-        'edge_last_seen': edge_last_seen or '—',
-        'pending_devices': pending_devices,
         'web': f"{web_config.get('protocol', 'http')}://{web_config.get('host', '0.0.0.0')}:{web_config.get('port', 6100)}",
         'platform': f"{platform_module.system()} {platform_module.release()} · {platform_module.machine()}",
         'python': platform_module.python_version(),
         'checked_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-        'online': f'{online_devices} / {total_devices}',
     }
     system_status.update(runtime)
     
@@ -2256,6 +2297,60 @@ def settings_enums():
     enums = config_manager.get_enums()
     return render_template('settings/enums.html', enums=enums)
 
+@app.route('/settings/business_templates', methods=['GET', 'POST'])
+def settings_business_templates():
+    """业务模板设置：内置模板只读，考勤/门禁各可保存一套自定义模板。"""
+    from web_admin.features_api import (
+        BUSINESS_GROUP_BASE, BUSINESS_OPTION_TYPES,
+        business_template_defs, business_template_meta,
+        delete_custom_business_template, load_custom_business_templates,
+        save_custom_business_template,
+    )
+
+    user = session.get('user', 'admin')
+    if request.method == 'POST':
+        action = (request.form.get('action') or 'save').strip().lower()
+        group = (request.form.get('group') or '').strip().lower()
+        if group not in BUSINESS_GROUP_BASE:
+            flash('业务分组不正确', 'error')
+            return redirect(url_for('settings_business_templates'))
+        try:
+            if action == 'delete':
+                delete_custom_business_template(group)
+                db_manager.add_admin_log(user, 'settings_update', 'business_templates',
+                                         f'Deleted custom template: {group}', 'medium')
+                flash('自定义模板已删除，将使用默认模板', 'success')
+            else:
+                raw_fields = request.form.get('fields_json') or '[]'
+                fields = json.loads(raw_fields)
+                label = request.form.get('label') or ''
+                saved = save_custom_business_template(group, label, fields)
+                db_manager.add_admin_log(user, 'settings_update', 'business_templates',
+                                         f'Saved custom template: {group} ({len(saved["fields"])} fields)',
+                                         'medium')
+                flash('自定义模板已保存；添加特征时可在该分组下选择使用', 'success')
+        except Exception as exc:
+            flash(f'保存失败：{exc}', 'error')
+        return redirect(url_for('settings_business_templates'))
+
+    metas = business_template_meta()
+    templates = []
+    for key, fields in business_template_defs().items():
+        meta = metas.get(key, {})
+        templates.append({
+            'key': key,
+            'label': meta.get('label') or key,
+            'group': meta.get('group') or '',
+            'group_label': meta.get('group_label') or '',
+            'builtin': bool(meta.get('builtin')),
+            'fields': fields,
+        })
+    return render_template('settings/business_templates.html',
+                           templates=templates,
+                           custom=load_custom_business_templates(),
+                           option_types=sorted(BUSINESS_OPTION_TYPES))
+
+
 @app.route('/settings/conflicts')
 def settings_conflicts():
     """云边冲突工作台：并排对比本地/云端版本并逐条裁决。"""
@@ -2494,31 +2589,51 @@ def api_registry_list():
     return jsonify({'status': 'gone', 'message': '注册中心已下线'}), 410
 
 
+@app.route('/about-assets/<path:filename>')
+def about_asset(filename):
+    """只暴露 README 用到的截图/架构图，避免把整个仓库当静态目录。"""
+    normalized = filename.replace('\\', '/')
+    allowed = (normalized == 'docs/architecture-diagram.svg'
+               or normalized.startswith('docs/screenshots/'))
+    if not allowed or '..' in normalized.split('/'):
+        return '', 404
+    return send_from_directory(BASE_DIR, normalized)
+
+
 @app.route('/settings/about')
 def settings_about():
     """About Page - Renders README.md"""
     import markdown
+    import re
     from markdown.extensions.md_in_html import MarkdownInHtmlExtension
     from markdown.extensions.attr_list import AttrListExtension
-    
+
     readme_path = os.path.join(BASE_DIR, 'README.md')
     content = ""
-    
+
     if os.path.exists(readme_path):
         with open(readme_path, 'r', encoding='utf-8') as f:
             text = f.read()
-            # 开启所有的 HTML 块内 Markdown 解析支持
-            md = markdown.Markdown(extensions=[
-                'fenced_code', 
-                'tables', 
-                'toc', 
-                MarkdownInHtmlExtension(), 
-                AttrListExtension()
-            ])
-            content = md.convert(text)
+        # README 顶部是 <div align="center">，不声明 markdown="1" 时
+        # Python-Markdown 会把里面的标题、徽章原样当文本输出，页面就会出现
+        # “# Caos BioGuard **...**” 这类原始 Markdown。
+        text = re.sub(r'<div\s+align="center"\s*>',
+                      '<div align="center" markdown="1">', text, count=1)
+        # 本地图片走 about-assets；logo 直接复用 web_admin 的静态资源。
+        text = text.replace('src="logo.png"', 'src="/static/logo.png"')
+        text = re.sub(r'src="(docs/(?:screenshots|architecture-diagram)[^"]*)"',
+                      r'src="/about-assets/\1"', text)
+        md = markdown.Markdown(extensions=[
+            'fenced_code',
+            'tables',
+            'toc',
+            MarkdownInHtmlExtension(),
+            AttrListExtension()
+        ])
+        content = md.convert(text)
     else:
         content = "<p class='text-danger'>README.md not found.</p>"
-        
+
     return render_template('settings/about.html', content=content)
 
 # Legacy route redirect

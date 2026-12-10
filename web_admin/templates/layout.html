@@ -255,6 +255,9 @@
             <a href="{{ url_for('settings_enums') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'settings_enums' else '' }}">
                 <i class="fas fa-list-ul me-2"></i> 枚举管理
             </a>
+            <a href="{{ url_for('settings_business_templates') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'settings_business_templates' else '' }}">
+                <i class="fas fa-table-columns me-2"></i> 业务模板
+            </a>
             <a href="{{ url_for('settings_database') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'settings_database' else '' }}">
                 <i class="fas fa-database me-2"></i> 数据库配置
             </a>

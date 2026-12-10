@@ -1,0 +1,270 @@
+{% extends "layout.html" %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+    <div>
+        <h3 class="mb-1">业务模板</h3>
+        <div class="text-secondary small">内置模板只读；每个业务分组可以保存一套自定义模板。添加特征时勾选分组即可选择模板。</div>
+    </div>
+</div>
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+    <div class="alert alert-{{ 'danger' if category == 'error' else 'success' }} alert-dismissible fade show">
+        {{ message }}
+        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+    </div>
+    {% endfor %}
+{% endwith %}
+
+<ul class="nav nav-tabs mb-3" id="templateTabs">
+    <li class="nav-item"><button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tab-attendance">公司考勤</button></li>
+    <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tab-access">社区门禁</button></li>
+</ul>
+
+<div class="tab-content">
+    {% for group, group_label, default_key, custom_key in [
+        ('attendance', '公司考勤', 'company', 'company_custom'),
+        ('access', '社区门禁', 'community', 'community_custom')
+    ] %}
+    {% set default_tpl = (templates | selectattr('key', 'equalto', default_key) | list | first) %}
+    {% set custom_tpl = (templates | selectattr('key', 'equalto', custom_key) | list | first) %}
+    <div class="tab-pane fade {{ 'show active' if loop.first else '' }}" id="tab-{{ group }}">
+        <div class="card shadow-sm mb-3">
+            <div class="card-header bg-white d-flex justify-content-between align-items-center">
+                <div>
+                    <span class="fw-semibold">{{ group_label }} · 默认模板</span>
+                    <span class="badge text-bg-secondary ms-1">只读</span>
+                </div>
+                <span class="text-secondary small">系统内置字段，不能修改或删除</span>
+            </div>
+            <div class="card-body">
+                <div class="d-flex flex-wrap gap-2">
+                    {% for f in default_tpl.fields %}
+                    <span class="badge text-bg-light border">
+                        {{ f.label }}
+                        <span class="text-secondary">· {{ f.type }}</span>
+                        {% if f.required %}<span class="text-danger">*</span>{% endif %}
+                    </span>
+                    {% else %}
+                    <span class="text-secondary">没有字段</span>
+                    {% endfor %}
+                </div>
+            </div>
+        </div>
+
+        <div class="card shadow-sm">
+            <div class="card-header bg-white d-flex justify-content-between align-items-center">
+                <div>
+                    <span class="fw-semibold">{{ group_label }} · 自定义模板</span>
+                    <span class="badge text-bg-info ms-1">可编辑</span>
+                </div>
+                <div class="d-flex gap-2">
+                    <button type="button" class="btn btn-sm btn-outline-primary" data-add-field="{{ group }}">添加字段</button>
+                    {% if custom_tpl %}
+                    <button type="button" class="btn btn-sm btn-outline-danger" data-delete-template="{{ group }}">删除自定义模板</button>
+                    {% endif %}
+                </div>
+            </div>
+            <div class="card-body">
+                {% if not custom_tpl %}
+                <div class="text-center py-4">
+                    <div class="text-secondary mb-2">还没有自定义模板，当前使用默认模板。</div>
+                    <button type="button" class="btn btn-primary btn-sm" data-create-template="{{ group }}">创建自定义模板</button>
+                </div>
+                {% endif %}
+                <form method="post" class="custom-template-form {{ '' if custom_tpl else 'd-none' }}" data-group="{{ group }}">
+                    <input type="hidden" name="action" value="save">
+                    <input type="hidden" name="group" value="{{ group }}">
+                    <input type="hidden" name="fields_json" value="">
+                    <div class="row g-2 align-items-end mb-3">
+                        <div class="col-md-5">
+                            <label class="form-label small">模板名称</label>
+                            <input class="form-control form-control-sm" name="label"
+                                   value="{{ custom_tpl.label if custom_tpl else (group_label + '（自定义）') }}"
+                                   placeholder="{{ group_label }}（自定义）">
+                        </div>
+                        <div class="col-md-7 text-md-end">
+                            <button class="btn btn-primary btn-sm" type="submit">保存自定义模板</button>
+                        </div>
+                    </div>
+                    <div class="table-responsive">
+                        <table class="table table-sm align-middle template-field-table">
+                            <thead>
+                                <tr>
+                                    <th style="min-width:110px">字段名</th>
+                                    <th style="min-width:110px">显示名称</th>
+                                    <th style="min-width:120px">类型</th>
+                                    <th style="width:56px">必填</th>
+                                    <th style="min-width:150px">选项（单选/多选）</th>
+                                    <th style="min-width:120px">占位提示</th>
+                                    <th style="min-width:140px">帮助说明</th>
+                                    <th style="width:46px"></th>
+                                </tr>
+                            </thead>
+                            <tbody data-fields="{{ group }}">
+                                {% for f in (custom_tpl.fields if custom_tpl else []) %}
+                                <tr data-field>
+                                    <td><input class="form-control form-control-sm f-name" value="{{ f.name }}" {{ 'readonly' if f.name == 'name' else '' }}></td>
+                                    <td><input class="form-control form-control-sm f-label" value="{{ f.label }}"></td>
+                                    <td>
+                                        <select class="form-select form-select-sm f-type">
+                                            {% for value, label in [
+                                                ('text','文本'),('textarea','多行文本'),('number','数字'),
+                                                ('tel','电话'),('email','邮箱'),('url','链接'),
+                                                ('date','日期'),('datetime','日期时间'),('id_card','身份证'),
+                                                ('enum','单选'),('multiselect','多选'),('checkbox','勾选')
+                                            ] %}
+                                            <option value="{{ value }}" {{ 'selected' if f.type == value else '' }}>{{ label }}</option>
+                                            {% endfor %}
+                                        </select>
+                                    </td>
+                                    <td class="text-center"><input class="form-check-input f-required" type="checkbox" {{ 'checked' if f.required else '' }}></td>
+                                    <td><textarea class="form-control form-control-sm f-options" rows="2" placeholder="每行一个选项">{{ (f.options or []) | join('\n') }}</textarea></td>
+                                    <td><input class="form-control form-control-sm f-placeholder" value="{{ f.placeholder or '' }}"></td>
+                                    <td><input class="form-control form-control-sm f-help" value="{{ f.help or '' }}"></td>
+                                    <td class="text-end">
+                                        {% if f.name != 'name' %}
+                                        <button type="button" class="btn btn-sm btn-link text-danger p-0" data-remove-field>&times;</button>
+                                        {% endif %}
+                                    </td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                    <div class="text-secondary small mt-2">字段名只能用英文、数字、下划线；单选/多选每行写一个选项。姓名字段固定存在，不可删除。</div>
+                </form>
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+
+<form method="post" id="deleteTemplateForm" class="d-none">
+    <input type="hidden" name="action" value="delete">
+    <input type="hidden" name="group" id="deleteTemplateGroup" value="">
+</form>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const TEMPLATES = {{ templates | tojson }};
+const CUSTOM = {{ custom | tojson }};
+const FIELD_TYPES = [
+    ['text','文本'],['textarea','多行文本'],['number','数字'],['tel','电话'],
+    ['email','邮箱'],['url','链接'],['date','日期'],['datetime','日期时间'],
+    ['id_card','身份证'],['enum','单选'],['multiselect','多选'],['checkbox','勾选']
+];
+
+function esc(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, c =>
+        ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function typeOptions(selected) {
+    return FIELD_TYPES.map(([value, label]) =>
+        `<option value="${value}" ${value === selected ? 'selected' : ''}>${label}</option>`).join('');
+}
+
+function fieldRow(field, group, index) {
+    const f = field || {name: `field_${index}`, label: '新字段', type: 'text', required: false,
+                        options: [], placeholder: '', help: ''};
+    const fixed = f.name === 'name';
+    return `<tr data-field>
+        <td><input class="form-control form-control-sm f-name" value="${esc(f.name)}" ${fixed ? 'readonly' : ''}></td>
+        <td><input class="form-control form-control-sm f-label" value="${esc(f.label)}"></td>
+        <td><select class="form-select form-select-sm f-type">${typeOptions(f.type)}</select></td>
+        <td class="text-center"><input class="form-check-input f-required" type="checkbox" ${f.required ? 'checked' : ''}></td>
+        <td><textarea class="form-control form-control-sm f-options" rows="2" placeholder="每行一个选项">${esc((f.options || []).join('\n'))}</textarea></td>
+        <td><input class="form-control form-control-sm f-placeholder" value="${esc(f.placeholder || '')}"></td>
+        <td><input class="form-control form-control-sm f-help" value="${esc(f.help || '')}"></td>
+        <td class="text-end">${fixed ? '' : '<button type="button" class="btn btn-sm btn-link text-danger p-0" data-remove-field>&times;</button>'}</td>
+    </tr>`;
+}
+
+function ensureCustomForm(group) {
+    const form = document.querySelector(`.custom-template-form[data-group="${group}"]`);
+    if (!form) return null;
+    form.classList.remove('d-none');
+    form.querySelector('.empty-custom')?.remove();
+    return form;
+}
+
+function collectFields(form) {
+    const rows = [...form.querySelectorAll('tbody tr[data-field]')];
+    return rows.map(row => {
+        const options = row.querySelector('.f-options').value
+            .split('\n').map(s => s.trim()).filter(Boolean);
+        return {
+            name: row.querySelector('.f-name').value.trim(),
+            label: row.querySelector('.f-label').value.trim(),
+            type: row.querySelector('.f-type').value,
+            required: row.querySelector('.f-required').checked,
+            options: options,
+            placeholder: row.querySelector('.f-placeholder').value.trim(),
+            help: row.querySelector('.f-help').value.trim(),
+        };
+    });
+}
+
+document.querySelectorAll('[data-create-template]').forEach(btn => {
+    btn.addEventListener('click', () => {
+        const group = btn.dataset.createTemplate;
+        const form = ensureCustomForm(group);
+        if (!form) return;
+        const tbody = form.querySelector('tbody[data-fields]');
+        if (!tbody.querySelector('tr[data-field]')) {
+            tbody.innerHTML = fieldRow({name: 'name', label: '姓名', type: 'text', required: true}, group, 0);
+        }
+        btn.closest('.text-center')?.classList.add('d-none');
+    });
+});
+
+document.querySelectorAll('[data-add-field]').forEach(btn => {
+    btn.addEventListener('click', () => {
+        const group = btn.dataset.addField;
+        const form = ensureCustomForm(group);
+        if (!form) return;
+        const tbody = form.querySelector('tbody[data-fields]');
+        const index = tbody.querySelectorAll('tr[data-field]').length + 1;
+        tbody.insertAdjacentHTML('beforeend', fieldRow(null, group, index));
+    });
+});
+
+document.addEventListener('click', ev => {
+    const remove = ev.target.closest('[data-remove-field]');
+    if (remove) {
+        const row = remove.closest('tr[data-field]');
+        if (row) row.remove();
+    }
+});
+
+document.querySelectorAll('.custom-template-form').forEach(form => {
+    form.addEventListener('submit', ev => {
+        const fields = collectFields(form);
+        if (!fields.length) {
+            ev.preventDefault();
+            alert('至少保留姓名字段');
+            return;
+        }
+        const names = fields.map(f => f.name).filter(Boolean);
+        if (new Set(names).size !== names.length) {
+            ev.preventDefault();
+            alert('字段名不能重复');
+            return;
+        }
+        form.querySelector('input[name="fields_json"]').value = JSON.stringify(fields);
+    });
+});
+
+document.querySelectorAll('[data-delete-template]').forEach(btn => {
+    btn.addEventListener('click', () => {
+        const group = btn.dataset.deleteTemplate;
+        if (!confirm('删除自定义模板后，将回落到默认模板；已填写的历史数据不会被删除。是否继续？')) return;
+        document.getElementById('deleteTemplateGroup').value = group;
+        document.getElementById('deleteTemplateForm').submit();
+    });
+});
+</script>
+{% endblock %}
