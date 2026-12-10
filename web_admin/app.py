@@ -1854,14 +1854,29 @@ def _web_running_mode() -> str:
     return 'development' if os.environ.get('FLASK_ENV', '').strip().lower() == 'development' else 'production'
 
 
+_RESTART_LOCK = None
+
+
 def _schedule_web_restart(debug: bool, delay: float = 1.5) -> None:
-    """原地重启 Web 进程，让开发/生产模式切换生效（PID 不变，仍由启动器托管）。"""
+    """原地重启 Web 进程，让开发/生产模式切换生效（PID 不变，仍由启动器托管）。
+
+    连续切换时只认配置文件里的最终值：执行前重新读一次 ``[WebAdmin] debug``，
+    避免先排队的那次按旧值把进程拉起来。
+    """
     import threading
+
+    global _RESTART_LOCK
+    if _RESTART_LOCK is None:
+        _RESTART_LOCK = threading.Lock()
+    if not _RESTART_LOCK.acquire(blocking=False):
+        logger.info('已有重启任务在排队，本次只更新配置，由排队任务按最新配置重启')
+        return
 
     def _run() -> None:
         time.sleep(delay)
         try:
-            os.environ['FLASK_ENV'] = 'development' if debug else 'production'
+            desired = _web_debug_enabled()
+            os.environ['FLASK_ENV'] = 'development' if desired else 'production'
             if __package__:
                 args = [sys.executable, '-m', 'web_admin.app']
             else:
@@ -1870,6 +1885,11 @@ def _schedule_web_restart(debug: bool, delay: float = 1.5) -> None:
             os.execv(sys.executable, args)
         except Exception as exc:  # pragma: no cover - 极端环境
             logger.error('重启 Web 服务失败: %s', exc)
+        finally:
+            try:
+                _RESTART_LOCK.release()
+            except Exception:
+                pass
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -2693,8 +2713,16 @@ if __name__ == '__main__':
     # context = (r'C:\Users\yang\localhost.pem', r'C:\Users\yang\localhost-key.pem')
     flask_port = int(os.environ.get('FLASK_PORT', 6100))
     
-    # 默认设置为开发环境 'development'
-    flask_env = os.environ.get('FLASK_ENV', 'development')
+    # 运行模式以配置为准（[WebAdmin] debug），没配过时才看 FLASK_ENV
+    raw_debug = ''
+    try:
+        raw_debug = str(config_manager.get_section('WebAdmin').get('debug', '') or '').strip()
+    except Exception:
+        raw_debug = ''
+    if raw_debug:
+        flask_env = 'development' if raw_debug.lower() in ('1', 'true', 'yes', 'on') else 'production'
+    else:
+        flask_env = os.environ.get('FLASK_ENV', 'production')
 
     if flask_env == 'development':
         print(f"Starting DEVELOPMENT server on http://0.0.0.0:{flask_port}")
