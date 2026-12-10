@@ -29,8 +29,8 @@ def main():
     conn = sqlite3.connect(inbox)
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
-        'SELECT id, device_id, event_type, payload, created_at FROM sync_inbox '
-        "WHERE event_type IN ('access', 'attendance') ORDER BY id"
+        'SELECT idempotency_key, device_id, event_type, payload, created_at FROM sync_inbox '
+        "WHERE event_type IN ('access', 'attendance') ORDER BY created_at"
     ).fetchall()
     conn.close()
 
