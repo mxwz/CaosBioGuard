@@ -96,6 +96,72 @@ LAYERS = [
     ),
 ]
 
+TITLE_ZH = "CaosBioGuard · 多生物识别门禁系统架构"
+TITLE_EN = "CaosBioGuard · Multi-Biometric Access Architecture"
+
+LAYERS_EN = [
+    (
+        "Clients / Interaction",
+        "#6366f1",
+        [
+            ("Edge kiosk touchscreen", "PySide6"),
+            ("Browser admin console", "Web"),
+            ("Mobile", "PWA / mini program / APK"),
+            ("AI Agent", "MCP"),
+        ],
+    ),
+    (
+        "Application layer",
+        "#0ea5e9",
+        [
+            ("sideUI.kiosk", "python -m sideUI.kiosk.app"),
+            ("web_admin", "Flask + waitress"),
+            ("agent_tools / mobile_api", "HTTP API"),
+        ],
+    ),
+    (
+        "Core services · biometrics",
+        "#10b981",
+        [
+            ("service", "enroll / verify / multi-factor"),
+            ("fusion", "multimodal fusion"),
+            ("registry", "engine registry / fallback"),
+        ],
+    ),
+    (
+        "Recognition engines · 9 modalities",
+        "#f59e0b",
+        [
+            ("Face / voiceprint / fingerprint", ""),
+            ("Iris / palmprint / finger vein", ""),
+            ("Gait / retina / signature", ""),
+            ("adapters vendor SDKs", "Baidu / Tencent / Alibaba / Huawei"),
+        ],
+    ),
+    (
+        "Platform & hardware",
+        "#8b5cf6",
+        [
+            ("platform_utils", "OS / architecture detection"),
+            ("hardware", "locks and devices"),
+            ("x2000", "serial protocol"),
+        ],
+    ),
+    (
+        "Data & security",
+        "#ef4444",
+        [
+            ("store", "encrypted templates"),
+            ("capture_store", "encrypted captures"),
+            ("consent", "consent records"),
+            ("SQLite / MySQL", "database"),
+            ("sync", "cloud-edge sync"),
+            ("notify", "email / webhook"),
+        ],
+    ),
+]
+
+
 
 def lighten(hex_color: str, ratio: float) -> str:
     """把十六进制颜色向白色混合，ratio=1 得到白色。"""
@@ -108,11 +174,11 @@ def lighten(hex_color: str, ratio: float) -> str:
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
-def layout() -> tuple[list[dict], int]:
+def layout(layers: list) -> tuple[list[dict], int]:
     """计算每个层与节点的几何位置。"""
     y = MARGIN
     laid = []
-    for title, color, nodes in LAYERS:
+    for title, color, nodes in layers:
         n = len(nodes)
         body_h = BODY_TOP_PAD + NODE_H + BODY_BOTTOM_PAD
         layer_h = HEADER_H + body_h
@@ -161,8 +227,8 @@ def arrow(x1: float, y1: float, x2: float, y2: float, color: str) -> str:
     )
 
 
-def render() -> str:
-    layers, height = layout()
+def render(layers: list, title: str) -> str:
+    layers, height = layout(layers)
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" '
         f'height="{height}" viewBox="0 0 {WIDTH} {height}" font-family="{FONT_STACK}">',
@@ -176,7 +242,7 @@ def render() -> str:
         '</defs>',
         f'<rect x="0" y="0" width="{WIDTH}" height="{height}" fill="#f8fafc"/>',
         f'<text x="{WIDTH/2}" y="30" text-anchor="middle" font-size="22" '
-        'font-weight="700" fill="#0f172a">CaosBioGuard · 多生物识别门禁系统架构</text>',
+        f'font-weight="700" fill="#0f172a">{html.escape(title)}</text>',
     ]
 
     # 层与节点
@@ -243,10 +309,14 @@ def main() -> None:
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     out_dir = os.path.join(root, "docs")
     os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, "architecture-diagram.svg")
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(render())
-    print("已生成:", out_path)
+    for filename, layers, title in (
+        ("architecture-diagram.svg", LAYERS, TITLE_ZH),
+        ("architecture-diagram_en.svg", LAYERS_EN, TITLE_EN),
+    ):
+        out_path = os.path.join(out_dir, filename)
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(render(layers, title))
+        print("已生成:", out_path)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,9 @@ from sideUI.terminal.config import TerminalConfig  # noqa: E402
 from sideUI.terminal.demo import synthetic_scene  # noqa: E402
 from sideUI.terminal.shell import TerminalWindow  # noqa: E402
 from sideUI.terminal.tokens import TerminalTheme  # noqa: E402
+from version import CURRENT_VERSION  # noqa: E402
+
+VERSION_TAG = CURRENT_VERSION.tag
 
 OUT = ROOT / 'docs' / 'screenshots' / 'terminal'
 SAMPLE_EVENTS = [
@@ -96,7 +99,7 @@ def _prepare_window(app, config, layout: str, exposure: str, width: int, height:
     window.view.set_frame(frame)
     window.view.set_stats({'total': 128, 'passed': 123, 'denied': 5})
     window.view.tick_clock(datetime(2026, 12, 3, 9, 41, 7))
-    window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 本地模式', 'v0.4.4-dev · FPS 30')
+    window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 本地模式', f'{VERSION_TAG} · FPS 30')
     if window.console is not None:
         window.console.set_frame(frame)
     if result == 'pass':
@@ -110,7 +113,7 @@ def _prepare_window(app, config, layout: str, exposure: str, width: int, height:
         window.view.set_stats({'total': 12, 'passed': 12, 'denied': 9},
                               {'total': '今日打卡', 'passed': '已签到', 'denied': '已签退'})
         window.view.set_footer('Caos BioGuard · EDGE-KIOSK-01 · 考勤模式',
-                               'v0.4.4-dev · FPS 30')
+                               f'{VERSION_TAG} · FPS 30')
         window.view.show_attendance('林知远', _attendance_punch(attendance))
     app.processEvents()
     # 截图不走动画：先停掉动画，再展开到 100%，避免抓到淡入中间帧
@@ -147,6 +150,8 @@ def main() -> int:
     config_path = Path(tmp.name) / 'config.ini'
     # 复制真实配置（含模板加密密钥），但所有写入都落在临时文件，避免污染现场配置
     source = ROOT / 'config.ini'
+    if not source.exists():
+        source = ROOT / 'edge.ini'
     if source.exists():
         config_path.write_text(source.read_text(encoding='utf-8'), encoding='utf-8')
     config = TerminalConfig(config_path)
