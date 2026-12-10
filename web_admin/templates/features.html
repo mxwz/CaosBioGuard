@@ -281,6 +281,7 @@ const INFO_FIELDS = {
     access: [['department', '部门'], ['valid_until', '有效期至'], ['area', '通行区域']]
 };
 const ADMIN_KEY_LABELS = {face: '人脸', voiceprint: '声纹', signature: '签名'};
+const IS_SUPER = {{ 'true' if is_super_admin else 'false' }};
 
 function syncDeviceChecks(changed) {
     const admin = document.getElementById('dev_admin');
@@ -332,11 +333,13 @@ function renderInfoTemplate() {
 document.querySelectorAll('.group-check').forEach(cb => cb.addEventListener('change', renderInfoTemplate));
 
 function syncAdminUI() {
-    const isAdmin = document.getElementById('enrollAdmin').checked;
+    const adminBox = document.getElementById('enrollAdmin');
+    const black = document.getElementById('enrollListType').value === 'black';
+    if (black) adminBox.checked = false;
+    // 黑名单不能设管理员；非超级管理员也不能设。直接禁用，避免“看似勾上”
+    adminBox.disabled = black || !IS_SUPER;
+    const isAdmin = adminBox.checked;
     document.getElementById('adminKeyPanel').classList.toggle('d-none', !isAdmin);
-    if (isAdmin && document.getElementById('enrollListType').value === 'black') {
-        document.getElementById('enrollListType').value = 'white';
-    }
     syncAdminKeyAvailability();
 }
 
@@ -356,11 +359,9 @@ function syncAdminKeyAvailability() {
 }
 document.getElementById('enrollAdmin').addEventListener('change', syncAdminUI);
 document.getElementById('enrollListType').addEventListener('change', () => {
-    if (document.getElementById('enrollListType').value === 'black') {
-        document.getElementById('enrollAdmin').checked = false;
-    }
     syncAdminUI();
 });
+syncAdminUI();
 
 document.querySelectorAll('.modality-check').forEach(cb => cb.addEventListener('change', () => {
     cb.closest('.modality-card').classList.toggle('border-primary', cb.checked);
