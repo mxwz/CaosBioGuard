@@ -3781,12 +3781,13 @@ class SyncDatabaseManager(DatabaseManagerBase):
         self.database = self.load_faces_from_db()
         self.admin_users = self.load_admins_from_db()
 
-    def add_face(self, name, embedding, face_image=None, groups='all', list_type='white', metadata=None, device_id=None):
+    def add_face(self, name, embedding, face_image=None, groups='all', list_type='white', metadata=None, device_id=None, proxy=True):
         if device_id is None:
             device_id = getattr(self, 'device_id', 'admin')
 
         # 云边分离模式（边缘端）：离线拒绝，在线则代理到云端，成功后直写本地缓存
-        if self._should_proxy_to_cloud():
+        # proxy=False 用于云端接收端自己写入（不能再代理回自己）
+        if proxy and self._should_proxy_to_cloud():
             if not self._cloud_reachable():
                 raise RuntimeError("未连接云端，人脸库只读，无法写入")
             self._push_face_to_cloud(name, embedding, face_image, groups, list_type, metadata, device_id)

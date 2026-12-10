@@ -1351,7 +1351,7 @@ def add_face():
             
             # Add face to DB（支持多设备：每个设备一条记录，图片/特征独立存储）
             for did in device_ids:
-                db_manager.add_face(name, faces[0].embedding, face_image=img, groups=groups_str, list_type=list_type, metadata=metadata, device_id=did)
+                db_manager.add_face(name, faces[0].embedding, face_image=img, groups=groups_str, list_type=list_type, metadata=metadata, device_id=did, proxy=False)
                 face_template = BioTemplate(
                     modality='face',
                     arrays={'embedding': np.asarray(faces[0].embedding, dtype=np.float32)},
@@ -1444,7 +1444,7 @@ def edit_face():
         # 迁移原图，避免改设备后新记录缺头像
         face_image = db_manager.load_face_image(name, old_device_id)
         for did in new_device_ids:
-            db_manager.add_face(name, embedding, face_image=face_image, groups=groups, list_type=list_type, metadata=new_metadata, device_id=did)
+            db_manager.add_face(name, embedding, face_image=face_image, groups=groups, list_type=list_type, metadata=new_metadata, device_id=did, proxy=False)
         # 原设备不再属于新集合时删除旧记录
         if old_device_id not in new_device_ids:
             db_manager.delete_face(name, old_device_id)
@@ -1508,7 +1508,7 @@ def toggle_admin(name):
             return redirect(url_for('faces'))
             
         metadata['is_admin'] = False
-        db_manager.add_face(name, user_data['embedding'], face_image=None, groups=user_data.get('groups', 'all'), list_type=user_data.get('list_type', 'white'), metadata=metadata, device_id=device_id)
+        db_manager.add_face(name, user_data['embedding'], face_image=None, groups=user_data.get('groups', 'all'), list_type=user_data.get('list_type', 'white'), metadata=metadata, device_id=device_id, proxy=False)
         db_manager.add_admin_log(user, 'remove_admin', name, f'Removed admin rights on {device_id}', 'high')
         flash(f'已移除 {name} 在设备 {device_id} 上的管理员权限', 'success')
     else:
@@ -1516,7 +1516,7 @@ def toggle_admin(name):
             return redirect(url_for('faces'))
             
         metadata['is_admin'] = True
-        db_manager.add_face(name, user_data['embedding'], face_image=None, groups=user_data.get('groups', 'all'), list_type=user_data.get('list_type', 'white'), metadata=metadata, device_id=device_id)
+        db_manager.add_face(name, user_data['embedding'], face_image=None, groups=user_data.get('groups', 'all'), list_type=user_data.get('list_type', 'white'), metadata=metadata, device_id=device_id, proxy=False)
         db_manager.add_admin_log(user, 'add_admin', name, f'Granted admin rights on {device_id}', 'high')
         flash(f'已将 {name} 设为设备 {device_id} 的管理员', 'success')
         
@@ -2527,7 +2527,7 @@ def api_face_sync_push():
             if not isinstance(existing_faces, list):
                 existing_faces = [existing_faces]
                 
-            db_manager.add_face(name, embedding, face_image=img, groups=groups, list_type=list_type, metadata=metadata, device_id=device_id)
+            db_manager.add_face(name, embedding, face_image=img, groups=groups, list_type=list_type, metadata=metadata, device_id=device_id, proxy=False)
             
             return jsonify({'message': f'User {name} synced successfully'})
         else:
@@ -2536,7 +2536,8 @@ def api_face_sync_push():
                 return jsonify({'message': 'Missing file'}), 400
             # 端侧只上报特征（人脸已在边缘端采集）时直接入库，不再要求图片
             db_manager.add_face(name, embedding, face_image=None, groups=groups,
-                                list_type=list_type, metadata=metadata, device_id=device_id)
+                                list_type=list_type, metadata=metadata, device_id=device_id,
+                                proxy=False)
             return jsonify({'message': f'User {name} synced successfully (embedding only)'})
             
     except Exception as e:
