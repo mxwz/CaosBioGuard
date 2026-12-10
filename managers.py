@@ -1842,17 +1842,25 @@ class DatabaseManagerBase:
             return None
 
     def get_all_devices(self):
-        """已注册设备列表。
+        """已注册设备列表（不含本机身份行）。
 
         MySQL 只是可选后端：配置了且连通就用 MySQL，否则读本地 SQLite 的
         ``device_info``（默认路径）。单机部署不再因为“没配 MySQL”而看到空列表。
+
+        ``device_info`` 第一行是本机身份（``device_id == self.device_id``，供同步、
+        心跳和设备元数据使用），不是边缘终端，列表和在线统计都要排除它。
         """
         conn = self.get_mysql_connection() if pymysql else None
         if not conn:
             return self._get_local_devices()
         try:
             with conn.cursor() as cursor:
-                cursor.execute("SELECT device_id, machine_code, last_seen, registered_at FROM device_info ORDER BY last_seen DESC")
+                sql = "SELECT device_id, machine_code, last_seen, registered_at FROM device_info"
+                params = ()
+                if self.device_id:
+                    sql += " WHERE device_id <> %s"
+                    params = (self.device_id,)
+                cursor.execute(sql + " ORDER BY last_seen DESC", params)
                 devices = cursor.fetchall()
             
             # Format as dict
@@ -1883,7 +1891,7 @@ class DatabaseManagerBase:
 
     # ---- 已注册设备（本地库） -------------------------------------------
     def _get_local_devices(self):
-        """读本地 SQLite 的 device_info 作为已注册设备列表。"""
+        """读本地 SQLite 的 device_info 作为已注册设备列表（不含本机身份行）。"""
         try:
             conn = sqlite3.connect(self.sqlite_path, timeout=10)
             conn.row_factory = sqlite3.Row
@@ -1900,6 +1908,9 @@ class DatabaseManagerBase:
         for row in rows:
             device_id = row['device_id']
             if not device_id:
+                continue
+            # 本机身份行只用于同步/元数据，不算一台已注册的边缘终端
+            if device_id == self.device_id:
                 continue
             last_seen = row['last_seen']
             is_online = False
