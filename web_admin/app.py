@@ -1598,6 +1598,10 @@ def api_face_compare():
                 
             faces = app.face_app.get(img)
             if not faces:
+                # 证件照/自拍脸占满画面时检测器会漏，补边再试
+                padded = cv2.copyMakeBorder(img, 200, 200, 200, 200, cv2.BORDER_REPLICATE)
+                faces = app.face_app.get(padded)
+            if not faces:
                 return None, "未检测到人脸"
             if len(faces) > 1:
                 # 默认取最大的人脸

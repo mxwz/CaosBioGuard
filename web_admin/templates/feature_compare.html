@@ -101,7 +101,7 @@ document.getElementById('runCompare').addEventListener('click', async () => {
             const data = await resp.json();
             if (data.status !== 'ok') throw new Error(data.error || '比对失败');
             const d = data.data || {};
-            const matched = d.matched ?? d.ok;
+            const matched = d.passed ?? d.matched;
             show(`${matched ? '<span class="badge text-bg-success">命中</span>' : '<span class="badge text-bg-secondary">未命中</span>'}
                   <div class="display-6 mt-2">${((d.score ?? 0) * 100).toFixed(1)}%</div>
                   <div class="mt-1">主体：<strong>${d.subject || '—'}</strong> · 阈值 ${d.threshold ?? '—'}</div>

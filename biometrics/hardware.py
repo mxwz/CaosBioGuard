@@ -45,7 +45,7 @@ def probe_camera(index: Optional[int] = None, warmup: int = 2) -> Dict[str, Any]
     try:
         cap = cv2.VideoCapture(idx)
         if not cap.isOpened():
-            return {'ok': False, 'device': f'index {idx}', 'detail': '打不开摄像头'}
+            return {'ok': False, 'device': f'index {idx}', 'detail': '打不开摄像头（可能被终端占用）'}
         frame = None
         for _ in range(max(1, warmup)):
             ok, img = cap.read()
@@ -101,7 +101,7 @@ def probe_microphone() -> Dict[str, Any]:
             cards = [line for line in text.splitlines() if line.startswith('card ')]
             if cards:
                 return {'ok': True, 'device': cards[0].strip(), 'detail': f'{len(cards)} 个声卡'}
-            return {'ok': False, 'device': '—', 'detail': 'arecord 没发现声卡'}
+            return {'ok': False, 'device': '—', 'detail': '没有发现录音输入设备（当前只有播放/HDMI 声卡）'}
         except Exception as exc:  # noqa: BLE001
             return {'ok': False, 'device': '—', 'detail': f'arecord 探测失败：{exc}'}
     return {'ok': False, 'device': '—', 'detail': '缺少音频库（sounddevice/arecord）'}
@@ -185,16 +185,27 @@ def probe_ir_camera() -> Dict[str, Any]:
             named.append(f'{node}({name})')
     if named:
         return {'ok': True, 'device': named[0], 'detail': '；'.join(named[:3])}
-    if len(nodes) > 1:
-        return {'ok': True, 'device': nodes[1], 'detail': f'未识别到 IR 标识，按第二个视频节点估算（{len(nodes)} 个）'}
-    return {'ok': False, 'device': '—', 'detail': '没有 IR 摄像头节点'}
+    return {'ok': False, 'device': '—', 'detail': '没有识别到 IR/热成像摄像头（仅有普通视频节点）'}
+
+
+def _input_names() -> List[str]:
+    names = []
+    for path in sorted(glob.glob('/sys/class/input/event*/device/name')):
+        try:
+            with open(path, encoding='utf-8') as fh:
+                names.append(fh.read().strip())
+        except Exception:
+            pass
+    return names
 
 
 def probe_touch_panel() -> Dict[str, Any]:
-    nodes = glob.glob('/dev/input/event*') if os.name != 'nt' else []
-    if nodes:
-        return {'ok': True, 'device': nodes[0], 'detail': f'{len(nodes)} 个输入设备'}
-    return {'ok': False, 'device': '—', 'detail': '没有触控/签字板输入设备'}
+    names = _input_names()
+    hits = [n for n in names
+            if any(key in n.lower() for key in ('touch', 'touchscreen', 'stylus', 'pen', 'digitizer'))]
+    if hits:
+        return {'ok': True, 'device': hits[0], 'detail': f'{len(hits)} 个触控/签字输入'}
+    return {'ok': False, 'device': '—', 'detail': '没有触控/签字板（当前输入设备只有键盘鼠标）'}
 
 
 def probe_all(config_manager: Any = None) -> Dict[str, Any]:
