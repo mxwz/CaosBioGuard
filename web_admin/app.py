@@ -1881,8 +1881,10 @@ def _schedule_web_restart(debug: bool, delay: float = 1.5) -> None:
                 # 交给启动器重启：直接退出最干净，execv 会把 dev server 的监听 fd 带进新进程，
                 # 新进程自己占着端口又绑不上，表现为 Address already in use。
                 try:
-                    (BASE_DIR / 'dd').mkdir(parents=True, exist_ok=True)
-                    (BASE_DIR / 'dd' / '.web_restart_requested').write_text('1', encoding='utf-8')
+                    marker_dir = os.path.join(BASE_DIR, 'dd')
+                    os.makedirs(marker_dir, exist_ok=True)
+                    with open(os.path.join(marker_dir, '.web_restart_requested'), 'w', encoding='utf-8') as fh:
+                        fh.write('1')
                 except Exception as exc:
                     logger.warning('写重启标记失败（不影响退出重启）: %s', exc)
                 logger.warning('运行模式切换，退出由启动器重启：%s', os.environ['FLASK_ENV'])
