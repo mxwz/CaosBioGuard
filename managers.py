@@ -2206,25 +2206,36 @@ class DatabaseManagerBase:
             logger.error(f"Failed to delete local device: {e}")
         return ok
 
-    def get_device_details(self, device_id):
-        """设备详情：MySQL 可用时读云端表，否则回退本地 SQLite。
+    def _database_backend(self):
+        """当前选定的数据库后端；由「设置 → 数据库」决定，不做运行时猜测。"""
+        try:
+            return self.config_manager.get_database_backend()
+        except Exception:
+            return 'sqlite'
 
-        单机/本地库部署没有 MySQL，旧实现直接返回 None，详情弹窗就报
-        「Device not found」，因此这里补一个本地回退。
+    def get_device_details(self, device_id):
+        """设备详情：按配置选定的后端读取，不跨后端回退。
+
+        选了 MySQL 却连不上，属于整个后台不可用，这里只记错误并返回 None；
+        选 SQLite（默认）则直接读本地库。
         """
-        if pymysql:
+        if self._database_backend() == 'mysql':
+            if not pymysql:
+                logger.error("数据库后端配置为 MySQL，但缺少 pymysql 依赖")
+                return None
             conn = self.get_mysql_connection()
-            if conn:
-                try:
-                    with conn.cursor() as cursor:
-                        cursor.execute("SELECT * FROM device_info WHERE device_id = %s", (device_id,))
-                        row = cursor.fetchone()
-                        if row:
-                            return row
-                except Exception as e:
-                    logger.error(f"Failed to get device details from MySQL: {e}")
-                finally:
-                    conn.close()
+            if not conn:
+                logger.error("数据库后端配置为 MySQL，但连接失败")
+                return None
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT * FROM device_info WHERE device_id = %s", (device_id,))
+                    return cursor.fetchone()
+            except Exception as e:
+                logger.error(f"Failed to get device details from MySQL: {e}")
+                return None
+            finally:
+                conn.close()
         return self._get_local_device_details(device_id)
 
     def _get_local_device_details(self, device_id):
@@ -2261,22 +2272,28 @@ class DatabaseManagerBase:
         return details
 
     def update_device_config(self, device_id, business_mode, startup_mode, updated_at):
-        """Update device configuration (MySQL when available, otherwise local SQLite)."""
-        if pymysql:
+        """写设备配置：只写配置选定的后端（mysql 或 sqlite），不跨后端回退。"""
+        if self._database_backend() == 'mysql':
+            if not pymysql:
+                logger.error("数据库后端配置为 MySQL，但缺少 pymysql 依赖")
+                return False
             conn = self.get_mysql_connection()
-            if conn:
-                try:
-                    with conn.cursor() as cursor:
-                        cursor.execute(
-                            "UPDATE device_info SET business_mode=%s, startup_mode=%s, config_updated_at=%s WHERE device_id=%s",
-                            (business_mode, startup_mode, updated_at, device_id),
-                        )
-                        conn.commit()
-                        return True
-                except Exception as e:
-                    logger.error(f"Error updating device config: {e}")
-                finally:
-                    conn.close()
+            if not conn:
+                logger.error("数据库后端配置为 MySQL，但连接失败")
+                return False
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE device_info SET business_mode=%s, startup_mode=%s, config_updated_at=%s WHERE device_id=%s",
+                        (business_mode, startup_mode, updated_at, device_id),
+                    )
+                    conn.commit()
+                    return True
+            except Exception as e:
+                logger.error(f"Error updating device config: {e}")
+                return False
+            finally:
+                conn.close()
         try:
             conn = sqlite3.connect(self.sqlite_path, timeout=10)
             cur = conn.execute(
