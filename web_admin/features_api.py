@@ -977,6 +977,14 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                         result = service.enroll(name, modality, [sample], device_id=device_id,
                                                 min_samples=1, min_quality=0.35 if modality != 'face' else 0.3,
                                                 use_liveness=False)
+                        # 批量导入的人脸常是证件照/大头照，检测器会漏；补边再试一次
+                        if not result.ok and modality == 'face' and image_for_face is not None:
+                            import cv2
+                            padded = cv2.copyMakeBorder(image_for_face, 200, 200, 200, 200,
+                                                        cv2.BORDER_REPLICATE)
+                            result = service.enroll(name, modality, [BioSample.image(padded)],
+                                                    device_id=device_id, min_samples=1,
+                                                    min_quality=0.3, use_liveness=False)
                     except Exception as exc:
                         failed.append({'name': name, 'modality': modality, 'reason': str(exc)})
                         continue
