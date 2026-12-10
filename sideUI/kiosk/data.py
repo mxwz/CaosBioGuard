@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import os
 import pickle
 import sqlite3
@@ -333,12 +334,28 @@ class SubjectRepository:
         self.bio_store.save(name, template, device_id=device_id)
         with self._lock:
             self._faces[name] = np.asarray(embedding, dtype=np.float32)
+        self._push_face_to_cloud(name, embedding, image)
         self.capture_repo.save_capture(
             name, 'face', image_bytes, template,
             device_id=device_id,
             image_mime='image/jpeg',
             meta={'source': 'kiosk_face_enroll'},
         )
+
+    def _push_face_to_cloud(self, name: str, embedding, image=None) -> None:
+        """录入后尽力推到云端；未绑定/离线只影响云端可见性，不影响本机录入。"""
+        try:
+            from sideUI.cloud_sync import CloudSyncClient
+            client = CloudSyncClient(self.config)
+            if not client.enabled():
+                return
+            ok, msg = client.push_face(name, np.asarray(embedding, dtype=np.float32),
+                                       image=image,
+                                       metadata={'source': 'kiosk_face_enroll'})
+            logger = logging.getLogger(__name__)
+            (logger.info if ok else logger.warning)(f'[cloud] 人脸同步 {name}: {msg}')
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger(__name__).warning(f'[cloud] 人脸同步异常 {name}: {exc}')
 
     def remove(self, name: str) -> None:
         with self._lock:

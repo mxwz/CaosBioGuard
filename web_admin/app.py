@@ -2532,8 +2532,13 @@ def api_face_sync_push():
             
             return jsonify({'message': f'User {name} synced successfully'})
         else:
-            logger.error('Missing file')
-            return jsonify({'message': 'Missing file'}), 400
+            if embedding is None:
+                logger.error('Missing file')
+                return jsonify({'message': 'Missing file'}), 400
+            # 端侧只上报特征（人脸已在边缘端采集）时直接入库，不再要求图片
+            db_manager.add_face(name, embedding, face_image=None, groups=groups,
+                                list_type=list_type, metadata=metadata, device_id=device_id)
+            return jsonify({'message': f'User {name} synced successfully (embedding only)'})
             
     except Exception as e:
         logger.error(f"Sync Push Error: {e}")
