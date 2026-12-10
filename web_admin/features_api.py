@@ -294,6 +294,14 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             if role:
                 is_admin = True
                 admin_modalities = role.get('login_modalities') or ['face']
+                # 只有声纹/签名、没有脸的管理员，分组和信息模板只能从角色文件取
+                if not faces:
+                    raw_role_groups = str(role.get('groups') or '').strip()
+                    if raw_role_groups and raw_role_groups != 'all':
+                        groups.update(g.strip() for g in raw_role_groups.split(',') if g.strip())
+                    list_type = str(role.get('list_type') or list_type)
+                    if role.get('info_template'):
+                        metadata = {**metadata, 'info_template': role['info_template']}
             else:
                 is_admin = bool(metadata.get('is_admin'))
                 admin_modalities = metadata.get('admin_modalities') or (['face'] if is_admin else [])
