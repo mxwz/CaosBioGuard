@@ -78,16 +78,43 @@
     <div class="card-header"><i class="fas fa-desktop me-2"></i>设备硬件上报</div>
     <div class="table-responsive">
         <table class="table mb-0">
-            <thead><tr><th>设备</th><th>状态</th><th>最近同步</th><th>硬件信息</th></tr></thead>
+            <thead><tr><th>设备</th><th>状态</th><th>最近同步</th><th>硬件登记</th><th class="text-end">操作</th></tr></thead>
             <tbody>
             {% for d in devices %}
             <tr><td>{{ d.device_id }}</td><td>{{ d.status or '—' }}</td><td class="small text-muted">{{ d.last_seen or '从未' }}</td>
-                <td class="text-muted small">待设备上报（下一步接入同步心跳）</td></tr>
+                <td class="small">
+                    {% if d.hardware %}
+                        {% for k, v in d.hardware.items() %}<span class="badge {{ 'text-bg-success' if v else 'text-bg-secondary' }} me-1">{{ k }}</span>{% endfor %}
+                    {% else %}<span class="text-muted">未登记</span>{% endif %}
+                </td>
+                <td class="text-end"><button class="btn btn-sm btn-outline-primary edit-hw" data-device="{{ d.device_id }}" data-hw='{{ d.hardware|tojson }}'>登记硬件</button></td></tr>
             {% else %}
-            <tr><td colspan="4" class="text-muted text-center py-3">还没有已注册设备</td></tr>
+            <tr><td colspan="5" class="text-muted text-center py-3">还没有已注册设备</td></tr>
             {% endfor %}
             </tbody>
         </table>
+    </div>
+</div>
+
+<div class="modal fade" id="hwModal" tabindex="-1">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header"><h5 class="modal-title">登记设备硬件</h5>
+                <button class="btn-close" data-bs-dismiss="modal"></button></div>
+            <div class="modal-body">
+                <div class="text-muted small mb-2" id="hwDevice"></div>
+                <div class="row g-2">
+                    {% for key, label in [('camera','摄像头'),('microphone','麦克风'),('fingerprint','指纹采集器'),('ir_camera','IR 摄像头'),('fundus_camera','眼底相机'),('touch_panel','触控/签字板')] %}
+                    <div class="col-6"><label class="form-check"><input class="form-check-input hw-check" type="checkbox" value="{{ key }}"> <span class="form-check-label">{{ label }}</span></label></div>
+                    {% endfor %}
+                </div>
+                <div class="form-text mt-2">手工登记用于云端判断该设备能不能跑某个模态；设备端自检结果更准确。</div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-outline-secondary" data-bs-dismiss="modal">取消</button>
+                <button class="btn btn-primary" id="hwSave">保存</button>
+            </div>
+        </div>
     </div>
 </div>
 {% endblock %}
@@ -131,5 +158,26 @@ document.querySelectorAll('.test-mic').forEach(btn => btn.addEventListener('clic
         btn.disabled = false;
     }
 }));
+
+let hwDeviceId = '';
+const hwModal = new bootstrap.Modal(document.getElementById('hwModal'));
+document.querySelectorAll('.edit-hw').forEach(btn => btn.addEventListener('click', () => {
+    hwDeviceId = btn.dataset.device;
+    let saved = {};
+    try { saved = JSON.parse(btn.dataset.hw || '{}'); } catch (e) { saved = {}; }
+    document.getElementById('hwDevice').textContent = '设备：' + hwDeviceId;
+    document.querySelectorAll('.hw-check').forEach(cb => { cb.checked = !!saved[cb.value]; });
+    hwModal.show();
+}));
+document.getElementById('hwSave').addEventListener('click', async () => {
+    const hardware = {};
+    document.querySelectorAll('.hw-check').forEach(cb => { hardware[cb.value] = cb.checked ? 1 : 0; });
+    const resp = await fetch('/api/features/device_hardware', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({device_id: hwDeviceId, hardware})
+    });
+    const data = await resp.json();
+    if (data.ok) location.reload(); else alert(data.message || '保存失败');
+});
 </script>
 {% endblock %}

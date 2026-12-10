@@ -143,6 +143,27 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             })
         return sorted(out, key=lambda x: x['subject'])
 
+    def _live_snapshot() -> Optional[bytes]:
+        """端侧界面会持续把当前画面写到 dd/live/active.jpg，优先用它判断摄像头。"""
+        path = base / 'dd' / 'live' / 'active.jpg'
+        try:
+            if path.exists() and time.time() - path.stat().st_mtime < 12:
+                return path.read_bytes()
+        except Exception:
+            pass
+        return None
+
+    def _probe_with_live():
+        probe = probe_all(config_manager)
+        shot = _live_snapshot()
+        if shot and not (probe.get('hardware', {}).get('camera') or {}).get('ok'):
+            probe['hardware']['camera'] = {'ok': True, 'device': '端侧界面',
+                                           'detail': f'实时画面（{len(shot)} 字节）'}
+            for modality, info in probe.get('modalities', {}).items():
+                if info.get('hardware') == 'camera':
+                    info.update({'ok': True, 'device': '端侧界面', 'detail': '端侧界面实时画面'})
+        return probe
+
     @bp.get('/features')
     def features_page():
         return render_template('features.html', subjects=_subjects_payload(),
@@ -155,10 +176,13 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
     @bp.get('/modality_availability')
     def availability_page():
         db = _db()
-        devices = [{'device_id': d.get('device_id'), 'status': d.get('status'),
-                    'last_seen': d.get('last_seen')}
-                   for d in (db.get_all_devices() or [])]
-        probe = probe_all(config_manager)
+        devices = []
+        for d in (db.get_all_devices() or []):
+            device_id = d.get('device_id')
+            devices.append({'device_id': device_id, 'status': d.get('status'),
+                            'last_seen': d.get('last_seen'),
+                            'hardware': db.get_device_hardware(device_id) if device_id else {}})
+        probe = _probe_with_live()
         modalities = []
         for spec in _specs():
             hardware = probe['modalities'].get(spec['name'], {})
@@ -299,12 +323,27 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 pass
         return jsonify({'ok': True, 'deleted': deleted})
 
+    @bp.post('/api/features/device_hardware')
+    def api_device_hardware():
+        guard = _login_required()
+        if guard:
+            return guard
+        payload = request.get_json(silent=True) or {}
+        device_id = str(payload.get('device_id') or '').strip()
+        hardware = payload.get('hardware') or {}
+        if not device_id:
+            return jsonify({'ok': False, 'message': '缺少 device_id'}), 400
+        if not isinstance(hardware, dict):
+            return jsonify({'ok': False, 'message': 'hardware 必须是对象'}), 400
+        ok = _db().set_device_hardware(device_id, hardware)
+        return jsonify({'ok': bool(ok), 'message': '' if ok else '设备不存在或写入失败'})
+
     @bp.get('/api/hardware/status')
     def api_hardware_status():
         guard = _login_required()
         if guard:
             return guard
-        probe = probe_all(config_manager)
+        probe = _probe_with_live()
         return jsonify({'ok': True, 'data': probe, 'modalities': _specs()})
 
     @bp.post('/api/hardware/test/camera')
@@ -319,6 +358,9 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             index = None
         frame = grab_camera_frame(index)
         if frame is None:
+            shot = _live_snapshot()
+            if shot:
+                return Response(shot, mimetype='image/jpeg')
             return jsonify({'ok': False, 'message': '摄像头打不开或没有画面'}), 422
         import cv2
         ok, buf = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88])

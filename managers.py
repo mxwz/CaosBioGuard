@@ -1381,6 +1381,8 @@ class DatabaseManagerBase:
         add_column_if_not_exists('device_info', 'business_mode', "TEXT DEFAULT 'Test'")
         add_column_if_not_exists('device_info', 'startup_mode', "TEXT DEFAULT 'Sync'")
         add_column_if_not_exists('device_info', 'config_updated_at', 'DOUBLE DEFAULT 0')
+        # 采集硬件登记（模态可用性页维护，JSON：{camera:1,microphone:0,...}）
+        add_column_if_not_exists('device_info', 'hardware_info', 'TEXT')
 
         # Attendance Record Table
         cursor.execute('''
@@ -2307,6 +2309,46 @@ class DatabaseManagerBase:
         except Exception as e:
             logger.error(f"Error updating local device config: {e}")
             return False
+
+    def set_device_hardware(self, device_id, hardware: dict):
+        """登记设备的采集硬件（模态可用性页维护），写当前选定的后端。"""
+        blob = json.dumps(hardware or {}, ensure_ascii=False)
+        if self._database_backend() == 'mysql':
+            conn = self.get_mysql_connection()
+            if not conn:
+                return False
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute("UPDATE device_info SET hardware_info=%s WHERE device_id=%s",
+                                   (blob, device_id))
+                    conn.commit()
+                    return True
+            except Exception as e:
+                logger.error(f"Error saving device hardware: {e}")
+                return False
+            finally:
+                conn.close()
+        try:
+            conn = sqlite3.connect(self.sqlite_path, timeout=10)
+            cur = conn.execute("UPDATE device_info SET hardware_info=? WHERE device_id=?",
+                               (blob, device_id))
+            conn.commit()
+            changed = cur.rowcount
+            conn.close()
+            return bool(changed)
+        except Exception as e:
+            logger.error(f"Error saving local device hardware: {e}")
+            return False
+
+    def get_device_hardware(self, device_id):
+        details = self.get_device_details(device_id) or {}
+        raw = details.get('hardware_info') if isinstance(details, dict) else None
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {}
 
     def collect_system_info(self):
         """Collect dynamic system information"""
