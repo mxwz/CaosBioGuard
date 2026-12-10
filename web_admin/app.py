@@ -220,8 +220,13 @@ app.register_blueprint(create_features_blueprint(config_manager, BASE_DIR))
 from web_admin.mobile_api import create_mobile_blueprint
 app.register_blueprint(create_mobile_blueprint(config_manager, db_manager, BASE_DIR))
 # 移动管理端聚合接口：Web 后台核心运营能力的移动端 JSON 入口
-from web_admin.mobile_admin_api import create_mobile_admin_blueprint
-app.register_blueprint(create_mobile_admin_blueprint(config_manager, db_manager, BASE_DIR))
+# 该模块属于移动端可选组件，缺失时不影响 Web 后台主流程启动
+try:
+    from web_admin.mobile_admin_api import create_mobile_admin_blueprint
+except ImportError:
+    create_mobile_admin_blueprint = None
+if create_mobile_admin_blueprint is not None:
+    app.register_blueprint(create_mobile_admin_blueprint(config_manager, db_manager, BASE_DIR))
 # 边缘机位只读服务：云端远程「检测机位 + 看快照」的数据来源，由边缘单元提供
 from web_admin.edge_camera import create_edge_camera_blueprint
 from web_admin import cloud_devices
