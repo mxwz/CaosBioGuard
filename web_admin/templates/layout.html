@@ -3,10 +3,14 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#05070d">
     <title>Caos BioGuard · 门禁考勤管理后台</title>
     <script>
         try {
-            document.documentElement.setAttribute('data-theme', localStorage.getItem('caos-theme') || 'obsidian');
+            var q = new URLSearchParams(location.search).get('theme');
+            var t = q || localStorage.getItem('caos-theme') || 'obsidian';
+            if (q) localStorage.setItem('caos-theme', q);
+            document.documentElement.setAttribute('data-theme', t);
         } catch (e) {
             document.documentElement.setAttribute('data-theme', 'obsidian');
         }
@@ -14,312 +18,227 @@
     <link href="{{ url_for('static', filename='vendor/bootstrap/bootstrap.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='vendor/fontawesome/css/all.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/theme.css', v=theme_v) }}" rel="stylesheet">
-    <style>
-        body {
-            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            background-color: #f5f6fa;
-        }
-        .sidebar {
-            height: 100vh;
-            width: 260px;
-            position: fixed;
-            top: 0;
-            left: 0;
-            background: linear-gradient(180deg, #1e293b 0%, #0f172a 100%);
-            color: #cbd5e1;
-            box-shadow: 2px 0 12px rgba(0,0,0,0.08);
-            transition: all 0.25s;
-            z-index: 1000;
-            overflow: hidden;
-        }
-        .sidebar-header {
-            padding: 22px 20px 18px;
-            border-bottom: 1px solid rgba(255,255,255,0.06);
-            display: flex;
-            align-items: center;
-            gap: 12px;
-        }
-        .brand-icon {
-            width: 42px;
-            height: 42px;
-            border-radius: 12px;
-            overflow: hidden;
-            flex-shrink: 0;
-            background: rgba(255,255,255,0.08);
-        }
-        .brand-icon img {
-            width: 100%;
-            height: 100%;
-            object-fit: contain;
-            display: block;
-        }
-        .brand-name {
-            color: #fff;
-            font-weight: 700;
-            font-size: 1.05rem;
-            letter-spacing: 0.3px;
-        }
-        .brand-sub {
-            color: #64748b;
-            font-size: 0.72rem;
-            margin-top: 2px;
-        }
-
-        .sidebar-nav {
-            flex: 1;
-            min-height: 0;
-            overflow-y: auto;
-            padding: 14px 12px 24px;
-            flex-wrap: nowrap;
-        }
-        .nav-section-label {
-            font-size: 0.68rem;
-            text-transform: uppercase;
-            letter-spacing: 1.2px;
-            color: #475569;
-            font-weight: 700;
-            padding: 14px 12px 6px;
-        }
-        .sidebar .nav-link {
-            color: #94a3b8;
-            padding: 10px 14px;
-            margin: 2px 0;
-            border-radius: 8px;
-            border-left: none;
-            font-size: 0.92rem;
-            display: flex;
-            align-items: center;
-            transition: all 0.2s ease;
-            white-space: nowrap;
-        }
-        .sidebar .nav-link:hover {
-            color: #e2e8f0;
-            background: rgba(255,255,255,0.06);
-        }
-        .sidebar .nav-link.active {
-            color: #fff;
-            background: linear-gradient(135deg, #2563eb, #4f46e5);
-            box-shadow: 0 4px 12px rgba(37,99,235,0.35);
-        }
-
-        /* 折叠菜单箭头：默认向下，展开（aria-expanded=true）旋转为向上 */
-        .sidebar a[data-bs-toggle="collapse"] .fa-chevron-down {
-            margin-left: auto;
-            font-size: 0.72rem;
-            transition: transform 0.25s ease;
-        }
-        .sidebar a[data-bs-toggle="collapse"][aria-expanded="true"] .fa-chevron-down {
-            transform: rotate(180deg);
-        }
-
-        /* 子菜单（二级菜单）：用更浅的底色块 + 左侧竖线，与一级菜单形成明显层级 */
-        .sidebar .collapse.submenu {
-            background: rgba(255,255,255,0.06);
-            border-left: 3px solid rgba(59,130,246,0.55);
-            border-radius: 10px;
-            margin: 4px 0 10px;
-            padding: 6px;
-        }
-        .sidebar .nav-link.submenu-item {
-            padding: 9px 14px 9px 40px;
-            font-size: 0.86rem;
-            position: relative;
-            color: #d7dee7;
-            margin: 1px 0;
-            border-radius: 7px;
-        }
-        .sidebar .nav-link.submenu-item::before {
-            content: '';
-            position: absolute;
-            left: 24px;
-            top: 50%;
-            transform: translateY(-50%);
-            width: 5px;
-            height: 5px;
-            border-radius: 50%;
-            background: #64748b;
-            transition: background 0.2s;
-        }
-        .sidebar .nav-link.submenu-item.active {
-            background: rgba(37,99,235,0.32);
-            color: #fff;
-        }
-        .sidebar .nav-link.submenu-item.active::before {
-            background: #fff;
-        }
-        .sidebar .nav-link.submenu-item:hover {
-            background: rgba(255,255,255,0.12);
-            color: #fff;
-        }
-
-        .content {
-            margin-left: 260px;
-            padding: 20px;
-            transition: all 0.25s;
-        }
-        .card {
-            border: none;
-            box-shadow: 0 0.125rem 0.25rem rgba(0, 0, 0, 0.075);
-            margin-bottom: 20px;
-        }
-
-        /* 侧边栏滚动条样式（深色主题） */
-        .sidebar-nav::-webkit-scrollbar {
-            width: 6px;
-        }
-        .sidebar-nav::-webkit-scrollbar-thumb {
-            background: rgba(255,255,255,0.18);
-            border-radius: 3px;
-        }
-        .sidebar-nav::-webkit-scrollbar-thumb:hover {
-            background: rgba(255,255,255,0.3);
-        }
-
-        /* Mobile responsive */
-        @media (max-width: 768px) {
-            .sidebar {
-                margin-left: -260px;
-            }
-            .sidebar.active {
-                margin-left: 0;
-            }
-            .content {
-                margin-left: 0;
-            }
-            .content.active {
-                margin-left: 260px;
-            }
-        }
-    </style>
 </head>
 <body>
 
-<div class="sidebar d-flex flex-column" id="sidebarMenu">
-    <div class="sidebar-header">
-        <div class="brand-icon">
-            <img src="{{ url_for('static', filename='logo-128.png') }}" alt="Caos BioGuard">
-        </div>
-        <div>
-            <div class="brand-name">Caos BioGuard</div>
-            <div class="brand-sub">门禁考勤管理后台</div>
-        </div>
-    </div>
-    <div class="nav flex-column sidebar-nav">
-        <a href="{{ url_for('index') }}" class="nav-link {{ 'active' if request.endpoint == 'index' else '' }}">
-            <i class="fas fa-tachometer-alt me-2"></i> 仪表盘
-        </a>
-        {% set multimodal_active = request.endpoint in ('features.features_page', 'features.compare_page', 'features.availability_page') %}
-        <a href="#multimodalSubmenu" class="nav-link {{ 'active' if multimodal_active else '' }}" data-bs-toggle="collapse" aria-expanded="{{ 'true' if multimodal_active else 'false' }}">
-            <span><i class="fas fa-fingerprint me-2"></i> 多模态管理</span>
-            <i class="fas fa-chevron-down"></i>
-        </a>
-        <div class="collapse submenu {{ 'show' if multimodal_active else '' }}" id="multimodalSubmenu">
-            <a href="{{ url_for('features.features_page') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'features.features_page' else '' }}">
-                <i class="fas fa-id-badge me-2"></i> 特征管理
-            </a>
-            <a href="{{ url_for('features.compare_page') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'features.compare_page' else '' }}">
-                <i class="fas fa-people-arrows me-2"></i> 特征比对
-            </a>
-            <a href="{{ url_for('features.availability_page') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'features.availability_page' else '' }}">
-                <i class="fas fa-microchip me-2"></i> 模型可用性
-            </a>
-        </div>
-        <a href="{{ url_for('records') }}" class="nav-link {{ 'active' if request.endpoint == 'records' else '' }}">
-            <i class="fas fa-list-alt me-2"></i> 记录查询
-        </a>
-        <a href="{{ url_for('device_management') }}" class="nav-link {{ 'active' if request.endpoint == 'device_management' else '' }}">
-            <i class="fas fa-desktop me-2"></i> 设备管理
-        </a>
-        <a href="{{ url_for('statistics') }}" class="nav-link {{ 'active' if request.endpoint == 'statistics' else '' }}">
-            <i class="fas fa-chart-bar me-2"></i> 数据统计
-        </a>
-        <a href="{{ url_for('run_logs') }}" class="nav-link {{ 'active' if request.endpoint == 'run_logs' else '' }}">
-            <i class="fas fa-terminal me-2"></i> 运行日志
-        </a>
-        <a href="{{ url_for('ai_assistant') }}" class="nav-link {{ 'active' if request.endpoint == 'ai_assistant' else '' }}">
-            <i class="fas fa-robot me-2"></i> AI 助手
-        </a>
-        <a href="{{ url_for('agent_reports') }}" class="nav-link {{ 'active' if request.endpoint == 'agent_reports' else '' }}">
-            <i class="fas fa-clipboard-check me-2"></i> 巡检日报
-        </a>
-        
-        {% set settings_active = request.endpoint and request.endpoint.startswith('settings') %}
-        <a href="#settingsSubmenu" class="nav-link {{ 'active' if settings_active else '' }}" data-bs-toggle="collapse" aria-expanded="{{ 'true' if settings_active else 'false' }}">
-            <span><i class="fas fa-cogs me-2"></i> 系统设置</span>
-            <i class="fas fa-chevron-down"></i>
-        </a>
-        <div class="collapse submenu {{ 'show' if settings_active else '' }}" id="settingsSubmenu">
-            <a href="{{ url_for('settings_general') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'settings_general' else '' }}">
-                <i class="fas fa-sliders-h me-2"></i> 常规设置
-            </a>
-            <a href="{{ url_for('settings_enums') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'settings_enums' else '' }}">
-                <i class="fas fa-list-ul me-2"></i> 枚举管理
-            </a>
-            <a href="{{ url_for('settings_business_templates') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'settings_business_templates' else '' }}">
-                <i class="fas fa-table-columns me-2"></i> 业务模板
-            </a>
-            <a href="{{ url_for('settings_database') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'settings_database' else '' }}">
-                <i class="fas fa-database me-2"></i> 数据库配置
-            </a>
-            <a href="{{ url_for('settings_storage') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'settings_storage' else '' }}">
-                <i class="fas fa-cloud me-2"></i> 对象存储 R2
-            </a>
-            <a href="{{ url_for('settings_security') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'settings_security' else '' }}">
-                <i class="fas fa-lock me-2"></i> 安全设置
-            </a>
-            <a href="{{ url_for('settings_notify') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'settings_notify' else '' }}">
-                <i class="fas fa-bell me-2"></i> 通知设置
-            </a>
-            <a href="{{ url_for('settings_about') }}" class="nav-link submenu-item {{ 'active' if request.endpoint == 'settings_about' else '' }}">
-                <i class="fas fa-info-circle me-2"></i> 关于系统
-            </a>
-        </div>
-    </div>
-</div>
+{% set PAGE_TITLES = {
+    'index': '仪表盘',
+    'features.features_page': '特征管理',
+    'features.compare_page': '特征比对',
+    'features.availability_page': '模型可用性',
+    'records': '记录查询',
+    'device_management': '设备管理',
+    'statistics': '数据统计',
+    'run_logs': '运行日志',
+    'ai_assistant': 'AI 助手',
+    'agent_reports': '巡检日报',
+    'biometrics': '多模态识别',
+    'settings_general': '常规设置',
+    'settings_enums': '枚举管理',
+    'settings_business_templates': '业务模板',
+    'settings_database': '数据库配置',
+    'settings_storage': '对象存储 R2',
+    'settings_security': '安全设置',
+    'settings_notify': '通知设置',
+    'settings_about': '关于系统'
+} %}
+{% set crumb_title = PAGE_TITLES.get(request.endpoint, '控制台') %}
 
-<div class="content">
-    <nav class="navbar navbar-expand-lg navbar-light bg-white mb-4 shadow-sm rounded">
-        <div class="container-fluid">
-            <span class="navbar-brand mb-0 h1">CAOS BIOGUARD <span class="text-muted" style="font-size:.72rem;letter-spacing:2px;">ACCESS CONTROL</span></span>
-            <div class="ms-auto d-flex align-items-center gap-3">
-                <div class="theme-switch" title="切换后台主题">
-                    <i class="fas fa-palette"></i>
-                    <span class="label">主题</span>
-                    <select id="themeSelect" aria-label="主题"></select>
-                </div>                <div class="dropdown">
-                    <a class="d-flex align-items-center text-decoration-none text-dark dropdown-toggle" href="#" id="userDropdown" role="button" data-bs-toggle="dropdown" aria-expanded="false" style="cursor: pointer;">
-                        {% if session.get('user') and session.get('user') != 'admin' %}
-                            <img src="{{ url_for('face_image', name=session.get('user'), device_id=session.get('user_avatar_device')) }}" alt="" width="36" height="36" class="rounded-circle me-2" onerror="this.src='{{ url_for('static', filename='img/avatar-default.svg') }}'">
-                        {% else %}
-                            <img src="{{ url_for('static', filename='img/avatar-default.svg') }}" alt="" width="36" height="36" class="rounded-circle me-2">
-                        {% endif %}
-                        <div class="text-start lh-sm">
-                            <div class="fw-bold">{{ session.get('user', '管理员') }}</div>
-                            <div class="text-muted" style="font-size: 0.75rem;">管理员</div>
-                        </div>
-                    </a>
-                    <ul class="dropdown-menu dropdown-menu-end shadow" aria-labelledby="userDropdown">
-                        <li><a class="dropdown-item" href="{{ url_for('settings_security') }}"><i class="fas fa-key me-2 text-muted"></i>修改密码</a></li>
-                        <li><hr class="dropdown-divider"></li>
-                        <li><a class="dropdown-item text-danger" href="{{ url_for('logout') }}"><i class="fas fa-sign-out-alt me-2"></i>退出登录</a></li>
-                    </ul>
-                </div>
+<div class="sidebar-scrim" id="sidebarScrim"></div>
+
+<div class="app-shell">
+    <aside class="sidebar" id="sidebarMenu">
+        <div class="sidebar-head">
+            <a href="{{ url_for('index') }}" class="brand">
+                <span class="brand-mark">
+                    <img src="{{ url_for('static', filename='logo-128.png') }}" alt="Caos BioGuard">
+                </span>
+                <span class="brand-text">
+                    <span class="brand-name">Caos BioGuard</span>
+                    <span class="brand-sub">Access Control</span>
+                </span>
+            </a>
+            <button type="button" class="sidebar-close" id="sidebarClose" aria-label="关闭导航">
+                <i class="fas fa-xmark"></i>
+            </button>
+        </div>
+
+        <nav class="sidebar-nav">
+            <div class="nav-label"><span>总览</span></div>
+            <a href="{{ url_for('index') }}" class="nav-item {{ 'active' if request.endpoint == 'index' else '' }}">
+                <span class="nav-ico"><i class="fas fa-gauge-high"></i></span>
+                <span>仪表盘</span>
+            </a>
+
+            <div class="nav-label"><span>生物识别</span></div>
+            {% set multimodal_active = request.endpoint in ('features.features_page', 'features.compare_page', 'features.availability_page') %}
+            <a href="#multimodalSubmenu" class="nav-item {{ 'active' if multimodal_active else '' }}"
+               data-bs-toggle="collapse" aria-expanded="{{ 'true' if multimodal_active else 'false' }}">
+                <span class="nav-ico"><i class="fas fa-fingerprint"></i></span>
+                <span>多模态管理</span>
+                <i class="fas fa-chevron-down nav-chev"></i>
+            </a>
+            <div class="collapse submenu {{ 'show' if multimodal_active else '' }}" id="multimodalSubmenu" data-persist-key="multimodal">
+                <a href="{{ url_for('features.features_page') }}" class="nav-item {{ 'active' if request.endpoint == 'features.features_page' else '' }}">
+                    <span>特征管理</span>
+                </a>
+                <a href="{{ url_for('features.compare_page') }}" class="nav-item {{ 'active' if request.endpoint == 'features.compare_page' else '' }}">
+                    <span>特征比对</span>
+                </a>
+                <a href="{{ url_for('features.availability_page') }}" class="nav-item {{ 'active' if request.endpoint == 'features.availability_page' else '' }}">
+                    <span>模型可用性</span>
+                </a>
             </div>
+
+            <div class="nav-label"><span>运营</span></div>
+            <a href="{{ url_for('records') }}" class="nav-item {{ 'active' if request.endpoint == 'records' else '' }}">
+                <span class="nav-ico"><i class="fas fa-clock-rotate-left"></i></span>
+                <span>记录查询</span>
+            </a>
+            <a href="{{ url_for('device_management') }}" class="nav-item {{ 'active' if request.endpoint == 'device_management' else '' }}">
+                <span class="nav-ico"><i class="fas fa-desktop"></i></span>
+                <span>设备管理</span>
+            </a>
+            <a href="{{ url_for('statistics') }}" class="nav-item {{ 'active' if request.endpoint == 'statistics' else '' }}">
+                <span class="nav-ico"><i class="fas fa-chart-column"></i></span>
+                <span>数据统计</span>
+            </a>
+
+            <div class="nav-label"><span>智能</span></div>
+            <a href="{{ url_for('run_logs') }}" class="nav-item {{ 'active' if request.endpoint == 'run_logs' else '' }}">
+                <span class="nav-ico"><i class="fas fa-terminal"></i></span>
+                <span>运行日志</span>
+            </a>
+            <a href="{{ url_for('ai_assistant') }}" class="nav-item {{ 'active' if request.endpoint == 'ai_assistant' else '' }}">
+                <span class="nav-ico"><i class="fas fa-robot"></i></span>
+                <span>AI 助手</span>
+            </a>
+            <a href="{{ url_for('agent_reports') }}" class="nav-item {{ 'active' if request.endpoint == 'agent_reports' else '' }}">
+                <span class="nav-ico"><i class="fas fa-clipboard-check"></i></span>
+                <span>巡检日报</span>
+            </a>
+
+            <div class="nav-label"><span>系统</span></div>
+            {% set settings_active = request.endpoint and request.endpoint.startswith('settings') %}
+            <a href="#settingsSubmenu" class="nav-item {{ 'active' if settings_active else '' }}"
+               data-bs-toggle="collapse" aria-expanded="{{ 'true' if settings_active else 'false' }}">
+                <span class="nav-ico"><i class="fas fa-gear"></i></span>
+                <span>系统设置</span>
+                <i class="fas fa-chevron-down nav-chev"></i>
+            </a>
+            <div class="collapse submenu {{ 'show' if settings_active else '' }}" id="settingsSubmenu" data-persist-key="settings">
+                <a href="{{ url_for('settings_general') }}" class="nav-item {{ 'active' if request.endpoint == 'settings_general' else '' }}">
+                    <span>常规设置</span>
+                </a>
+                <a href="{{ url_for('settings_enums') }}" class="nav-item {{ 'active' if request.endpoint == 'settings_enums' else '' }}">
+                    <span>枚举管理</span>
+                </a>
+                <a href="{{ url_for('settings_business_templates') }}" class="nav-item {{ 'active' if request.endpoint == 'settings_business_templates' else '' }}">
+                    <span>业务模板</span>
+                </a>
+                <a href="{{ url_for('settings_database') }}" class="nav-item {{ 'active' if request.endpoint == 'settings_database' else '' }}">
+                    <span>数据库配置</span>
+                </a>
+                <a href="{{ url_for('settings_storage') }}" class="nav-item {{ 'active' if request.endpoint == 'settings_storage' else '' }}">
+                    <span>对象存储 R2</span>
+                </a>
+                <a href="{{ url_for('settings_security') }}" class="nav-item {{ 'active' if request.endpoint == 'settings_security' else '' }}">
+                    <span>安全设置</span>
+                </a>
+                <a href="{{ url_for('settings_notify') }}" class="nav-item {{ 'active' if request.endpoint == 'settings_notify' else '' }}">
+                    <span>通知设置</span>
+                </a>
+                <a href="{{ url_for('settings_about') }}" class="nav-item {{ 'active' if request.endpoint == 'settings_about' else '' }}">
+                    <span>关于系统</span>
+                </a>
+            </div>
+        </nav>
+
+        <div class="side-foot">
+            <div class="side-status">
+                <span class="pulse-dot"></span>
+                <span class="side-status-text">
+                    <strong>服务运行中</strong>
+                    <small>WEB ADMIN · ONLINE</small>
+                </span>
+            </div>
+            <div class="side-version">CAOS {{ app_version or 'BIOGUARD' }}</div>
         </div>
-    </nav>
+        <button type="button" class="sidebar-toggle-rail" id="sidebarToggleRail" aria-label="展开导航"
+                onclick="document.body.classList.remove('rail-collapsed'); try { localStorage.setItem('caos-rail-collapsed','0'); } catch (e) {}">
+            <i class="fas fa-chevron-right"></i>
+        </button>
+    </aside>
 
-    {% with messages = get_flashed_messages(with_categories=true) %}
-        {% if messages %}
-            {% for category, message in messages %}
-                <div class="alert alert-{{ category if category != 'error' else 'danger' }} alert-dismissible fade show" role="alert">
-                    {{ message }}
-                    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
-                </div>
-            {% endfor %}
-        {% endif %}
-    {% endwith %}
+    <div class="app-main">
+        <header class="topbar">
+            <button type="button" class="icon-btn" id="sidebarToggle" aria-label="切换导航">
+                <i class="fas fa-bars"></i>
+            </button>
+            <div class="tb-brand">
+                <strong>CAOS BIOGUARD</strong>
+                <span>ACCESS CONTROL</span>
+            </div>
+            <div class="tb-sep"></div>
+            <div class="tb-crumb">
+                <span>控制台</span>
+                <i class="fas fa-chevron-right"></i>
+                <span class="current">{{ crumb_title }}</span>
+            </div>
+            <div class="tb-spacer"></div>
+            <div class="tb-clock">
+                <span class="time" id="tbTime">--:--:--</span>
+                <span class="date" id="tbDate">载入中</span>
+            </div>
+            <div class="theme-dots" role="group" aria-label="切换主题">
+                <button type="button" class="theme-dot" data-theme-key="obsidian" aria-pressed="true" title="深空青 · Obsidian"></button>
+                <button type="button" class="theme-dot" data-theme-key="aurora" aria-pressed="false" title="极光紫 · Aurora"></button>
+                <button type="button" class="theme-dot" data-theme-key="ember" aria-pressed="false" title="熔金橙 · Ember"></button>
+                <button type="button" class="theme-dot" data-theme-key="daybreak" aria-pressed="false" title="晨雾白 · Daybreak"></button>
+            </div>
+            <div class="tb-divider"></div>
+            <div class="dropdown">
+                <a class="user-chip" href="#" id="userDropdown" role="button"
+                   data-bs-toggle="dropdown" aria-expanded="false">
+                    {% if session.get('user') and session.get('user') != 'admin' %}
+                        <img src="{{ url_for('face_image', name=session.get('user'), device_id=session.get('user_avatar_device')) }}"
+                             alt="" onerror="this.src='{{ url_for('static', filename='img/avatar-default.svg') }}'">
+                    {% else %}
+                        <img src="{{ url_for('static', filename='img/avatar-default.svg') }}" alt="">
+                    {% endif %}
+                    <span class="user-meta">
+                        <strong>{{ session.get('user', '管理员') }}</strong>
+                        <small>Administrator</small>
+                    </span>
+                </a>
+                <ul class="dropdown-menu dropdown-menu-end" aria-labelledby="userDropdown">
+                    <li><a class="dropdown-item" href="{{ url_for('settings_security') }}"><i class="fas fa-key me-2"></i>修改密码</a></li>
+                    <li><a class="dropdown-item" href="{{ url_for('settings_about') }}"><i class="fas fa-circle-info me-2"></i>关于系统</a></li>
+                    <li><hr class="dropdown-divider"></li>
+                    <li><a class="dropdown-item text-danger" href="{{ url_for('logout') }}"><i class="fas fa-arrow-right-from-bracket me-2"></i>退出登录</a></li>
+                </ul>
+            </div>
+        </header>
 
-    {% block content %}{% endblock %}
+        <main class="content">
+            <div class="content-inner">
+                {% with messages = get_flashed_messages(with_categories=true) %}
+                    {% if messages %}
+                        <div class="flash-stack">
+                            {% for category, message in messages %}
+                                <div class="alert alert-{{ category if category != 'error' else 'danger' }} alert-dismissible fade show" role="alert">
+                                    <i class="fas {{ 'fa-circle-check' if category == 'success' else 'fa-circle-exclamation' }} me-2"></i>{{ message }}
+                                    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="关闭"></button>
+                                </div>
+                            {% endfor %}
+                        </div>
+                    {% endif %}
+                {% endwith %}
+
+                {% block content %}{% endblock %}
+            </div>
+        </main>
+    </div>
 </div>
 
 <!-- 首次登录引导：说明「这是什么/现在什么模式/要不要配云端」，可跳过，之后在常规设置里改 -->
@@ -328,27 +247,27 @@
   <div class="modal-dialog modal-lg modal-dialog-centered">
     <div class="modal-content">
       <div class="modal-header">
-        <h5 class="modal-title"><i class="fas fa-compass me-2"></i> 欢迎使用 Caos BioGuard 管理后台</h5>
+        <h5 class="modal-title"><i class="fas fa-compass me-2 text-primary"></i> 欢迎使用 Caos BioGuard 管理后台</h5>
         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
       </div>
       <div class="modal-body">
-        <p class="mb-3">这个后台是<b>门禁终端的管理端</b>：看通行记录、管特征库、改终端设置。终端和后台可以装在同一台机器（一体化），也可以分开部署（边缘端连云端）。</p>
+        <p class="mb-3 text-secondary">这个后台是<b class="text-dark">门禁终端的管理端</b>：看通行记录、管特征库、改终端设置。终端和后台可以装在同一台机器（一体化），也可以分开部署（边缘端连云端）。</p>
         <div class="row g-3">
           <div class="col-md-4">
             <div class="border rounded p-3 h-100">
-              <div class="fw-bold mb-1">① 单机模式（默认）</div>
+              <div class="fw-bold mb-1"><span class="text-primary">①</span> 单机模式（默认）</div>
               <div class="small text-muted">终端 + 后台同机，数据只存本机 SQLite。不配任何数据库也能用，适合单点门禁。</div>
             </div>
           </div>
           <div class="col-md-4">
             <div class="border rounded p-3 h-100">
-              <div class="fw-bold mb-1">② 云边一体</div>
+              <div class="fw-bold mb-1"><span class="text-primary">②</span> 云边一体</div>
               <div class="small text-muted">后台在本机对外提供服务，终端走 127.0.0.1 上报；外部电脑用本机局域网地址访问后台。</div>
             </div>
           </div>
           <div class="col-md-4">
             <div class="border rounded p-3 h-100">
-              <div class="fw-bold mb-1">③ 云边分离</div>
+              <div class="fw-bold mb-1"><span class="text-primary">③</span> 云边分离</div>
               <div class="small text-muted">云端单独部署，多台终端连同一个云端；云端建议 MySQL，边缘端只存 SQLite 缓存与待同步队列。</div>
             </div>
           </div>
@@ -359,7 +278,7 @@
         </div>
       </div>
       <div class="modal-footer">
-        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">先跳过，按单机模式用</button>
+        <button type="button" class="btn btn-ghost" data-bs-dismiss="modal">先跳过，按单机模式用</button>
         <a class="btn btn-primary" id="onboardingGoConfig" href="{{ url_for('settings_general') }}">去配置云边同步</a>
       </div>
     </div>
@@ -399,51 +318,7 @@
 <script src="{{ url_for('static', filename='vendor/bootstrap/bootstrap.bundle.min.js') }}"></script>
 <script src="{{ url_for('static', filename='vendor/jquery/jquery-3.6.0.min.js') }}"></script>
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
+<script src="{{ url_for('static', filename='js/ui.js') }}"></script>
 {% block scripts %}{% endblock %}
-<script>
-        // Sidebar State Persistence
-        // Run immediately to avoid flicker
-        (function() {
-            try {
-                const isExpanded = localStorage.getItem('settings_expanded') === 'true';
-                if (isExpanded) {
-                    // We need to wait for DOM to be ready to find elements? 
-                    // Or we can rely on this script being at the bottom of body.
-                    // Since it's at the bottom of body, elements exist.
-                    const settingsSubmenu = document.getElementById('settingsSubmenu');
-                    const settingsToggle = document.querySelector('a[href="#settingsSubmenu"]');
-                    
-                    if (settingsSubmenu && !settingsSubmenu.classList.contains('show')) {
-                        // Direct class manipulation to avoid animation
-                        settingsSubmenu.classList.add('show');
-
-                        if (settingsToggle) {
-                            settingsToggle.setAttribute('aria-expanded', 'true');
-                        }
-                    }
-                }
-            } catch(e) { console.error(e); }
-        })();
-
-        document.addEventListener('DOMContentLoaded', function() {
-            const settingsSubmenu = document.getElementById('settingsSubmenu');
-            
-            // Listen for toggle events to update localStorage
-            if (settingsSubmenu) {
-                settingsSubmenu.addEventListener('shown.bs.collapse', function () {
-                    localStorage.setItem('settings_expanded', 'true');
-                });
-                
-                settingsSubmenu.addEventListener('hidden.bs.collapse', function () {
-                    localStorage.setItem('settings_expanded', 'false');
-                });
-                
-                // If server rendered it active, ensure storage is synced
-                if (settingsSubmenu.classList.contains('show')) {
-                    localStorage.setItem('settings_expanded', 'true');
-                }
-            }
-        });
-    </script>
 </body>
 </html>

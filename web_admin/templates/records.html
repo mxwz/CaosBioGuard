@@ -133,6 +133,17 @@
                                 </tr>
                             </thead>
                             <tbody>
+                                {% if not records %}
+                                <tr>
+                                    <td colspan="9">
+                                        <div class="table-empty">
+                                            <div class="empty-icon"><i class="fas fa-inbox"></i></div>
+                                            <strong>当前条件下没有记录</strong>
+                                            <span>试试放宽时间范围或清空搜索关键词</span>
+                                        </div>
+                                    </td>
+                                </tr>
+                                {% endif %}
                                 {% for record in records %}
                                 <tr>
                                     {% if record_type == 'attendance' %}
@@ -181,6 +192,7 @@
                         </table>
                     </div>
                     
+                    {% if records %}
                     <nav aria-label="Page navigation">
                         <ul class="pagination justify-content-center">
                             <li class="page-item {{ 'disabled' if page == 1 else '' }}">
@@ -194,6 +206,7 @@
                             </li>
                         </ul>
                     </nav>
+                    {% endif %}
                 </div>
             </div>
         </div>

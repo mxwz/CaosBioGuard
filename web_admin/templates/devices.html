@@ -8,11 +8,28 @@
         <div class="card-header">本机设备信息</div>
         <div class="card-body">
             {% if local_device %}
-            <p><strong>设备ID:</strong> {{ local_device.device_id }}</p>
-            <p><strong>机器码:</strong> {{ local_device.machine_code }}</p>
-            <p><strong>注册时间:</strong> {{ local_device.registered_at }}</p>
+            <div class="row g-3">
+                <div class="col-md-4">
+                    <div class="border rounded p-3 h-100">
+                        <div class="small text-muted mb-1">设备 ID</div>
+                        <div class="mono">{{ local_device.device_id }}</div>
+                    </div>
+                </div>
+                <div class="col-md-4">
+                    <div class="border rounded p-3 h-100">
+                        <div class="small text-muted mb-1">机器码</div>
+                        <div class="mono">{{ local_device.machine_code }}</div>
+                    </div>
+                </div>
+                <div class="col-md-4">
+                    <div class="border rounded p-3 h-100">
+                        <div class="small text-muted mb-1">注册时间</div>
+                        <div>{{ local_device.registered_at }}</div>
+                    </div>
+                </div>
+            </div>
             {% else %}
-            <p>未获取到本机信息</p>
+            <p class="text-muted mb-0">未获取到本机信息</p>
             {% endif %}
         </div>
     </div>

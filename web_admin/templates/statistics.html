@@ -66,19 +66,31 @@
     <div class="card mb-4">
         <div class="card-header bg-success text-white">考勤统计</div>
         <div class="card-body">
-             <canvas id="attendanceChart" height="100"></canvas>
+            <div class="chart-frame">
+                <canvas id="attendanceChart"></canvas>
+            </div>
         </div>
     </div>
 
     <!-- Access Control & System Stats -->
-    <div class="row">
+    <div class="row mb-4">
         <div class="col-md-6">
-            <div class="card mb-4">
+            <div class="card h-100">
                 <div class="card-header bg-info text-white">门禁通行统计</div>
                 <div class="card-body">
                     <div class="row align-items-center">
                          <div class="col-md-6">
-                            <canvas id="accessChart"></canvas>
+                            {% if stats.access.total_pass %}
+                            <div class="chart-frame" style="height: 220px;">
+                                <canvas id="accessChart"></canvas>
+                            </div>
+                            {% else %}
+                            <div class="empty-state" style="padding: 24px 12px;">
+                                <div class="empty-icon"><i class="fas fa-door-open"></i></div>
+                                <strong>暂无通行数据</strong>
+                                <span>所选时间范围内没有门禁记录</span>
+                            </div>
+                            {% endif %}
                          </div>
                          <div class="col-md-6">
                              <ul class="list-group list-group-flush">
@@ -101,7 +113,7 @@
             </div>
         </div>
         <div class="col-md-6">
-            <div class="card mb-4">
+            <div class="card h-100">
                 <div class="card-header bg-warning text-dark">系统运行统计</div>
                 <div class="card-body">
                     <ul class="list-group">
@@ -137,6 +149,28 @@
     // Init on load
     toggleCustomDate();
 
+    // 图表配色跟随当前主题令牌
+    const cssTokens = getComputedStyle(document.documentElement);
+    const accent = cssTokens.getPropertyValue('--accent').trim() || '#22d3ee';
+    const successColor = cssTokens.getPropertyValue('--success').trim() || '#2fe0a8';
+    const dangerColor = cssTokens.getPropertyValue('--danger').trim() || '#ff6b80';
+    const gridColor = cssTokens.getPropertyValue('--border').trim() || 'rgba(140,190,230,.13)';
+    const mutedColor = cssTokens.getPropertyValue('--muted').trim() || '#6f869d';
+    const dimColor = cssTokens.getPropertyValue('--text-dim').trim() || '#a6b9cc';
+
+    function hexToRgba(hex, alpha) {
+        const m = hex.replace('#', '');
+        if (m.length !== 6) return hex;
+        const r = parseInt(m.slice(0, 2), 16);
+        const g = parseInt(m.slice(2, 4), 16);
+        const b = parseInt(m.slice(4, 6), 16);
+        return 'rgba(' + r + ',' + g + ',' + b + ',' + alpha + ')';
+    }
+
+    Chart.defaults.font.family = cssTokens.getPropertyValue('--font-sans').trim() || 'Inter, "Segoe UI", sans-serif';
+    Chart.defaults.font.size = 11.5;
+    Chart.defaults.color = mutedColor;
+
     // Attendance Chart
     const ctxAttendance = document.getElementById('attendanceChart').getContext('2d');
     const attendanceChart = new Chart(ctxAttendance, {
@@ -146,39 +180,107 @@
             datasets: [{
                 label: '每日考勤人数',
                 data: {{ stats.attendance.daily_trend.counts | tojson }},
-                borderColor: 'rgb(75, 192, 192)',
-                tension: 0.1,
-                fill: true,
-                backgroundColor: 'rgba(75, 192, 192, 0.2)'
+                borderColor: accent,
+                borderWidth: 2,
+                backgroundColor: hexToRgba(accent, 0.08),
+                pointBackgroundColor: accent,
+                pointBorderColor: 'transparent',
+                pointRadius: 3.5,
+                pointHoverRadius: 5,
+                tension: 0.35,
+                fill: true
             }]
         },
         options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            interaction: { mode: 'index', intersect: false },
+            plugins: {
+                legend: {
+                    position: 'top',
+                    align: 'end',
+                    labels: {
+                        usePointStyle: true,
+                        pointStyle: 'line',
+                        boxWidth: 18,
+                        boxHeight: 6,
+                        padding: 18,
+                        color: dimColor
+                    }
+                },
+                tooltip: {
+                    backgroundColor: 'rgba(8, 14, 24, 0.92)',
+                    borderColor: gridColor,
+                    borderWidth: 1,
+                    padding: 10,
+                    cornerRadius: 10,
+                    titleColor: dimColor,
+                    bodyColor: dimColor,
+                    displayColors: false
+                }
+            },
             scales: {
+                x: {
+                    grid: { color: gridColor, drawTicks: false },
+                    border: { display: false },
+                    ticks: { color: mutedColor, maxRotation: 0, padding: 8 }
+                },
                 y: {
                     beginAtZero: true,
-                    ticks: {
-                        stepSize: 1
-                    }
+                    grid: { color: gridColor, drawTicks: false },
+                    border: { display: false },
+                    ticks: { stepSize: 1, color: mutedColor, padding: 8 }
                 }
             }
         }
     });
 
     // Access Chart
-    const ctxAccess = document.getElementById('accessChart').getContext('2d');
-    const accessChart = new Chart(ctxAccess, {
-        type: 'doughnut',
-        data: {
-            labels: ['允许通行', '拒绝/黑名单'],
-            datasets: [{
-                data: [{{ stats.access.allowed }}, {{ stats.access.denied }}],
-                backgroundColor: [
-                    'rgb(40, 167, 69)',
-                    'rgb(220, 53, 69)'
-                ],
-                hoverOffset: 4
-            }]
-        }
-    });
+    const accessCanvas = document.getElementById('accessChart');
+    if (accessCanvas) {
+        const ctxAccess = accessCanvas.getContext('2d');
+        const accessChart = new Chart(ctxAccess, {
+            type: 'doughnut',
+            data: {
+                labels: ['允许通行', '拒绝/黑名单'],
+                datasets: [{
+                    data: [{{ stats.access.allowed }}, {{ stats.access.denied }}],
+                    backgroundColor: [successColor, dangerColor],
+                    borderColor: 'transparent',
+                    borderWidth: 2,
+                    hoverOffset: 6,
+                    spacing: 2
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                cutout: '64%',
+                plugins: {
+                    legend: {
+                        position: 'bottom',
+                        labels: {
+                            usePointStyle: true,
+                            pointStyle: 'circle',
+                            boxWidth: 7,
+                            boxHeight: 7,
+                            padding: 14,
+                            color: dimColor
+                        }
+                    },
+                    tooltip: {
+                        backgroundColor: 'rgba(8, 14, 24, 0.92)',
+                        borderColor: gridColor,
+                        borderWidth: 1,
+                        padding: 10,
+                        cornerRadius: 10,
+                        titleColor: dimColor,
+                        bodyColor: dimColor,
+                        displayColors: false
+                    }
+                }
+            }
+        });
+    }
 </script>
 {% endblock %}

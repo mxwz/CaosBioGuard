@@ -3071,17 +3071,24 @@ def inject_registry_nav():
 
 @app.context_processor
 def inject_onboarding_flag():
-    """模板据此决定是否渲染首次登录引导弹窗；同时给 theme.css 带版本号防缓存。"""
+    """模板据此决定是否渲染首次登录引导弹窗；同时给样式表带版本号防缓存。"""
     try:
         seen = config_manager.get_onboarding_seen()
     except Exception:
         seen = False
     try:
-        theme_css = os.path.join(app.static_folder, 'css', 'theme.css')
-        theme_v = str(int(os.path.getmtime(theme_css)))
+        css_dir = os.path.join(app.static_folder, 'css')
+        css_files = [os.path.join(css_dir, name) for name in os.listdir(css_dir)
+                     if name.lower().endswith('.css')]
+        theme_v = str(int(max(os.path.getmtime(path) for path in css_files)))
     except Exception:
         theme_v = ''
-    return {'onboarding_seen': seen, 'theme_v': theme_v}
+    try:
+        from version import CURRENT_VERSION
+        version_text = str(CURRENT_VERSION)
+    except Exception:
+        version_text = ''
+    return {'onboarding_seen': seen, 'theme_v': theme_v, 'app_version': version_text}
 
 
 def _run_waitress(port: int) -> None:

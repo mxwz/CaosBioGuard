@@ -6,7 +6,7 @@
 </div>
 
 <div class="row">
-    <div class="col-md-8">
+    <div class="col-lg-8">
         <div class="card">
             <div class="card-header">
                 <i class="fas fa-sliders-h me-2"></i> 系统参数
@@ -149,6 +149,69 @@
                 </div>
                 <a class="btn btn-outline-warning btn-sm mt-3" href="{{ url_for('settings_conflicts') }}">
                     <i class="fas fa-code-branch me-1"></i> 云边冲突处理
+                </a>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-lg-4">
+        <div class="card settings-aside mb-4">
+            <div class="card-header">
+                <i class="fas fa-server me-2"></i> 当前环境
+            </div>
+            <div class="card-body p-0">
+                <ul class="list-group list-group-flush">
+                    <li class="list-group-item d-flex justify-content-between align-items-center">
+                        运行模式
+                        <span class="badge {{ 'bg-warning text-dark' if web_running_mode == 'development' else 'bg-success' }}">
+                            {{ '开发模式' if web_running_mode == 'development' else '生产模式' }}
+                        </span>
+                    </li>
+                    <li class="list-group-item d-flex justify-content-between align-items-center">
+                        Flask Debug
+                        <span class="badge {{ 'bg-danger' if web_debug else 'bg-secondary' }}">{{ '已开启' if web_debug else '已关闭' }}</span>
+                    </li>
+                    <li class="list-group-item d-flex justify-content-between align-items-center">
+                        数据同步
+                        <span class="mono">{{ '实时同步' if sync_interval|int == 0 else '每 ' ~ sync_interval ~ ' 秒' }}</span>
+                    </li>
+                    <li class="list-group-item d-flex justify-content-between align-items-center">
+                        后台版本
+                        <span class="mono">{{ app_version or '—' }}</span>
+                    </li>
+                </ul>
+            </div>
+        </div>
+
+        <div class="card settings-aside mb-4">
+            <div class="card-header">
+                <i class="fas fa-circle-info me-2"></i> 修改说明
+            </div>
+            <div class="card-body">
+                <div class="aside-note mb-3">
+                    <i class="fas fa-bolt"></i>
+                    <span>常规参数保存后立即写入云端配置；切换开发模式会重启一次 Web 服务（约 3–8 秒）。</span>
+                </div>
+                <div class="aside-note">
+                    <i class="fas fa-shield-halved"></i>
+                    <span>生产环境请保持开发模式关闭，避免调试页面暴露内部信息。</span>
+                </div>
+            </div>
+        </div>
+
+        <div class="card settings-aside">
+            <div class="card-header">
+                <i class="fas fa-arrow-up-right-from-square me-2"></i> 相关配置
+            </div>
+            <div class="card-body d-grid gap-2">
+                <a class="btn btn-outline-primary btn-sm" href="{{ url_for('settings_database') }}">
+                    <i class="fas fa-database me-1"></i> 数据库配置
+                </a>
+                <a class="btn btn-outline-primary btn-sm" href="{{ url_for('settings_storage') }}">
+                    <i class="fas fa-hard-drive me-1"></i> 对象存储 R2
+                </a>
+                <a class="btn btn-outline-primary btn-sm" href="{{ url_for('settings_security') }}">
+                    <i class="fas fa-lock me-1"></i> 安全策略
                 </a>
             </div>
         </div>

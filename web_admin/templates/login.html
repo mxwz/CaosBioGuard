@@ -3,267 +3,358 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Caos BioGuard 管理后台 - 登录</title>
+    <meta name="theme-color" content="#05070d">
+    <title>Caos BioGuard · 安全登录</title>
+    <script>
+        try {
+            var q = new URLSearchParams(location.search).get('theme');
+            var t = q || localStorage.getItem('caos-theme') || 'obsidian';
+            if (q) localStorage.setItem('caos-theme', q);
+            document.documentElement.setAttribute('data-theme', t);
+        } catch (e) {
+            document.documentElement.setAttribute('data-theme', 'obsidian');
+        }
+    </script>
     <link href="{{ url_for('static', filename='vendor/bootstrap/bootstrap.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='vendor/fontawesome/css/all.min.css') }}" rel="stylesheet">
-    <style>
-        body {
-            background-color: #f0f2f5;
-            height: 100vh;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-        }
-        .login-card {
-            width: 100%;
-            max-width: 450px;
-            border: none;
-            box-shadow: 0 0.5rem 1rem rgba(0, 0, 0, 0.15);
-            border-radius: 10px;
-            overflow: hidden;
-        }
-        .login-header {
-            background-color: #343a40;
-            color: white;
-            padding: 20px;
-            text-align: center;
-        }
-        .nav-tabs .nav-link {
-            color: #495057;
-        }
-        .nav-tabs .nav-link.active {
-            font-weight: bold;
-        }
-        .video-container {
-            position: relative;
-            width: 100%;
-            height: 300px;
-            background-color: #000;
-            margin-bottom: 15px;
-            border-radius: 5px;
-            overflow: hidden;
-        }
-        #videoElement {
-            width: 100%;
-            height: 100%;
-            object-fit: cover;
-        }
-        .scan-line {
-            position: absolute;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 2px;
-            background-color: #0d6efd;
-            box-shadow: 0 0 10px #0d6efd;
-            animation: scan 2s infinite linear;
-            display: none;
-        }
-        @keyframes scan {
-            0% { top: 0; }
-            100% { top: 100%; }
-        }
-    </style>
+    <link href="{{ url_for('static', filename='css/theme.css', v=theme_v) }}" rel="stylesheet">
 </head>
-<body>
+<body class="login-page">
 
-<div class="card login-card">
-    <div class="login-header">
-        <h4 class="mb-0"><i class="fas fa-shield-alt me-2"></i>Caos BioGuard 管理后台</h4>
-    </div>
-    <div class="card-body p-4">
-        {% with messages = get_flashed_messages(with_categories=true) %}
-            {% if messages %}
-                {% for category, message in messages %}
-                    <div class="alert alert-{{ category if category != 'error' else 'danger' }} alert-dismissible fade show" role="alert">
-                        {{ message }}
-                        <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
-                    </div>
-                {% endfor %}
-            {% endif %}
-        {% endwith %}
-
-        <ul class="nav nav-tabs nav-fill mb-4" id="loginTab" role="tablist">
-            <li class="nav-item" role="presentation">
-                <button class="nav-link active" id="password-tab" data-bs-toggle="tab" data-bs-target="#password-pane" type="button" role="tab">密码登录</button>
-            </li>
-            {% if 'face' in login_modalities %}
-            <li class="nav-item" role="presentation">
-                <button class="nav-link" id="face-tab" data-bs-toggle="tab" data-bs-target="#face-pane" type="button" role="tab">人脸登录</button>
-            </li>
-            {% endif %}
-            {% if 'voiceprint' in login_modalities %}
-            <li class="nav-item" role="presentation">
-                <button class="nav-link" id="voice-tab" data-bs-toggle="tab" data-bs-target="#voice-pane" type="button" role="tab">声纹登录</button>
-            </li>
-            {% endif %}
-            {% if 'signature' in login_modalities %}
-            <li class="nav-item" role="presentation">
-                <button class="nav-link" id="signature-tab" data-bs-toggle="tab" data-bs-target="#signature-pane" type="button" role="tab">签名登录</button>
-            </li>
-            {% endif %}
-        </ul>
-
-        <div class="tab-content" id="loginTabContent">
-            <!-- Password Login -->
-            <div class="tab-pane fade show active" id="password-pane" role="tabpanel">
-                <form action="{{ url_for('login') }}" method="post">
-                    <input type="hidden" name="login_type" value="password">
-                    <div class="mb-3">
-                        <label for="password" class="form-label">管理员密码</label>
-                        <div class="input-group">
-                            <span class="input-group-text"><i class="fas fa-lock"></i></span>
-                            <input type="password" class="form-control" id="password" name="password" required placeholder="请输入管理员 Token">
-                        </div>
-                        <div class="form-text mt-2">默认密码请查看服务器控制台日志或配置文件</div>
-                    </div>
-                    <div class="d-grid">
-                        <button type="submit" class="btn btn-primary btn-lg">登 录</button>
-                    </div>
-                </form>
-            </div>
-
-            <!-- Face Login -->
-            {% if 'face' in login_modalities %}
-            <div class="tab-pane fade" id="face-pane" role="tabpanel">
-                <div class="video-container">
-                    <video id="videoElement" autoplay playsinline></video>
-                    <div class="scan-line" id="scanLine"></div>
-                </div>
-                <div class="d-grid gap-2">
-                    <button id="startCameraBtn" class="btn btn-outline-primary"><i class="fas fa-camera me-2"></i>开启摄像头</button>
-                    <button id="captureBtn" class="btn btn-primary btn-lg" disabled><i class="fas fa-expand me-2"></i>识 别</button>
-                </div>
-                <div id="faceStatus" class="text-center mt-3 text-muted">请点击开启摄像头</div>
-                
-                <form id="faceForm" action="{{ url_for('login') }}" method="post" style="display:none;">
-                    <input type="hidden" name="login_type" value="face">
-                    <input type="hidden" name="image_data" id="imageData">
-                </form>
-            </div>
-            {% endif %}
-
-            {% if 'voiceprint' in login_modalities %}
-            <div class="tab-pane fade" id="voice-pane" role="tabpanel">
-                <div class="alert alert-light border">
-                    请朗读下面的示例文本，录音约 3-8 秒：<br>
-                    <strong>1、2、3、4、5，今天天气很好。</strong>
-                </div>
-                <div class="d-grid gap-2">
-                    <button id="voiceRecordBtn" class="btn btn-outline-primary"><i class="fas fa-microphone me-2"></i>开始录音</button>
-                </div>
-                <div id="voiceStatus" class="text-center mt-3 text-muted">点击开始录音，录完自动提交</div>
-                <form id="voiceForm" action="{{ url_for('login') }}" method="post" style="display:none;">
-                    <input type="hidden" name="login_type" value="voiceprint">
-                    <input type="hidden" name="sample_data" id="voiceData">
-                </form>
-            </div>
-            {% endif %}
-
-            {% if 'signature' in login_modalities %}
-            <div class="tab-pane fade" id="signature-pane" role="tabpanel">
-                <div class="text-muted small mb-2">请在下方区域手写完整签名（与注册时一致）。</div>
-                <canvas id="signaturePad" width="400" height="180"
-                        style="width:100%;height:180px;border:1px dashed #adb5bd;border-radius:6px;background:#fff;touch-action:none;"></canvas>
-                <div class="d-flex gap-2 mt-2">
-                    <button id="signatureClear" class="btn btn-outline-secondary flex-fill">清除</button>
-                    <button id="signatureSubmit" class="btn btn-primary flex-fill">提交签名</button>
-                </div>
-                <div id="signatureStatus" class="text-center mt-3 text-muted">先手写签名，再提交</div>
-                <form id="signatureForm" action="{{ url_for('login') }}" method="post" style="display:none;">
-                    <input type="hidden" name="login_type" value="signature">
-                    <input type="hidden" name="sample_data" id="signatureData">
-                </form>
-            </div>
-            {% endif %}
-        </div>
-    </div>
-    <div class="card-footer text-center text-muted py-3 bg-light border-top-0">
-        <small>&copy; 2026 Caos BioGuard</small>
-    </div>
+<div class="login-ambient" aria-hidden="true">
+    <span class="orb orb-a"></span>
+    <span class="orb orb-b"></span>
+    <span class="orb orb-c"></span>
+    <div class="grid"></div>
 </div>
 
+<main class="login-shell">
+    <!-- 左侧：品牌舞台 -->
+    <section class="login-stage">
+        <header class="stage-brand">
+            <span class="brand-mark">
+                <img src="{{ url_for('static', filename='logo-128.png') }}" alt="Caos BioGuard">
+            </span>
+            <span class="brand-text">
+                <strong>Caos BioGuard</strong>
+                <small>Biometric Access Control</small>
+            </span>
+        </header>
+
+        <div class="stage-core">
+            <div class="orbital" aria-hidden="true">
+                <span class="orbit"></span>
+                <span class="orbit"></span>
+                <span class="orbit"></span>
+                <span class="core"><i class="fas fa-fingerprint"></i></span>
+            </div>
+            <p class="stage-eyebrow">Multimodal Biometric Platform</p>
+            <h1 class="stage-title">让每一次通行<br><em>都值得信任</em></h1>
+            <p class="stage-sub">人脸、声纹、签名多模态融合识别，统一管理门禁终端、生物特征与通行记录，让安全成为看不见的秩序。</p>
+            <ul class="stage-chips">
+                <li><i class="fas fa-face-smile"></i>人脸识别</li>
+                <li><i class="fas fa-wave-square"></i>声纹核验</li>
+                <li><i class="fas fa-signature"></i>签名比对</li>
+                <li><i class="fas fa-diagram-project"></i>云边协同</li>
+            </ul>
+        </div>
+
+        <footer class="stage-foot">
+            <span class="foot-core"><span class="pulse-dot"></span>Access Control Platform</span>
+            <span>&copy; 2026 Caos BioGuard</span>
+        </footer>
+    </section>
+
+    <!-- 右侧：登录面板 -->
+    <section class="login-panel-wrap">
+        <div class="login-card">
+            <div class="login-card-glow" aria-hidden="true"></div>
+
+            <div class="mobile-brand">
+                <span class="brand-mark">
+                    <img src="{{ url_for('static', filename='logo-128.png') }}" alt="Caos BioGuard">
+                </span>
+                <span class="brand-text">
+                    <strong class="brand-name">Caos BioGuard</strong>
+                    <span class="brand-sub">Access Control</span>
+                </span>
+            </div>
+
+            <div class="login-head">
+                <span class="login-eyebrow">Admin Console</span>
+                <h2 class="login-title">欢迎回来</h2>
+                <p class="login-sub">登录以管理门禁终端与生物特征数据</p>
+            </div>
+
+            {% with messages = get_flashed_messages(with_categories=true) %}
+                {% if messages %}
+                    {% for category, message in messages %}
+                        <div class="alert alert-{{ category if category != 'error' else 'danger' }} alert-dismissible fade show" role="alert">
+                            <i class="fas {{ 'fa-circle-check' if category == 'success' else 'fa-circle-exclamation' }} me-2"></i>{{ message }}
+                            <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="关闭"></button>
+                        </div>
+                    {% endfor %}
+                {% endif %}
+            {% endwith %}
+
+            {% set extra_login_modalities = ('face' in login_modalities) or ('voiceprint' in login_modalities) or ('signature' in login_modalities) %}
+            {% if extra_login_modalities %}
+            <ul class="nav seg" id="loginTab" role="tablist">
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link active" id="password-tab" data-bs-toggle="tab" data-bs-target="#password-pane"
+                            type="button" role="tab" aria-controls="password-pane" aria-selected="true">
+                        <i class="fas fa-lock"></i><span>密码</span>
+                    </button>
+                </li>
+                {% if 'face' in login_modalities %}
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link" id="face-tab" data-bs-toggle="tab" data-bs-target="#face-pane"
+                            type="button" role="tab" aria-controls="face-pane" aria-selected="false">
+                        <i class="fas fa-face-smile"></i><span>人脸</span>
+                    </button>
+                </li>
+                {% endif %}
+                {% if 'voiceprint' in login_modalities %}
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link" id="voice-tab" data-bs-toggle="tab" data-bs-target="#voice-pane"
+                            type="button" role="tab" aria-controls="voice-pane" aria-selected="false">
+                        <i class="fas fa-wave-square"></i><span>声纹</span>
+                    </button>
+                </li>
+                {% endif %}
+                {% if 'signature' in login_modalities %}
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link" id="signature-tab" data-bs-toggle="tab" data-bs-target="#signature-pane"
+                            type="button" role="tab" aria-controls="signature-pane" aria-selected="false">
+                        <i class="fas fa-signature"></i><span>签名</span>
+                    </button>
+                </li>
+                {% endif %}
+            </ul>
+            {% endif %}
+
+            <div class="tab-content" id="loginTabContent">
+                <!-- 密码登录 -->
+                <div class="tab-pane fade show active" id="password-pane" role="tabpanel" aria-labelledby="password-tab">
+                    <form action="{{ url_for('login') }}" method="post" autocomplete="off">
+                        <input type="hidden" name="login_type" value="password">
+                        <div class="login-field">
+                            <div class="field-label">
+                                <label for="password">管理员密码</label>
+                                <span>ADMIN TOKEN</span>
+                            </div>
+                            <i class="fas fa-key"></i>
+                            <input type="password" class="form-control" id="password" name="password" required
+                                   placeholder="请输入管理员密码" autofocus>
+                            <button type="button" class="login-eye" id="passwordEye" aria-label="显示密码">
+                                <i class="fas fa-eye"></i>
+                            </button>
+                        </div>
+                        <button type="submit" class="btn-login">
+                            <span>登 录</span>
+                            <i class="fas fa-arrow-right"></i>
+                        </button>
+                        <p class="login-hint">
+                            <i class="fas fa-circle-info"></i>
+                            默认密码请查看服务器控制台日志或配置文件
+                        </p>
+                    </form>
+                </div>
+
+                <!-- 人脸登录 -->
+                {% if 'face' in login_modalities %}
+                <div class="tab-pane fade" id="face-pane" role="tabpanel" aria-labelledby="face-tab">
+                    <div class="bio-frame" id="bioFrame">
+                        <video id="videoElement" autoplay playsinline muted></video>
+                        <div class="bio-placeholder">
+                            <i class="fas fa-face-smile"></i>
+                            <span>FACE SCAN READY</span>
+                        </div>
+                        <span class="corner tl"></span>
+                        <span class="corner tr"></span>
+                        <span class="corner bl"></span>
+                        <span class="corner br"></span>
+                        <div class="scan-line" id="scanLine"></div>
+                    </div>
+                    <div class="d-grid gap-2">
+                        <button type="button" id="startCameraBtn" class="btn btn-outline-primary">
+                            <i class="fas fa-camera"></i>开启摄像头
+                        </button>
+                        <button type="button" id="captureBtn" class="btn btn-primary btn-lg" disabled>
+                            <i class="fas fa-expand"></i>识 别
+                        </button>
+                    </div>
+                    <div id="faceStatus" class="bio-status">请点击开启摄像头，允许浏览器访问本机镜头</div>
+
+                    <form id="faceForm" action="{{ url_for('login') }}" method="post" style="display:none;">
+                        <input type="hidden" name="login_type" value="face">
+                        <input type="hidden" name="image_data" id="imageData">
+                    </form>
+                </div>
+                {% endif %}
+
+                <!-- 声纹登录 -->
+                {% if 'voiceprint' in login_modalities %}
+                <div class="tab-pane fade" id="voice-pane" role="tabpanel" aria-labelledby="voice-tab">
+                    <div class="voice-card">
+                        <div class="voice-label">Passphrase · 请朗读</div>
+                        <p class="voice-text">1、2、3、4、5，今天天气很好。</p>
+                        <div class="voice-wave" id="voiceWave" aria-hidden="true">
+                            <span></span><span></span><span></span><span></span><span></span><span></span>
+                            <span></span><span></span><span></span><span></span><span></span><span></span>
+                            <span></span><span></span><span></span><span></span><span></span><span></span>
+                            <span></span><span></span><span></span><span></span><span></span><span></span>
+                        </div>
+                    </div>
+                    <div class="d-grid">
+                        <button type="button" id="voiceRecordBtn" class="btn btn-outline-primary">
+                            <i class="fas fa-microphone"></i>开始录音
+                        </button>
+                    </div>
+                    <div id="voiceStatus" class="bio-status">点击开始录音，录完自动提交（最长 8 秒）</div>
+                    <form id="voiceForm" action="{{ url_for('login') }}" method="post" style="display:none;">
+                        <input type="hidden" name="login_type" value="voiceprint">
+                        <input type="hidden" name="sample_data" id="voiceData">
+                    </form>
+                </div>
+                {% endif %}
+
+                <!-- 签名登录 -->
+                {% if 'signature' in login_modalities %}
+                <div class="tab-pane fade" id="signature-pane" role="tabpanel" aria-labelledby="signature-tab">
+                    <p class="login-sub mb-2">请在下方区域手写完整签名（与注册时保持一致）。</p>
+                    <canvas id="signaturePad" class="signature-pad" width="400" height="180"></canvas>
+                    <div class="d-flex gap-2 mt-3">
+                        <button type="button" id="signatureClear" class="btn btn-outline-secondary flex-fill">清除</button>
+                        <button type="button" id="signatureSubmit" class="btn btn-primary flex-fill">提交签名</button>
+                    </div>
+                    <div id="signatureStatus" class="bio-status">先手写签名，再提交</div>
+                    <form id="signatureForm" action="{{ url_for('login') }}" method="post" style="display:none;">
+                        <input type="hidden" name="login_type" value="signature">
+                        <input type="hidden" name="sample_data" id="signatureData">
+                    </form>
+                </div>
+                {% endif %}
+            </div>
+
+            <div class="login-foot">
+                <span class="foot-secure"><i class="fas fa-circle"></i>Secure Admin Access</span>
+                <span>{{ app_version or '© 2026' }}</span>
+            </div>
+        </div>
+
+        <div class="login-theme" role="group" aria-label="切换主题">
+            <button type="button" class="theme-dot" data-theme-key="obsidian" aria-pressed="true" title="深空青 · Obsidian"></button>
+            <button type="button" class="theme-dot" data-theme-key="aurora" aria-pressed="false" title="极光紫 · Aurora"></button>
+            <button type="button" class="theme-dot" data-theme-key="ember" aria-pressed="false" title="熔金橙 · Ember"></button>
+            <button type="button" class="theme-dot" data-theme-key="daybreak" aria-pressed="false" title="晨雾白 · Daybreak"></button>
+        </div>
+    </section>
+</main>
+
 <script src="{{ url_for('static', filename='vendor/bootstrap/bootstrap.bundle.min.js') }}"></script>
+<script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 <script>
-    document.addEventListener('DOMContentLoaded', function() {
-        const video = document.getElementById('videoElement');
-        const startBtn = document.getElementById('startCameraBtn');
-        const captureBtn = document.getElementById('captureBtn');
-        const scanLine = document.getElementById('scanLine');
-        const faceStatus = document.getElementById('faceStatus');
-        const imageDataInput = document.getElementById('imageData');
-        const faceForm = document.getElementById('faceForm');
-        let stream = null;
+    document.addEventListener('DOMContentLoaded', function () {
+        function setStatus(el, text, type) {
+            if (!el) return;
+            el.textContent = text;
+            el.classList.remove('is-error', 'is-ok');
+            if (type === 'error') el.classList.add('is-error');
+            if (type === 'ok') el.classList.add('is-ok');
+        }
+
+        // ---------- 密码可见性 ----------
+        var eyeBtn = document.getElementById('passwordEye');
+        var pwdInput = document.getElementById('password');
+        if (eyeBtn && pwdInput) {
+            eyeBtn.addEventListener('click', function () {
+                var show = pwdInput.type === 'password';
+                pwdInput.type = show ? 'text' : 'password';
+                eyeBtn.innerHTML = '<i class="fas ' + (show ? 'fa-eye-slash' : 'fa-eye') + '"></i>';
+                eyeBtn.setAttribute('aria-label', show ? '隐藏密码' : '显示密码');
+                pwdInput.focus();
+            });
+        }
+
+        // ---------- 人脸登录 ----------
+        var video = document.getElementById('videoElement');
+        var startBtn = document.getElementById('startCameraBtn');
+        var captureBtn = document.getElementById('captureBtn');
+        var bioFrame = document.getElementById('bioFrame');
+        var faceStatus = document.getElementById('faceStatus');
+        var imageDataInput = document.getElementById('imageData');
+        var faceForm = document.getElementById('faceForm');
+        var stream = null;
 
         if (video && startBtn && captureBtn && faceStatus && imageDataInput && faceForm) {
-            startBtn.addEventListener('click', async () => {
+            startBtn.addEventListener('click', async function () {
                 try {
                     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-                        throw new Error("当前环境不支持访问摄像头。请使用 localhost 或 https 协议访问。");
+                        throw new Error('当前环境不支持访问摄像头。请使用 localhost 或 https 协议访问。');
                     }
                     stream = await navigator.mediaDevices.getUserMedia({ video: true });
                     video.srcObject = stream;
                     startBtn.style.display = 'none';
                     captureBtn.disabled = false;
-                    scanLine.style.display = 'block';
-                    faceStatus.innerText = "请正对摄像头，点击识别";
-                    faceStatus.classList.remove('text-danger');
+                    if (bioFrame) bioFrame.classList.add('live');
+                    setStatus(faceStatus, '请正对摄像头，点击识别', 'ok');
                 } catch (err) {
-                    console.error("Error accessing camera:", err);
-                    faceStatus.innerText = "无法访问摄像头: " + err.message;
-                    faceStatus.classList.add('text-danger');
+                    console.error('Error accessing camera:', err);
+                    setStatus(faceStatus, '无法访问摄像头: ' + err.message, 'error');
                 }
             });
 
-            captureBtn.addEventListener('click', () => {
+            captureBtn.addEventListener('click', function () {
                 if (!stream) return;
-                faceStatus.innerText = "正在识别...";
+                setStatus(faceStatus, '正在识别…');
                 captureBtn.disabled = true;
-                const canvas = document.createElement('canvas');
+                var canvas = document.createElement('canvas');
                 canvas.width = video.videoWidth;
                 canvas.height = video.videoHeight;
-                const ctx = canvas.getContext('2d');
+                var ctx = canvas.getContext('2d');
                 ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
                 imageDataInput.value = canvas.toDataURL('image/jpeg');
                 faceForm.submit();
             });
 
-            const faceTab = document.getElementById('face-tab');
-            if (faceTab) faceTab.addEventListener('hidden.bs.tab', () => {
+            var faceTab = document.getElementById('face-tab');
+            if (faceTab) faceTab.addEventListener('hidden.bs.tab', function () {
                 if (stream) {
-                    stream.getTracks().forEach(track => track.stop());
+                    stream.getTracks().forEach(function (track) { track.stop(); });
                     stream = null;
                     video.srcObject = null;
-                    startBtn.style.display = 'inline-block';
+                    startBtn.style.display = '';
                     captureBtn.disabled = true;
-                    scanLine.style.display = 'none';
-                    faceStatus.innerText = "摄像头已关闭";
+                    if (bioFrame) bioFrame.classList.remove('live');
+                    setStatus(faceStatus, '摄像头已关闭');
                 }
             });
         }
 
-        // 声纹登录：浏览器采集 PCM，前端编码 WAV
-        const recordBtn = document.getElementById('voiceRecordBtn');
-        const voiceStatus = document.getElementById('voiceStatus');
-        const voiceData = document.getElementById('voiceData');
-        const voiceForm = document.getElementById('voiceForm');
+        // ---------- 声纹登录：浏览器采集 PCM，前端编码 WAV ----------
+        var recordBtn = document.getElementById('voiceRecordBtn');
+        var voiceStatus = document.getElementById('voiceStatus');
+        var voiceData = document.getElementById('voiceData');
+        var voiceForm = document.getElementById('voiceForm');
+        var voiceWave = document.getElementById('voiceWave');
         if (recordBtn && voiceStatus && voiceData && voiceForm) {
-            let mediaStream = null, audioCtx = null, source = null, processor = null;
-            let chunks = [], recording = false, stopTimer = null, sampleRate = 44100;
+            var mediaStream = null, audioCtx = null, source = null, processor = null;
+            var chunks = [], recording = false, stopTimer = null, sampleRate = 44100;
 
-            function mergeChunks() {
-                const total = chunks.reduce((n, c) => n + c.length, 0);
-                const merged = new Float32Array(total);
-                let offset = 0;
-                chunks.forEach(c => { merged.set(c, offset); offset += c.length; });
+            var mergeChunks = function () {
+                var total = chunks.reduce(function (n, c) { return n + c.length; }, 0);
+                var merged = new Float32Array(total);
+                var offset = 0;
+                chunks.forEach(function (c) { merged.set(c, offset); offset += c.length; });
                 return merged;
-            }
-            function writeString(view, offset, text) {
-                for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
-            }
-            function encodeWav(samples, rate) {
-                const buffer = new ArrayBuffer(44 + samples.length * 2);
-                const view = new DataView(buffer);
+            };
+            var writeString = function (view, offset, text) {
+                for (var i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+            };
+            var encodeWav = function (samples, rate) {
+                var buffer = new ArrayBuffer(44 + samples.length * 2);
+                var view = new DataView(buffer);
                 writeString(view, 0, 'RIFF');
                 view.setUint32(4, 36 + samples.length * 2, true);
                 writeString(view, 8, 'WAVE');
@@ -277,36 +368,36 @@
                 view.setUint16(34, 16, true);
                 writeString(view, 36, 'data');
                 view.setUint32(40, samples.length * 2, true);
-                let offset = 44;
-                for (let i = 0; i < samples.length; i++, offset += 2) {
-                    const s = Math.max(-1, Math.min(1, samples[i]));
+                var offset = 44;
+                for (var i = 0; i < samples.length; i++, offset += 2) {
+                    var s = Math.max(-1, Math.min(1, samples[i]));
                     view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
                 }
                 return new Uint8Array(buffer);
-            }
-            function stopRecording() {
+            };
+            var stopRecording = function () {
                 if (!recording) return;
                 recording = false;
                 clearTimeout(stopTimer);
-                recordBtn.innerHTML = '<i class="fas fa-microphone me-2"></i>开始录音';
-                try { processor.disconnect(); source.disconnect(); } catch (e) {}
-                if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
+                recordBtn.innerHTML = '<i class="fas fa-microphone"></i>开始录音';
+                recordBtn.classList.remove('is-recording');
+                if (voiceWave) voiceWave.classList.remove('live');
+                try { processor.disconnect(); source.disconnect(); } catch (e) { /* ignore */ }
+                if (mediaStream) mediaStream.getTracks().forEach(function (t) { t.stop(); });
                 if (audioCtx) audioCtx.close();
-                const samples = mergeChunks();
+                var samples = mergeChunks();
                 if (samples.length < sampleRate * 0.8) {
-                    voiceStatus.innerText = '录音太短，请重试（至少 1 秒）';
-                    voiceStatus.classList.add('text-danger');
+                    setStatus(voiceStatus, '录音太短，请重试（至少 1 秒）', 'error');
                     return;
                 }
-                const wav = encodeWav(samples, sampleRate);
-                let binary = '';
-                wav.forEach(b => binary += String.fromCharCode(b));
+                var wav = encodeWav(samples, sampleRate);
+                var binary = '';
+                wav.forEach(function (b) { binary += String.fromCharCode(b); });
                 voiceData.value = 'data:audio/wav;base64,' + btoa(binary);
-                voiceStatus.innerText = '录音完成，正在验证声纹…';
-                voiceStatus.classList.remove('text-danger');
+                setStatus(voiceStatus, '录音完成，正在验证声纹…', 'ok');
                 voiceForm.submit();
-            }
-            recordBtn.addEventListener('click', async () => {
+            };
+            recordBtn.addEventListener('click', async function () {
                 if (recording) { stopRecording(); return; }
                 try {
                     mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -315,66 +406,76 @@
                     source = audioCtx.createMediaStreamSource(mediaStream);
                     processor = audioCtx.createScriptProcessor(4096, 1, 1);
                     chunks = [];
-                    processor.onaudioprocess = e => {
+                    processor.onaudioprocess = function (e) {
                         if (recording) chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
                     };
                     source.connect(processor);
                     processor.connect(audioCtx.destination);
                     recording = true;
-                    recordBtn.innerHTML = '<i class="fas fa-stop me-2"></i>停止并验证';
-                    voiceStatus.innerText = '正在录音，请朗读示例文本…（最长 8 秒）';
-                    voiceStatus.classList.remove('text-danger');
+                    recordBtn.innerHTML = '<i class="fas fa-stop"></i>停止并验证';
+                    recordBtn.classList.add('is-recording');
+                    if (voiceWave) voiceWave.classList.add('live');
+                    setStatus(voiceStatus, '正在录音，请朗读示例文本…（最长 8 秒）', 'ok');
                     stopTimer = setTimeout(stopRecording, 8000);
                 } catch (err) {
-                    voiceStatus.innerText = '无法访问麦克风: ' + err.message;
-                    voiceStatus.classList.add('text-danger');
+                    setStatus(voiceStatus, '无法访问麦克风: ' + err.message, 'error');
                 }
             });
         }
 
-        // 签名登录
-        const pad = document.getElementById('signaturePad');
-        const clearBtn = document.getElementById('signatureClear');
-        const submitBtn = document.getElementById('signatureSubmit');
-        const signatureStatus = document.getElementById('signatureStatus');
-        const signatureData = document.getElementById('signatureData');
-        const signatureForm = document.getElementById('signatureForm');
+        // ---------- 签名登录 ----------
+        var pad = document.getElementById('signaturePad');
+        var clearBtn = document.getElementById('signatureClear');
+        var submitBtn = document.getElementById('signatureSubmit');
+        var signatureStatus = document.getElementById('signatureStatus');
+        var signatureData = document.getElementById('signatureData');
+        var signatureForm = document.getElementById('signatureForm');
         if (pad && clearBtn && submitBtn && signatureStatus && signatureData && signatureForm) {
-            const ctx2d = pad.getContext('2d');
-            let drawing = false, hasInk = false;
+            var ctx2d = pad.getContext('2d');
+            var ink = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#22d3ee';
+            var drawing = false, hasInk = false;
             ctx2d.lineWidth = 2.2;
             ctx2d.lineCap = 'round';
-            ctx2d.strokeStyle = '#111';
-            function pos(ev) {
-                const rect = pad.getBoundingClientRect();
-                const p = ev.touches ? ev.touches[0] : ev;
-                return {x: (p.clientX - rect.left) * pad.width / rect.width,
-                        y: (p.clientY - rect.top) * pad.height / rect.height};
-            }
-            function start(ev) { ev.preventDefault(); drawing = true; hasInk = true; const p = pos(ev); ctx2d.beginPath(); ctx2d.moveTo(p.x, p.y); }
-            function move(ev) { if (!drawing) return; ev.preventDefault(); const p = pos(ev); ctx2d.lineTo(p.x, p.y); ctx2d.stroke(); }
-            function end(ev) { if (ev) ev.preventDefault(); drawing = false; }
+            ctx2d.strokeStyle = ink;
+            ctx2d.shadowColor = 'rgba(34, 211, 238, 0.45)';
+            ctx2d.shadowBlur = 6;
+            var pos = function (ev) {
+                var rect = pad.getBoundingClientRect();
+                var p = ev.touches ? ev.touches[0] : ev;
+                return {
+                    x: (p.clientX - rect.left) * pad.width / rect.width,
+                    y: (p.clientY - rect.top) * pad.height / rect.height
+                };
+            };
+            var start = function (ev) {
+                ev.preventDefault(); drawing = true; hasInk = true;
+                var p = pos(ev); ctx2d.beginPath(); ctx2d.moveTo(p.x, p.y);
+            };
+            var move = function (ev) {
+                if (!drawing) return;
+                ev.preventDefault();
+                var p = pos(ev); ctx2d.lineTo(p.x, p.y); ctx2d.stroke();
+            };
+            var end = function (ev) { if (ev) ev.preventDefault(); drawing = false; };
             pad.addEventListener('mousedown', start);
             pad.addEventListener('mousemove', move);
             pad.addEventListener('mouseup', end);
             pad.addEventListener('mouseleave', end);
-            pad.addEventListener('touchstart', start, {passive: false});
-            pad.addEventListener('touchmove', move, {passive: false});
-            pad.addEventListener('touchend', end, {passive: false});
-            clearBtn.addEventListener('click', () => {
+            pad.addEventListener('touchstart', start, { passive: false });
+            pad.addEventListener('touchmove', move, { passive: false });
+            pad.addEventListener('touchend', end, { passive: false });
+            clearBtn.addEventListener('click', function () {
                 ctx2d.clearRect(0, 0, pad.width, pad.height);
                 hasInk = false;
-                signatureStatus.innerText = '先手写签名，再提交';
-                signatureStatus.classList.remove('text-danger');
+                setStatus(signatureStatus, '先手写签名，再提交');
             });
-            submitBtn.addEventListener('click', () => {
+            submitBtn.addEventListener('click', function () {
                 if (!hasInk) {
-                    signatureStatus.innerText = '请先在框内手写签名';
-                    signatureStatus.classList.add('text-danger');
+                    setStatus(signatureStatus, '请先在框内手写签名', 'error');
                     return;
                 }
                 signatureData.value = pad.toDataURL('image/png');
-                signatureStatus.innerText = '正在验证签名…';
+                setStatus(signatureStatus, '正在验证签名…', 'ok');
                 signatureForm.submit();
             });
         }

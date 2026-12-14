@@ -1,125 +1,143 @@
 {% extends "layout.html" %}
 
 {% block content %}
-<div class="container-fluid">
-    <div class="row">
-        <div class="col-md-3">
-            <div class="card text-white bg-primary mb-3">
-                <div class="card-header">人脸总数</div>
-                <div class="card-body">
-                    <h5 class="card-title">{{ total_users }}</h5>
-                    <p class="card-text">已注册人脸数据总量</p>
-                </div>
-            </div>
-        </div>
-        <div class="col-md-3">
-            <div class="card text-white bg-success mb-3">
-                <div class="card-header">今日考勤</div>
-                <div class="card-body">
-                    <h5 class="card-title">{{ today_attendance }}</h5>
-                    <p class="card-text">今日打卡人次</p>
-                </div>
-            </div>
-        </div>
-        <div class="col-md-3">
-            <div class="card text-white bg-warning mb-3">
-                <div class="card-header">今日门禁</div>
-                <div class="card-body">
-                    <h5 class="card-title">{{ today_access }}</h5>
-                    <p class="card-text">今日通过门禁总人次</p>
-                </div>
-            </div>
-        </div>
-        <div class="col-md-3">
-            <div class="card text-white bg-info mb-3">
-                <div class="card-header">边缘终端在线</div>
-                <div class="card-body">
-                    <h5 class="card-title">{{ online_devices }} / {{ total_devices }}</h5>
-                    <p class="card-text">不含云端 Web 主机</p>
-                </div>
-            </div>
-        </div>
-    </div>
+<div class="dash">
 
-    <div class="row">
-        <div class="col-md-12">
-            <div class="card">
-                <div class="card-header d-flex justify-content-between align-items-center">
-                    <div>
-                        <span><i class="fas fa-server me-2 text-primary"></i>云端服务状态</span>
-                        <div class="small text-secondary mt-1">只统计运行 Web 后台的这台云端主机；边缘设备硬件、在线状态看设备管理</div>
-                    </div>
-                    <span class="badge text-bg-success">云端运行中</span>
-                </div>
-                <div class="card-body">
-                    <div class="row g-3 mb-3">
-                        <div class="col-md-3 col-6">
-                            <div class="border rounded p-3 h-100">
-                                <div class="small text-secondary mb-1">云端主机 CPU</div>
-                                <div class="fs-4 fw-semibold">{{ system_status.cpu_percent if system_status.cpu_percent is not none else '—' }}{% if system_status.cpu_percent is not none %}%{% endif %}</div>
-                                <div class="small text-secondary">{{ system_status.cpu_count or '—' }} 核 · 系统负载</div>
-                                <div class="progress mt-2" style="height:6px">
-                                    <div class="progress-bar bg-primary" style="width: {{ system_status.cpu_percent or 0 }}%"></div>
-                                </div>
-                            </div>
-                        </div>
-                        <div class="col-md-3 col-6">
-                            <div class="border rounded p-3 h-100">
-                                <div class="small text-secondary mb-1">云端主机内存</div>
-                                <div class="fs-4 fw-semibold">{{ system_status.memory_percent if system_status.memory_percent is not none else '—' }}{% if system_status.memory_percent is not none %}%{% endif %}</div>
-                                <div class="small text-secondary">{{ system_status.memory_used_gb or '—' }} / {{ system_status.memory_total_gb or '—' }} GB</div>
-                                <div class="progress mt-2" style="height:6px">
-                                    <div class="progress-bar bg-info" style="width: {{ system_status.memory_percent or 0 }}%"></div>
-                                </div>
-                            </div>
-                        </div>
-                        <div class="col-md-3 col-6">
-                            <div class="border rounded p-3 h-100">
-                                <div class="small text-secondary mb-1">云端主机系统盘</div>
-                                <div class="fs-4 fw-semibold">{{ system_status.storage_percent if system_status.storage_percent is not none else '—' }}{% if system_status.storage_percent is not none %}%{% endif %}</div>
-                                <div class="small text-secondary">{{ system_status.storage_used_gb or '—' }} / {{ system_status.storage_total_gb or '—' }} GB</div>
-                                <div class="progress mt-2" style="height:6px">
-                                    <div class="progress-bar bg-warning" style="width: {{ system_status.storage_percent or 0 }}%"></div>
-                                </div>
-                            </div>
-                        </div>
-                        <div class="col-md-3 col-6">
-                            <div class="border rounded p-3 h-100">
-                                <div class="small text-secondary mb-1">Web 服务运行</div>
-                                <div class="fs-4 fw-semibold">{{ system_status.process_uptime or '—' }}</div>
-                                <div class="small text-secondary">
-                                    {% if system_status.process_memory_mb %}进程 {{ system_status.process_memory_mb }} MB{% else %}进程内存 —{% endif %}
-                                    · {{ system_status.thread_count or '—' }} 线程
-                                </div>
-                            </div>
-                        </div>
-                    </div>
+    <!-- 欢迎区 -->
+    <section class="dash-hero">
+        <div>
+            <span class="eyebrow"><span class="dot-live"></span>System Overview</span>
+            <h2 class="dash-title"><span id="dashGreeting">欢迎回来</span>，<span class="accent">管理员</span></h2>
+            <p class="dash-sub">门禁终端与生物特征库的实时运行概览 <span class="mono">/ CAOS BIOGUARD</span></p>
+        </div>
+        <div class="hero-actions">
+            <a class="btn btn-ghost" href="{{ url_for('records') }}">
+                <i class="fas fa-clock-rotate-left"></i>记录查询
+            </a>
+            <a class="btn btn-primary" href="{{ url_for('features.features_page') }}">
+                <i class="fas fa-fingerprint"></i>特征管理
+            </a>
+        </div>
+    </section>
 
-                    <div class="row g-3">
-                        <div class="col-lg-7">
-                            <table class="table table-sm mb-0">
-                                <tbody>
-                                    <tr><th class="text-secondary fw-normal" style="width:35%">部署形态</th><td>{{ system_status.deployment }}</td></tr>
-                                    <tr><th class="text-secondary fw-normal">云端运行模式</th><td>{{ system_status.mode }}</td></tr>
-                                    <tr><th class="text-secondary fw-normal">云端数据库</th><td>{{ system_status.database }}</td></tr>
-                                    <tr><th class="text-secondary fw-normal">Web 后台</th><td><span class="badge text-bg-success">运行中</span> <span class="text-secondary small">{{ system_status.web }}</span></td></tr>
-                                </tbody>
-                            </table>
-                        </div>
-                        <div class="col-lg-5">
-                            <table class="table table-sm mb-0">
-                                <tbody>
-                                    <tr><th class="text-secondary fw-normal" style="width:40%">运行平台</th><td>{{ system_status.platform }}</td></tr>
-                                    <tr><th class="text-secondary fw-normal">Python</th><td>{{ system_status.python }}</td></tr>
-                                    <tr><th class="text-secondary fw-normal">主机启动</th><td>{{ system_status.boot_time or '—' }}</td></tr>
-                                    <tr><th class="text-secondary fw-normal">最近检查</th><td>{{ system_status.checked_at }}</td></tr>
-                                </tbody>
-                            </table>
-                        </div>
+    <!-- 核心指标 -->
+    <section class="kpi-grid">
+        <article class="kpi kpi--cyan">
+            <div class="kpi-top">
+                <span class="kpi-label">人脸档案</span>
+                <span class="kpi-icon"><i class="fas fa-face-smile"></i></span>
+            </div>
+            <div class="kpi-value js-count" data-value="{{ total_users }}">{{ total_users }}</div>
+            <div class="kpi-foot"><i class="fas fa-database"></i>已注册人脸数据总量</div>
+        </article>
+
+        <article class="kpi kpi--blue">
+            <div class="kpi-top">
+                <span class="kpi-label">今日考勤</span>
+                <span class="kpi-icon"><i class="fas fa-user-check"></i></span>
+            </div>
+            <div class="kpi-value js-count" data-value="{{ today_attendance }}">{{ today_attendance }}</div>
+            <div class="kpi-foot"><i class="fas fa-calendar-day"></i>今日打卡人次</div>
+        </article>
+
+        <article class="kpi kpi--violet">
+            <div class="kpi-top">
+                <span class="kpi-label">今日门禁</span>
+                <span class="kpi-icon"><i class="fas fa-door-open"></i></span>
+            </div>
+            <div class="kpi-value js-count" data-value="{{ today_access }}">{{ today_access }}</div>
+            <div class="kpi-foot"><i class="fas fa-shield-halved"></i>今日通过门禁总人次</div>
+        </article>
+
+        <article class="kpi kpi--emerald">
+            <div class="kpi-top">
+                <span class="kpi-label">边缘终端在线</span>
+                <span class="kpi-icon"><i class="fas fa-desktop"></i></span>
+            </div>
+            <div class="kpi-value">
+                <span class="js-count" data-value="{{ online_devices }}">{{ online_devices }}</span><small>/ {{ total_devices }}</small>
+            </div>
+            <div class="kpi-foot">
+                <i class="fas fa-signal"></i>
+                {% if total_devices %}{{ ((online_devices / total_devices) * 100) | round(0) | int }}% 在线率{% else %}暂未注册边缘终端{% endif %}
+            </div>
+        </article>
+    </section>
+
+    <!-- 云端服务状态 -->
+    <section class="panel">
+        <div class="panel-head">
+            <div>
+                <h3><i class="fas fa-server me-2 text-primary"></i>云端服务状态</h3>
+                <p>只统计运行 Web 后台的这台云端主机；边缘设备硬件与在线状态见「设备管理」</p>
+            </div>
+            <span class="pill pill--live"><span class="dot"></span>云端运行中</span>
+        </div>
+
+        <div class="panel-body">
+            <div class="health-grid">
+                <div class="health-item">
+                    <div class="ring" data-value="{{ system_status.cpu_percent or 0 }}" style="--rc:#2dd4e8">
+                        <b>{{ system_status.cpu_percent if system_status.cpu_percent is not none else '—' }}{% if system_status.cpu_percent is not none %}<i>%</i>{% endif %}</b>
+                    </div>
+                    <div class="health-meta">
+                        <strong>CPU 负载</strong>
+                        <span>{{ system_status.cpu_count or '—' }} 核 · 云端主机</span>
+                        <em>PROCESSOR</em>
+                    </div>
+                </div>
+
+                <div class="health-item">
+                    <div class="ring" data-value="{{ system_status.memory_percent or 0 }}" style="--rc:#a78bfa">
+                        <b>{{ system_status.memory_percent if system_status.memory_percent is not none else '—' }}{% if system_status.memory_percent is not none %}<i>%</i>{% endif %}</b>
+                    </div>
+                    <div class="health-meta">
+                        <strong>内存占用</strong>
+                        <span>{{ system_status.memory_used_gb or '—' }} / {{ system_status.memory_total_gb or '—' }} GB</span>
+                        <em>MEMORY</em>
+                    </div>
+                </div>
+
+                <div class="health-item">
+                    <div class="ring" data-value="{{ system_status.storage_percent or 0 }}" style="--rc:#ffc857">
+                        <b>{{ system_status.storage_percent if system_status.storage_percent is not none else '—' }}{% if system_status.storage_percent is not none %}<i>%</i>{% endif %}</b>
+                    </div>
+                    <div class="health-meta">
+                        <strong>系统盘</strong>
+                        <span>{{ system_status.storage_used_gb or '—' }} / {{ system_status.storage_total_gb or '—' }} GB</span>
+                        <em>STORAGE</em>
+                    </div>
+                </div>
+
+                <div class="uptime">
+                    <span class="uptime-ico"><i class="fas fa-bolt"></i></span>
+                    <div class="uptime-meta">
+                        <span>WEB 服务运行</span>
+                        <strong>{{ system_status.process_uptime or '—' }}</strong>
+                        <span>进程 {{ system_status.process_memory_mb or '—' }} MB · {{ system_status.thread_count or '—' }} 线程</span>
                     </div>
                 </div>
             </div>
+
+            <div class="meta-grid">
+                <div class="meta-col">
+                    <div class="meta-row"><span>部署形态</span><strong>{{ system_status.deployment }}</strong></div>
+                    <div class="meta-row"><span>云端运行模式</span><strong>{{ system_status.mode }}</strong></div>
+                    <div class="meta-row"><span>云端数据库</span><strong>{{ system_status.database }}</strong></div>
+                    <div class="meta-row">
+                        <span>Web 后台</span>
+                        <strong><span class="badge bg-success me-1">运行中</span><span class="mono">{{ system_status.web }}</span></strong>
+                    </div>
+                </div>
+                <div class="meta-col">
+                    <div class="meta-row"><span>运行平台</span><strong>{{ system_status.platform }}</strong></div>
+                    <div class="meta-row"><span>Python</span><strong class="mono">{{ system_status.python }}</strong></div>
+                    <div class="meta-row"><span>主机启动</span><strong>{{ system_status.boot_time or '—' }}</strong></div>
+                    <div class="meta-row"><span>最近检查</span><strong class="mono">{{ system_status.checked_at }}</strong></div>
+                </div>
+            </div>
         </div>
-    </div>
+    </section>
+
 </div>
 {% endblock %}

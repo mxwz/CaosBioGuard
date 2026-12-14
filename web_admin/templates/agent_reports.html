@@ -7,7 +7,7 @@
 
 {% if reports %}
     {% for r in reports %}
-    <div class="card">
+    <div class="card mb-4">
         <div class="card-header d-flex justify-content-between align-items-center">
             <div>
                 <strong>{{ r.title }}</strong>
@@ -35,8 +35,14 @@
     </div>
     {% endfor %}
 {% else %}
-    <div class="alert alert-info">
-        <i class="fas fa-info-circle me-2"></i>暂无巡检日报。日报由 Dify 定时工作流自动推送生成。
+    <div class="card">
+        <div class="card-body">
+            <div class="empty-state" style="padding: 64px 16px;">
+                <div class="empty-icon"><i class="fas fa-clipboard-list"></i></div>
+                <strong>暂无巡检日报</strong>
+                <span>日报由 Dify 定时工作流自动生成，推送后会自动出现在这里</span>
+            </div>
+        </div>
     </div>
 {% endif %}
 {% endblock %}
