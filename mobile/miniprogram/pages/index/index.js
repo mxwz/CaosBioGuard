@@ -24,18 +24,17 @@ Page({
   },
 
   async login() {
-    const body = this.data.mode === 'admin'
-      ? { token: this.data.token.trim() }
-      : { subject: this.data.subject.trim() };
-    if (this.data.mode === 'admin' && !body.token) return wx.showToast({ title: '请输入 Token', icon: 'none' });
-    if (this.data.mode === 'user' && !body.subject) return wx.showToast({ title: '请输入工号/姓名', icon: 'none' });
+    const secret = this.data.token.trim();
+    if (!secret) return wx.showToast({ title: '请输入管理员密码或 Token', icon: 'none' });
     this.setData({ loading: true });
     try {
-      const out = await api.request('/api/mobile/login', { method: 'POST', data: body });
-      app.globalData.token = this.data.mode === 'admin' ? body.token : '';
-      app.globalData.subject = out.subject || '';
+      const out = await api.request('/api/mobile/login', {
+        method: 'POST', data: { token: secret, password: secret }
+      });
+      app.globalData.token = out.token || secret;
+      app.globalData.subject = 'admin';
       app.globalData.role = out.role;
-      wx.setStorageSync('caos-session', { token: app.globalData.token, subject: app.globalData.subject, role: out.role });
+      wx.setStorageSync('caos-session', { token: app.globalData.token, subject: 'admin', role: out.role });
       this.setData({ logged: true, role: out.role });
       this.loadOverview();
     } catch (e) {

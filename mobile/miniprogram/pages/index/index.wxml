@@ -3,22 +3,13 @@
     <view class="title">CAOS BIOGUARD</view>
     <view class="sub">多模态门禁 · 移动管理端</view>
 
-    <view class="row" style="margin-top:24rpx;">
-      <button class="btn {{mode === 'admin' ? '' : 'btn-ghost'}}" style="flex:1;margin:0 8rpx 0 0;" data-mode="admin" bindtap="switchMode">管理员</button>
-      <button class="btn {{mode === 'user' ? '' : 'btn-ghost'}}" style="flex:1;margin:0 0 0 8rpx;" data-mode="user" bindtap="switchMode">员工</button>
-    </view>
-
-    <view wx:if="{{mode === 'admin'}}">
-      <text class="label">API Token</text>
-      <input class="input" password data-field="token" bindinput="onInput" placeholder="WebAdmin token" />
-    </view>
-    <view wx:else>
-      <text class="label">工号 / 姓名</text>
-      <input class="input" data-field="subject" bindinput="onInput" placeholder="例如：张三 / A1001" />
+    <view style="margin-top:24rpx;">
+      <text class="label">管理员密码 / Token</text>
+      <input class="input" password data-field="token" bindinput="onInput" placeholder="Web 后台登录密码" />
     </view>
 
     <button class="btn" loading="{{loading}}" bindtap="login">进入工作台</button>
-    <view class="sub" style="margin-top:18rpx;">管理员可注册模板、查看全部记录；员工仅查看本人记录并提交采集申请。</view>
+    <view class="sub" style="margin-top:18rpx;">仅管理员使用：填 Web 后台登录密码，或安全设置里的 API Token。</view>
   </view>
 
   <block wx:else>

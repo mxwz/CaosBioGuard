@@ -6,16 +6,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-import os
 import hmac
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from flask import Blueprint, current_app, jsonify, request, session
-from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+from flask import Blueprint, jsonify, request, session
 
 from biometrics import BioTemplateStore, build_biometric_registry
 
@@ -52,43 +52,37 @@ def create_mobile_blueprint(config_manager, db_manager, base_dir: str,
             return auth.replace('Bearer ', '').strip()
         return request.headers.get('X-Auth-Token', '').strip()
 
-    def _user_serializer() -> URLSafeTimedSerializer:
-        return URLSafeTimedSerializer(current_app.secret_key, salt='caos-mobile-user')
+    def _verify_admin_secret(candidate: str) -> bool:
+        """管理员凭证校验：统一接受 API Token 或 Web 后台登录密码。
 
-    def _known_subjects() -> set:
-        getter = getattr(db_manager, 'get_all_names', None)
-        if callable(getter):
+        配置里的 ``WebAdmin.Token`` 是密码的 pbkdf2 哈希，Web 登录页校验的是
+        明文密码；旧版移动端只能手输那串 80+ 字符哈希，手机上几乎无法输入，
+        因此这里同时接受明文密码，校验通过后把哈希作为 Bearer token 返回。
+        """
+        stored = _web_token()
+        candidate = str(candidate or '').strip()
+        if not stored or not candidate:
+            return False
+        if hmac.compare_digest(candidate, stored):
+            return True
+        if stored.startswith('pbkdf2_sha256$'):
             try:
-                return set(getter() or [])
-            except Exception:
-                return set()
-        return set()
-
-    def _user_pin(subject: str) -> str:
-        pins = config_manager.get_section('UserPins') or {}
-        return str(pins.get(subject) or pins.get(subject.lower()) or '')
-
-    def _user_from_token() -> Optional[str]:
-        token = _provided_token()
-        if not token:
-            return None
-        try:
-            data = _user_serializer().loads(token, max_age=7 * 24 * 3600)
-            subject = str(data.get('subject') or '')
-            if subject and (not _known_subjects() or subject in _known_subjects()):
-                return subject
-        except (BadSignature, SignatureExpired):
-            return None
-        return None
+                _algorithm, iterations, salt, digest = stored.split('$')
+                computed = hashlib.pbkdf2_hmac(
+                    'sha256', candidate.encode('utf-8'),
+                    bytes.fromhex(salt), int(iterations),
+                ).hex()
+                return hmac.compare_digest(computed, digest)
+            except (TypeError, ValueError):
+                return False
+        return False
 
     def _role() -> Optional[str]:
         if session.get('logged_in'):
             return 'admin'
         token = _web_token()
-        if token and _provided_token() == token:
+        if token and _provided_token() and hmac.compare_digest(token, _provided_token()):
             return 'admin'
-        if _user_from_token():
-            return 'user'
         return None
 
     def _guard():
@@ -96,11 +90,9 @@ def create_mobile_blueprint(config_manager, db_manager, base_dir: str,
             return jsonify({'status': 'error', 'error': 'unauthorized'}), 401
         return None
 
-    def _subject(role: str) -> str:
-        if role == 'admin':
-            return (request.args.get('subject')
-                    or request.headers.get('X-Mobile-Subject') or '').strip()
-        return _user_from_token() or ''
+    def _subject() -> str:
+        return (request.args.get('subject')
+                or request.headers.get('X-Mobile-Subject') or '').strip()
 
     def _read_requests() -> List[Dict[str, Any]]:
         with _LOCK:
@@ -127,25 +119,34 @@ def create_mobile_blueprint(config_manager, db_manager, base_dir: str,
 
     @bp.post('/login')
     def login():
+        """管理员登录：接受 Web 后台登录密码或 API Token。
+
+        员工（subject + PIN）登录已停用；请求里没有可用管理员凭证时返回明确
+        的错误，而不是含糊的“缺少 subject 或 pin”。
+        """
         payload = request.get_json(silent=True) or request.form
-        token = str(payload.get('token') or _provided_token())
-        subject = str(payload.get('subject') or '').strip()
-        pin = str(payload.get('pin') or '').strip()
-        if token and token == _web_token():
-            session['logged_in'] = True
-            session['user'] = 'admin'
-            return jsonify({'status': 'ok', 'data': {'role': 'admin', 'subject': 'admin'}})
-        if not subject or not pin:
-            return jsonify({'status': 'error', 'error': '缺少 subject 或 pin'}), 400
-        known = _known_subjects()
-        if known and subject not in known:
-            return jsonify({'status': 'error', 'error': '用户不存在'}), 403
-        expected_pin = _user_pin(subject)
-        if not expected_pin or not hmac.compare_digest(pin, expected_pin):
-            return jsonify({'status': 'error', 'error': '用户 PIN 无效'}), 401
-        user_token = _user_serializer().dumps({'subject': subject})
+        secret = str(payload.get('token') or payload.get('password')
+                     or _provided_token() or '').strip()
+        if not secret:
+            if str(payload.get('subject') or '').strip():
+                return jsonify({
+                    'status': 'error',
+                    'error': '员工登录已停用，请使用管理员密码或 API Token 登录',
+                }), 410
+            return jsonify({
+                'status': 'error',
+                'error': '请输入管理员密码或 API Token',
+            }), 400
+        if not _verify_admin_secret(secret):
+            return jsonify({
+                'status': 'error',
+                'error': '管理员密码或 Token 不正确，请核对 Web 后台登录密码',
+            }), 401
+        session['logged_in'] = True
+        session['user'] = 'admin'
+        session['last_active'] = time.time()
         return jsonify({'status': 'ok', 'data': {
-            'role': 'user', 'subject': subject, 'token': user_token,
+            'role': 'admin', 'subject': 'admin', 'token': _web_token(),
         }})
 
     @bp.get('/overview')
@@ -153,23 +154,6 @@ def create_mobile_blueprint(config_manager, db_manager, base_dir: str,
         guard = _guard()
         if guard:
             return guard
-        role = _role()
-        if role == 'user':
-            subject = _user_from_token()
-            try:
-                rows = db_manager.get_attendance_records(limit=10, search=subject)
-            except Exception:
-                rows = []
-            try:
-                bio = store.stats()
-            except Exception:
-                bio = {}
-            return jsonify({'status': 'ok', 'data': _json_safe({
-                'subject': subject,
-                'today_attendance': len(rows),
-                'biometrics': bio,
-                'recent': [_record(r) for r in rows],
-            })})
         try:
             stats = db_manager.get_statistics()
         except Exception:
@@ -217,10 +201,7 @@ def create_mobile_blueprint(config_manager, db_manager, base_dir: str,
         guard = _guard()
         if guard:
             return guard
-        role = _role()
-        subject = _subject(role)
-        if role != 'admin' and not subject:
-            return jsonify({'status': 'error', 'error': '缺少 subject'}), 400
+        subject = _subject()
         limit = min(max(int(request.args.get('limit', 50)), 1), 200)
         offset = max(int(request.args.get('offset', 0)), 0)
         try:
@@ -254,7 +235,7 @@ def create_mobile_blueprint(config_manager, db_manager, base_dir: str,
         guard = _guard()
         if guard:
             return guard
-        subject = _subject(_role())
+        subject = _subject()
         if not subject:
             return jsonify({'status': 'error', 'error': '缺少 subject'}), 400
         modalities = store.modalities_of(subject)
@@ -282,10 +263,7 @@ def create_mobile_blueprint(config_manager, db_manager, base_dir: str,
         if guard:
             return guard
         payload = request.get_json(silent=True) or request.form
-        role = _role()
         subject = str(payload.get('subject') or '').strip()
-        if role == 'user':
-            subject = _user_from_token()
         modality = str(payload.get('modality') or '').strip()
         note = str(payload.get('note') or '').strip()
         if not subject or not modality:

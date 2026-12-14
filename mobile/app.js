@@ -69,8 +69,6 @@ function showLogin() {
   $('#boot')?.classList.add('hidden');
   $('#appView')?.classList.add('hidden');
   $('#loginView')?.classList.remove('hidden');
-  const token = $('#adminToken');
-  if (token && !token.value && state.session?.token) token.value = state.session.token;
   renderTabs();
 }
 
@@ -169,7 +167,7 @@ function bindLogin() {
     event.preventDefault();
     const token = $('#adminToken').value.trim();
     const base = $('#serverBase').value.trim();
-    if (!token) return toast('请输入管理员 Token', true);
+    if (!token) return toast('请输入管理员密码或 Token', true);
     if (!base && !state.apiBase && state.native) return toast('请填写服务端地址', true);
     const button = $('#adminLogin');
     setLoading(button, true, '连接中…');

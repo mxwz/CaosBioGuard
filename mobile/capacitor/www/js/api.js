@@ -105,14 +105,14 @@ export async function rawApi(path, options = {}) {
   return response;
 }
 
-export async function loginAdmin(token, apiBase = '') {
+export async function loginAdmin(secret, apiBase = '') {
   setApiBase(apiBase);
   const data = await api('/api/mobile/login', {
     method: 'POST',
-    body: { token },
+    body: { token: secret, password: secret },
   });
-  if (!data || data.role !== 'admin') throw new Error('该 Token 不是管理员凭证');
-  saveSession({ role: 'admin', subject: 'admin', token });
+  if (!data || data.role !== 'admin') throw new Error('该凭证不是管理员账号');
+  saveSession({ role: 'admin', subject: 'admin', token: (data && data.token) || secret });
   return state.session;
 }
 

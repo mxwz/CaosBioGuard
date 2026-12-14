@@ -28,15 +28,15 @@
         <p>考勤、门禁、特征与边缘设备，一处处理。</p>
       </div>
       <form id="adminForm" class="login-form">
-        <label>管理员 Token
-          <input id="adminToken" type="password" placeholder="Web 后台访问 Token" autocomplete="current-password" required>
+        <label>管理员密码 / Token
+          <input id="adminToken" type="password" placeholder="Web 后台登录密码" autocomplete="current-password" required>
         </label>
         <label>服务端地址 <span class="optional">APK 必填</span>
           <input id="serverBase" type="url" placeholder="留空使用当前站点；APK 填 http://服务器IP:6100" autocomplete="url">
         </label>
         <button class="btn primary block" id="adminLogin" type="submit">进入工作台</button>
       </form>
-      <p class="login-foot">仅管理员使用。Token 由 Web 后台「系统设置 → 安全」生成。</p>
+      <p class="login-foot">仅管理员使用。直接填 Web 后台登录密码即可，也可填「系统设置 → 安全」里的 API Token。</p>
     </div>
   </section>
 

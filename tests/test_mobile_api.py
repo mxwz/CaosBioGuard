@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import tempfile
@@ -12,14 +13,20 @@ from flask import Flask
 
 from web_admin.mobile_api import create_mobile_blueprint
 
+_PASSWORD = 'admin-secret'
+_SALT = '00112233445566778899aabbccddeeff'
+_ITERATIONS = 200_000
+_DIGEST = hashlib.pbkdf2_hmac(
+    'sha256', _PASSWORD.encode('utf-8'), bytes.fromhex(_SALT), _ITERATIONS
+).hex()
+_ADMIN_TOKEN = f'pbkdf2_sha256${_ITERATIONS}${_SALT}${_DIGEST}'
+
 
 class _Config:
     def get_web_admin_config(self):
-        return {'token': 'mobile-token'}
+        return {'token': _ADMIN_TOKEN}
 
     def get_section(self, name):
-        if name == 'UserPins':
-            return {'张三': '1234'}
         return {}
 
     def get_encryption_key(self):
@@ -58,37 +65,50 @@ class MobileApiTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_login_and_overview(self):
-        r = self.client.post('/api/mobile/login', json={'token': 'mobile-token'})
+    def test_login_with_token_and_overview(self):
+        r = self.client.post('/api/mobile/login', json={'token': _ADMIN_TOKEN})
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json()['data']['role'], 'admin')
+        data = r.get_json()['data']
+        self.assertEqual(data['role'], 'admin')
+        self.assertEqual(data['token'], _ADMIN_TOKEN)
         r = self.client.get('/api/mobile/overview',
-                            headers={'Authorization': 'Bearer mobile-token'})
+                            headers={'Authorization': f'Bearer {_ADMIN_TOKEN}'})
         self.assertEqual(r.status_code, 200)
         d = r.get_json()['data']
         self.assertEqual(d['stats']['user']['total'], 3)
         self.assertEqual(d['today_attendance'], 1)
 
-    def test_user_records(self):
-        r = self.client.post('/api/mobile/login',
-                             json={'subject': '张三', 'pin': '1234'})
+    def test_login_with_password(self):
+        """Web 后台登录密码可直接登录，服务端回传 Token 供后续 Bearer 使用。"""
+        r = self.client.post('/api/mobile/login', json={'password': _PASSWORD})
         self.assertEqual(r.status_code, 200)
         token = r.get_json()['data']['token']
+        self.assertEqual(token, _ADMIN_TOKEN)
         r = self.client.get('/api/mobile/records',
                             headers={'Authorization': f'Bearer {token}'})
         self.assertEqual(r.status_code, 200)
         self.assertEqual(len(r.get_json()['data']), 1)
 
+    def test_login_wrong_secret(self):
+        r = self.client.post('/api/mobile/login', json={'token': 'wrong-password'})
+        self.assertEqual(r.status_code, 401)
+        self.assertIn('不正确', r.get_json()['error'])
+
+    def test_employee_login_removed(self):
+        r = self.client.post('/api/mobile/login', json={'subject': '张三', 'pin': '1234'})
+        self.assertEqual(r.status_code, 410)
+        self.assertIn('已停用', r.get_json()['error'])
+        r = self.client.post('/api/mobile/login', json={})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('管理员密码', r.get_json()['error'])
+
     def test_enroll_request(self):
-        r = self.client.post('/api/mobile/login',
-                             json={'subject': '张三', 'pin': '1234'})
-        token = r.get_json()['data']['token']
         r = self.client.post('/api/mobile/enroll-request',
-                             json={'modality': 'voiceprint'},
-                             headers={'Authorization': f'Bearer {token}'})
+                             json={'subject': '张三', 'modality': 'voiceprint'},
+                             headers={'Authorization': f'Bearer {_ADMIN_TOKEN}'})
         self.assertEqual(r.status_code, 200)
         r = self.client.get('/api/mobile/enroll-requests',
-                            headers={'Authorization': 'Bearer mobile-token'})
+                            headers={'Authorization': f'Bearer {_ADMIN_TOKEN}'})
         self.assertEqual(len(r.get_json()['data']), 1)
 
     def test_modalities_public(self):
