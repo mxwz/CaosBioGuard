@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Caos BioGuard</title>
+  <defs>
+    <linearGradient id="tile" x1="4" y1="0" x2="60" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#102741"/>
+      <stop offset=".55" stop-color="#0a1626"/>
+      <stop offset="1" stop-color="#04070d"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(32 33) scale(30)">
+      <stop offset="0" stop-color="#22d3ee" stop-opacity=".30"/>
+      <stop offset=".65" stop-color="#22d3ee" stop-opacity=".06"/>
+      <stop offset="1" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fp" x1="16" y1="16" x2="48" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7bf3ff"/>
+      <stop offset=".45" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#7a7bfa"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#tile)"/>
+  <rect width="64" height="64" rx="15" fill="url(#glow)"/>
+  <rect x=".6" y=".6" width="62.8" height="62.8" rx="14.4" fill="none" stroke="#9fe9ff" stroke-opacity=".12" stroke-width="1.2"/>
+  <g fill="none" stroke="url(#fp)" stroke-linecap="round">
+    <path d="M23.4 41v-5.6a8.6 8.6 0 0 1 17.2 0V41" stroke-width="3.6"/>
+    <path d="M18.4 39.4v-4.2a13.6 13.6 0 0 1 27.2 0v4.6" stroke-width="2.5" opacity=".8"/>
+    <path d="M28.3 44.4v-9a3.7 3.7 0 0 1 7.4 0v4.2" stroke-width="2.7" opacity=".92"/>
+    <path d="M33 48v-9.4" stroke-width="3.4"/>
+  </g>
+</svg>

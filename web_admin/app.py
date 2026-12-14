@@ -578,6 +578,12 @@ def health():
                     'services': services, 'cloud_id': cloud_id})
 
 
+@app.route('/favicon.ico')
+def favicon_ico():
+    """浏览器默认会直接请求根路径的 /favicon.ico，这里显式返回静态图标，避免 404 噪声。"""
+    return send_from_directory(app.static_folder, 'favicon.ico', mimetype='image/vnd.microsoft.icon')
+
+
 @app.before_request
 def check_auth():
     """Check authentication before request"""
@@ -586,7 +592,7 @@ def check_auth():
         return None
 
     # Allow API endpoints to bypass session auth (they should use tokens if needed, but for now we open them for client sync)
-    allowed_endpoints = ['login', 'static', 'face_image', 'sync_config', 'api_face_sync_push', 'api_face_sync_meta', 'api_face_sync_one', 'api_face_sync_all', 'api_face_delete', 'sync_now', 'mobile_app', 'health', 'api_sync_events', 'api_sync_stats', 'api_sync_conflicts', 'api_sync_commands', 'api_sync_command_ack']
+    allowed_endpoints = ['login', 'static', 'favicon_ico', 'face_image', 'sync_config', 'api_face_sync_push', 'api_face_sync_meta', 'api_face_sync_one', 'api_face_sync_all', 'api_face_delete', 'sync_now', 'mobile_app', 'health', 'api_sync_events', 'api_sync_stats', 'api_sync_conflicts', 'api_sync_commands', 'api_sync_command_ack']
     
     # We must explicitly allow the delete method, since the endpoint name might be generated differently
     if request.path.startswith('/api/face/') and request.method == 'DELETE':
