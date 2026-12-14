@@ -13,7 +13,7 @@ class FaceStoreModeSignatureTest(unittest.TestCase):
             'Cloud': {'enabled': enabled, 'FaceStore': mode},
             'MySQL': {'Password': password},
         })
-        with patch.object(launch, '_read_config', return_value=parser):
+        with patch.object(launch, '_read_cloud_config', return_value=parser):
             return launch._face_store_mode_signature()
 
     def test_edge_enabled_without_mysql_stays_local(self):

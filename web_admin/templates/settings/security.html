@@ -7,25 +7,34 @@
 
 <div class="row">
     <div class="col-md-6">
-        <div class="card">
+        <div class="card mb-4">
             <div class="card-header">
-                <i class="fas fa-key me-2"></i> 修改登录 Token
+                <i class="fas fa-key me-2"></i> 修改登录密码
             </div>
             <div class="card-body">
                 <form method="post" action="{{ url_for('settings_security') }}">
                     <div class="mb-3">
-                        <label for="new_token" class="form-label fw-bold">新 Token</label>
-                        <input type="password" class="form-control" id="new_token" name="new_token" required placeholder="请输入新密码">
+                        <label for="current_token" class="form-label fw-bold">当前密码</label>
+                        <input type="password" class="form-control" id="current_token" name="current_token"
+                               required autocomplete="current-password" placeholder="先验证当前密码">
+                        <div class="form-text">会话被劫持时也不能凭已登录状态直接换掉口令，所以这里必须再验一次。</div>
+                    </div>
+
+                    <div class="mb-3">
+                        <label for="new_token" class="form-label fw-bold">新密码</label>
+                        <input type="password" class="form-control" id="new_token" name="new_token"
+                               required minlength="8" autocomplete="new-password" placeholder="至少 8 位">
                     </div>
 
                     <div class="mb-4">
-                        <label for="confirm_token" class="form-label fw-bold">确认新 Token</label>
-                        <input type="password" class="form-control" id="confirm_token" name="confirm_token" required placeholder="请再次输入新密码">
+                        <label for="confirm_token" class="form-label fw-bold">确认新密码</label>
+                        <input type="password" class="form-control" id="confirm_token" name="confirm_token"
+                               required minlength="8" autocomplete="new-password" placeholder="再输入一次">
                     </div>
 
                     <div class="mb-4 form-check">
                         <input type="checkbox" class="form-check-input" id="confirm_check" required>
-                        <label class="form-check-label" for="confirm_check">我确认要更改管理员登录 Token，更改后将立即生效。</label>
+                        <label class="form-check-label" for="confirm_check">我确认要更改管理员登录密码，更改后立即生效。</label>
                     </div>
 
                     <button type="submit" class="btn btn-primary">
@@ -34,10 +43,27 @@
                 </form>
             </div>
         </div>
+
+        {% if edge_local %}
+        <div class="card">
+            <div class="card-header">
+                <i class="fas fa-mobile-screen-button me-2"></i> 端侧管理员 PIN
+            </div>
+            <div class="card-body">
+                <p class="mb-2">端侧管理台口令（4–8 位数字）忘记时，可以在这里清空；<strong>不会替你设置新 PIN</strong>，下次在现场进入管理台会要求重新设置。</p>
+                <p class="text-muted small">只在端侧界面正在运行时有效；界面没运行会直接拒绝，不会留下“以为清了其实没清”的状态。</p>
+                <button type="button" class="btn btn-outline-danger" id="pinResetBtn">
+                    <i class="fas fa-eraser me-2"></i> 清空端侧 PIN
+                </button>
+                <div id="pinResetResult" class="small mt-2"></div>
+                <div class="form-text mt-2">端侧不在线时，请在设备上执行：<code>python scripts/reset_admin_password.py --target pin</code>，然后重启端侧。</div>
+            </div>
+        </div>
+        {% endif %}
     </div>
 
     <div class="col-md-6">
-        <div class="card">
+        <div class="card mb-4">
             <div class="card-header">
                 <i class="fas fa-clock me-2"></i> 登录会话超时
             </div>
@@ -62,11 +88,40 @@
                 <i class="fas fa-info-circle me-2"></i> 说明
             </div>
             <div class="card-body">
-                <p>管理员 Token 用于访问后台管理系统的密码登录验证。</p>
-                <p>请妥善保管您的 Token。如果您忘记了 Token，可以在服务器的 <code>config.ini</code> 文件中找到或重置它。</p>
-                <p class="text-muted small mb-0">注意：修改 Token 后，您可能需要重新登录。</p>
+                <p>密码保存为 PBKDF2-SHA256 哈希，配置文件里看不到明文。</p>
+                <p>如果<strong>已经忘记密码、登不进来</strong>，页面上的入口帮不上忙——那种情况只能在运行后台的机器上执行：</p>
+                <p><code>python scripts/reset_admin_password.py --random</code></p>
+                <p class="mb-0">它会备份配置、写入新哈希，并只打印一次新密码；执行后需重启后台进程才生效。</p>
             </div>
         </div>
     </div>
 </div>
+
+{% if edge_local %}
+<script>
+document.getElementById('pinResetBtn')?.addEventListener('click', async function () {
+    if (!confirm('确认清空端侧管理员 PIN？清空后现场从管理员入口进入时会要求重新设置 4–8 位 PIN。')) {
+        return;
+    }
+    const out = document.getElementById('pinResetResult');
+    out.className = 'small text-muted mt-2';
+    out.textContent = '正在执行…';
+    try {
+        const resp = await fetch('/api/local_pin_reset', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: '{}'
+        });
+        let data = {};
+        try { data = await resp.json(); } catch (e) { data = {}; }
+        const ok = resp.ok && data.ok;
+        out.className = ok ? 'small text-success mt-2' : 'small text-danger mt-2';
+        out.textContent = (ok ? '✔ ' : '✖ ') + (data.message || ('HTTP ' + resp.status));
+    } catch (e) {
+        out.className = 'small text-danger mt-2';
+        out.textContent = '请求失败：' + e;
+    }
+});
+</script>
+{% endif %}
 {% endblock %}

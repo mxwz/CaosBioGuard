@@ -604,6 +604,18 @@ Precondition: you can edit files and restart services on the **cloud machine**. 
 
 5. Look up `WEB ADMIN INITIAL PASSWORD` again with the command from 5.2, and change the password immediately after logging in.
 
+If you would rather not edit the ini by hand, one command does it (still requires machine access):
+
+```bash
+# random 24-hex password (recommended)
+python scripts/reset_admin_password.py --random
+
+# pick the config / see what would change only
+python scripts/reset_admin_password.py --config cloud.ini --random --dry-run
+```
+
+It backs up `cloud.ini`, writes a PBKDF2 hash and prints the new password **once**; restart the backend afterwards. The old `generate_admin_token.py` is replaced by this script (it emitted MD5 and still needed a manual paste).
+
 Notes:
 
 - Never write a plaintext password into the configuration; the system stores a hash, so a plaintext value has no effect.
@@ -620,6 +632,8 @@ The first login shows a dialog explaining "single machine / cloud-edge integrate
 
 Top-right user menu → **Change password**, or **System settings → Security settings**.
 
+The security page now asks for the **current password** as well: a hijacked session must not be able to rotate the credential with a valid cookie alone, otherwise an attacker could lock the real administrator out while the log shows an ordinary settings change. The stored value is a PBKDF2-SHA256 hash.
+
 Use a random string of 16+ characters, never `123456`.
 
 ### 5.6 Terminal admin PIN
@@ -631,9 +645,13 @@ The production terminal uses a hidden entry by default:
 3. The first time it asks you to set a 4–8 digit PIN;
 4. Afterwards you enter the PIN.
 
-Forgot the PIN: stop the service, clear `[Terminal] admin_pin=` in `config.ini`, restart and set it again.
+Forgot the PIN — three ways, pick what the site allows:
 
-The kiosk demo UI's PIN is `[Kiosk] admin_pin`, same idea.
+- **Edge online**: Security settings → Terminal admin PIN → *Clear terminal PIN*. It only clears; the next entry still asks the person on site to set a new PIN. If the edge UI is not running the request is rejected, so there is never a "thought it was cleared but it wasn't" state.
+- **Machine access**: `python scripts/reset_admin_password.py --target pin`, then restart the edge.
+- **File only**: stop the service, clear `[Terminal] admin_pin=` in `edge.ini`, restart and set it again.
+
+The kiosk demo UI's PIN is `[Kiosk] admin_pin`; the script and the panel clear it too (otherwise the terminal falls back to the old value).
 
 ---
 

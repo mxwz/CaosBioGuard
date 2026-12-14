@@ -233,6 +233,9 @@ from web_admin import cloud_devices
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.exceptions import InvalidSignature
 app.register_blueprint(create_edge_camera_blueprint(config_manager, BASE_DIR))
+# 边缘安全服务：只提供「清空端侧管理员 PIN」，同样要求端侧 IPC 在线，无离线降级
+from web_admin.edge_security import create_edge_security_blueprint
+app.register_blueprint(create_edge_security_blueprint(config_manager, BASE_DIR))
 
 # 注册中心：统一登记并管理三类注册器（通知渠道 / 人脸存储后端 / Agent 工具）
 _notify_registry = init_notify_center(config_manager, db_manager)
@@ -1347,6 +1350,35 @@ def api_local_camera_apply():
         return Response(exc.read(), status=exc.code, mimetype='application/json')
     except Exception as exc:
         return jsonify({'ok': False, 'message': f'边缘机位服务不可达：{exc}'}), 502
+
+
+@app.route('/api/local_pin_reset', methods=['POST'])
+def api_local_pin_reset():
+    """本机清空端侧管理员 PIN：安全设置页调用，走回环到边缘安全服务。
+
+    这里只转发，真正的执行在端侧 UI 的 IPC；端侧没运行就原样返回 409，
+    界面据此提示「现场或 SSH 处理」，不做写配置的降级。
+    """
+    if 'user' not in session:
+        return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
+    import urllib.error
+    import urllib.request
+    body = b'{"confirm": true}'
+    headers = _edge_headers(body)
+    headers['Content-Type'] = 'application/json'
+    req = urllib.request.Request(_local_edge_url('/api/edge/security/pin-reset'),
+                                 data=body, headers=headers, method='POST')
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = resp.read()
+        db_manager.add_admin_log(session.get('user', 'admin'), 'security_action',
+                                 'edge_pin_reset', 'Cleared terminal admin PIN', 'high')
+        return Response(payload, status=200, mimetype='application/json')
+    except urllib.error.HTTPError as exc:
+        # 409 = 端侧界面没在运行；400/401 也原样透传，界面才能说清原因
+        return Response(exc.read(), status=exc.code, mimetype='application/json')
+    except Exception as exc:
+        return jsonify({'ok': False, 'message': f'边缘安全服务不可达：{exc}'}), 502
 
 
 @app.route('/api/local_cameras')
@@ -2466,42 +2498,61 @@ def settings_security():
 
         new_token = request.form.get('new_token')
         confirm_token = request.form.get('confirm_token')
-        
+        current_token = request.form.get('current_token')
+
         if not new_token or not confirm_token:
             flash('请输入新密码', 'error')
             return redirect(url_for('settings_security'))
-            
+
         if new_token != confirm_token:
             flash('两次输入的密码不一致', 'error')
             return redirect(url_for('settings_security'))
-            
+
+        if len(new_token) < 8:
+            flash('新密码至少 8 位，建议 16 位以上随机字符串', 'error')
+            return redirect(url_for('settings_security'))
+
+        # 必须校验当前密码：会话被劫持时不能凭一个已验证的 cookie 直接换掉口令，
+        # 否则攻击者改密即可把真正的管理员踢出去，日志里还只是一条正常的设置变更。
+        if not current_token or not verify_password(
+                current_token, app.config.get('ADMIN_TOKEN'), app.config.get('ADMIN_SALT')):
+            db_manager.add_admin_log(user, 'settings_update', 'security',
+                                     'Password change rejected: wrong current password', 'high')
+            flash('当前密码不正确，未做任何修改', 'error')
+            return redirect(url_for('settings_security'))
+
         # Update config
         config = config_manager.get_web_admin_config()
-        
-        # Get or create salt
-        salt = config.get('salt')
-        if not salt:
-            salt = secrets.token_hex(4)
-            
-        # Hash new password
-        hashed_token = hash_password(new_token, salt)
-        
+
+        # 统一写 PBKDF2：旧版这里是 MD5(password+salt)，虽然校验仍兼容，但没有理由继续降级
+        salt = config.get('salt') or secrets.token_hex(4)
+        hashed_token = hash_password_pbkdf2(new_token)
+
         config_manager.set_web_admin_config(
             host=config['host'],
             port=config['port'],
             token=hashed_token,
             salt=salt
         )
-        
+
         # Update runtime config
         app.config['ADMIN_TOKEN'] = hashed_token
         app.config['ADMIN_SALT'] = salt
-        
-        db_manager.add_admin_log(user, 'settings_update', 'security', 'Password changed', 'high')
+        session['last_active'] = time.time()
+
+        db_manager.add_admin_log(user, 'settings_update', 'security',
+                                 'Password changed (pbkdf2, current password verified)', 'high')
         flash('管理员密码已修改', 'success')
         return redirect(url_for('settings_security'))
         
-    return render_template('settings/security.html', session_timeout=config_manager.get_session_timeout())
+    edge_local = False
+    try:
+        edge_local = 'edge' in (config_manager.get_services() or [])
+    except Exception:
+        edge_local = False
+    return render_template('settings/security.html',
+                           session_timeout=config_manager.get_session_timeout(),
+                           edge_local=edge_local)
 
 @app.route('/settings/notify', methods=['GET', 'POST'])
 def settings_notify():

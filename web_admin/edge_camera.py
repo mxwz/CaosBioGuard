@@ -19,8 +19,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import os
 import threading
@@ -29,6 +27,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from flask import Blueprint, Response, jsonify, request
+
+from web_admin import edge_auth
 
 
 def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) -> Blueprint:
@@ -47,39 +47,15 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
     META_FRESH = 12.0
 
     # ---------------------------------------------------------------- 鉴权
+    # 与 edge_security 共用一套：HMAC 优先，没配密钥时退化 Bearer token
     def _secret() -> str:
-        return (os.environ.get('CAOS_SYNC_HMAC_SECRET')
-                or os.environ.get('CAOS_HMAC_SECRET')
-                or str((config_manager.get_section('Sync') or {}).get('hmac_secret') or '')
-                or str((config_manager.get_section('Security') or {}).get('sync_hmac_secret') or ''))
+        return edge_auth.sync_secret(config_manager)
 
     def _token() -> str:
-        return (os.environ.get('CAOS_SYNC_TOKEN')
-                or str((config_manager.get_section('Security') or {}).get('sync_token') or '')
-                or str(config_manager.get_web_admin_config().get('token') or ''))
+        return edge_auth.sync_token(config_manager)
 
     def _authorized() -> bool:
-        secret = _secret()
-        if secret:
-            ts = request.headers.get('X-Sync-Timestamp', '')
-            sig = request.headers.get('X-Sync-Signature', '')
-            if not ts or not sig:
-                return False
-            try:
-                if abs(time.time() - float(ts)) > 300:
-                    return False
-                payload = ts.encode('utf-8') + b'.' + request.get_data(cache=True)
-                expect = hmac.new(secret.encode('utf-8'), payload, hashlib.sha256).hexdigest()
-                return hmac.compare_digest(sig, expect)
-            except (TypeError, ValueError):
-                return False
-        token = _token()
-        if not token:
-            return False
-        auth = request.headers.get('Authorization', '')
-        if not auth.startswith('Bearer '):
-            return False
-        return hmac.compare_digest(auth[7:].strip(), token)
+        return edge_auth.authorized(config_manager, request)
 
     # ------------------------------------------------------------ 当前机位
     # 采集分辨率：默认沿用现场的 1280x720，只允许往下调（树莓派上 720p 长期占用
@@ -292,22 +268,7 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         不能只看 ipc.json 的 ts：文件只在终端启动时写一次，两分钟后就"过期"，
         会把一直在跑的终端误判成离线。这里直接 ping 一下回环端口，连不上才算离线。
         """
-        try:
-            info = json.loads((live_dir / 'ipc.json').read_text(encoding='utf-8'))
-            port = int(info.get('port') or 0)
-            token = str(info.get('token') or '')
-        except (TypeError, ValueError, OSError, json.JSONDecodeError):
-            return False
-        if port <= 0 or not token:
-            return False
-        try:
-            import urllib.request
-            with urllib.request.urlopen(
-                    f'http://127.0.0.1:{port}/ping', timeout=0.6) as resp:
-                data = json.loads(resp.read() or b'{}')
-            return str(data.get('service') or '') == 'caos-terminal-ipc'
-        except Exception:
-            return False
+        return edge_auth.ipc_alive(live_dir)
 
     def _ipc_apply(backend: str, index: int, width: int, height: int) -> Optional[Dict[str, Any]]:
         """走端侧本机 IPC：一次请求拿到确定回执，由端侧独占写 config.ini。
@@ -315,30 +276,11 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         返回 None 表示端侧界面没起 IPC（没运行/是 --preview）。此时**不降级**：
         调用方直接拒绝应用，配置一个字节都不改。
         """
-        try:
-            info = json.loads((live_dir / 'ipc.json').read_text(encoding='utf-8'))
-        except Exception:
-            return None
-        try:
-            port = int(info.get('port') or 0)
-            token = str(info.get('token') or '')
-        except (TypeError, ValueError):
-            return None
-        # 端口连不上时下面的请求会失败，不需要再靠 ts 猜终端还在不在
-        if port <= 0 or not token:
-            return None
-        body = json.dumps({'backend': backend, 'index': index,
-                           'width': int(width), 'height': int(height)}).encode('utf-8')
-        try:
-            import urllib.request
-            req = urllib.request.Request(
-                f'http://127.0.0.1:{port}/camera/apply', data=body,
-                headers={'Content-Type': 'application/json', 'X-Caos-Ipc': token})
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = json.loads(resp.read() or b'{}')
-            return data if isinstance(data, dict) else None
-        except Exception:
-            return None
+        return edge_auth.ipc_post(
+            live_dir, '/camera/apply',
+            {'backend': backend, 'index': int(index),
+             'width': int(width), 'height': int(height)},
+            timeout=5.0)
 
     @bp.route('/api/edge/cameras/apply', methods=['POST'])
     def edge_apply():

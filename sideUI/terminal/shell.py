@@ -520,7 +520,10 @@ class TerminalWindow(QMainWindow):
         self._remote_cmd_timer.start()
         if not self.preview:
             try:
-                self._ipc_server = CameraIpcServer(self._ipc_camera_apply)
+                self._ipc_server = CameraIpcServer(
+                    self._ipc_camera_apply,
+                    routes={'/admin/pin/reset': self._ipc_admin_pin_reset},
+                )
                 self._ipc_server.start()
             except Exception as exc:
                 self._ipc_server = None
@@ -689,6 +692,40 @@ class TerminalWindow(QMainWindow):
         if not done.wait(timeout=5.0):
             return {'ok': False, 'message': '终端忙，5 秒内没完成切换'}
         return box.get('result') or {'ok': False, 'message': '没有拿到执行结果'}
+
+    def _ipc_admin_pin_reset(self, cmd: Dict) -> Dict:
+        """本机 IPC：清空端侧管理员 PIN（权限由调用方校验，这里只负责执行）。
+
+        和机位切换一样派回 UI 线程：config.ini 的写入只由 UI 线程做，避免两个
+        线程同时写。这里只清空、不代设 PIN——下次进入仍由现场那个人自己定，
+        远程不会长期持有一个能进管理台的固定口令。
+        """
+        done = threading.Event()
+        box: Dict = {}
+
+        def run() -> None:
+            try:
+                box['result'] = self._clear_admin_pin()
+            except Exception as exc:
+                box['result'] = {'ok': False, 'message': f'执行失败：{exc}'}
+            finally:
+                done.set()
+
+        QTimer.singleShot(0, self, run)
+        if not done.wait(timeout=6.0):
+            return {'ok': False, 'message': '终端忙，6 秒内没完成'}
+        return box.get('result') or {'ok': False, 'message': '没有拿到执行结果'}
+
+    def _clear_admin_pin(self) -> Dict:
+        """清 ``[Terminal]``（同时清 ``[Kiosk]``，否则读配置会回退到旧版 PIN）。"""
+        for section in ('Terminal', 'Kiosk'):
+            try:
+                self.config.set(section, 'admin_pin', '')
+            except Exception:
+                pass
+        self.auth.reset_attempts()
+        return {'ok': True, 'applied': True,
+                'message': '端侧管理员 PIN 已清空，下次进入需重新设置'}
 
     def _write_camera_config(self, backend: str, index: int,
                              width: Optional[int] = None, height: Optional[int] = None) -> None:

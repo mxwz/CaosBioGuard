@@ -48,7 +48,8 @@ class _Handler(BaseHTTPRequestHandler):
         return self._send(404, {'ok': False, 'message': 'not found'})
 
     def do_POST(self):
-        if self.path != '/camera/apply':
+        route = getattr(self.server, 'ipc_routes', {}).get(self.path)
+        if self.path != '/camera/apply' and route is None:
             return self._send(404, {'ok': False, 'message': 'not found'})
         token = self.headers.get('X-Caos-Ipc', '')
         if not hmac.compare_digest(token, getattr(self.server, 'ipc_token', '')):
@@ -58,8 +59,11 @@ class _Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length) or b'{}')
         except Exception:
             return self._send(400, {'ok': False, 'message': '请求体不是合法 JSON'})
+        if not isinstance(payload, dict):
+            return self._send(400, {'ok': False, 'message': '请求体必须是 JSON 对象'})
         try:
-            result = self.server.ipc_handler(payload) or {}
+            handler = route or self.server.ipc_handler
+            result = handler(payload) or {}
         except Exception as exc:
             return self._send(500, {'ok': False, 'message': f'执行失败：{exc}'})
         if not isinstance(result, dict):
@@ -68,10 +72,16 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class CameraIpcServer:
-    """终端侧的最小 IPC：一个回环端口 + 一个 token，只服务"应用机位"。"""
+    """终端侧的最小 IPC：一个回环端口 + 一个 token。
 
-    def __init__(self, handler: Callable[[Dict[str, Any]], Dict[str, Any]]) -> None:
+    默认只服务「应用机位」；其他命令（如清空管理员 PIN）用 ``routes`` 追加，
+    路径与处理函数一一对应，鉴权仍走同一个 token。
+    """
+
+    def __init__(self, handler: Callable[[Dict[str, Any]], Dict[str, Any]],
+                 routes: Optional[Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]]] = None) -> None:
         self._handler = handler
+        self._routes = dict(routes or {})
         self.token = secrets.token_urlsafe(18)
         self.port = 0
         self._httpd: Optional[ThreadingHTTPServer] = None
@@ -82,6 +92,7 @@ class CameraIpcServer:
         httpd.daemon_threads = True
         httpd.ipc_token = self.token
         httpd.ipc_handler = self._handler
+        httpd.ipc_routes = self._routes
         self._httpd = httpd
         self.port = httpd.server_address[1]
         self._thread = threading.Thread(target=httpd.serve_forever,
