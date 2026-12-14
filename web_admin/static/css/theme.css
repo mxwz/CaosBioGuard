@@ -3064,15 +3064,28 @@ html[data-theme="daybreak"] .accordion-button::after {
     z-index: 1;
     min-height: 100vh;
     display: grid;
-    grid-template-columns: minmax(0, 1.08fr) minmax(460px, 0.82fr);
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    overflow: hidden;
 }
 
-/* 左侧品牌舞台 */
+/* 品牌条：固定在左上角，不参与左右对调 */
+.login-brandbar {
+    position: absolute;
+    top: clamp(24px, 3vw, 40px);
+    left: clamp(28px, 4vw, 54px);
+    z-index: 5;
+    pointer-events: none;
+}
+
 .login-stage {
     display: flex;
     flex-direction: column;
     padding: clamp(28px, 4vw, 54px);
     min-width: 0;
+    z-index: 2;
+    transform: translateX(var(--dock-x, 0)) scale(var(--dock-lift, 1));
+    transition: transform 0.72s cubic-bezier(0.66, 0.01, 0.29, 1);
+    will-change: transform;
 }
 
 .stage-brand {
@@ -3102,11 +3115,10 @@ html[data-theme="daybreak"] .accordion-button::after {
 
 .stage-core {
     flex: 1;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    padding: 20px 0 10px;
-    max-width: 620px;
+    display: grid;
+    align-content: center;
+    padding: 76px 0 10px;
+    max-width: 640px;
 }
 
 .orbital {
@@ -3270,6 +3282,20 @@ html[data-theme="daybreak"] .accordion-button::after {
     color: var(--text-faint);
 }
 
+/* 人脸态页脚挪到右半区，给右下角固定的主题切换器让位 */
+.login-shell.is-bio .stage-foot {
+    padding-right: 132px;
+}
+
+/* 对调过程中页脚先淡出，避免被卡片面板边缘横向切字 */
+.stage-foot {
+    transition: opacity 0.22s var(--ease);
+}
+
+.login-shell.is-docking .stage-foot {
+    opacity: 0;
+}
+
 .stage-foot .foot-core {
     display: inline-flex;
     align-items: center;
@@ -3293,6 +3319,10 @@ html[data-theme="daybreak"] .accordion-button::after {
                 rgba(255, 255, 255, 0.012);
     backdrop-filter: blur(14px);
     -webkit-backdrop-filter: blur(14px);
+    z-index: 3;
+    transform: translateX(var(--dock-x, 0)) scale(var(--dock-lift, 1));
+    transition: transform 0.72s cubic-bezier(0.66, 0.01, 0.29, 1);
+    will-change: transform;
 }
 
 .login-card {
@@ -3578,7 +3608,7 @@ html[data-theme="daybreak"] .btn-login {
     margin-bottom: 14px;
     border-radius: var(--radius);
     border: 1px solid var(--border);
-    background: radial-gradient(circle at 50% 40%, rgba(34, 211, 238, 0.08), rgba(3, 8, 14, 0.94) 62%);
+    background: radial-gradient(circle at 50% 40%, var(--accent-soft), var(--surface-solid) 68%);
     overflow: hidden;
 }
 
@@ -3778,8 +3808,131 @@ html[data-theme="daybreak"] .btn-login {
     font-size: 9px;
 }
 
+/* ---- 登录页：卡片与舞台左右对调（生物识别模态） ---- */
+.stage-hero {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-width: 0;
+    grid-area: 1 / 1;
+    /* 返回密码态时等卡片滑过大半再出场，避免文字透过玻璃卡显影 */
+    transition: opacity 0.3s var(--ease) 0.46s, transform 0.5s var(--ease) 0.3s;
+}
+
+.stage-bio {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    min-width: 0;
+    grid-area: 1 / 1;
+    opacity: 0;
+    transform: translateY(14px);
+    pointer-events: none;
+    /* 退出（回到密码）时快速淡出，别拖在卡片后面 */
+    transition: opacity 0.24s var(--ease), transform 0.42s var(--ease);
+}
+
+.login-shell.is-bio .login-stage {
+    --dock-x: 100%;
+}
+
+.login-shell.is-bio .login-panel-wrap {
+    --dock-x: -100%;
+    border-left: 0;
+    border-right: 1px solid var(--border);
+    /* 卡片滑到左侧后，给左上角品牌条留出呼吸空间 */
+    padding-top: clamp(96px, 11vh, 124px);
+}
+
+/* 滑动途中卡片轻微抬起，像是被“拎”过去，而不是硬切 */
+.login-shell.is-docking .login-panel-wrap {
+    --dock-lift: 1.014;
+}
+
+.login-shell.is-docking .login-card {
+    box-shadow: 0 34px 84px rgba(2, 8, 16, 0.46);
+}
+
+.login-card {
+    transition: box-shadow 0.55s var(--ease);
+}
+
+.login-shell.is-bio .stage-core {
+    margin-inline: auto;
+}
+
+.login-shell.is-bio .stage-hero {
+    opacity: 0;
+    transform: translateX(-26px);
+    pointer-events: none;
+    /* 进入生物识别时立刻让位，卡片飞过来时舞台是空的 */
+    transition: opacity 0.2s var(--ease), transform 0.4s var(--ease);
+}
+
+.login-shell.is-bio .stage-bio {
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+    /* 进入时等卡片快落位再淡入，避免文字被滑过的面板边缘切到 */
+    transition: opacity 0.34s var(--ease) 0.4s, transform 0.6s var(--ease) 0.3s;
+}
+
+.stage-bio .bio-orbital {
+    margin: 0 0 30px;
+    align-self: center;
+}
+
+.stage-bio .stage-title,
+.stage-bio .stage-sub {
+    text-align: center;
+}
+
+.stage-bio .stage-sub {
+    margin-left: auto;
+    margin-right: auto;
+    max-width: 460px;
+}
+
+.stage-bio .stage-eyebrow {
+    justify-content: center;
+}
+
+.bio-steps {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 10px;
+    padding: 0;
+    margin: 28px 0 0;
+    list-style: none;
+}
+
+.bio-steps li {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 15px 8px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.03);
+    font-size: 12px;
+    color: var(--text-dim);
+    white-space: nowrap;
+}
+
+.bio-steps li span {
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+}
+
 .login-theme {
-    position: absolute;
+    position: fixed;
+    z-index: 6;
     right: 20px;
     bottom: 18px;
     display: flex;
@@ -3897,6 +4050,10 @@ html[data-theme="daybreak"] .btn-login {
         grid-template-columns: 1fr;
     }
 
+    .login-brandbar {
+        display: none;
+    }
+
     .login-stage {
         display: none;
     }
@@ -3906,8 +4063,68 @@ html[data-theme="daybreak"] .btn-login {
         padding: 24px 18px 80px;
     }
 
+    .login-shell.is-bio .login-panel-wrap {
+        transform: none;
+        border-right: 0;
+    }
+
     .login-card .mobile-brand {
         display: flex;
+    }
+}
+
+/* 矮屏笔记本（1366×768 等）：压缩纵向节奏，保证登录页一屏放得下 */
+@media (min-width: 993px) and (max-height: 830px) {
+    .login-stage,
+    .login-panel-wrap {
+        padding-top: 78px;
+        padding-bottom: 24px;
+    }
+
+    .login-shell.is-bio .login-panel-wrap {
+        padding-top: 84px;
+        padding-bottom: 20px;
+    }
+
+    .stage-core {
+        padding-top: 36px;
+        padding-bottom: 0;
+    }
+
+    .orbital,
+    .stage-bio .bio-orbital {
+        width: 196px;
+        height: 196px;
+        margin-bottom: 24px;
+    }
+
+    .stage-title {
+        margin-bottom: 12px;
+        font-size: clamp(29px, 2.7vw, 38px);
+    }
+
+    .stage-sub {
+        margin-bottom: 18px;
+        font-size: 13px;
+        line-height: 1.7;
+    }
+
+    .login-card {
+        padding: 22px 24px;
+    }
+
+    .login-head {
+        margin-bottom: 15px;
+    }
+
+    .login-title {
+        margin-top: 8px;
+        font-size: 23px;
+    }
+
+    .bio-frame {
+        max-height: 182px;
+        margin-bottom: 12px;
     }
 }
 

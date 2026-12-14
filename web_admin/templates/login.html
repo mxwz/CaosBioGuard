@@ -32,10 +32,10 @@
     <div class="grid"></div>
 </div>
 
-<main class="login-shell">
-    <!-- 左侧：品牌舞台 -->
-    <section class="login-stage">
-        <header class="stage-brand">
+<main class="login-shell" id="loginShell" data-mode="password">
+    <!-- 品牌条：固定钉在左上，不随面板滑动 -->
+    <div class="login-brandbar">
+        <span class="stage-brand">
             <span class="brand-mark">
                 <img src="{{ url_for('static', filename='logo-128.png') }}" alt="Caos BioGuard">
             </span>
@@ -43,24 +43,47 @@
                 <strong>Caos BioGuard</strong>
                 <small>Biometric Access Control</small>
             </span>
-        </header>
+        </span>
+    </div>
 
+    <!-- 舞台：密码模式在左，切到人脸 / 声纹 / 签名时整体滑到右侧 -->
+    <section class="login-stage">
         <div class="stage-core">
-            <div class="orbital" aria-hidden="true">
-                <span class="orbit"></span>
-                <span class="orbit"></span>
-                <span class="orbit"></span>
-                <span class="core"><i class="fas fa-fingerprint"></i></span>
+            <div class="stage-hero">
+                <div class="orbital" aria-hidden="true">
+                    <span class="orbit"></span>
+                    <span class="orbit"></span>
+                    <span class="orbit"></span>
+                    <span class="core"><i class="fas fa-fingerprint"></i></span>
+                </div>
+                <p class="stage-eyebrow">Multimodal Biometric Platform</p>
+                <h1 class="stage-title">让每一次通行<br><em>都值得信任</em></h1>
+                <p class="stage-sub">人脸、声纹、签名多模态融合识别，统一管理门禁终端、生物特征与通行记录，让安全成为看不见的秩序。</p>
+                <ul class="stage-chips">
+                    <li><i class="fas fa-face-smile"></i>人脸识别</li>
+                    <li><i class="fas fa-wave-square"></i>声纹核验</li>
+                    <li><i class="fas fa-signature"></i>签名比对</li>
+                    <li><i class="fas fa-diagram-project"></i>云边协同</li>
+                </ul>
             </div>
-            <p class="stage-eyebrow">Multimodal Biometric Platform</p>
-            <h1 class="stage-title">让每一次通行<br><em>都值得信任</em></h1>
-            <p class="stage-sub">人脸、声纹、签名多模态融合识别，统一管理门禁终端、生物特征与通行记录，让安全成为看不见的秩序。</p>
-            <ul class="stage-chips">
-                <li><i class="fas fa-face-smile"></i>人脸识别</li>
-                <li><i class="fas fa-wave-square"></i>声纹核验</li>
-                <li><i class="fas fa-signature"></i>签名比对</li>
-                <li><i class="fas fa-diagram-project"></i>云边协同</li>
-            </ul>
+
+            <!-- 生物识别模式下的对侧舞台：内容由脚本按模态填充 -->
+            <div class="stage-bio" aria-hidden="true">
+                <div class="orbital bio-orbital">
+                    <span class="orbit"></span>
+                    <span class="orbit"></span>
+                    <span class="orbit"></span>
+                    <span class="core"><i class="fas fa-face-smile" id="bioIcon"></i></span>
+                </div>
+                <p class="stage-eyebrow" id="bioEyebrow">Face Recognition</p>
+                <h1 class="stage-title" id="bioTitle">看向镜头<br><em>三秒完成核验</em></h1>
+                <p class="stage-sub" id="bioSub">保持正脸、摘下口罩，光线均匀时识别最快。</p>
+                <ol class="bio-steps" id="bioSteps">
+                    <li><span>01</span>开启摄像头</li>
+                    <li><span>02</span>正对取景框</li>
+                    <li><span>03</span>点击识别</li>
+                </ol>
+            </div>
         </div>
 
         <footer class="stage-foot">
@@ -246,14 +269,15 @@
                 <span>{{ app_version or '© 2026' }}</span>
             </div>
         </div>
-
-        <div class="login-theme" role="group" aria-label="切换主题">
-            <button type="button" class="theme-dot" data-theme-key="obsidian" aria-pressed="true" title="深空青 · Obsidian"></button>
-            <button type="button" class="theme-dot" data-theme-key="aurora" aria-pressed="false" title="极光紫 · Aurora"></button>
-            <button type="button" class="theme-dot" data-theme-key="ember" aria-pressed="false" title="熔金橙 · Ember"></button>
-            <button type="button" class="theme-dot" data-theme-key="daybreak" aria-pressed="false" title="晨雾白 · Daybreak"></button>
-        </div>
     </section>
+
+    <!-- 主题切换：固定在视口右下，不跟随面板滑动 -->
+    <div class="login-theme" role="group" aria-label="切换主题">
+        <button type="button" class="theme-dot" data-theme-key="obsidian" aria-pressed="true" title="深空青 · Obsidian"></button>
+        <button type="button" class="theme-dot" data-theme-key="aurora" aria-pressed="false" title="极光紫 · Aurora"></button>
+        <button type="button" class="theme-dot" data-theme-key="ember" aria-pressed="false" title="熔金橙 · Ember"></button>
+        <button type="button" class="theme-dot" data-theme-key="daybreak" aria-pressed="false" title="晨雾白 · Daybreak"></button>
+    </div>
 </main>
 
 <script src="{{ url_for('static', filename='vendor/bootstrap/bootstrap.bundle.min.js') }}"></script>
@@ -482,6 +506,88 @@
                 setStatus(signatureStatus, '正在验证签名…', 'ok');
                 signatureForm.submit();
             });
+        }
+
+        // ---------- 模态对调：登录卡滑左，舞台换到右侧并讲故事 ----------
+        var loginShell = document.getElementById('loginShell');
+        var loginTab = document.getElementById('loginTab');
+        var BIO_PANES = { 'face-pane': 'face', 'voice-pane': 'voiceprint', 'signature-pane': 'signature' };
+        var BIO_COPY = {
+            face: {
+                icon: 'fa-face-smile',
+                eyebrow: 'Face Recognition',
+                title: '看向镜头<br><em>三秒完成核验</em>',
+                sub: '保持正脸、摘下口罩，光线均匀时识别最快。',
+                steps: ['开启摄像头', '正对取景框', '点击识别']
+            },
+            voiceprint: {
+                icon: 'fa-wave-square',
+                eyebrow: 'Voiceprint Passphrase',
+                title: '朗读一句口令<br><em>声纹即钥匙</em>',
+                sub: '按提示朗读五个数字，系统会在 8 秒内完成声纹特征比对。',
+                steps: ['开始录音', '朗读口令', '自动提交']
+            },
+            signature: {
+                icon: 'fa-signature',
+                eyebrow: 'Signature Biometrics',
+                title: '签下名字<br><em>笔迹即凭证</em>',
+                sub: '签名会与注册样本比对笔顺与力度特征，尽量保持字迹一致。',
+                steps: ['手写签名', '保持字迹一致', '提交比对']
+            }
+        };
+
+        function applyLoginMode(mode) {
+            if (!loginShell) return;
+            var wasBio = loginShell.classList.contains('is-bio');
+            var isBio = mode !== 'password';
+            loginShell.dataset.mode = mode;
+            loginShell.classList.toggle('is-bio', isBio);
+            if (isBio !== wasBio) {
+                loginShell.classList.add('is-docking');
+                clearTimeout(applyLoginMode._timer);
+                applyLoginMode._timer = setTimeout(function () {
+                    loginShell.classList.remove('is-docking');
+                }, 780);
+            }
+            var copy = BIO_COPY[mode];
+            if (!copy) return;
+            var icon = document.getElementById('bioIcon');
+            var eyebrow = document.getElementById('bioEyebrow');
+            var title = document.getElementById('bioTitle');
+            var sub = document.getElementById('bioSub');
+            var steps = document.getElementById('bioSteps');
+            if (icon) icon.className = 'fas ' + copy.icon;
+            if (eyebrow) eyebrow.textContent = copy.eyebrow;
+            if (title) title.innerHTML = copy.title;
+            if (sub) sub.textContent = copy.sub;
+            if (steps) {
+                steps.innerHTML = copy.steps.map(function (txt, i) {
+                    return '<li><span>0' + (i + 1) + '</span>' + txt + '</li>';
+                }).join('');
+            }
+        }
+
+        if (loginTab) {
+            Array.prototype.forEach.call(
+                loginTab.querySelectorAll('button[data-bs-toggle="tab"]'),
+                function (btn) {
+                    btn.addEventListener('shown.bs.tab', function (ev) {
+                        var pane = (ev.target.getAttribute('data-bs-target') || '').replace('#', '');
+                        applyLoginMode(BIO_PANES[pane] || 'password');
+                    });
+                }
+            );
+        }
+
+        // 支持 ?mode=face / voiceprint / signature 直接落到对应模态（现场扫码、看板都可指定）
+        var initialMode = new URLSearchParams(location.search).get('mode');
+        var modeAnchors = { face: '#face-pane', voiceprint: '#voice-pane', voice: '#voice-pane', signature: '#signature-pane' };
+        var initialAnchor = modeAnchors[initialMode];
+        var initialTrigger = initialAnchor && loginTab
+            ? loginTab.querySelector('button[data-bs-target="' + initialAnchor + '"]')
+            : null;
+        if (initialTrigger && window.bootstrap) {
+            window.bootstrap.Tab.getOrCreateInstance(initialTrigger).show();
         }
     });
 </script>
