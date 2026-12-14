@@ -124,8 +124,13 @@
                 {% endif %}
             {% endwith %}
 
-            {% set extra_login_modalities = ('face' in login_modalities) or ('voiceprint' in login_modalities) or ('signature' in login_modalities) %}
-            {% if extra_login_modalities %}
+            {% set bio_meta = {
+                'face': {'label': '人脸', 'icon': 'fa-face-smile', 'hint': '需要摄像头'},
+                'voiceprint': {'label': '声纹', 'icon': 'fa-wave-square', 'hint': '需要麦克风'},
+                'signature': {'label': '签名', 'icon': 'fa-signature', 'hint': '需要触摸屏或数位板'}
+            } %}
+            {% set ns = namespace(ready=0) %}
+            {% for m in bio_modalities or [] %}{% if m.allowed and m.enrolled %}{% set ns.ready = ns.ready + 1 %}{% endif %}{% endfor %}
             <ul class="nav seg" id="loginTab" role="tablist">
                 <li class="nav-item" role="presentation">
                     <button class="nav-link active" id="password-tab" data-bs-toggle="tab" data-bs-target="#password-pane"
@@ -133,32 +138,17 @@
                         <i class="fas fa-lock"></i><span>密码</span>
                     </button>
                 </li>
-                {% if 'face' in login_modalities %}
                 <li class="nav-item" role="presentation">
-                    <button class="nav-link" id="face-tab" data-bs-toggle="tab" data-bs-target="#face-pane"
-                            type="button" role="tab" aria-controls="face-pane" aria-selected="false">
-                        <i class="fas fa-face-smile"></i><span>人脸</span>
+                    <button class="nav-link{% if not ns.ready %} is-locked{% endif %}" id="bio-tab"
+                            data-bs-toggle="tab" data-bs-target="#bio-pane"
+                            type="button" role="tab" aria-controls="bio-pane" aria-selected="false"
+                            {% if not ns.ready %}disabled
+                            title="尚无已注册的生物识别方式，请先在「生物特征」页录入"{% endif %}>
+                        <i class="fas fa-layer-group"></i><span>多模态</span>
                     </button>
                 </li>
-                {% endif %}
-                {% if 'voiceprint' in login_modalities %}
-                <li class="nav-item" role="presentation">
-                    <button class="nav-link" id="voice-tab" data-bs-toggle="tab" data-bs-target="#voice-pane"
-                            type="button" role="tab" aria-controls="voice-pane" aria-selected="false">
-                        <i class="fas fa-wave-square"></i><span>声纹</span>
-                    </button>
-                </li>
-                {% endif %}
-                {% if 'signature' in login_modalities %}
-                <li class="nav-item" role="presentation">
-                    <button class="nav-link" id="signature-tab" data-bs-toggle="tab" data-bs-target="#signature-pane"
-                            type="button" role="tab" aria-controls="signature-pane" aria-selected="false">
-                        <i class="fas fa-signature"></i><span>签名</span>
-                    </button>
-                </li>
-                {% endif %}
             </ul>
-            {% endif %}
+            <div class="bio-status bio-note" id="bioHint" hidden></div>
 
             <div class="tab-content" id="loginTabContent">
                 <!-- 密码登录 -->
@@ -188,9 +178,23 @@
                     </form>
                 </div>
 
-                <!-- 人脸登录 -->
-                {% if 'face' in login_modalities %}
-                <div class="tab-pane fade" id="face-pane" role="tabpanel" aria-labelledby="face-tab">
+                <!-- 多模态：三种识别方式选其一，未注册 / 硬件不支持的置灰 -->
+                <div class="tab-pane fade" id="bio-pane" role="tabpanel" aria-labelledby="bio-tab">
+                    <div class="bio-modes" id="bioModes" role="group" aria-label="选择生物识别方式">
+                        {% for m in bio_modalities or [] %}
+                        {% set meta = bio_meta.get(m.key, {'label': m.key, 'icon': 'fa-fingerprint', 'hint': ''}) %}
+                        <button type="button" class="bio-mode" data-mode="{{ m.key }}"
+                                data-allowed="{{ 1 if m.allowed else 0 }}" data-enrolled="{{ 1 if m.enrolled else 0 }}"
+                                title="{{ meta.hint }}{% if not m.enrolled %} · 未注册{% elif not m.allowed %} · 未启用{% endif %}"
+                                {% if not (m.allowed and m.enrolled) %}disabled{% endif %}>
+                            <i class="fas {{ meta.icon }}"></i>
+                            <span>{{ meta.label }}</span>
+                            <em class="bio-mode-state">{% if not m.enrolled %}未注册{% elif not m.allowed %}未启用{% endif %}</em>
+                        </button>
+                        {% endfor %}
+                    </div>
+
+                    <div class="bio-capture" data-capture="face" hidden>
                     <div class="bio-frame" id="bioFrame">
                         <video id="videoElement" autoplay playsinline muted></video>
                         <div class="bio-placeholder">
@@ -217,12 +221,9 @@
                         <input type="hidden" name="login_type" value="face">
                         <input type="hidden" name="image_data" id="imageData">
                     </form>
-                </div>
-                {% endif %}
+                    </div>
 
-                <!-- 声纹登录 -->
-                {% if 'voiceprint' in login_modalities %}
-                <div class="tab-pane fade" id="voice-pane" role="tabpanel" aria-labelledby="voice-tab">
+                    <div class="bio-capture" data-capture="voiceprint" hidden>
                     <div class="voice-card">
                         <div class="voice-label">Passphrase · 请朗读</div>
                         <p class="voice-text">1、2、3、4、5，今天天气很好。</p>
@@ -243,12 +244,9 @@
                         <input type="hidden" name="login_type" value="voiceprint">
                         <input type="hidden" name="sample_data" id="voiceData">
                     </form>
-                </div>
-                {% endif %}
+                    </div>
 
-                <!-- 签名登录 -->
-                {% if 'signature' in login_modalities %}
-                <div class="tab-pane fade" id="signature-pane" role="tabpanel" aria-labelledby="signature-tab">
+                    <div class="bio-capture" data-capture="signature" hidden>
                     <p class="login-sub mb-2">请在下方区域手写完整签名（与注册时保持一致）。</p>
                     <canvas id="signaturePad" class="signature-pad" width="400" height="180"></canvas>
                     <div class="d-flex gap-2 mt-3">
@@ -260,8 +258,8 @@
                         <input type="hidden" name="login_type" value="signature">
                         <input type="hidden" name="sample_data" id="signatureData">
                     </form>
+                    </div>
                 </div>
-                {% endif %}
             </div>
 
             <div class="login-foot">
@@ -346,17 +344,16 @@
                 faceForm.submit();
             });
 
-            var faceTab = document.getElementById('face-tab');
-            if (faceTab) faceTab.addEventListener('hidden.bs.tab', function () {
-                if (stream) {
-                    stream.getTracks().forEach(function (track) { track.stop(); });
-                    stream = null;
-                    video.srcObject = null;
-                    startBtn.style.display = '';
-                    captureBtn.disabled = true;
-                    if (bioFrame) bioFrame.classList.remove('live');
-                    setStatus(faceStatus, '摄像头已关闭');
-                }
+            // 离开人脸子模式或收起多模态面板时，记得关摄像头
+            window.addEventListener('bio:stop-camera', function () {
+                if (!stream) return;
+                stream.getTracks().forEach(function (track) { track.stop(); });
+                stream = null;
+                video.srcObject = null;
+                startBtn.style.display = '';
+                captureBtn.disabled = true;
+                if (bioFrame) bioFrame.classList.remove('live');
+                setStatus(faceStatus, '摄像头已关闭');
             });
         }
 
@@ -508,10 +505,19 @@
             });
         }
 
-        // ---------- 模态对调：登录卡滑左，舞台换到右侧并讲故事 ----------
+        // ---------- 多模态：可用性（已注册 + 本机硬件）与子模态切换 ----------
         var loginShell = document.getElementById('loginShell');
         var loginTab = document.getElementById('loginTab');
-        var BIO_PANES = { 'face-pane': 'face', 'voice-pane': 'voiceprint', 'signature-pane': 'signature' };
+        var bioTab = document.getElementById('bio-tab');
+        var bioModes = document.getElementById('bioModes');
+        var bioHint = document.getElementById('bioHint');
+        var modeButtons = bioModes
+            ? Array.prototype.slice.call(bioModes.querySelectorAll('.bio-mode'))
+            : [];
+        var captureBlocks = {};
+        Array.prototype.forEach.call(document.querySelectorAll('.bio-capture'), function (el) {
+            captureBlocks[el.getAttribute('data-capture')] = el;
+        });
         var BIO_COPY = {
             face: {
                 icon: 'fa-face-smile',
@@ -567,27 +573,143 @@
             }
         }
 
+        var currentMode = null;
+        var hardware = { face: null, voiceprint: null, signature: null };
+        var readyCount = 0;
+
+        function probeHardware() {
+            var found = {
+                face: false,
+                voiceprint: false,
+                signature: (navigator.maxTouchPoints || 0) > 0
+            };
+            if (!navigator.mediaDevices) return Promise.resolve(found);
+            if (!navigator.mediaDevices.enumerateDevices) {
+                found.face = !!navigator.mediaDevices.getUserMedia;
+                found.voiceprint = !!(window.AudioContext || window.webkitAudioContext);
+                return Promise.resolve(found);
+            }
+            return navigator.mediaDevices.enumerateDevices().then(function (devices) {
+                found.face = !!navigator.mediaDevices.getUserMedia && devices.some(function (d) {
+                    return d.kind === 'videoinput';
+                });
+                found.voiceprint = devices.some(function (d) { return d.kind === 'audioinput'; })
+                    && !!(window.AudioContext || window.webkitAudioContext);
+                return found;
+            }).catch(function () { return found; });
+        }
+
+        function paintModes() {
+            readyCount = 0;
+            modeButtons.forEach(function (btn) {
+                var key = btn.getAttribute('data-mode');
+                var enrolled = btn.dataset.enrolled === '1';
+                var allowed = btn.dataset.allowed === '1';
+                var reason = '';
+                if (!enrolled) reason = '未注册';
+                else if (!allowed) reason = '未启用';
+                else if (key !== 'signature' && !window.isSecureContext) reason = '需 HTTPS';
+                else if (hardware[key] === false) reason = '硬件不支持';
+                else if (hardware[key] === null) reason = '检测中…';
+                var state = btn.querySelector('.bio-mode-state');
+                if (state) state.textContent = reason;
+                var usable = !reason;
+                btn.classList.toggle('is-off', !usable);
+                btn.disabled = !usable;
+                btn.setAttribute('aria-disabled', usable ? 'false' : 'true');
+                if (usable) readyCount += 1;
+            });
+            if (bioTab) {
+                bioTab.classList.toggle('is-locked', !readyCount);
+                if (!readyCount) {
+                    bioTab.setAttribute('disabled', 'disabled');
+                    bioTab.title = '本机暂无可用的生物识别方式（未注册或硬件不支持）';
+                } else {
+                    bioTab.removeAttribute('disabled');
+                    bioTab.removeAttribute('title');
+                }
+            }
+            if (bioHint) {
+                bioHint.hidden = readyCount > 0;
+                if (!readyCount) {
+                    var anyEnrolled = modeButtons.some(function (b) {
+                        return b.dataset.enrolled === '1';
+                    });
+                    if (!window.isSecureContext && anyEnrolled) {
+                        setStatus(bioHint, '当前以 HTTP 访问，浏览器不允许调用摄像头 / 麦克风；改用 HTTPS 或本机 localhost 后即可用。');
+                    } else if (!anyEnrolled) {
+                        setStatus(bioHint, '尚未录入生物特征，可先在「生物特征」页注册后启用。');
+                    } else if (anyEnrolled) {
+                        setStatus(bioHint, '本机缺少所需硬件（摄像头 / 麦克风 / 触摸屏），生物识别暂不可用。');
+                    }
+                }
+            }
+        }
+
+        function showCapture(key) {
+            Object.keys(captureBlocks).forEach(function (k) {
+                captureBlocks[k].hidden = (k !== key);
+            });
+        }
+
+        function selectMode(key) {
+            var btn = modeButtons.filter(function (b) { return b.getAttribute('data-mode') === key; })[0];
+            if (!btn || btn.disabled) return false;
+            modeButtons.forEach(function (b) {
+                b.classList.toggle('is-active', b === btn);
+                b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+            });
+            currentMode = key;
+            showCapture(key);
+            if (key !== 'face') window.dispatchEvent(new Event('bio:stop-camera'));
+            applyLoginMode(key);
+            return true;
+        }
+
+        modeButtons.forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                selectMode(btn.getAttribute('data-mode'));
+            });
+        });
+
         if (loginTab) {
             Array.prototype.forEach.call(
                 loginTab.querySelectorAll('button[data-bs-toggle="tab"]'),
                 function (btn) {
                     btn.addEventListener('shown.bs.tab', function (ev) {
                         var pane = (ev.target.getAttribute('data-bs-target') || '').replace('#', '');
-                        applyLoginMode(BIO_PANES[pane] || 'password');
+                        if (pane === 'bio-pane') {
+                            if (currentMode) {
+                                selectMode(currentMode);
+                            } else {
+                                var first = modeButtons.filter(function (b) { return !b.disabled; })[0];
+                                if (first) selectMode(first.getAttribute('data-mode'));
+                            }
+                        } else {
+                            applyLoginMode('password');
+                            window.dispatchEvent(new Event('bio:stop-camera'));
+                        }
                     });
                 }
             );
         }
 
-        // 支持 ?mode=face / voiceprint / signature 直接落到对应模态（现场扫码、看板都可指定）
-        var initialMode = new URLSearchParams(location.search).get('mode');
-        var modeAnchors = { face: '#face-pane', voiceprint: '#voice-pane', voice: '#voice-pane', signature: '#signature-pane' };
-        var initialAnchor = modeAnchors[initialMode];
-        var initialTrigger = initialAnchor && loginTab
-            ? loginTab.querySelector('button[data-bs-target="' + initialAnchor + '"]')
-            : null;
-        if (initialTrigger && window.bootstrap) {
-            window.bootstrap.Tab.getOrCreateInstance(initialTrigger).show();
+        if (modeButtons.length) {
+            paintModes();
+            probeHardware().then(function (hw) {
+                hardware = hw;
+                paintModes();
+                // ?mode=face / voiceprint / signature 深链，落到对应子模态
+                var wanted = new URLSearchParams(location.search).get('mode');
+                if (wanted === 'voice') wanted = 'voiceprint';
+                var target = wanted && modeButtons.filter(function (b) {
+                    return b.getAttribute('data-mode') === wanted;
+                })[0];
+                if (target && !target.disabled && bioTab && window.bootstrap) {
+                    window.bootstrap.Tab.getOrCreateInstance(bioTab).show();
+                    selectMode(wanted);
+                }
+            });
         }
     });
 </script>

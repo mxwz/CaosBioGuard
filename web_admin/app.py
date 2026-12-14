@@ -712,6 +712,43 @@ def _available_admin_login_modalities() -> List[str]:
     return [m for m in DEFAULT_ADMIN_MODALITIES if m in mods]
 
 
+def _admin_bio_modalities() -> List[dict]:
+    """登录页的生物识别可用性清单：角色是否允许 + 是否已有可登录的注册样本。
+
+    ``allowed``  该模态在角色配置里被启用（超级管理员默认全开）
+    ``enrolled`` 该模态已注册、且角色允许用它登录的人数，0 表示还不可用
+    """
+    allowed = set(_available_admin_login_modalities())
+    subjects: dict = {m: set() for m in DEFAULT_ADMIN_MODALITIES}
+
+    # 人脸登录走人脸库（/faces 录入），声纹 / 签名走生物特征模板库
+    subjects['face'].update((db_manager.database or {}).keys())
+
+    db_path = os.path.join(BASE_DIR, 'dd', 'biometrics.db')
+    if os.path.exists(db_path):
+        try:
+            from biometrics.store import BioTemplateStore
+            store = BioTemplateStore(db_path, config_manager=config_manager)
+            for modality in ('voiceprint', 'signature'):
+                subjects[modality].update(store.subjects(modality))
+        except Exception as exc:  # 模板库异常不应该阻断登录页
+            logger.warning(f'读取后台登录模板失败: {exc}')
+
+    role_cache: dict = {}
+
+    def _mods_of(name: str) -> set:
+        if name not in role_cache:
+            role = _admin_role_for_login(name)
+            role_cache[name] = set((role or {}).get('login_modalities') or [])
+        return role_cache[name]
+
+    out = []
+    for modality in DEFAULT_ADMIN_MODALITIES:
+        usable = sum(1 for name in subjects[modality] if modality in _mods_of(name))
+        out.append({'key': modality, 'allowed': modality in allowed, 'enrolled': usable})
+    return out
+
+
 def _complete_feature_login(name: str, modality: str):
     session.permanent = True
     session['logged_in'] = True
@@ -844,7 +881,8 @@ def login():
         return redirect(url_for('login'))
 
     # GET request
-    return render_template('login.html', login_modalities=_available_admin_login_modalities())
+    return render_template('login.html', login_modalities=_available_admin_login_modalities(),
+                           bio_modalities=_admin_bio_modalities())
 
 @app.route('/logout')
 def logout():
