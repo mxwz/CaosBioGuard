@@ -53,6 +53,37 @@ class _DB:
         return ['张三']
 
 
+class _LegacyConfig(_Config):
+    """模拟旧部署：Token 是 MD5(password + salt)，而不是 PBKDF2。"""
+
+    password = 'legacy-pass'
+    salt = 'abcd1234'
+
+    def get_web_admin_config(self):
+        digest = hashlib.md5((self.password + self.salt).encode('utf-8')).hexdigest()
+        return {'token': digest, 'salt': self.salt}
+
+
+class MobileApiLegacyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='caos_mobile_legacy_')
+        os.makedirs(os.path.join(self.tmp, 'dd'), exist_ok=True)
+        self.app = Flask(__name__)
+        self.app.secret_key = 'test'
+        self.app.register_blueprint(create_mobile_blueprint(_LegacyConfig(), _DB(), self.tmp))
+        self.client = self.app.test_client()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_legacy_md5_password_login(self):
+        r = self.client.post('/api/mobile/login', json={'password': 'legacy-pass'})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()['data']['role'], 'admin')
+        r = self.client.post('/api/mobile/login', json={'password': 'wrong'})
+        self.assertEqual(r.status_code, 401)
+
+
 class MobileApiTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix='caos_mobile_')

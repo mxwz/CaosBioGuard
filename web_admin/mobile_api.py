@@ -52,12 +52,18 @@ def create_mobile_blueprint(config_manager, db_manager, base_dir: str,
             return auth.replace('Bearer ', '').strip()
         return request.headers.get('X-Auth-Token', '').strip()
 
+    def _admin_salt() -> str:
+        try:
+            return str((config_manager.get_web_admin_config() or {}).get('salt') or '')
+        except Exception:
+            return ''
+
     def _verify_admin_secret(candidate: str) -> bool:
         """管理员凭证校验：统一接受 API Token 或 Web 后台登录密码。
 
-        配置里的 ``WebAdmin.Token`` 是密码的 pbkdf2 哈希，Web 登录页校验的是
-        明文密码；旧版移动端只能手输那串 80+ 字符哈希，手机上几乎无法输入，
-        因此这里同时接受明文密码，校验通过后把哈希作为 Bearer token 返回。
+        配置里的 ``WebAdmin.Token`` 可能是密码的 pbkdf2 哈希，也可能是旧部署
+        留下的 MD5(password + salt) 口令；两种格式都要能校验明文密码，否则
+        从旧版本升级上来的机器（例如树莓派）会出现「网页能登、手机说密码错」。
         """
         stored = _web_token()
         candidate = str(candidate or '').strip()
@@ -75,7 +81,8 @@ def create_mobile_blueprint(config_manager, db_manager, base_dir: str,
                 return hmac.compare_digest(computed, digest)
             except (TypeError, ValueError):
                 return False
-        return False
+        legacy = hashlib.md5((candidate + _admin_salt()).encode('utf-8')).hexdigest()
+        return hmac.compare_digest(legacy, stored)
 
     def _role() -> Optional[str]:
         if session.get('logged_in'):
