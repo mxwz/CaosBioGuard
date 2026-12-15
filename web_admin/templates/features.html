@@ -478,6 +478,37 @@ document.querySelectorAll('.device-checkbox').forEach(cb =>
 const ONLINE_KIND = {face: 'camera', voiceprint: 'audio', signature: 'draw'};
 const ONLINE_FILES = {};
 const ONLINE_MEDIA = {};
+let ONLINE_DEV = null;   // {video: bool, audio: bool}，null 表示未知（不据此禁用）
+
+async function detectOnlineDevices() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return null;
+    try {
+        const list = await navigator.mediaDevices.enumerateDevices();
+        if (!list.length) return null;
+        return {
+            video: list.some(d => d.kind === 'videoinput'),
+            audio: list.some(d => d.kind === 'audioinput')
+        };
+    } catch (e) {
+        return null;
+    }
+}
+
+function paintOnlineDevices() {
+    if (!ONLINE_DEV) return;
+    document.querySelectorAll('.sample-block').forEach(block => {
+        const kind = ONLINE_KIND[block.dataset.sample];
+        if (kind !== 'camera' && kind !== 'audio') return;
+        const has = kind === 'camera' ? ONLINE_DEV.video : ONLINE_DEV.audio;
+        if (has) return;
+        const btn = block.querySelector('.sample-switch button[data-mode="online"]');
+        if (!btn || btn.disabled) return;
+        btn.disabled = true;
+        btn.textContent = '在线录入 · ' + (kind === 'camera' ? '无摄像头' : '无麦克风');
+        btn.title = '未检测到' + (kind === 'camera' ? '摄像头' : '麦克风') + '，请连接设备后重试，或改用导入文件';
+        if (block.dataset.mode === 'online') setSampleMode(block, 'file');
+    });
+}
 
 function onlineCapability(m) {
     const kind = ONLINE_KIND[m];
@@ -855,6 +886,9 @@ function initSampleBlock(block) {
 }
 
 document.getElementById('enrollModal').addEventListener('hidden.bs.modal', stopAllOnline);
+document.getElementById('enrollModal').addEventListener('shown.bs.modal', () => {
+    detectOnlineDevices().then(dev => { ONLINE_DEV = dev; paintOnlineDevices(); });
+});
 
 function renderSampleFields() {
     stopAllOnline();
@@ -887,6 +921,7 @@ function renderSampleFields() {
             </div>`;
         }).join('');
     box.querySelectorAll('.sample-block').forEach(initSampleBlock);
+    detectOnlineDevices().then(dev => { ONLINE_DEV = dev; paintOnlineDevices(); });
     syncAdminKeyAvailability();
 }
 
