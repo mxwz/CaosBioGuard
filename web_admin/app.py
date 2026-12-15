@@ -26,7 +26,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from managers import SyncDatabaseManager, ConfigManager, DatabaseLogHandler, LocalFaceStore, CloudFaceStore, FaceStoreRegistry, auto_migrate_local_faces_to_cloud, migrate_cloud_faces_to_local, check_cloud_mode_switch
 from agent_tools.tools import agent_bp, init_agent_tools, build_tool_registry
 from agent_tools.mcp import mcp_bp
-from agent_tools import build_agent_system, create_agent_v2_blueprint
+from agent_tools import build_agent_system, build_assistant, create_agent_v2_blueprint
 from notify import init_notify_center, get_notify_center, Event
 from registry import init_registry_center, get_registry_center
 from biometrics import BioSample, BioTemplate, CaptureRepository
@@ -205,7 +205,31 @@ if config_manager.get_cloud_enabled() and not use_cloud_store:
     _threading.Thread(target=_edge_command_loop, name='sync-commands', daemon=True).start()
 
 # Agent 工具层：复用云端单例，作为独立 Blueprint 注册
-init_agent_tools(db_manager, config_manager, face_store)
+def _agent_face_encoder(img_bytes):
+    """对话式录入人脸时的编码器：解码图片 → 人脸检测 → 返回嵌入。
+
+    只有真的调用「新增人脸」工具时才会触发模型加载，平时不占内存。
+    """
+    import numpy as _np
+    import cv2 as _cv2
+
+    img = _cv2.imdecode(_np.frombuffer(img_bytes, _np.uint8), _cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError('无效的图片文件')
+    if not hasattr(app, 'face_app') or app.face_app is None:
+        load_face_model()
+    faces = app.face_app.get(img)
+    return img, [
+        {
+            'embedding': face.embedding,
+            'det_score': float(getattr(face, 'det_score', 0.8) or 0.8),
+        }
+        for face in faces
+    ]
+
+
+init_agent_tools(db_manager, config_manager, face_store,
+                 face_encoder=_agent_face_encoder, capture_repo=capture_repo)
 app.register_blueprint(agent_bp)
 # MCP 适配层：与 OpenAPI 复用同一批工具，供 Claude/Cursor/Dify 等 MCP 客户端消费
 app.register_blueprint(mcp_bp)
@@ -249,6 +273,18 @@ _registry_center.register(_tool_registry)
 # 分层 Agent 系统（主/子 × 前台/后台），复用同一工具注册器并暴露 v2 HTTP 接口
 _agent_system = build_agent_system(_tool_registry)
 app.register_blueprint(create_agent_v2_blueprint(_agent_system))
+
+# AI 助手：自建对话（模型提供商 + 工具/技能/MCP）与模型服务设置页
+try:
+    from version import CURRENT_VERSION as _CURRENT_VERSION
+    _assistant_version = str(_CURRENT_VERSION)
+except Exception:
+    _assistant_version = ''
+_assistant_bp, _assistant_store, _assistant_service = build_assistant(
+    db_manager, config_manager, _tool_registry, _agent_system, BASE_DIR,
+    version_text=_assistant_version,
+)
+app.register_blueprint(_assistant_bp)
 # LS showed config.ini in arcface root AND sideUI/config.ini?
 # LS showed:
 # arcface/config.ini
@@ -1011,8 +1047,14 @@ def index():
 
 @app.route('/ai_assistant')
 def ai_assistant():
-    """AI 助手（嵌入 Dify Agent）"""
-    return render_template('ai_assistant.html')
+    """AI 助手：内置 Agent（自建对话）+ 可选 Dify 实例"""
+    dify = {'enabled': False, 'embed_url': '', 'title': 'Dify 智能助手', 'note': ''}
+    try:
+        from agent_tools.assistant import dify_config
+        dify = dify_config(_assistant_store)
+    except Exception:
+        app.logger.exception('load dify config failed')
+    return render_template('ai_assistant.html', dify=dify)
 
 
 @app.route('/agent_reports')

@@ -195,6 +195,60 @@ def _skill_health_overview(catalog: CapabilityCatalog) -> Callable:
     return entry
 
 
+def _skill_access_anomaly(catalog: CapabilityCatalog) -> Callable:
+    """拒绝通行异常简报：拒绝记录 + 统计 + 高频人员。"""
+
+    def entry(arguments: Dict[str, Any], confirmed: bool) -> Any:
+        from collections import Counter
+
+        start = arguments.get('start_date')
+        end = arguments.get('end_date')
+        limit = int(arguments.get('limit') or 200)
+        denied = catalog.invoke('query_access', {
+            'status': 'Denied', 'start_date': start, 'end_date': end, 'limit': limit,
+        })
+        statistics = catalog.invoke('query_statistics', {
+            'start_date': start, 'end_date': end,
+        })
+        records = denied.get('records', []) if isinstance(denied, dict) else []
+        counter = Counter(str(r.get('user_name') or '未知') for r in records)
+        return {
+            'range': {'start_date': start, 'end_date': end},
+            'denied_total': len(records),
+            'top_users': [{'user_name': name, 'count': count} for name, count in counter.most_common(10)],
+            'statistics': statistics,
+            'records': records[:60],
+        }
+
+    return entry
+
+
+def _skill_device_fleet(catalog: CapabilityCatalog) -> Callable:
+    """设备在线状态：全量设备 + 离线清单。"""
+
+    def entry(arguments: Dict[str, Any], confirmed: bool) -> Any:
+        data = catalog.invoke('query_devices', {})
+        devices = data.get('devices', []) if isinstance(data, dict) else []
+        online = [d for d in devices if d.get('is_online')]
+        offline = [d for d in devices if not d.get('is_online')]
+        return {
+            'total': len(devices),
+            'online': len(online),
+            'offline': len(offline),
+            'offline_devices': [
+                {
+                    'device_id': d.get('device_id'),
+                    'machine_code': d.get('machine_code'),
+                    'last_seen': str(d.get('last_seen') or ''),
+                }
+                for d in offline
+            ],
+            'devices': devices,
+        }
+
+    return entry
+
+
 def attach_builtin_skills(catalog: CapabilityCatalog) -> None:
     """注册内置编排技能；依赖的工具缺失时调用阶段才会报错，注册不报错。"""
     catalog.register_callable(
@@ -210,6 +264,20 @@ def attach_builtin_skills(catalog: CapabilityCatalog) -> None:
         kind=CapabilityKind.SKILL,
         description='汇总服务健康、设备数量与云端开关，给出系统健康总览。',
         tags=['健康', '诊断'],
+    )
+    catalog.register_callable(
+        name='access_anomaly_brief',
+        entry=_skill_access_anomaly(catalog),
+        kind=CapabilityKind.SKILL,
+        description='汇总指定时间窗内的拒绝通行记录与异常比例，指出高频被拒人员与设备。',
+        tags=['门禁', '异常'],
+    )
+    catalog.register_callable(
+        name='device_fleet_status',
+        entry=_skill_device_fleet(catalog),
+        kind=CapabilityKind.SKILL,
+        description='列出全部设备的在线/离线状态与最近心跳，给出离线设备清单。',
+        tags=['设备', '巡检'],
     )
 
 
