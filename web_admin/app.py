@@ -27,7 +27,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from managers import SyncDatabaseManager, ConfigManager, DatabaseLogHandler, LocalFaceStore, CloudFaceStore, FaceStoreRegistry, auto_migrate_local_faces_to_cloud, migrate_cloud_faces_to_local, check_cloud_mode_switch
 from agent_tools.tools import agent_bp, init_agent_tools, build_tool_registry
 from agent_tools.mcp import mcp_bp
-from agent_tools import build_agent_system, build_assistant, build_agency, create_agent_v2_blueprint
+from agent_tools import build_catalog, build_assistant, build_agency
 from notify import init_notify_center, get_notify_center, Event
 from registry import init_registry_center, get_registry_center
 from biometrics import BioSample, BioTemplate, CaptureRepository
@@ -271,9 +271,8 @@ _registry_center.register(FaceStoreRegistry(config_manager, SQLITE_PATH, FACE_IM
 _tool_registry = build_tool_registry()
 _registry_center.register(_tool_registry)
 
-# 分层 Agent 系统（主/子 × 前台/后台），复用同一工具注册器并暴露 v2 HTTP 接口
-_agent_system = build_agent_system(_tool_registry)
-app.register_blueprint(create_agent_v2_blueprint(_agent_system))
+# 能力目录：工具 / 插件 / 技能的唯一装配点，供 Agent 中心与 AI 助手共用
+_capability_catalog = build_catalog(_tool_registry)
 
 try:
     from version import CURRENT_VERSION as _CURRENT_VERSION
@@ -283,14 +282,14 @@ except Exception:
 
 # Agent 中心：可管理的名册、定时巡检日报、运行日志分析与 Web 管理页
 _agency_bp, _agency_store, _agency_service = build_agency(
-    db_manager, config_manager, _tool_registry, _agent_system, BASE_DIR,
+    db_manager, config_manager, _tool_registry, _capability_catalog, BASE_DIR,
     version_text=_assistant_version,
 )
 app.register_blueprint(_agency_bp)
 
 # AI 助手：自建对话（模型提供商 + 工具/技能/MCP）与模型服务设置页
 _assistant_bp, _model_center_bp, _assistant_store, _assistant_service, _telemetry = build_assistant(
-    db_manager, config_manager, _tool_registry, _agent_system, BASE_DIR,
+    db_manager, config_manager, _tool_registry, _capability_catalog, BASE_DIR,
     version_text=_assistant_version, agency=_agency_service,
 )
 app.register_blueprint(_assistant_bp)

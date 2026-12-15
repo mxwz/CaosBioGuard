@@ -26,7 +26,7 @@ __all__ = [
 ]
 
 
-def build_assistant(db_manager, config_manager, tool_registry, agent_system,
+def build_assistant(db_manager, config_manager, tool_registry, catalog,
                     base_dir: str, version_text: str = '',
                     agency: Any = None) -> Tuple[Any, Any, AssistantStore, ChatService, TelemetryStore]:
     """组装 AI 助手：存储 → 工具目录 → 对话服务 → HTTP 蓝图（对话 + 模型服务中心）。"""
@@ -47,7 +47,7 @@ def build_assistant(db_manager, config_manager, tool_registry, agent_system,
 
     runner = ToolRunner(
         tool_registry=tool_registry,
-        catalog=getattr(agent_system, 'catalog', None),
+        catalog=catalog,
         store=store,
         audit=_audit,
         upload_root=os.path.join(base_dir, 'web_admin', 'data', 'assistant_uploads'),

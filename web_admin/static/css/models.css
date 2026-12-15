@@ -271,6 +271,9 @@
 .mc-field textarea { resize: vertical; min-height: 105px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 .mc-field input:focus, .mc-field select:focus, .mc-field textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .mc-field small { color: var(--text-faint); font-size: 11px; line-height: 1.55; }
+.mc-model-status { display: block; min-height: 17px; }
+.mc-model-status.ok { color: #6ee7b7; }
+.mc-model-status.bad { color: #fca5a5; }
 .mc-model-row { display: flex; gap: 8px; align-items: center; }
 .mc-model-row select { flex: 1; min-width: 0; }
 .mc-model-row input { flex: 1; min-width: 0; }

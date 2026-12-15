@@ -2,8 +2,9 @@
 
 The Agent Center turns inspection reports, log analysis and device checks into managed agents. A main agent
 routes work; sub-agents own one domain each. Agents can be run manually, on a daily schedule, or from the
-built-in AI assistant through `delegate_agent`. Source code lives in `agent_tools/agency/` and reuses the
-existing tool registry and capability catalog from `agent_tools/agents/`.
+built-in AI assistant through `delegate_agent`. Source code lives in `agent_tools/agency/`; the shared
+capability catalog lives in `agent_tools/capabilities.py`. Only this Agent framework is kept in the project;
+the legacy `agent_tools/agents/` orchestration layer has been removed.
 
 ## Entry points
 
@@ -118,6 +119,9 @@ Admin-only endpoints:
 | PATCH | `/api/agents/runtime` | Save global runtime limits (`limits`) |
 | GET | `/api/agents/runs` | Run history (without large outputs) |
 | GET | `/api/agents/runs/<run_id>` | Full run detail |
+
+The legacy `/api/agent/v2/*` routes were removed together with `agent_tools/agents/`; use the `/api/agents/*`
+routes above for programmatic access.
 
 Assistant tools: `agent_roster` and `delegate_agent`. Runtime tools available to sub-agents regardless of the
 capability boundary: `wait_for` (heartbeat-backed waiting) and `tool_logs` (inspect recent tool events).

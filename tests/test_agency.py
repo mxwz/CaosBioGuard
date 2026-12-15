@@ -9,7 +9,7 @@ from agent_tools.agency.api import create_agency_blueprint
 from agent_tools.agency.definitions import BUILTIN_AGENTS
 from agent_tools.agency.service import AgencyService
 from agent_tools.agency.store import AgencyStore, AgencyStoreError
-from agent_tools.agents.assembly import build_agent_system
+from agent_tools.capabilities import build_catalog
 
 
 class FakeDB:
@@ -91,8 +91,8 @@ def store(tmp_path):
 def service(store):
     db = FakeDB()
     registry = FakeRegistry()
-    system = build_agent_system(registry)
-    service = AgencyService(store, system, db, None, registry)
+    catalog = build_catalog(registry)
+    service = AgencyService(store, catalog, db, None, registry)
     service.fake_db = db
     return service
 

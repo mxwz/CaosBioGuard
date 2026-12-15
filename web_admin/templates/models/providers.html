@@ -85,7 +85,7 @@
                             <input id="pvModelCustom" placeholder="自定义模型 ID，例如 qwen-plus" hidden>
                             <button class="mc-btn ghost sm" type="button" id="pvFetchModels"><i class="fas fa-rotate"></i> 获取模型</button>
                         </div>
-                        <small>先“获取模型”会自动拉取服务端模型列表；拉不到时可以手动输入任意模型 ID。</small>
+                        <small id="pvModelStatus" class="mc-model-status">可以直接手填自定义模型 ID；也可以填好 Base URL 和 Key 后点“获取模型”。</small>
                     </div>
                     <label class="mc-field span-2">
                         <span>候选模型（逗号分隔）</span>

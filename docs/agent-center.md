@@ -2,8 +2,9 @@
 
 Agent 中心把「巡检日报」「运行日志分析」「设备巡检」等后台工作从页面按钮升级为可管理的 Agent：
 主 Agent 负责理解与派单，子 Agent 各管一块，既能手动运行，也能定时执行，还能在 AI 助手里通过
-`delegate_agent` 调用。实现位于 `agent_tools/agency/`，与原来的分层 Agent 框架（`agent_tools/agents/`）
-共用同一套工具注册器与能力目录。
+`delegate_agent` 调用。实现位于 `agent_tools/agency/`；能力目录位于
+`agent_tools/capabilities.py`，由 Agent 中心与 AI 助手共用。项目只保留这一套 Agent 框架，
+旧的 `agent_tools/agents/` 分层编排层已移除。
 
 ## 1. 页面入口
 
@@ -120,6 +121,8 @@ Agent 中心把「巡检日报」「运行日志分析」「设备巡检」等�
 | PATCH | `/api/agents/runtime` | 保存全局运行参数（`limits`） |
 | GET | `/api/agents/runs` | 运行历史（不含大段输出） |
 | GET | `/api/agents/runs/<run_id>` | 单次运行详情 |
+
+旧的 `/api/agent/v2/*` 分层框架接口已随 `agent_tools/agents/` 一起移除；需要程序化调用时使用上表的 `/api/agents/*`。
 
 AI 助手的工具目录会多出两个工具：
 

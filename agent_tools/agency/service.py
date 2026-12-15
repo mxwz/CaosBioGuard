@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-from agent_tools.agents.capabilities import CapabilityError, ConfirmationRequired
+from agent_tools.capabilities import CapabilityError, ConfirmationRequired
 from agent_tools.assistant.providers import supports_native_web_search
 from agent_tools.runtime import (
     clamp_value, effective_value, normalize_runtime,
@@ -21,6 +21,7 @@ from agent_tools.runtime import (
 )
 
 from .loop import AgentLoop
+from .planner import Planner, RulePlanner
 from .store import AgencyStore
 
 logger = logging.getLogger('agency')
@@ -46,11 +47,13 @@ def _parse_time(value: str, default: str = '08:30') -> tuple:
 class AgencyService:
     """Agent 中心的业务服务。"""
 
-    def __init__(self, store: AgencyStore, agent_system: Any, db_manager: Any,
+    def __init__(self, store: AgencyStore, catalog: Any, db_manager: Any,
                  config_manager: Any, tool_registry: Any, base_dir: str = '',
-                 assistant_store: Any = None, notify_factory: Any = None):
+                 assistant_store: Any = None, notify_factory: Any = None,
+                 planner: Optional[Planner] = None):
         self.store = store
-        self.system = agent_system
+        self.catalog = catalog
+        self.planner = planner or RulePlanner()
         self.db_manager = db_manager
         self.config_manager = config_manager
         self.tool_registry = tool_registry
@@ -186,7 +189,7 @@ class AgencyService:
                 providers = []
         catalog = []
         try:
-            catalog = self.system.catalog.list()
+            catalog = self.catalog.list()
         except Exception:
             catalog = []
         # 联网搜索属于助手运行时工具，不在基础能力目录里；配置搜索源后补进可选能力。
@@ -574,7 +577,7 @@ class AgencyService:
         if '日志' in text and any(word in text for word in ('分析', '异常', '排查', '巡检')):
             return 'log_agent'
         try:
-            intent = self.system.orchestrator.planner.plan(text, {})
+            intent = self.planner.plan(text, {})
         except Exception:
             intent = ''
         if intent:
@@ -634,30 +637,27 @@ class AgencyService:
             result = self.dispatch(goal, arguments=args, parallel=bool(plan.get('parallel')))
             result['agent'] = self._agent_ref(definition)
             return result
-        result = self.system.frontstage.submit(
-            goal=goal, intent=intent, arguments=args, confirmed=confirmed,
-            sender='agency',
-        )
-        body = result.to_dict()
-        status = body.get('status')
-        if status == 'pending_confirmation':
+        if not intent:
+            return {'status': 'error', 'error': '主 Agent 需要目标或明确的 intent'}
+        try:
+            data = self.catalog.invoke(intent, args, confirmed=confirmed)
+        except ConfirmationRequired as confirm:
             return {
                 'status': 'pending_confirmation',
-                'confirm_hint': body.get('confirm_hint') or '该操作需要确认',
-                'pending': body.get('pending') or {},
-                'data': body.get('data'),
-                'summary': body.get('confirm_hint') or '等待确认',
+                'confirm_hint': confirm.hint,
+                'pending': {'intent': intent, 'arguments': confirm.payload or args},
+                'summary': confirm.hint,
             }
-        if status != 'ok':
-            message = ''
-            if body.get('messages'):
-                message = body['messages'][0].get('text') or ''
-            return {'status': 'error', 'error': message or '主 Agent 执行失败', 'data': body.get('data')}
+        except CapabilityError as exc:
+            return {'status': 'error', 'error': str(exc)}
+        except Exception as exc:
+            logger.exception('主 Agent 能力 %s 执行失败', intent)
+            return {'status': 'error', 'error': str(exc)}
         return {
             'status': 'ok',
-            'data': body.get('data'),
+            'data': data,
             'summary': f"{definition['display_name']} 已完成任务",
-            'output': json.dumps(body.get('data'), ensure_ascii=False, indent=2, default=str),
+            'output': json.dumps(data, ensure_ascii=False, indent=2, default=str),
         }
 
     def _run_generic(self, definition, goal, args, confirmed, intent) -> Dict[str, Any]:
@@ -757,7 +757,7 @@ class AgencyService:
                 capability = intents[0]
             elif goal:
                 try:
-                    planned = self.system.orchestrator.planner.plan(goal, args)
+                    planned = self.planner.plan(goal, args)
                 except Exception:
                     planned = ''
                 capability = planned if planned in intents else ''
@@ -778,7 +778,7 @@ class AgencyService:
             return {'status': 'error', 'error': f'能力 {capability} 不在该 Agent 的能力边界内'}
 
         try:
-            data = self.system.catalog.invoke(capability, args, confirmed=confirmed)
+            data = self.catalog.invoke(capability, args, confirmed=confirmed)
         except ConfirmationRequired as confirm:
             return {
                 'status': 'pending_confirmation',

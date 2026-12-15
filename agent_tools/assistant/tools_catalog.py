@@ -2,7 +2,7 @@
 
 三层来源：
 - **内置工具**：``agent_tools.tools.TOOLS``（读写分离，写工具带二次确认）；
-- **技能**：分层 Agent 能力目录里的 ``skill``（多工具编排，如考勤日报）；
+- **技能**：共享能力目录里的 ``skill``（多工具编排，如考勤日报）；
 - **MCP**：外部 MCP 服务拉取到的工具，按 ``mcp_<服务>_<工具>`` 命名，避免与内置冲突。
 
 执行结果统一成 ``{'status': 'ok'|'error'|'pending_confirmation', ...}``，
@@ -210,7 +210,7 @@ class ToolRunner:
         # 2) 技能
         if self.capability_catalog is not None:
             try:
-                from agent_tools.agents.capabilities import CapabilityKind
+                from agent_tools.capabilities import CapabilityKind
                 skills = self.capability_catalog.list(CapabilityKind.SKILL)
             except Exception:
                 skills = []

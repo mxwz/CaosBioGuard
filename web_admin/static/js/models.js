@@ -112,6 +112,13 @@
         el.innerHTML = text;
     }
 
+    function setModelStatus(text, cls) {
+        const el = $('pvModelStatus');
+        if (!el) return;
+        el.className = 'mc-model-status' + (cls ? ' ' + cls : '');
+        el.textContent = text || '';
+    }
+
     function showBalance(el, balance) {
         if (!el) return;
         if (!balance) { el.innerHTML = ''; return; }
@@ -194,15 +201,21 @@
         const select = $('pvModelSelect');
         const custom = $('pvModelCustom');
         if (!select) return;
-        select.innerHTML = list.map((m) => '<option value="' + esc(m) + '">' + esc(m) + '</option>').join('')
+        select.innerHTML = '<option value="" disabled>请选择或自定义模型 ID</option>'
+            + list.map((m) => '<option value="' + esc(m) + '">' + esc(m) + '</option>').join('')
             + '<option value="__custom__">自定义模型 ID…</option>';
-        if (!selected && list.length) selected = list[0];
-        if (selected && list.includes(selected)) {
+        // 空字符串是明确选择“留空”，不能自动落到第一项；
+        // 只有未传 selected（undefined/null）时才给调用方一个默认值。
+        if (selected == null && list.length) selected = list[0];
+        if (!selected) {
+            select.value = '';
+            if (custom) { custom.hidden = true; custom.value = ''; }
+        } else if (list.includes(selected)) {
             select.value = selected;
             if (custom) { custom.hidden = true; custom.value = ''; }
         } else {
             select.value = '__custom__';
-            if (custom) { custom.hidden = false; custom.value = selected || ''; }
+            if (custom) { custom.hidden = false; custom.value = selected; }
         }
     }
 
@@ -238,6 +251,7 @@
             ? (p.has_key ? '密钥已保存 ' + (p.api_key_mask || '****') : '尚未保存 API Key')
             : '连接参数只在本机保存';
         $('pvPreset').value = '';
+        $('pvPresetNote').textContent = '选择预设会填入 Base URL、接口类型和候选模型，仍可手动改。';
         $('pvName').value = p ? (p.name || '') : '';
         $('pvKind').value = p ? (p.kind || 'openai') : 'openai';
         $('pvBaseUrl').value = p ? (p.base_url || '') : '';
@@ -252,7 +266,13 @@
         $('pvVision').checked = p ? !!p.vision : true;
         $('pvNativeSearch').checked = p ? nativeSearchValue(p) : false;
         $('pvDelete').hidden = !p;
-        setModelOptions(p ? (p.models || []) : [], p ? p.model : '');
+        setModelOptions(p ? (p.models || []) : [], p ? (p.model || '') : '');
+        setModelStatus(
+            p
+                ? (p.model ? '当前模型：' + p.model + '；可改选、手填或重新获取。' : '还没有模型 ID；可手填或点“获取模型”。')
+                : '可以直接手填自定义模型 ID；也可以填好 Base URL 和 Key 后点“获取模型”。',
+            '',
+        );
         lastProbe = { sig: '', ok: false };
         setProbe($('pvProbeBody'), '还没有测试。填写参数后点“测试连接”，会真实调用一次模型并尝试拉取模型清单与余额。', '');
         showBalance($('pvProbeBalance'), null);
@@ -263,7 +283,7 @@
         const btn = $('pvTest');
         const payload = providerProbePayload();
         if (!payload.base_url) { setProbe($('pvProbeBody'), '请先填写 Base URL。', 'bad'); return null; }
-        if (!payload.model) { setProbe($('pvProbeBody'), '请先填写或获取模型 ID。', 'bad'); return null; }
+        if (!payload.model) { setModelStatus('请先填写或获取模型 ID。', 'bad'); return null; }
         if (btn) btn.disabled = true;
         setProbe($('pvProbeBody'), '正在真实调用模型…', '');
         try {
@@ -282,8 +302,12 @@
                 html += '<div class="mc-muted">获取到 ' + data.models.length + ' 个模型，已填入选择器。</div>';
                 setModelOptions(data.models, currentModel());
                 $('pvModels').value = data.models.slice(0, 30).join(', ');
+                setModelStatus('连接成功；已获取 ' + data.models.length + ' 个模型，可改选或手填。', 'ok');
             } else if (data.models_error) {
                 html += '<div class="mc-muted">模型清单未获取：' + esc(data.models_error) + '，仍可手填模型 ID。</div>';
+                setModelStatus('连接成功；模型清单未获取，仍可手填模型 ID。', '');
+            } else {
+                setModelStatus('连接成功。', 'ok');
             }
             if (data.balance_error) {
                 html += '<div class="mc-muted">余额未获取：' + esc(data.balance_error) + '</div>';
@@ -293,6 +317,7 @@
             return data;
         } catch (err) {
             lastProbe = { sig: '', ok: false };
+            setModelStatus('连接测试失败：' + err.message, 'bad');
             setProbe($('pvProbeBody'), '测试失败：' + esc(err.message), 'bad');
             return null;
         } finally {
@@ -310,14 +335,25 @@
             api_key: $('pvApiKey').value,
         };
         if (btn) btn.disabled = true;
+        setModelStatus('正在获取模型清单…', '');
         setProbe($('pvProbeBody'), '正在拉取模型清单…', '');
         try {
             const data = await api('/api/models/providers/models', { method: 'POST', body: JSON.stringify(payload) });
+            if (data.ok === false || data.status === 'error') throw new Error(data.error || '获取失败');
             const models = data.models || [];
-            setModelOptions(models, currentModel());
+            if (!models.length) {
+                setModelStatus('接口没有返回模型；可以手动填写模型 ID。', 'bad');
+                setProbe($('pvProbeBody'), '没有获取到模型清单，仍可手动填写模型 ID。', 'bad');
+                return;
+            }
+            const previous = currentModel();
+            const selected = previous || models[0];
+            setModelOptions(models, selected);
             $('pvModels').value = models.slice(0, 40).join(', ');
+            setModelStatus('获取成功：' + models.length + ' 个模型；当前为 ' + selected + '，可改选或手填。', 'ok');
             setProbe($('pvProbeBody'), '获取到 ' + models.length + ' 个模型，已填入选择器和候选清单。', 'ok');
         } catch (err) {
+            setModelStatus('获取模型失败：' + err.message + '；仍可手动填写模型 ID。', 'bad');
             setProbe($('pvProbeBody'), '获取模型失败：' + esc(err.message) + '。仍可手动填写模型 ID。', 'bad');
         } finally {
             if (btn) btn.disabled = false;
@@ -345,7 +381,7 @@
         };
         if (!payload.name) { setProbe($('pvProbeBody'), '请填写名称。', 'bad'); return; }
         if (!payload.base_url) { setProbe($('pvProbeBody'), '请填写 Base URL。', 'bad'); return; }
-        if (!payload.model) { setProbe($('pvProbeBody'), '请填写模型 ID。', 'bad'); return; }
+        if (!payload.model) { setModelStatus('请填写模型 ID，或点“获取模型”后选择。', 'bad'); return; }
         if (!payload.models.includes(payload.model)) payload.models.unshift(payload.model);
         const btn = $('pvSave');
         if (btn) btn.disabled = true;
@@ -439,7 +475,8 @@
             $('pvVision').checked = !!preset.vision;
             $('pvNativeSearch').checked = !!preset.native_web_search;
             $('pvPresetNote').textContent = preset.note || '已填入预设，可继续手动修改。';
-            setModelOptions(preset.models || [], (preset.models || [])[0] || '');
+            setModelOptions(preset.models || [], '');
+            setModelStatus('已套用预设，模型 ID 仍为空；请手动填写、从下拉选择，或点“获取模型”。', '');
         });
         $('pvModelSelect').addEventListener('change', () => {
             const custom = $('pvModelCustom');
