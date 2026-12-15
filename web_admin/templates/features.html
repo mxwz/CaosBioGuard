@@ -499,7 +499,8 @@ const TEMPLATE_DRAFT = {};
 function fieldControl(templateKey, field) {
     const key = field.name;
     const id = `info_${templateKey}_${key}`;
-    const label = `${field.label || key}${field.required ? ' <span class="text-danger">*</span>' : ''}`;
+    const plainLabel = field.label || key;
+    const label = `${plainLabel}${field.required ? ' <span class="text-danger">*</span>' : ''}`;
     const required = field.required ? 'required' : '';
     const placeholder = escHtml(field.placeholder || field.label || key);
     const help = field.help ? `<div class="form-text">${escHtml(field.help)}</div>` : '';
@@ -510,9 +511,16 @@ function fieldControl(templateKey, field) {
             ${(field.options || []).map(opt => `<option value="${escHtml(opt)}">${escHtml(opt)}</option>`).join('')}
         </select>`;
     } else if (field.type === 'multiselect') {
-        control = `<select class="form-select form-select-sm info-field" id="${id}" data-info-key="${key}" multiple size="4" ${required}>
-            ${(field.options || []).map(opt => `<option value="${escHtml(opt)}">${escHtml(opt)}</option>`).join('')}
-        </select>`;
+        const opts = field.options || [];
+        // 自定义多选：一行可勾的胶囊，点一下就是一个值，不用按住 Ctrl 去点原生列表框
+        control = `<div class="info-ms info-field" id="${id}" data-info-key="${key}" data-multi="1"
+            data-required="${field.required ? '1' : '0'}" role="group" aria-label="${escHtml(plainLabel)}">
+            ${opts.length ? opts.map((opt, i) => `
+                <label class="info-ms-item">
+                    <input class="form-check-input" type="checkbox" value="${escHtml(opt)}" id="${id}_${i}">
+                    <span>${escHtml(opt)}</span>
+                </label>`).join('') : '<span class="text-muted small">暂无可选项，请先在业务模板里维护选项</span>'}
+        </div>`;
     } else if (field.type === 'textarea') {
         control = `<textarea class="form-control form-control-sm info-field" id="${id}"
             data-info-key="${key}" rows="2" placeholder="${placeholder}" ${required}></textarea>`;
@@ -533,7 +541,10 @@ function fieldControl(templateKey, field) {
 function readTemplateValues(block) {
     const values = {};
     block.querySelectorAll('.info-field').forEach(input => {
-        if (input.multiple) {
+        if (input.dataset.multi) {
+            const picked = [...input.querySelectorAll('input[type="checkbox"]:checked')].map(cb => cb.value);
+            if (picked.length) values[input.dataset.infoKey] = picked;
+        } else if (input.multiple) {
             const picked = [...input.selectedOptions].map(o => o.value).filter(Boolean);
             if (picked.length) values[input.dataset.infoKey] = picked;
         } else if (input.type === 'checkbox') {
@@ -552,22 +563,36 @@ function collectTemplateDrafts() {
 }
 
 function missingRequiredInfo() {
-    for (const input of document.querySelectorAll('.info-template-block .info-field[required]')) {
-        const empty = input.multiple ? input.selectedOptions.length === 0
-            : (input.type === 'checkbox' ? !input.checked : !input.value.trim());
+    for (const input of document.querySelectorAll('.info-template-block .info-field[required], .info-template-block .info-field[data-required="1"]')) {
+        const empty = input.dataset.multi
+            ? !input.querySelector('input[type="checkbox"]:checked')
+            : (input.multiple ? input.selectedOptions.length === 0
+                : (input.type === 'checkbox' ? !input.checked : !input.value.trim()));
         if (empty) {
-            const label = input.closest('div')?.querySelector('label')?.textContent || '信息模板';
+            const label = input.closest('.col-md-6')?.querySelector(':scope > label')?.textContent
+                || input.closest('div')?.querySelector('label')?.textContent || '信息模板';
             return label.replace('*', '').trim();
         }
     }
     return '';
 }
 
+function paintMulti(input) {
+    input.querySelectorAll('.info-ms-item input[type="checkbox"]').forEach(cb => {
+        cb.closest('.info-ms-item').classList.toggle('is-checked', cb.checked);
+    });
+}
+
 function applyTemplateDraft(block) {
     const draft = TEMPLATE_DRAFT[block.dataset.templateKey] || {};
     block.querySelectorAll('.info-field').forEach(input => {
         const value = draft[input.dataset.infoKey];
-        if (input.multiple) {
+        if (input.dataset.multi) {
+            input.querySelectorAll('input[type="checkbox"]').forEach(cb => {
+                cb.checked = Array.isArray(value) && value.includes(cb.value);
+            });
+            paintMulti(input);
+        } else if (input.multiple) {
             [...input.options].forEach(o => { o.selected = Array.isArray(value) && value.includes(o.value); });
         } else if (input.type === 'checkbox') {
             input.checked = value === true;
@@ -601,7 +626,7 @@ function renderInfoTemplate() {
             <select class="form-select form-select-sm info-template-select" data-group="${escHtml(group)}" style="max-width:220px">
                 ${candidates.map(t => `<option value="${escHtml(t.key)}" ${t.key === selected ? 'selected' : ''}>${escHtml(t.label)}${t.builtin ? '（默认）' : ''}</option>`).join('')}
             </select>` : '';
-        return `<div class="col-12 info-template-block border rounded p-2 bg-light-subtle"
+        return `<div class="col-12 info-template-block border rounded p-2"
                      data-group="${escHtml(group)}" data-template-key="${escHtml(tpl.key)}">
             <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
                 <div>
@@ -639,6 +664,12 @@ document.querySelectorAll('.group-check').forEach(cb => cb.addEventListener('cha
     collectTemplateDrafts();
     renderInfoTemplate();
 }));
+
+// 多选胶囊：勾选后立刻高亮（不支持 :has 的浏览器也有兜底）
+document.getElementById('infoTemplateFields').addEventListener('change', ev => {
+    const cb = ev.target.closest('.info-ms-item input[type="checkbox"]');
+    if (cb) cb.closest('.info-ms-item').classList.toggle('is-checked', cb.checked);
+});
 
 function syncAdminUI() {
     const adminBox = document.getElementById('enrollAdmin');
