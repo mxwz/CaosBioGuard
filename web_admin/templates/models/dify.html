@@ -1,0 +1,71 @@
+{% extends "layout.html" %}
+
+{% block styles %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/models.css') }}">
+{% endblock %}
+
+{% block content %}
+<div class="mc-page">
+    <div class="mc-head">
+        <div>
+            <div class="mc-kicker"><i class="fas fa-layer-group"></i> 模型服务 / Dify 重载</div>
+            <h1>Dify 重载</h1>
+            <p>用部署者自己的 Dify 应用嵌入 AI 助手。保存、刷新或更换嵌入地址后，点“重载”即可让 iframe 重新加载。</p>
+        </div>
+        <div class="mc-head-actions">
+            <a class="mc-btn ghost" href="{{ url_for('ai_assistant') }}"><i class="fas fa-arrow-up-right-from-square"></i> 打开 AI 助手</a>
+            <button class="mc-btn ghost" type="button" id="difyReload"><i class="fas fa-rotate"></i> 重载 iframe</button>
+        </div>
+    </div>
+
+    <div class="mc-dify-layout">
+        <section class="mc-panel">
+            <div class="mc-panel-head"><span>嵌入配置</span><span class="mc-pill" id="difyState">{{ '已启用' if dify.enabled else '未启用' }}</span></div>
+            <div class="mc-form-grid">
+                <label class="mc-field">
+                    <span>标题</span>
+                    <input id="difyTitle" value="{{ dify.title }}" placeholder="Dify 智能助手">
+                </label>
+                <label class="mc-field">
+                    <span>副标题</span>
+                    <input id="difyNote" value="{{ dify.note }}" placeholder="知识库问答 · 由 Dify 提供">
+                </label>
+                <label class="mc-field span-2">
+                    <span>嵌入代码或链接</span>
+                    <textarea id="difyEmbed" rows="5" placeholder="粘贴 Dify「嵌入网站」的 iframe 代码，或直接填 https://your-dify/chat/...">{{ dify.embed_code or dify.embed_url }}</textarea>
+                    <small>只提取 iframe 的 src。Dify 端需要允许当前站点嵌入，否则浏览器会拒绝显示。</small>
+                </label>
+                <label class="mc-switch span-2"><input type="checkbox" id="difyEnabled" {{ 'checked' if dify.enabled else '' }}><span>在 AI 助手里启用 Dify 面板</span></label>
+            </div>
+            <div class="mc-form-actions">
+                <button class="mc-btn ghost" type="button" id="difyParse"><i class="fas fa-link"></i> 解析地址</button>
+                <button class="mc-btn primary" type="button" id="difySave"><i class="fas fa-floppy-disk"></i> 保存并重载</button>
+            </div>
+            <div class="mc-note compact">
+                <i class="fas fa-key"></i>
+                <span>公开仓库不带作者的 Dify 实例，也不保存 Dify App API Key。当前是 iframe 嵌入模式；如果部署者要接自己的 Dify，填自己的嵌入地址即可。需要后端代理 `/v1/chat-messages` 的模式可在后续单独开启。</span>
+            </div>
+        </section>
+
+        <section class="mc-preview">
+            <div class="mc-panel-head"><span>预览</span><span class="mc-muted" id="difyPreviewHint">{{ '加载中' if dify.enabled else '启用后显示' }}</span></div>
+            {% if dify.enabled and dify.embed_url %}
+            <iframe id="difyFrame" src="{{ dify.embed_url }}" title="{{ dify.title }}" loading="lazy" referrerpolicy="strict-origin-when-cross-origin" allow="clipboard-read; clipboard-write; microphone"></iframe>
+            {% else %}
+            <div class="mc-preview-empty" id="difyPreviewEmpty">
+                <i class="fas fa-window-maximize"></i>
+                <strong>Dify 面板未启用</strong>
+                <span>保存一个可嵌入的 Dify 地址并打开开关，这里会出现真实预览。</span>
+            </div>
+            {% endif %}
+        </section>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+window.MC_PAGE = { dify: {{ dify|tojson }} };
+</script>
+<script src="{{ url_for('static', filename='js/models.js') }}"></script>
+{% endblock %}

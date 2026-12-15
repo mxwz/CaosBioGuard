@@ -168,6 +168,22 @@ class AgencyService:
             catalog = self.system.catalog.list()
         except Exception:
             catalog = []
+        # 联网搜索属于助手运行时工具，不在基础能力目录里；配置搜索源后补进可选能力。
+        if self.runner is not None:
+            try:
+                names = {item.get('name') for item in catalog}
+                for entry in self.runner.catalog():
+                    if entry.get('name') == 'web_search' and 'web_search' not in names:
+                        catalog.append({
+                            'name': 'web_search',
+                            'kind': 'tool',
+                            'description': entry.get('description') or '联网搜索公开网页',
+                            'requires_confirmation': False,
+                            'tags': list(entry.get('tags') or ['联网', '搜索']),
+                        })
+                        break
+            except Exception:
+                pass
         return {
             'agents': agents,
             'counts': {

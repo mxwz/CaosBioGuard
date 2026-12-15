@@ -1,6 +1,6 @@
 # AI 助手：自建对话、模型提供商与 MCP
 
-> 适用版本：v0.7.0 起。管理后台「智能 → AI 助手」与「系统设置 → 模型服务」。
+> 适用版本：v0.9.0 起。管理后台「智能 → AI 助手」与一级菜单「模型服务」。
 
 ## 1. 它是什么
 
@@ -19,6 +19,7 @@ AI 助手页现在是一个**双实例容器**，顶部有两个收缩按键，�
 - **改**：修改白名单配置、触发同步/对账、删除人脸、录入人脸（需二次确认 + 审计）；
 - **编排**：考勤日报、系统健康总览、拒绝通行异常简报、设备在线巡检；
 - **扩展**：接入任意 MCP 服务（Streamable HTTP），工具自动并入助手；
+- **联网**：配置 Tavily / 博查 / 自建搜索网关后，助手自动获得 `web_search`，回答保留原始链接并提示交叉验证；
 - **派单**：通过 `agent_roster` / `delegate_agent` 把巡检日报、日志分析、设备巡检交给 Agent 中心的专职子 Agent，写操作仍在助手里二次确认。
 - **输入**：图片（视觉模型）、TXT/Markdown/CSV/JSON/日志/PDF 附件。
 
@@ -26,29 +27,38 @@ AI 助手页现在是一个**双实例容器**，顶部有两个收缩按键，�
 
 ```
 agent_tools/assistant/
-├─ store.py          # SQLite：提供商、会话、消息、MCP、上传、界面设置
+├─ store.py          # SQLite：提供商、搜索源、会话、消息、MCP、上传、界面设置
 ├─ providers.py      # 预设、端点解析、OpenAI / Anthropic 流式客户端
+├─ provider_probe.py # 测试连接、模型清单、余额查询
+├─ websearch.py      # Tavily / 博查 / 自定义搜索源适配
 ├─ mcp_client.py     # 最小 MCP 客户端（initialize / tools.list / tools.call）
-├─ tools_catalog.py  # 内置工具 + 技能 + MCP 的统一目录与执行
+├─ tools_catalog.py  # 内置工具 + 技能 + MCP + 联网搜索的统一目录与执行
 ├─ service.py        # 历史拼装、工具循环、写操作确认与续跑
-├─ api.py            # Flask 蓝图：页面数据、SSE、上传、设置页
+├─ api.py            # Flask 蓝图：页面数据、SSE、上传、旧设置入口
+├─ models_api.py     # 模型服务中心：提供商 / 外部服务 / 搜索 / Dify / 能力清单
 └─ render.py         # Markdown 渲染（先转义再渲染）
 
 web_admin/
 ├─ templates/ai_assistant.html          # 双实例页面
-├─ templates/settings/assistant.html    # 模型服务设置
+├─ templates/models/providers.html      # 模型提供商卡片
+├─ templates/models/services.html       # 外部服务卡片
+├─ templates/models/search.html         # 联网搜索卡片
+├─ templates/models/dify.html           # Dify 嵌入与重载
+├─ templates/models/tools.html          # 能力清单
 ├─ static/js/assistant.js               # 会话、SSE、附件、确认卡片
-└─ static/css/assistant.css
+├─ static/js/models.js                  # 卡片、探测、余额、搜索、Dify 重载
+└─ static/css/assistant.css / models.css
 ```
 
 ## 3. 快速开始
 
-1. 进入「系统设置 → 模型服务」。
-2. 在「新增提供商」里选一个预设（DeepSeek / 通义千问 / 智谱 / Kimi / 硅基流动 / OpenRouter / OpenAI / Claude / Ollama / vLLM / 自定义）。
-3. 填上**你自己的** API Key，点「测试连接」，看到 `连接成功` 后保存，并勾选「设为默认」。
-4. 回到「AI 助手 → 内置 Agent」，直接提问即可；模型选择器里可以切换同一提供商下的其他模型。
+1. 进入左侧一级菜单「模型服务 → 模型提供商」。
+2. 点「新建提供商」，选一个预设（DeepSeek / 通义千问 / 智谱 / Kimi / 硅基流动 / OpenRouter / OpenAI / Claude / Ollama / vLLM / 自定义）。
+3. 填上**你自己的** API Key，点「获取模型」可自动拉取模型 ID，也可以手填任意模型 ID；点「测试连接」会真实调用一次模型并尝试读取余额。
+4. 保存前会再校验一次连接；未通过时可以选择「仍要保存」，但不会伪装成连接成功。
+5. 回到「AI 助手 → 内置 Agent」，直接提问即可；模型选择器里可以切换候选模型。
 
-> 本机模型（Ollama / vLLM）可以不填 Key，Base URL 分别形如 `http://127.0.0.1:11434/v1`、`http://127.0.0.1:8000/v1`。
+> 本机模型（Ollama / vLLM）可以不填 Key，Base URL 分别形如 `http://127.0.0.1:11434/v1`、`http://127.0.0.1:8000/v1`。余额只对公开了余额接口的厂商显示，其余会明确写“不支持”。
 
 ### 凭据如何保存
 
@@ -97,10 +107,18 @@ web_admin/
 ### MCP 接入
 
 - 传输：Streamable HTTP（POST JSON-RPC 2.0），兼容 JSON 与 SSE 响应、`Mcp-Session-Id` 会话；
-- 配置：「模型服务 → 外部 MCP 服务」填名称、地址（如 `http://127.0.0.1:8931/mcp`）、可选 Bearer Token；
-- 保存后点「同步工具清单」，工具会以 `mcp_<服务>_<工具>` 命名并入助手，避免与内置工具重名；
+- 配置：「模型服务 → 外部服务」填名称、地址（如 `http://127.0.0.1:8931/mcp`）、可选 Bearer Token；
+- 每个服务一张卡片，保存后点「同步工具」读取服务端清单；
 - 「调用前确认」默认开启：MCP 工具来源不可控，默认按写操作处理；
 - 同步失败会在服务卡片上显示 `last_error`，修好后再同步即可。
+
+### 联网搜索
+
+- 位置：「模型服务 → 联网搜索」，同样按卡片管理，可配 Tavily、博查或自建搜索网关；
+- 保存前可「测试检索」，直接看第一条结果的标题与链接；
+- 启用并设为默认后，助手工具目录自动出现 `web_search`，Agent 中心的能力勾选里也会出现；
+- Tavily / 博查的额度查询按各自接口读取；没有余额接口的源明确显示“不支持”；
+- 搜索结果带 `notice`，系统提示词要求模型保留来源链接并提示“未经本站核实”。
 
 ## 5. 附件与图片
 
@@ -119,10 +137,10 @@ web_admin/
 ### 现在如何换成你自己的
 
 1. 在 Dify 里发布应用 → 「嵌入网站」→ 复制整段 `<iframe>` 或其中的地址；
-2. 打开「模型服务 → Dify 实例」，粘贴保存（系统会自动解析 `src`）；
-3. 勾选「在 AI 助手页显示 Dify 实例」；
+2. 打开「模型服务 → Dify 重载」，粘贴保存（系统会自动解析 `src`）；
+3. 勾选「在 AI 助手里启用 Dify 面板」；
 4. 在 Dify 侧的嵌入设置里，把本站域名加入允许列表（否则 iframe 会被拒绝）；
-5. 回到 AI 助手页点「Dify 助手」展开；右上「重载」可重新加载 iframe。
+5. 点「保存并重载」或右上「重载 iframe」即可刷新预览；AI 助手页的 Dify 实例同步生效。
 
 没有 Dify 就保持停用：页面会显示配置引导，不影响内置 Agent。
 
@@ -141,8 +159,22 @@ web_admin/
 | POST | `/api/assistant/upload` | 上传附件（multipart） |
 | GET | `/api/assistant/uploads/<id>` | 读取附件 |
 | GET | `/api/assistant/tools` | 能力清单 |
-| POST | `/api/assistant/providers/test` | 测试提供商连接 |
-| GET/POST | `/settings/assistant` | 模型服务设置页 |
+| POST | `/api/assistant/providers/test` | 兼容旧页面的提供商 ping |
+| GET | `/models/providers` | 模型提供商卡片页 |
+| GET | `/api/models/providers` | 提供商列表（含掩码与余额缓存） |
+| POST/PATCH/DELETE | `/api/models/providers[/<id>]` | 新增 / 编辑 / 删除提供商 |
+| POST | `/api/models/providers/test` | 真实补全 + 模型清单 + 余额 |
+| POST | `/api/models/providers/models` | 自动获取模型 ID |
+| GET | `/api/models/providers/<id>/balance` | 查询并缓存余额 |
+| GET | `/models/services` | 外部服务卡片页 |
+| POST | `/api/models/services/<id>/sync` | 同步 MCP 工具 |
+| GET | `/models/search` | 联网搜索卡片页 |
+| POST | `/api/models/search/test` | 用草稿配置测试检索 |
+| GET | `/api/models/search/<id>/balance` | 查询搜索源额度 |
+| GET | `/models/dify` | Dify 嵌入与重载页 |
+| PATCH | `/api/models/dify` | 保存 Dify 嵌入配置 |
+| GET | `/api/models/tools` | 能力清单 JSON |
+| GET/POST | `/settings/assistant` | 旧入口兼容（GET 重定向到模型提供商） |
 
 SSE 事件：`meta`、`delta`、`tool_start`、`tool`、`pending`、`done`、`error`、`end`。每个事件同时带 `type` 字段，便于非浏览器客户端解析。
 
@@ -152,7 +184,7 @@ SSE 事件：`meta`、`delta`、`tool_start`、`tool`、`pending`、`done`、`er
 - 模型输出渲染前先做 HTML 转义，`javascript:` 链接会被降级；不允许模型直接写 HTML。
 - 写操作必须人工确认，且 `set_config` 有白名单，避免模型改坏数据库/密钥配置。
 - 工具结果进入上下文前截断，防止超长响应撑爆模型窗口。
-- 内置 Agent 不主动联网抓取外部内容；外部信息只能通过你配置的 MCP 服务获得。
+- 内置 Agent 默认不联网；只有管理员在「模型服务 → 联网搜索」配置并启用搜索源后，才会暴露 `web_search`。搜索结果是第三方内容，回答必须保留来源并提示核实。
 - 单进程 SQLite + WAL，足够单机/小规模云边部署；多实例高并发请把 `assistant.db` 换到 MySQL（后续版本）。
 
 ## 9. 常见问题
@@ -164,7 +196,10 @@ Key 不对、没有该模型的权限，或 Base URL 指到了错误区域（如
 部分小模型不支持 function calling。换 `deepseek-chat`、`qwen-plus`、`glm-4-plus`、`gpt-4o-mini` 等支持工具调用的模型。
 
 **Q：内置 Agent 说「未配置模型」？**
-到「模型服务」确认提供商已启用且设为默认；页面顶部的模型选择器也需要有值。
+到「模型服务 → 模型提供商」确认提供商已启用且设为默认；页面顶部的模型选择器也需要有值。
+
+**Q：联网搜索没有出现在能力里？**
+先确认「模型服务 → 联网搜索」有启用且设为默认的搜索源；保存后刷新 Agent 中心或 AI 助手页面。停用搜索源会立即移除 `web_search`。
 
 **Q：MCP 同步报「HTTP 404」？**
 地址要填 MCP 端点（通常是 `/mcp`），不是服务首页；确认服务端启用了 Streamable HTTP。

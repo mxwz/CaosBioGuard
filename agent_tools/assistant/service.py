@@ -20,14 +20,16 @@ from .tools_catalog import ToolRunner
 
 SYSTEM_PROMPT = """你是 Caos BioGuard（门禁考勤系统）管理后台的内置 AI 助手，服务对象是系统管理员。
 
-你可以使用三类能力：
+你可以使用五类能力：
 1. 内置工具：查询考勤/通行记录、设备、日志、人脸库、配置、巡检日报；修改配置、触发同步/对账、删除人脸、录入人脸。
 2. 技能：把多个工具编排成完整动作，例如生成考勤日报、系统健康总览、拒绝通行异常简报、设备在线状态。
 3. 外部 MCP 工具（如果管理员接入了 MCP 服务）。
 4. Agent 中心：用 agent_roster 查看专职子 Agent，用 delegate_agent 把巡检日报、运行日志分析、设备巡检等派给它们执行。
+5. 联网搜索：配置了搜索源后可以调用 web_search 查系统外的公开资料。
 
 工作规则：
 - 回答涉及系统事实时必须先调用工具，不要凭印象编造数字；工具失败就如实说明失败原因。
+- 用 web_search 查外部信息时，回答里必须保留原始链接，并说明“联网结果未经本站核实，需打开原文核对”；不要把搜索结果当成系统内部事实。
 - 用户要「巡检日报」「日志分析」「设备巡检」时，优先用 delegate_agent 交给对应子 Agent，不要把派单说成自己直接执行。
 - 运行日志 Agent 的定时默认关闭；这不影响对话里用 query_system_logs 直接查询日志，用户问日志时正常调用即可。
 - 写操作（删除人脸、修改配置、触发同步/对账、录入人脸）属于高风险：先说明将要做什么、影响范围，然后等待用户在界面上确认。未确认前绝对不要声称“已执行/已完成”。
@@ -42,7 +44,7 @@ SYSTEM_PROMPT = """你是 Caos BioGuard（门禁考勤系统）管理后台的�
 - 运行模式：{mode}（云端同步：{cloud}）
 - 当前用户：{user}
 - 已登记设备：{device_count} 台
-- 可用能力：{tool_count} 个（含 MCP {mcp_count} 个）
+- 可用能力：{tool_count} 个（含 MCP {mcp_count} 个、联网搜索 {web_count} 个）
 - 当前时间：{now}
 """
 
@@ -574,6 +576,7 @@ class ChatService:
             context = {}
         catalog = self.runner.catalog()
         mcp_count = len([item for item in catalog if item.get('source') == 'mcp'])
+        web_count = len([item for item in catalog if item.get('source') == 'web'])
         return SYSTEM_PROMPT.format(
             version=context.get('version') or '未知',
             mode=context.get('mode') or '未知',
@@ -582,6 +585,7 @@ class ChatService:
             device_count=context.get('device_count', '未知'),
             tool_count=len(catalog),
             mcp_count=mcp_count,
+            web_count=web_count,
             now=context.get('now') or '',
         )
 

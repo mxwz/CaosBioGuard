@@ -30,6 +30,9 @@ existing tool registry and capability catalog from `agent_tools/agents/`.
 Built-in agents can be renamed, re-scoped, scheduled, enabled/disabled, but not deleted. Custom agents can be
 deleted; their run history is retained.
 
+With a search source configured under **Model Services → Web search**, the capability picker also exposes
+`web_search`. It is off by default; enable it per agent so not every background job reaches the public web.
+
 ## Inspection report flow
 
 1. Read-only tools for the current day: `health_check`, `query_devices`, `query_access(Denied)`,
@@ -64,7 +67,7 @@ Each generic sub-agent exposes:
   calls and timeout. Their allowed ranges come from **Agent Center → Runtime settings**, not hard-coded
   values. The model can inspect a result and call another capability before answering; when a limit is reached
   it summarizes what it has. Inspection and log agents keep their fixed pipelines and do not show this option.
-- **Optional model provider** — configured in **Settings → Model services**. Tool-only agents do not need one.
+- **Optional model provider** — configured in **Model Services → Providers**. Tool-only agents do not need one.
 - **Daily schedule**, push mode, LLM polishing toggle and enable switch. The log agent also exposes its analysis
   window and log limit; its schedule is off by default.
 
@@ -128,6 +131,6 @@ Assistant tools: `agent_roster` and `delegate_agent`.
 - **No scheduled report**: check the agent is enabled, the schedule is on, and the time is correct. If a report
   already exists for the day, the scheduler skips it.
 - **No notification**: check the push mode and the `agent_report` subscription under **Settings → Notifications**.
-- **Polishing failed**: test the provider in **Model services**; the rule-based report is still saved.
+- **Polishing failed**: test the provider in **Model Services**; the rule-based report is still saved.
 - **Assistant does not delegate**: confirm the target agent is enabled and mention the task explicitly
   (inspection report / log analysis).

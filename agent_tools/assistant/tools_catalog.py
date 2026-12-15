@@ -19,6 +19,21 @@ from typing import Any, Callable, Dict, List, Optional
 
 from .mcp_client import MCPClient, MCPError
 
+WEB_SEARCH_SPEC: Dict[str, Any] = {
+    'description': (
+        '联网搜索公开网页，返回标题、链接与摘要。适合查最新政策、产品文档、'
+        '新闻或系统外的公开资料；结果未经核实，回答时必须附原始链接并提示需交叉验证。'
+    ),
+    'parameters': {
+        'type': 'object',
+        'properties': {
+            'query': {'type': 'string', 'description': '搜索关键词，尽量具体'},
+            'max_results': {'type': 'integer', 'description': '返回条数，默认使用搜索源配置，最多 10'},
+        },
+        'required': ['query'],
+    },
+}
+
 
 def _slug(text: str, limit: int = 28) -> str:
     value = re.sub(r'[^0-9A-Za-z_-]+', '_', str(text or '')).strip('_')
@@ -179,7 +194,25 @@ class ToolRunner:
                     'display_name': 'Agent 名册' if name == 'agent_roster' else '派单给子 Agent',
                 }
 
-        # 4) MCP
+        # 4) 联网搜索（配置了启用的搜索源才暴露）
+        if self.store is not None:
+            try:
+                search_provider = self.store.get_default_web_search_provider(with_key=False)
+            except Exception:
+                search_provider = None
+            if search_provider:
+                entries['web_search'] = {
+                    'name': 'web_search',
+                    'source': 'web',
+                    'kind': 'web',
+                    'description': WEB_SEARCH_SPEC['description'] + f"（当前搜索源：{search_provider['name']}）",
+                    'parameters': WEB_SEARCH_SPEC['parameters'],
+                    'requires_confirmation': False,
+                    'tags': ['联网', '搜索', search_provider['provider']],
+                    'display_name': '联网搜索',
+                }
+
+        # 5) MCP
         if self.store is not None:
             for server in self.store.list_mcp_servers(with_token=False):
                 if not server.get('enabled'):
@@ -277,6 +310,8 @@ class ToolRunner:
                 result = self._call_skill(entry, args, confirmed)
             elif entry['source'] == 'agent':
                 result = self._call_agent(entry, args, confirmed)
+            elif entry['source'] == 'web':
+                result = self._call_web(entry, args)
             else:
                 result = self._call_mcp(entry, args)
         except Exception as exc:  # 工具内部异常不打断整轮对话
@@ -373,6 +408,40 @@ class ToolRunner:
                 },
             }
         return {'status': 'error', 'error': result.get('error') or 'Agent 执行失败'}
+
+    def _call_web(self, entry, args) -> Dict[str, Any]:
+        if self.store is None:
+            return {'status': 'error', 'error': '搜索源配置未加载'}
+        provider = self.store.get_default_web_search_provider(with_key=True)
+        if not provider:
+            return {'status': 'error', 'error': '尚未配置可用的联网搜索源'}
+        from . import websearch
+        query = str(args.get('query') or '').strip()
+        if not query:
+            return {'status': 'error', 'error': '缺少搜索关键词 query'}
+        limit = args.get('max_results')
+        try:
+            limit = int(limit) if limit is not None else int(provider.get('max_results') or 5)
+        except (TypeError, ValueError):
+            limit = 5
+        limit = min(max(limit, 1), 10)
+        try:
+            result = websearch.search(provider, query, max_results=limit,
+                                      timeout=int(provider.get('timeout') or 15))
+        except websearch.WebSearchError as exc:
+            return {'status': 'error', 'error': f'联网搜索失败：{exc}'}
+        return {
+            'status': 'ok',
+            'result': {
+                'query': result['query'],
+                'provider': result['provider'],
+                'results': result['results'],
+                'count': result['count'],
+                'fetched_at': result['fetched_at'],
+                'notice': result['notice'],
+                'text': websearch.compact(result),
+            },
+        }
 
     def _call_mcp(self, entry, args) -> Dict[str, Any]:
         if self.store is None:

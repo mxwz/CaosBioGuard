@@ -1,6 +1,6 @@
 # AI Assistant: Built-in Chat, Model Providers and MCP
 
-> Applies to v0.7.0 and later. Entry points: **Intelligence → AI Assistant** and **Settings → Model Services**.
+> Applies to v0.9.0 and later. Entry points: **Intelligence → AI Assistant** and the top-level **Model Services** menu.
 
 ## 1. Overview
 
@@ -19,6 +19,7 @@ Built-in Agent capabilities:
 - **Write**: whitelisted configuration, sync/reconcile triggers, delete face, add face — always confirmed and audited.
 - **Skills**: attendance daily report, health overview, access-anomaly brief, device fleet status.
 - **MCP**: any Streamable HTTP MCP server; its tools are merged into the assistant.
+- **Web search**: configure Tavily, Bocha or a custom gateway; the assistant gains `web_search`, keeps source URLs and flags results as unverified.
 - **Delegation**: `agent_roster` / `delegate_agent` hand inspection reports, log analysis and device checks to
   specialised agents in the Agent Center; writes still require confirmation in the chat.
 - **Input**: images (vision models), TXT/Markdown/CSV/JSON/log/PDF attachments.
@@ -27,21 +28,25 @@ Built-in Agent capabilities:
 
 ```
 agent_tools/assistant/
-├─ store.py          # SQLite: providers, conversations, messages, MCP, uploads, settings
+├─ store.py          # SQLite: providers, search sources, conversations, messages, MCP, uploads, settings
 ├─ providers.py      # presets, endpoint resolution, OpenAI / Anthropic streaming clients
+├─ provider_probe.py # connectivity, model list and balance probes
+├─ websearch.py      # Tavily / Bocha / custom web-search adapter
 ├─ mcp_client.py     # minimal MCP client (initialize / tools.list / tools.call)
-├─ tools_catalog.py  # unified catalog over built-in tools, skills and MCP
+├─ tools_catalog.py  # unified catalog over built-in tools, skills, MCP and web search
 ├─ service.py        # history assembly, tool loop, confirmation and resume
-├─ api.py            # Flask blueprint: bootstrap, SSE, upload, settings
+├─ api.py            # Flask blueprint: bootstrap, SSE, upload, legacy settings route
+├─ models_api.py     # Model Services: providers / services / search / Dify / tools
 └─ render.py         # Markdown rendering (escape first, render second)
 ```
 
 ## 3. Getting started
 
-1. Open **Settings → Model Services**.
+1. Open the top-level **Model Services → Providers**.
 2. Pick a preset (DeepSeek, Qwen/DashScope, Zhipu GLM, Moonshot, SiliconFlow, OpenRouter, OpenAI, Anthropic, Ollama, vLLM, custom).
-3. Enter **your own API key**, click **Test connection**, save, and mark it as default.
-4. Open **AI Assistant → Built-in Agent** and start chatting; the model selector switches between models of the same provider.
+3. Enter **your own API key**. **Fetch models** pulls the provider's model IDs; you can still type any custom ID. **Test connection** performs a real completion and tries to read the balance.
+4. Saving re-validates the connection. If it fails you may still save deliberately, but the UI never pretends the probe succeeded.
+5. Open **AI Assistant → Built-in Agent** and start chatting; the model selector uses the configured candidate list.
 
 Local runtimes (Ollama/vLLM) need no key: use `http://127.0.0.1:11434/v1` or `http://127.0.0.1:8000/v1`.
 
@@ -75,9 +80,16 @@ Local runtimes (Ollama/vLLM) need no key: use `http://127.0.0.1:11434/v1` or `ht
 ### MCP
 
 - Transport: Streamable HTTP (JSON-RPC 2.0), compatible with JSON and SSE responses plus `Mcp-Session-Id`.
-- Configure under **Model Services → External MCP services**; then click **Sync tools**.
+- Configure under **Model Services → External services**; then click **Sync tools**.
 - Tools are namespaced `mcp_<server>_<tool>` to avoid collisions.
 - "Confirm before call" defaults to on because third-party tools are untrusted.
+
+### Web search
+
+- Managed as cards under **Model Services → Web search**; Tavily, Bocha and custom POST gateways are supported.
+- **Test search** runs a real query before saving.
+- Once an enabled default source exists, `web_search` appears in the assistant catalog and in the Agent Center capability picker.
+- Results carry source URLs and a notice that they are third-party and unverified.
 
 ## 5. Attachments
 
@@ -94,10 +106,10 @@ The old template embedded `https://udify.app/...`, which spent the author's quot
 To use your own app:
 
 1. In Dify: publish → **Embed website** → copy the `<iframe>` snippet or its URL.
-2. Paste it under **Model Services → Dify instance**; the system extracts `src`.
-3. Enable **Show Dify instance on AI Assistant**.
+2. Paste it under **Model Services → Dify reload**; the system extracts `src`.
+3. Enable **Show Dify instance in the AI Assistant**.
 4. Add this site's domain to Dify's iframe allowlist.
-5. Expand **Dify Assistant** on the AI Assistant page; **Reload** re-creates the iframe.
+5. Click **Save and reload** or **Reload iframe**; the AI Assistant page picks up the same config.
 
 Leave it disabled if you do not use Dify; the built-in Agent is unaffected.
 
@@ -116,7 +128,21 @@ Leave it disabled if you do not use Dify; the built-in Agent is unaffected.
 | POST | `/api/assistant/upload` | multipart upload |
 | GET | `/api/assistant/uploads/<id>` | download/preview |
 | GET | `/api/assistant/tools` | capability catalog |
-| POST | `/api/assistant/providers/test` | connectivity test |
+| POST | `/api/assistant/providers/test` | legacy provider ping |
+| GET | `/models/providers` | provider cards |
+| GET/POST/PATCH/DELETE | `/api/models/providers[/<id>]` | provider CRUD |
+| POST | `/api/models/providers/test` | real completion + model list + balance |
+| POST | `/api/models/providers/models` | auto-fetch model IDs |
+| GET | `/api/models/providers/<id>/balance` | query and cache balance |
+| GET | `/models/services` | external-service cards |
+| POST | `/api/models/services/<id>/sync` | sync MCP tools |
+| GET | `/models/search` | web-search cards |
+| POST | `/api/models/search/test` | test draft search config |
+| GET | `/api/models/search/<id>/balance` | query search quota |
+| GET | `/models/dify` | Dify embed and reload |
+| PATCH | `/api/models/dify` | save Dify embed config |
+| GET | `/api/models/tools` | capability catalog JSON |
+| GET/POST | `/settings/assistant` | legacy entry (GET redirects to providers) |
 
 SSE events: `meta`, `delta`, `tool_start`, `tool`, `pending`, `done`, `error`, `end`.
 
@@ -126,7 +152,7 @@ SSE events: `meta`, `delta`, `tool_start`, `tool`, `pending`, `done`, `error`, `
 - Model output is HTML-escaped before Markdown rendering; `javascript:` links are neutralised.
 - Writes require human confirmation; configuration changes are whitelisted.
 - Tool results are truncated before entering the context.
-- The built-in Agent does not browse the web; external data comes only from MCP servers you configure.
+- The built-in Agent does not browse the web by default. `web_search` is exposed only after an admin configures and enables a search source; results are third-party and must keep their source URLs.
 
 ## 9. FAQ
 
@@ -135,6 +161,8 @@ SSE events: `meta`, `delta`, `tool_start`, `tool`, `pending`, `done`, `error`, `
 **Model never calls tools** — pick a model with function calling (`deepseek-chat`, `qwen-plus`, `glm-4-plus`, `gpt-4o-mini`, ...).
 
 **"No model provider"** — enable a provider and mark it default.
+
+**Web search is missing** — enable a search source and mark it default; refresh the Agent Center or assistant page. Disabling the source removes `web_search` immediately.
 
 **MCP 404** — point to the MCP endpoint (usually `/mcp`), not the service homepage.
 

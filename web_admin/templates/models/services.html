@@ -1,0 +1,89 @@
+{% extends "layout.html" %}
+
+{% block styles %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/models.css') }}">
+{% endblock %}
+
+{% block content %}
+<div class="mc-page">
+    <div class="mc-head">
+        <div>
+            <div class="mc-kicker"><i class="fas fa-plug"></i> 模型服务 / 外部服务</div>
+            <h1>外部服务</h1>
+            <p>通过 MCP 把外部工具接进 AI 助手与子 Agent。每个服务一张卡片，可单独启用、同步与设置写操作确认。</p>
+        </div>
+        <div class="mc-head-actions">
+            <a class="mc-btn ghost" href="{{ url_for('model_center.tools_page') }}"><i class="fas fa-list-check"></i> 能力清单</a>
+            <button class="mc-btn primary" type="button" id="newService"><i class="fas fa-plus"></i> 新增服务</button>
+        </div>
+    </div>
+
+    <div class="mc-summary" id="serviceSummary"></div>
+    <div class="mc-grid" id="serviceGrid"></div>
+    <div class="mc-empty" id="serviceEmpty" hidden>
+        <i class="fas fa-plug-circle-plus"></i>
+        <strong>还没有外部服务</strong>
+        <span>填入 MCP 服务地址后同步一次工具清单，模型就能在对话里调用这些工具。</span>
+        <button class="mc-btn primary" type="button" onclick="document.getElementById('newService').click()">添加第一个</button>
+    </div>
+
+    <div class="mc-note">
+        <i class="fas fa-shield-halved"></i>
+        <span>“执行前确认”默认开启：写操作会先返回待确认，由你在对话里点确认后才真正执行。同步失败会保留错误信息，方便排查地址或 Token。</span>
+    </div>
+</div>
+
+<div class="modal fade" id="serviceModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content mc-modal">
+            <div class="modal-header">
+                <div>
+                    <h5 class="modal-title" id="serviceModalTitle">新增外部服务</h5>
+                    <div class="mc-modal-sub">MCP over HTTP / SSE</div>
+                </div>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="svId">
+                <div class="mc-form-grid">
+                    <label class="mc-field span-2">
+                        <span>服务名称 <b>*</b></span>
+                        <input id="svName" placeholder="例如：设备巡检 MCP">
+                    </label>
+                    <label class="mc-field span-2">
+                        <span>服务地址 <b>*</b></span>
+                        <input id="svUrl" placeholder="https://example.com/mcp">
+                    </label>
+                    <label class="mc-field span-2">
+                        <span>访问 Token</span>
+                        <input id="svToken" type="password" autocomplete="new-password" placeholder="留空表示不修改已保存的 Token">
+                        <small id="svTokenHint">只保存在本机，页面不显示明文。</small>
+                    </label>
+                    <div class="mc-switches span-2">
+                        <label class="mc-switch"><input type="checkbox" id="svEnabled" checked><span>启用</span></label>
+                        <label class="mc-switch"><input type="checkbox" id="svConfirm" checked><span>写操作执行前确认</span></label>
+                    </div>
+                </div>
+                <div class="mc-probe">
+                    <div class="mc-probe-head"><i class="fas fa-list-check"></i> 已同步工具</div>
+                    <div class="mc-probe-body" id="svTools">保存后点“同步工具”读取服务端清单。</div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="mc-btn danger ghost" id="svDelete" hidden><i class="fas fa-trash"></i> 删除</button>
+                <span class="mc-spacer"></span>
+                <button type="button" class="mc-btn ghost" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="mc-btn ghost" id="svSync"><i class="fas fa-rotate"></i> 同步工具</button>
+                <button type="button" class="mc-btn primary" id="svSave"><i class="fas fa-floppy-disk"></i> 保存</button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+window.MC_PAGE = { services: {{ mcp_servers|tojson }} };
+</script>
+<script src="{{ url_for('static', filename='js/models.js') }}"></script>
+{% endblock %}

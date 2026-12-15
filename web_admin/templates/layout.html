@@ -47,6 +47,11 @@
     'settings_security': '安全设置',
     'settings_notify': '通知设置',
     'assistant.settings_assistant': '模型服务',
+    'model_center.providers_page': '模型提供商',
+    'model_center.services_page': '外部服务',
+    'model_center.search_page': '联网搜索',
+    'model_center.dify_page': 'Dify 重载',
+    'model_center.tools_page': '能力清单',
     'settings_about': '关于系统'
 } %}
 {% set crumb_title = PAGE_TITLES.get(request.endpoint, '控制台') %}
@@ -120,6 +125,30 @@
                 <span class="nav-ico"><i class="fas fa-robot"></i></span>
                 <span>AI 助手</span>
             </a>
+            {% set models_active = request.endpoint and request.endpoint.startswith('model_center.') %}
+            <a href="#modelsSubmenu" class="nav-item {{ 'active' if models_active else '' }}"
+               data-bs-toggle="collapse" aria-expanded="{{ 'true' if models_active else 'false' }}">
+                <span class="nav-ico"><i class="fas fa-brain"></i></span>
+                <span>模型服务</span>
+                <i class="fas fa-chevron-down nav-chev"></i>
+            </a>
+            <div class="collapse submenu {{ 'show' if models_active else '' }}" id="modelsSubmenu" data-persist-key="models">
+                <a href="{{ url_for('model_center.providers_page') }}" class="nav-item {{ 'active' if request.endpoint == 'model_center.providers_page' else '' }}">
+                    <span>模型提供商</span>
+                </a>
+                <a href="{{ url_for('model_center.services_page') }}" class="nav-item {{ 'active' if request.endpoint == 'model_center.services_page' else '' }}">
+                    <span>外部服务</span>
+                </a>
+                <a href="{{ url_for('model_center.search_page') }}" class="nav-item {{ 'active' if request.endpoint == 'model_center.search_page' else '' }}">
+                    <span>联网搜索</span>
+                </a>
+                <a href="{{ url_for('model_center.dify_page') }}" class="nav-item {{ 'active' if request.endpoint == 'model_center.dify_page' else '' }}">
+                    <span>Dify 重载</span>
+                </a>
+                <a href="{{ url_for('model_center.tools_page') }}" class="nav-item {{ 'active' if request.endpoint == 'model_center.tools_page' else '' }}">
+                    <span>能力清单</span>
+                </a>
+            </div>
             <a href="{{ url_for('agency.agents_page') }}" class="nav-item {{ 'active' if request.endpoint == 'agency.agents_page' else '' }}">
                 <span class="nav-ico"><i class="fas fa-sitemap"></i></span>
                 <span>Agent 中心</span>
@@ -130,7 +159,7 @@
             </a>
 
             <div class="nav-label"><span>系统</span></div>
-            {% set settings_active = request.endpoint and (request.endpoint.startswith('settings') or request.endpoint == 'assistant.settings_assistant') %}
+            {% set settings_active = request.endpoint and request.endpoint.startswith('settings') %}
             <a href="#settingsSubmenu" class="nav-item {{ 'active' if settings_active else '' }}"
                data-bs-toggle="collapse" aria-expanded="{{ 'true' if settings_active else 'false' }}">
                 <span class="nav-ico"><i class="fas fa-gear"></i></span>
@@ -158,9 +187,6 @@
                 </a>
                 <a href="{{ url_for('settings_notify') }}" class="nav-item {{ 'active' if request.endpoint == 'settings_notify' else '' }}">
                     <span>通知设置</span>
-                </a>
-                <a href="{{ url_for('assistant.settings_assistant') }}" class="nav-item {{ 'active' if request.endpoint == 'assistant.settings_assistant' else '' }}">
-                    <span>模型服务</span>
                 </a>
                 <a href="{{ url_for('settings_about') }}" class="nav-item {{ 'active' if request.endpoint == 'settings_about' else '' }}">
                     <span>关于系统</span>

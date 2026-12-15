@@ -969,8 +969,14 @@
 
             const count = (boot.tools && boot.tools.total) || 0;
             const mcp = (boot.tools && boot.tools.mcp) || 0;
+            const web = (boot.tools && boot.tools.web) || 0;
             const toolCount = qs('#toolCount');
-            if (toolCount) toolCount.textContent = mcp ? `${count}（含 MCP ${mcp}）` : `${count}`;
+            if (toolCount) {
+                const extra = [];
+                if (mcp) extra.push(`MCP ${mcp}`);
+                if (web) extra.push(`联网 ${web}`);
+                toolCount.textContent = extra.length ? `${count}（含 ${extra.join('、')}）` : `${count}`;
+            }
             const difyName = qs('#difyName');
             if (difyName && boot.dify && boot.dify.title) difyName.textContent = boot.dify.title;
 

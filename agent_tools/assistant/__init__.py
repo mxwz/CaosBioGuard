@@ -11,6 +11,7 @@ from typing import Any, Tuple
 
 from .api import create_assistant_blueprint, dify_config, parse_embed
 from .mcp_client import MCPClient, MCPError
+from .models_api import create_model_center_blueprint
 from .providers import PRESETS, ProviderClient, ProviderError, list_presets, resolve_endpoint
 from .service import ChatService
 from .store import AssistantStore, StoreError
@@ -25,8 +26,8 @@ __all__ = [
 
 def build_assistant(db_manager, config_manager, tool_registry, agent_system,
                     base_dir: str, version_text: str = '',
-                    agency: Any = None) -> Tuple[Any, AssistantStore, ChatService]:
-    """组装 AI 助手：存储 → 工具目录 → 对话服务 → HTTP 蓝图。"""
+                    agency: Any = None) -> Tuple[Any, Any, AssistantStore, ChatService]:
+    """组装 AI 助手：存储 → 工具目录 → 对话服务 → HTTP 蓝图（对话 + 模型服务中心）。"""
     db_path = os.environ.get('CAOS_ASSISTANT_DB') or os.path.join(
         base_dir, 'web_admin', 'data', 'assistant.db',
     )
@@ -87,4 +88,5 @@ def build_assistant(db_manager, config_manager, tool_registry, agent_system,
         base_dir=base_dir,
         version_text=version_text,
     )
-    return blueprint, store, service
+    model_blueprint = create_model_center_blueprint(store, runner, version_text=version_text)
+    return blueprint, model_blueprint, store, service

@@ -1,0 +1,139 @@
+{% extends "layout.html" %}
+
+{% block styles %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/models.css') }}">
+{% endblock %}
+
+{% block content %}
+<div class="mc-page">
+    <div class="mc-head">
+        <div>
+            <div class="mc-kicker"><i class="fas fa-server"></i> 模型服务 / 模型提供商</div>
+            <h1>模型提供商</h1>
+            <p>对话、巡检日报与子 Agent 共用的模型连接。密钥加密保存在本机，页面只显示掩码。</p>
+        </div>
+        <div class="mc-head-actions">
+            <a class="mc-btn ghost" href="{{ url_for('ai_assistant') }}"><i class="fas fa-comments"></i> AI 助手</a>
+            <button class="mc-btn ghost" type="button" id="refreshAllBalances"><i class="fas fa-wallet"></i> 刷新余额</button>
+            <button class="mc-btn primary" type="button" id="newProvider"><i class="fas fa-plus"></i> 新建提供商</button>
+        </div>
+    </div>
+
+    <div class="mc-summary" id="providerSummary"></div>
+    <div class="mc-grid" id="providerGrid"></div>
+    <div class="mc-empty" id="providerEmpty" hidden>
+        <i class="fas fa-plug-circle-plus"></i>
+        <strong>还没有模型提供商</strong>
+        <span>选一个预设，填上部署者自己的 API Key；也可以接 Ollama 或任意 OpenAI 兼容网关。</span>
+        <button class="mc-btn primary" type="button" onclick="document.getElementById('newProvider').click()">添加第一个</button>
+    </div>
+
+    <div class="mc-note">
+        <i class="fas fa-circle-info"></i>
+        <span>余额只对公开了查询接口的厂商显示；没有接口的厂商会明确写“不支持”，不会编造数字。测试连接会真实调用一次模型，保存前建议先测。</span>
+    </div>
+</div>
+
+<div class="modal fade" id="providerModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content mc-modal">
+            <div class="modal-header">
+                <div>
+                    <h5 class="modal-title" id="providerModalTitle">新建模型提供商</h5>
+                    <div class="mc-modal-sub" id="providerModalSub">连接参数只在本机保存</div>
+                </div>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="pvId">
+                <div class="mc-form-grid">
+                    <label class="mc-field span-2">
+                        <span>从预设开始</span>
+                        <select id="pvPreset">
+                            <option value="">自定义 / 保持不变</option>
+                            {% for preset in presets %}
+                            <option value="{{ preset.key }}">{{ preset.name }}</option>
+                            {% endfor %}
+                        </select>
+                        <small id="pvPresetNote">选择预设会填入 Base URL、接口类型和候选模型，仍可手动改。</small>
+                    </label>
+                    <label class="mc-field">
+                        <span>名称 <b>*</b></span>
+                        <input id="pvName" placeholder="例如：DeepSeek 主账号">
+                    </label>
+                    <label class="mc-field">
+                        <span>接口类型</span>
+                        <select id="pvKind">
+                            <option value="openai">OpenAI 兼容</option>
+                            <option value="anthropic">Anthropic Messages</option>
+                        </select>
+                    </label>
+                    <label class="mc-field span-2">
+                        <span>Base URL <b>*</b></span>
+                        <input id="pvBaseUrl" placeholder="https://api.example.com/v1">
+                    </label>
+                    <label class="mc-field span-2">
+                        <span>API Key</span>
+                        <input id="pvApiKey" type="password" autocomplete="new-password" placeholder="留空表示不修改已保存的 Key">
+                        <small id="pvKeyMask">公开仓库不包含任何密钥，请填部署环境自己的 Key。</small>
+                    </label>
+
+                    <div class="mc-field span-2">
+                        <span>模型 ID <b>*</b></span>
+                        <div class="mc-model-row">
+                            <select id="pvModelSelect"></select>
+                            <input id="pvModelCustom" placeholder="自定义模型 ID，例如 qwen-plus" hidden>
+                            <button class="mc-btn ghost sm" type="button" id="pvFetchModels"><i class="fas fa-rotate"></i> 获取模型</button>
+                        </div>
+                        <small>先“获取模型”会自动拉取服务端模型列表；拉不到时可以手动输入任意模型 ID。</small>
+                    </div>
+                    <label class="mc-field span-2">
+                        <span>候选模型（逗号分隔）</span>
+                        <input id="pvModels" placeholder="deepseek-chat, deepseek-reasoner">
+                        <small>对话页的模型下拉会使用这份候选清单，第一项通常作为默认模型。</small>
+                    </label>
+                    <label class="mc-field">
+                        <span>温度</span>
+                        <input id="pvTemperature" type="number" min="0" max="2" step="0.1" value="0.3">
+                        <small>越低越稳定，工具调用建议 0–0.5。</small>
+                    </label>
+                    <label class="mc-field">
+                        <span>最大输出 tokens</span>
+                        <input id="pvMaxTokens" type="number" min="64" max="32768" step="64" value="2048">
+                        <small>仅限制单次回答长度，不会突破模型自身上限。</small>
+                    </label>
+
+                    <div class="mc-switches span-2">
+                        <label class="mc-switch"><input type="checkbox" id="pvEnabled" checked><span>启用</span></label>
+                        <label class="mc-switch"><input type="checkbox" id="pvDefault"><span>设为默认</span></label>
+                        <label class="mc-switch"><input type="checkbox" id="pvVision" checked><span>支持图片输入</span></label>
+                    </div>
+                </div>
+
+                <div class="mc-probe" id="pvProbe">
+                    <div class="mc-probe-head"><i class="fas fa-satellite-dish"></i> 连接测试</div>
+                    <div class="mc-probe-body" id="pvProbeBody">还没有测试。填写参数后点“测试连接”，会真实调用一次模型并尝试拉取模型清单与余额。</div>
+                    <div class="mc-probe-balance" id="pvProbeBalance"></div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="mc-btn danger ghost" id="pvDelete" hidden><i class="fas fa-trash"></i> 删除</button>
+                <span class="mc-spacer"></span>
+                <button type="button" class="mc-btn ghost" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="mc-btn ghost" id="pvTest"><i class="fas fa-plug-circle-check"></i> 测试连接</button>
+                <button type="button" class="mc-btn primary" id="pvSave"><i class="fas fa-floppy-disk"></i> 保存</button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+window.MC_PAGE = {
+    providers: {{ providers|tojson }},
+    presets: {{ presets|tojson }}
+};
+</script>
+<script src="{{ url_for('static', filename='js/models.js') }}"></script>
+{% endblock %}

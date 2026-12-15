@@ -1,0 +1,107 @@
+{% extends "layout.html" %}
+
+{% block styles %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/models.css') }}">
+{% endblock %}
+
+{% block content %}
+<div class="mc-page">
+    <div class="mc-head">
+        <div>
+            <div class="mc-kicker"><i class="fas fa-globe"></i> 模型服务 / 联网搜索</div>
+            <h1>联网搜索</h1>
+            <p>给 AI 助手和子 Agent 一个真实可用的外部信息入口。搜索结果会附原始链接，并明确标注“未经本站核实”。</p>
+        </div>
+        <div class="mc-head-actions">
+            <a class="mc-btn ghost" href="{{ url_for('model_center.dify_page') }}"><i class="fas fa-layer-group"></i> Dify 重载</a>
+            <button class="mc-btn primary" type="button" id="newSearch"><i class="fas fa-plus"></i> 新增搜索源</button>
+        </div>
+    </div>
+
+    <div class="mc-summary" id="searchSummary"></div>
+    <div class="mc-grid" id="searchGrid"></div>
+    <div class="mc-empty" id="searchEmpty" hidden>
+        <i class="fas fa-magnifying-glass-chart"></i>
+        <strong>还没有联网搜索源</strong>
+        <span>推荐先接 Tavily 或博查；也可以填自建搜索网关。配置后助手会自动多出 web_search 工具。</span>
+        <button class="mc-btn primary" type="button" onclick="document.getElementById('newSearch').click()">添加第一个</button>
+    </div>
+
+    <div class="mc-note">
+        <i class="fas fa-triangle-exclamation"></i>
+        <span>联网结果可能与事实不符，AI 回答会保留来源链接，重要结论请打开原文核对。默认搜索源用于助手工具；停用后工具会从能力清单里消失。</span>
+    </div>
+</div>
+
+<div class="modal fade" id="searchModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content mc-modal">
+            <div class="modal-header">
+                <div>
+                    <h5 class="modal-title" id="searchModalTitle">新增搜索源</h5>
+                    <div class="mc-modal-sub">Tavily / 博查 / 自建搜索网关</div>
+                </div>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="wsId">
+                <div class="mc-form-grid">
+                    <label class="mc-field">
+                        <span>名称 <b>*</b></span>
+                        <input id="wsName" placeholder="例如：博查主账号">
+                    </label>
+                    <label class="mc-field">
+                        <span>类型</span>
+                        <select id="wsProvider">
+                            <option value="tavily">Tavily</option>
+                            <option value="bocha">博查 Bocha</option>
+                            <option value="custom">自定义网关</option>
+                        </select>
+                    </label>
+                    <label class="mc-field span-2">
+                        <span>搜索端点</span>
+                        <input id="wsEndpoint" placeholder="留空使用所选类型的默认端点">
+                        <small id="wsEndpointHint">Tavily 默认 https://api.tavily.com/search；博查默认 https://api.bocha.cn/v1/web-search。</small>
+                    </label>
+                    <label class="mc-field span-2">
+                        <span>API Key</span>
+                        <input id="wsKey" type="password" autocomplete="new-password" placeholder="留空表示不修改已保存的 Key">
+                        <small id="wsKeyMask">Key 加密保存在本机，页面只显示掩码。</small>
+                    </label>
+                    <label class="mc-field">
+                        <span>默认返回条数</span>
+                        <input id="wsMax" type="number" min="1" max="10" value="5">
+                    </label>
+                    <label class="mc-field">
+                        <span>超时（秒）</span>
+                        <input id="wsTimeout" type="number" min="5" max="60" value="15">
+                    </label>
+                    <div class="mc-switches span-2">
+                        <label class="mc-switch"><input type="checkbox" id="wsEnabled" checked><span>启用</span></label>
+                        <label class="mc-switch"><input type="checkbox" id="wsDefault"><span>设为默认搜索源</span></label>
+                    </div>
+                </div>
+                <div class="mc-probe">
+                    <div class="mc-probe-head"><i class="fas fa-satellite-dish"></i> 测试检索</div>
+                    <div class="mc-probe-body" id="wsProbe">保存前先测一次，确认真实能返回结果。</div>
+                    <div class="mc-probe-balance" id="wsBalance"></div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="mc-btn danger ghost" id="wsDelete" hidden><i class="fas fa-trash"></i> 删除</button>
+                <span class="mc-spacer"></span>
+                <button type="button" class="mc-btn ghost" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="mc-btn ghost" id="wsTest"><i class="fas fa-magnifying-glass"></i> 测试检索</button>
+                <button type="button" class="mc-btn primary" id="wsSave"><i class="fas fa-floppy-disk"></i> 保存</button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+window.MC_PAGE = { search: {{ search_providers|tojson }} };
+</script>
+<script src="{{ url_for('static', filename='js/models.js') }}"></script>
+{% endblock %}

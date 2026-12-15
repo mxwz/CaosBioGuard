@@ -102,7 +102,7 @@ def create_assistant_blueprint(store, service, runner, config_manager, db_manage
             'dify': dify_config(store),
             'tools': {'total': len(catalog), **summary},
             'user': session.get('user', 'admin'),
-            'settings_url': url_for('assistant.settings_assistant'),
+            'settings_url': url_for('model_center.providers_page'),
         })
 
     # ------------------------------------------------------------------
@@ -282,21 +282,7 @@ def create_assistant_blueprint(store, service, runner, config_manager, db_manage
     def settings_assistant():
         if request.method == 'POST':
             return _handle_settings_post(store, runner)
-        runner.refresh()
-        catalog = runner.catalog()
-        summary = {'builtin': 0, 'skill': 0, 'mcp': 0}
-        for item in catalog:
-            summary[item['source']] = summary.get(item['source'], 0) + 1
-        return render_template(
-            'settings/assistant.html',
-            providers=store.list_providers(),
-            mcp_servers=store.list_mcp_servers(with_token=False),
-            dify=dify_config(store),
-            presets=list_presets(),
-            tools=catalog,
-            tool_summary=summary,
-            version_text=version_text,
-        )
+        return redirect(url_for('model_center.providers_page'))
 
     # ------------------------------------------------------------------
     # SSE 工具
@@ -334,6 +320,11 @@ def _as_bool(value: Any) -> bool:
 
 def _handle_settings_post(store, runner):
     action = request.form.get('action') or ''
+    target = 'model_center.providers_page'
+    if action in ('save_mcp', 'delete_mcp', 'sync_mcp'):
+        target = 'model_center.services_page'
+    elif action in ('save_dify', 'disable_dify'):
+        target = 'model_center.dify_page'
 
     try:
         if action == 'save_provider':
@@ -399,10 +390,10 @@ def _handle_settings_post(store, runner):
                     url = parse_embed(embed_raw)
                 except ValueError as exc:
                     flash(f'Dify 嵌入地址无效：{exc}', 'error')
-                    return redirect(url_for('assistant.settings_assistant'))
+                    return redirect(url_for(target))
             if enabled and not url:
                 flash('启用 Dify 助手需要先填写嵌入地址或嵌入代码', 'error')
-                return redirect(url_for('assistant.settings_assistant'))
+                return redirect(url_for(target))
             store.set_setting('dify', {
                 'enabled': enabled,
                 'embed_url': url,
@@ -423,7 +414,7 @@ def _handle_settings_post(store, runner):
     except Exception as exc:
         flash(f'保存失败：{exc}', 'error')
 
-    return redirect(url_for('assistant.settings_assistant'))
+    return redirect(url_for(target))
 
 
 # ---------------------------------------------------------------------------

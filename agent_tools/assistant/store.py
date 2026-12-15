@@ -41,6 +41,15 @@ def _new_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+def _flag(value: Any, default: bool = True) -> int:
+    """把 JSON 布尔、表单字符串统一成 0/1（大小写不敏感）。"""
+    if value is None:
+        return 1 if default else 0
+    if isinstance(value, bool):
+        return 1 if value else 0
+    return 0 if str(value).strip().lower() in ('0', 'false', 'off', 'no', '') else 1
+
+
 def _json_loads(text: Any, default: Any) -> Any:
     if not text:
         return default
@@ -170,6 +179,21 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS web_search_providers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'tavily',
+    endpoint TEXT NOT NULL DEFAULT '',
+    api_key TEXT NOT NULL DEFAULT '',
+    max_results INTEGER NOT NULL DEFAULT 5,
+    timeout INTEGER NOT NULL DEFAULT 15,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    extra TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 
 
@@ -294,8 +318,8 @@ class AssistantStore:
         max_tokens = min(max(max_tokens, 64), 32768)
 
         api_key = data.get('api_key')
-        is_default = 1 if data.get('is_default') else 0
-        enabled = 0 if str(data.get('enabled')) in ('0', 'false', 'False', 'off') else 1
+        is_default = _flag(data.get('is_default'), False)
+        enabled = _flag(data.get('enabled'), True)
 
         now = _now()
         with self._connect() as conn:
@@ -315,7 +339,7 @@ class AssistantStore:
                        WHERE id=?""",
                     (name, kind, base_url, model, json.dumps(models, ensure_ascii=False),
                      key_value, temperature, max_tokens,
-                     1 if data.get('vision', True) else 0, enabled, is_default,
+                     _flag(data.get('vision'), True), enabled, is_default,
                      json.dumps(data.get('extra') or {}, ensure_ascii=False), now, provider_id),
                 )
             else:
@@ -326,7 +350,7 @@ class AssistantStore:
                        temperature, max_tokens, vision, enabled, is_default, extra, created_at, updated_at)
                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (provider_id, name, kind, base_url, model, json.dumps(models, ensure_ascii=False),
-                     key_value, temperature, max_tokens, 1 if data.get('vision', True) else 0,
+                     key_value, temperature, max_tokens, _flag(data.get('vision'), True),
                      enabled, is_default, json.dumps(data.get('extra') or {}, ensure_ascii=False),
                      now, now),
                 )
@@ -338,10 +362,171 @@ class AssistantStore:
         with self._connect() as conn:
             conn.execute('DELETE FROM providers WHERE id = ?', (provider_id,))
 
+    def merge_provider_extra(self, provider_id: str, patch: Dict[str, Any]) -> None:
+        """合并提供商 extra 字段（余额缓存、最近一次探测结果等）。"""
+        if not provider_id or not isinstance(patch, dict):
+            return
+        with self._connect() as conn:
+            row = conn.execute('SELECT extra FROM providers WHERE id = ?', (provider_id,)).fetchone()
+            if row is None:
+                return
+            extra = _json_loads(row['extra'], {})
+            if not isinstance(extra, dict):
+                extra = {}
+            extra.update(patch)
+            conn.execute(
+                'UPDATE providers SET extra = ?, updated_at = ? WHERE id = ?',
+                (json.dumps(extra, ensure_ascii=False), _now(), provider_id),
+            )
+
     def set_default_provider(self, provider_id: str) -> None:
         with self._connect() as conn:
             conn.execute('UPDATE providers SET is_default = 0')
             conn.execute('UPDATE providers SET is_default = 1 WHERE id = ?', (provider_id,))
+
+    # ------------------------------------------------------------------
+    # 联网搜索源
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _search_row(row: sqlite3.Row, secret_box: SecretBox, with_key: bool = False) -> Dict[str, Any]:
+        data = {
+            'id': row['id'],
+            'name': row['name'],
+            'provider': row['provider'],
+            'endpoint': row['endpoint'],
+            'max_results': row['max_results'],
+            'timeout': row['timeout'],
+            'enabled': bool(row['enabled']),
+            'is_default': bool(row['is_default']),
+            'extra': _json_loads(row['extra'], {}),
+            'created_at': row['created_at'],
+            'updated_at': row['updated_at'],
+            'has_key': bool(row['api_key']),
+        }
+        if with_key:
+            data['api_key'] = secret_box.decrypt(row['api_key'])
+        else:
+            try:
+                data['api_key_mask'] = secret_box.mask(secret_box.decrypt(row['api_key']))
+            except StoreError:
+                data['api_key_mask'] = '（无法解密）'
+        return data
+
+    def list_web_search_providers(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                'SELECT * FROM web_search_providers ORDER BY is_default DESC, created_at ASC'
+            ).fetchall()
+        return [self._search_row(r, self.secrets) for r in rows]
+
+    def get_web_search_provider(self, provider_id: str, with_key: bool = True) -> Optional[Dict[str, Any]]:
+        if not provider_id:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                'SELECT * FROM web_search_providers WHERE id = ?', (provider_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return self._search_row(row, self.secrets, with_key=with_key)
+
+    def get_default_web_search_provider(self, with_key: bool = True) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                'SELECT * FROM web_search_providers WHERE enabled = 1 '
+                'ORDER BY is_default DESC, created_at ASC LIMIT 1'
+            ).fetchone()
+        if row is None:
+            return None
+        return self._search_row(row, self.secrets, with_key=with_key)
+
+    def save_web_search_provider(self, data: Dict[str, Any], provider_id: str = '') -> Dict[str, Any]:
+        """新增/更新搜索源；``api_key`` 留空保留原值，``-`` 表示清空。"""
+        name = str(data.get('name') or '').strip()
+        provider = str(data.get('provider') or 'tavily').strip().lower()
+        if not name:
+            raise StoreError('请填写搜索源名称')
+        if provider not in ('tavily', 'bocha', 'custom'):
+            raise StoreError('不支持的搜索源类型')
+        endpoint = str(data.get('endpoint') or '').strip().rstrip('/')
+        if endpoint and not endpoint.lower().startswith(('http://', 'https://')):
+            raise StoreError('搜索端点必须以 http:// 或 https:// 开头')
+        api_key = data.get('api_key')
+        try:
+            max_results = int(data.get('max_results', 5))
+        except (TypeError, ValueError):
+            max_results = 5
+        max_results = min(max(max_results, 1), 20)
+        try:
+            timeout = int(data.get('timeout', 15))
+        except (TypeError, ValueError):
+            timeout = 15
+        timeout = min(max(timeout, 5), 60)
+        enabled = _flag(data.get('enabled'), True)
+        is_default = _flag(data.get('is_default'), False)
+        extra = data.get('extra') if isinstance(data.get('extra'), dict) else {}
+        now = _now()
+        with self._connect() as conn:
+            if provider_id:
+                row = conn.execute(
+                    'SELECT * FROM web_search_providers WHERE id = ?', (provider_id,)
+                ).fetchone()
+                if row is None:
+                    raise StoreError('搜索源不存在')
+                if api_key is None or api_key == '':
+                    key_value = row['api_key']
+                elif api_key == '-':
+                    key_value = ''
+                else:
+                    key_value = self.secrets.encrypt(str(api_key).strip())
+                conn.execute(
+                    """UPDATE web_search_providers SET name=?, provider=?, endpoint=?, api_key=?,
+                       max_results=?, timeout=?, enabled=?, is_default=?, extra=?, updated_at=?
+                       WHERE id=?""",
+                    (name, provider, endpoint, key_value, max_results, timeout,
+                     enabled, is_default, json.dumps(extra, ensure_ascii=False), now, provider_id),
+                )
+            else:
+                provider_id = _new_id()
+                key_value = self.secrets.encrypt(str(api_key).strip()) if api_key and api_key != '-' else ''
+                conn.execute(
+                    """INSERT INTO web_search_providers
+                       (id, name, provider, endpoint, api_key, max_results, timeout,
+                        enabled, is_default, extra, created_at, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (provider_id, name, provider, endpoint, key_value, max_results, timeout,
+                     enabled, is_default, json.dumps(extra, ensure_ascii=False), now, now),
+                )
+            if is_default:
+                conn.execute('UPDATE web_search_providers SET is_default = 0 WHERE id <> ?', (provider_id,))
+        return self.get_web_search_provider(provider_id, with_key=False) or {}
+
+    def delete_web_search_provider(self, provider_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute('DELETE FROM web_search_providers WHERE id = ?', (provider_id,))
+
+    def set_default_web_search_provider(self, provider_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute('UPDATE web_search_providers SET is_default = 0')
+            conn.execute('UPDATE web_search_providers SET is_default = 1 WHERE id = ?', (provider_id,))
+
+    def merge_web_search_extra(self, provider_id: str, patch: Dict[str, Any]) -> None:
+        if not provider_id or not isinstance(patch, dict):
+            return
+        with self._connect() as conn:
+            row = conn.execute(
+                'SELECT extra FROM web_search_providers WHERE id = ?', (provider_id,)
+            ).fetchone()
+            if row is None:
+                return
+            extra = _json_loads(row['extra'], {})
+            if not isinstance(extra, dict):
+                extra = {}
+            extra.update(patch)
+            conn.execute(
+                'UPDATE web_search_providers SET extra = ?, updated_at = ? WHERE id = ?',
+                (json.dumps(extra, ensure_ascii=False), _now(), provider_id),
+            )
 
     # ------------------------------------------------------------------
     # 会话
@@ -493,8 +678,8 @@ class AssistantStore:
         if not url.lower().startswith(('http://', 'https://')):
             raise StoreError('MCP 地址必须以 http:// 或 https:// 开头')
         token = data.get('token')
-        enabled = 0 if str(data.get('enabled')) in ('0', 'false', 'off') else 1
-        confirm = 0 if str(data.get('requires_confirmation')) in ('0', 'false', 'off') else 1
+        enabled = _flag(data.get('enabled'), True)
+        confirm = _flag(data.get('requires_confirmation'), True)
         now = _now()
         with self._connect() as conn:
             if server_id:

@@ -1,0 +1,48 @@
+{% extends "layout.html" %}
+
+{% block styles %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/models.css') }}">
+{% endblock %}
+
+{% block content %}
+<div class="mc-page">
+    <div class="mc-head">
+        <div>
+            <div class="mc-kicker"><i class="fas fa-list-check"></i> 模型服务 / 能力清单</div>
+            <h1>能力清单</h1>
+            <p>AI 助手与子 Agent 真正能调用的工具、技能、MCP 与联网搜索。来源不同，权限边界也不同。</p>
+        </div>
+        <div class="mc-head-actions">
+            <a class="mc-btn ghost" href="{{ url_for('agency.agents_page') }}"><i class="fas fa-sitemap"></i> Agent 中心</a>
+            <button class="mc-btn ghost" type="button" onclick="location.reload()"><i class="fas fa-rotate"></i> 刷新</button>
+        </div>
+    </div>
+
+    <div class="mc-stat-row">
+        <div class="mc-stat"><span>内置工具</span><strong>{{ tool_summary.builtin }}</strong></div>
+        <div class="mc-stat"><span>组合技能</span><strong>{{ tool_summary.skill }}</strong></div>
+        <div class="mc-stat"><span>MCP</span><strong>{{ tool_summary.mcp }}</strong></div>
+        <div class="mc-stat"><span>Agent 派单</span><strong>{{ tool_summary.agent }}</strong></div>
+        <div class="mc-stat accent"><span>联网搜索</span><strong>{{ tool_summary.web }}</strong></div>
+    </div>
+
+    <div class="mc-table-wrap">
+        <table class="mc-table">
+            <thead><tr><th>名称</th><th>来源</th><th>类型</th><th>写操作</th><th>说明</th></tr></thead>
+            <tbody>
+            {% for item in tools %}
+                <tr>
+                    <td><strong>{{ item.display_name or item.name }}</strong><small>{{ item.name }}</small></td>
+                    <td><span class="mc-tag source-{{ item.source }}">{{ item.source }}</span></td>
+                    <td>{{ item.kind }}</td>
+                    <td>{% if item.requires_confirmation %}<span class="mc-tag warn">需确认</span>{% else %}<span class="mc-muted">只读</span>{% endif %}</td>
+                    <td class="mc-desc">{{ item.description }}</td>
+                </tr>
+            {% else %}
+                <tr><td colspan="5" class="mc-muted" style="text-align:center;padding:32px">还没有可用能力，先去配置模型提供商或外部服务。</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
