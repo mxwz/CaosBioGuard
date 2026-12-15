@@ -104,6 +104,69 @@ def test_mcp_and_settings(store):
     assert store.get_setting('dify')['enabled'] is True
 
 
+def test_mcp_client_roundtrip():
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from agent_tools.assistant.mcp_client import MCPClient
+
+    seen = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length') or 0)
+            payload = json.loads(self.rfile.read(length) or b'{}')
+            method = payload.get('method')
+            headers = {'Mcp-Session-Id': 'sess-1'}
+            if method == 'initialize':
+                body = {'jsonrpc': '2.0', 'id': payload.get('id'), 'result': {
+                    'protocolVersion': '2025-06-18', 'serverInfo': {'name': 'fake'}}}
+                raw = json.dumps(body).encode('utf-8')
+                content_type = 'application/json'
+            elif method == 'tools/list':
+                seen['session'] = self.headers.get('Mcp-Session-Id')
+                body = {'jsonrpc': '2.0', 'id': payload.get('id'), 'result': {'tools': [
+                    {'name': 'echo', 'description': '回显', 'inputSchema': {'type': 'object'}}]}}
+                raw = ('data: ' + json.dumps(body, ensure_ascii=False) + '\n\n').encode('utf-8')
+                content_type = 'text/event-stream'
+            elif method == 'tools/call':
+                text = (payload.get('params') or {}).get('arguments', {}).get('text', '')
+                body = {'jsonrpc': '2.0', 'id': payload.get('id'), 'result': {'content': [
+                    {'type': 'text', 'text': 'echo:' + text}]}}
+                raw = json.dumps(body, ensure_ascii=False).encode('utf-8')
+                content_type = 'application/json'
+            else:
+                raw = b''
+                content_type = 'application/json'
+
+            self.send_response(200)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(raw)))
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = MCPClient(f'http://127.0.0.1:{server.server_address[1]}/mcp')
+        info = client.initialize()
+        assert info['serverInfo']['name'] == 'fake'
+        tools = client.list_tools()
+        assert tools[0]['name'] == 'echo'
+        assert seen['session'] == 'sess-1'
+        result = client.call_tool('echo', {'text': 'hi'})
+        assert result['text'] == 'echo:hi'
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 # ---------------------------------------------------------------------------
 # 提供商协议
 # ---------------------------------------------------------------------------
@@ -300,6 +363,18 @@ def test_tool_runner_marks_write_confirmation(runner):
 
 def test_tool_runner_unknown_tool(runner):
     assert runner.call('nope', {})['status'] == 'error'
+
+
+def test_runner_includes_mcp_tools(store):
+    server = store.save_mcp_server({'name': 'ops', 'url': 'http://127.0.0.1:9/mcp'})
+    store.save_mcp_tools(server['id'], [
+        {'name': 'echo', 'description': '回显', 'input_schema': {'type': 'object'}}])
+    tool_runner = ToolRunner(None, catalog=None, store=store)
+    tool_runner.refresh()
+    entry = tool_runner.entry('mcp_ops_echo')
+    assert entry is not None
+    assert entry['source'] == 'mcp'
+    assert entry['requires_confirmation'] is True
 
 
 # ---------------------------------------------------------------------------
