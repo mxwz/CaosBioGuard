@@ -554,10 +554,21 @@ function fillDeviceSelect(select, devices, selectedId, kind, placeholder) {
         select.disabled = true;
         return;
     }
-    select.innerHTML = devices.map((d, i) => {
-        const id = d.deviceId || '';
-        return `<option value="${escHtml(id)}" ${id === selectedId ? 'selected' : ''}>${escHtml(deviceLabel(d, i, kind))}</option>`;
-    }).join('');
+    select.innerHTML = (() => {
+        const labels = devices.map((d, i) => deviceLabel(d, i, kind));
+        const total = {};
+        labels.forEach(l => { total[l] = (total[l] || 0) + 1; });
+        const used = {};
+        return devices.map((d, i) => {
+            const id = d.deviceId || '';
+            let text = labels[i];
+            if (total[text] > 1) {
+                used[text] = (used[text] || 0) + 1;
+                text += '（' + used[text] + '）';
+            }
+            return `<option value="${escHtml(id)}" ${id === selectedId ? 'selected' : ''}>${escHtml(text)}</option>`;
+        }).join('');
+    })();
     select.disabled = devices.length < 2;
 }
 
@@ -768,6 +779,8 @@ function initFaceCapture(block) {
     };
 
     const openCamera = async (deviceId) => {
+        const openToken = (rt.openToken || 0) + 1;
+        rt.openToken = openToken;
         startBtn.disabled = true;
         setDeviceState(block, '正在打开摄像头…');
         const videoConstraint = deviceId
@@ -777,7 +790,10 @@ function initFaceCapture(block) {
             const stream = await navigator.mediaDevices.getUserMedia({video: videoConstraint, audio: false});
             const track = stream.getVideoTracks()[0];
             const actualId = (track && track.getSettings && track.getSettings().deviceId) || deviceId || '';
-            if (rt.stream) stopStream(rt);
+            const oldStream = rt.stream;
+            // 个别浏览器/虚拟设备切换时会复用同一个轨道，此时不能停旧流，否则新流也被停掉
+            const sameTrack = oldStream && track && oldStream.getTracks().indexOf(track) >= 0;
+            if (oldStream && !sameTrack) stopStream(rt);
             rt.stream = stream;
             rt.deviceId = actualId;
             rt.track = track;
@@ -793,6 +809,7 @@ function initFaceCapture(block) {
             video.play().catch(() => {});
             if (track) {
                 track.addEventListener('ended', () => {
+                    if (rt.openToken !== openToken) return;   // 旧设备的迟到事件
                     if (rt.intentional && rt.intentional.has(track)) return;   // 主动切换/关闭，不算掉线
                     if (rt.track !== track) return;   // 已被新设备替换
                     rt.stream = null;
