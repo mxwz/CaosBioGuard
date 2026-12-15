@@ -82,6 +82,7 @@ docs/*
 !docs/x2000-protocol-dump.txt
 !docs/architecture.md
 !docs/architecture-diagram.svg
+!docs/https-and-certificates.md
 # 英文版只随已入库的中文版成对入库：逐条白名单，未列入的 docs/*.md 一律不入库
 !docs/agent-deployment_en.md
 !docs/aliyun-integration_en.md
