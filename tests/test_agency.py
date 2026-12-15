@@ -124,6 +124,22 @@ def test_seed_and_crud(store):
         store.update_agent('inspection_agent', {'schedule': {'enabled': True, 'time': '25:00'}})
 
 
+def test_log_agent_is_manual_by_default(store):
+    agent = store.get_agent('log_agent')
+    assert agent['enabled'] is True
+    assert agent['schedule']['enabled'] is False
+    assert agent['settings']['hours'] == 24
+    assert agent['settings']['limit'] == 500
+
+    updated = store.update_agent('log_agent', {
+        'schedule': {'enabled': True, 'time': '21:15', 'type': 'daily'},
+        'settings': {'use_llm': False, 'hours': 48, 'limit': 800},
+    })
+    assert updated['schedule'] == {'enabled': True, 'time': '21:15', 'type': 'daily'}
+    assert updated['settings']['hours'] == 48
+    assert updated['settings']['limit'] == 800
+
+
 def test_schedule_claim_is_once_per_day(store):
     assert store.claim_schedule('inspection_agent', '2026-12-15') is True
     assert store.claim_schedule('inspection_agent', '2026-12-15') is False

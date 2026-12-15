@@ -19,7 +19,7 @@ existing tool registry and capability catalog from `agent_tools/agents/`.
 | --- | --- | --- |
 | Main agent | Understand, route, summarize | — |
 | Inspection agent | Health, devices, denied access, attendance and logs → report + push | Daily 08:30 |
-| Log agent | Error/warning aggregation, noisy modules, troubleshooting order | Off |
+| Log agent | Error/warning aggregation, noisy modules, troubleshooting order | Off (custom time) |
 | Query agent | Attendance, access, statistics, system/admin logs | — |
 | Device agent | Device list, details and online check | — |
 | Face library agent | List/add/delete faces (writes require confirmation) | — |
@@ -47,15 +47,20 @@ Push modes: abnormal only (default), always, or never.
 
 ## Log analysis
 
-- Reads the last 24 hours (configurable), up to 500 system logs.
+- **Disabled by default.** It runs only when triggered manually, from the logs page or by the assistant. Enable
+  the daily schedule in the Agent Center and set any `HH:MM` if you want automatic analysis.
+- Reads the last 24 hours (configurable 1–720) up to 500 system logs (configurable 50–2000).
 - Reports ERROR/WARNING counts, error ratio, noisy modules, repeated messages and troubleshooting advice.
 - `critical` when ERROR ≥ 20, or sample ≥ 20 with an error ratio ≥ 25%; `warning` when any ERROR exists.
+- Disabling the schedule does not block the conversation: the assistant and main agent can still call
+  `query_system_logs` directly.
 
 ## Configuration and dispatch
 
 Each agent exposes capability boundaries, an optional model provider (configured in **Settings → Model
-services**), a daily schedule, push mode, LLM polishing toggle and an enable switch. Tool-only agents do not
-need a model.
+services**), a daily schedule with a custom `HH:MM`, push mode, LLM polishing toggle and an enable switch.
+Tool-only agents do not need a model. The log agent also exposes its analysis window and log limit; its schedule
+is off by default.
 
 Dispatch modes:
 

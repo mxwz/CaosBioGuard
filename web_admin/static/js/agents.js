@@ -400,9 +400,13 @@
         fillModelSelect(item.model_provider_id || '');
         renderCapabilityPicker(item.capabilities || []);
         const showInspection = item.id === 'inspection_agent';
-        const showLlm = showInspection || item.id === 'log_agent';
+        const showLog = item.id === 'log_agent';
+        const showLlm = showInspection || showLog;
         $('#inspectionSettings').classList.toggle('d-none', !showLlm);
         $('#pushModeWrap').classList.toggle('d-none', !showInspection);
+        $('#logSettings').classList.toggle('d-none', !showLog);
+        $('#editLogHours').value = settings.hours || 24;
+        $('#editLogLimit').value = settings.limit || 500;
         $('#agentDelete').classList.toggle('d-none', !!item.builtin);
         $('#agentFormError').classList.add('d-none');
         agentModal().show();
@@ -420,9 +424,12 @@
         $('#editScheduleTime').value = '08:30';
         $('#editPushMode').value = 'abnormal';
         $('#editUseLlm').checked = false;
+        $('#editLogHours').value = 24;
+        $('#editLogLimit').value = 500;
         fillModelSelect('');
         renderCapabilityPicker([]);
         $('#inspectionSettings').classList.add('d-none');
+        $('#logSettings').classList.add('d-none');
         $('#agentDelete').classList.add('d-none');
         $('#agentFormError').classList.add('d-none');
         agentModal().show();
@@ -436,6 +443,12 @@
         }
         if (editingId === 'inspection_agent') {
             settings.push_mode = $('#editPushMode').value;
+        }
+        if (editingId === 'log_agent') {
+            const hours = Number($('#editLogHours').value || 24);
+            const limit = Number($('#editLogLimit').value || 500);
+            settings.hours = Math.max(1, Math.min(720, hours || 24));
+            settings.limit = Math.max(50, Math.min(2000, limit || 500));
         }
         return settings;
     }

@@ -153,6 +153,19 @@
                                 <option value="never">只存档不推送</option>
                             </select>
                         </div>
+                        <div class="row g-2 mt-1 d-none" id="logSettings">
+                            <div class="col-6">
+                                <label class="form-label" for="editLogHours">分析最近（小时）</label>
+                                <input type="number" class="form-control" id="editLogHours" min="1" max="720" value="24">
+                            </div>
+                            <div class="col-6">
+                                <label class="form-label" for="editLogLimit">最多读取条数</label>
+                                <input type="number" class="form-control" id="editLogLimit" min="50" max="2000" value="500">
+                            </div>
+                            <div class="col-12">
+                                <div class="form-text">定时默认关闭；关闭后仍可在对话里让 Agent 查询日志。</div>
+                            </div>
+                        </div>
                         <div class="form-check form-switch mt-2">
                             <input class="form-check-input" type="checkbox" id="editUseLlm">
                             <label class="form-check-label" for="editUseLlm">用模型润色日报 / 日志分析</label>
