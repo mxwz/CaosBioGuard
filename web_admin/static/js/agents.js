@@ -114,6 +114,12 @@
         if (caps.length > 4) {
             tags.push('<span class="agent-tag">+' + (caps.length - 4) + '</span>');
         }
+        const loopOn = ((item.settings || {}).loop || {}).enabled !== false;
+        const fixed = item.id === 'inspection_agent' || item.id === 'log_agent'
+            || item.role === 'orchestrator';
+        if (loopOn && !fixed) {
+            tags.unshift('<span class="agent-tag role">多轮</span>');
+        }
         if (!tags.length) {
             tags.push('<span class="agent-tag">全部能力</span>');
         }
@@ -395,8 +401,13 @@
         $('#editScheduleEnabled').checked = !!(item.schedule && item.schedule.enabled);
         $('#editScheduleTime').value = (item.schedule && item.schedule.time) || '08:30';
         const settings = item.settings || {};
+        const loop = settings.loop || {};
         $('#editPushMode').value = settings.push_mode || 'abnormal';
         $('#editUseLlm').checked = settings.use_llm !== false;
+        $('#editLoopEnabled').checked = loop.enabled !== false;
+        $('#editLoopRounds').value = loop.max_rounds || 4;
+        $('#editLoopCalls').value = loop.max_tool_calls || 12;
+        $('#editLoopTimeout').value = loop.timeout_seconds || 90;
         fillModelSelect(item.model_provider_id || '');
         renderCapabilityPicker(item.capabilities || []);
         const showInspection = item.id === 'inspection_agent';
@@ -405,6 +416,7 @@
         $('#inspectionSettings').classList.toggle('d-none', !showLlm);
         $('#pushModeWrap').classList.toggle('d-none', !showInspection);
         $('#logSettings').classList.toggle('d-none', !showLog);
+        $('#loopSettings').classList.toggle('d-none', showLlm || item.id === 'orchestrator');
         $('#editLogHours').value = settings.hours || 24;
         $('#editLogLimit').value = settings.limit || 500;
         $('#agentDelete').classList.toggle('d-none', !!item.builtin);
@@ -424,12 +436,17 @@
         $('#editScheduleTime').value = '08:30';
         $('#editPushMode').value = 'abnormal';
         $('#editUseLlm').checked = false;
+        $('#editLoopEnabled').checked = true;
+        $('#editLoopRounds').value = 4;
+        $('#editLoopCalls').value = 12;
+        $('#editLoopTimeout').value = 90;
         $('#editLogHours').value = 24;
         $('#editLogLimit').value = 500;
         fillModelSelect('');
         renderCapabilityPicker([]);
         $('#inspectionSettings').classList.add('d-none');
         $('#logSettings').classList.add('d-none');
+        $('#loopSettings').classList.remove('d-none');
         $('#agentDelete').classList.add('d-none');
         $('#agentFormError').classList.add('d-none');
         agentModal().show();
@@ -449,6 +466,18 @@
             const limit = Number($('#editLogLimit').value || 500);
             settings.hours = Math.max(1, Math.min(720, hours || 24));
             settings.limit = Math.max(50, Math.min(2000, limit || 500));
+        }
+        const isFixed = editingId === 'inspection_agent' || editingId === 'log_agent';
+        if (!isFixed && editingId !== 'orchestrator') {
+            const rounds = Number($('#editLoopRounds').value || 4);
+            const calls = Number($('#editLoopCalls').value || 12);
+            const timeout = Number($('#editLoopTimeout').value || 90);
+            settings.loop = {
+                enabled: $('#editLoopEnabled').checked,
+                max_rounds: Math.max(1, Math.min(12, rounds || 4)),
+                max_tool_calls: Math.max(1, Math.min(60, calls || 12)),
+                timeout_seconds: Math.max(10, Math.min(600, timeout || 90)),
+            };
         }
         return settings;
     }
@@ -617,15 +646,32 @@
             showLoading('主 Agent 正在派单');
             try {
                 const result = await api('/api/agents/dispatch', {
-                    method: 'POST', body: {goal: goal, agent_id: agentId},
+                    method: 'POST', body: {
+                        goal: goal,
+                        agent_id: agentId,
+                        parallel: $('#dispatchParallel').checked,
+                    },
                 });
                 let output = result.output || '';
                 if (!output && result.data) output = JSON.stringify(result.data, null, 2);
                 if (!output && result.error) output = result.error;
+                let approve = null;
+                if (result.status === 'pending_confirmation' && result.pending_agent) {
+                    approve = async function () {
+                        resultModal().hide();
+                        await runAgent(result.pending_agent, {
+                            goal: goal,
+                            confirmed: true,
+                            intent: (result.pending || {}).intent || '',
+                            arguments: (result.pending || {}).arguments || {},
+                        });
+                    };
+                }
                 showResult({
                     title: '派单结果',
                     meta: resultMeta(result),
                     output: output || '（没有返回内容）',
+                    approve,
                     isError: result.status === 'error',
                 });
                 await load();

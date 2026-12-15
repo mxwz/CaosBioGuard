@@ -189,6 +189,55 @@ def test_dispatch_rules_and_generic(service):
     assert pending['pending']['intent'] == 'set_config'
 
 
+def test_dispatch_can_plan_multiple_agents(service):
+    result = service.dispatch('巡检并分析最近 24 小时日志')
+    assert result['status'] == 'ok'
+    assert [step['agent_id'] for step in result['steps']] == [
+        'inspection_agent', 'log_agent',
+    ]
+    assert '主 Agent 编排结果' in result['output']
+
+
+def test_generic_agent_uses_loop_when_provider(service, monkeypatch):
+    class FakeLoop:
+        def __init__(self, runner, provider, **kwargs):
+            self.kwargs = kwargs
+
+        def run(self, system_prompt, goal, allowed, confirmed=False, actor=''):
+            assert 'device_agent'  # 只验证调用链，具体工具由 AgentLoop 单测覆盖
+            assert allowed == ['query_devices', 'query_device_details', 'device_fleet_status']
+            return {
+                'status': 'ok', 'output': '设备正常', 'summary': '完成',
+                'data': {'rounds': 2, 'tool_calls': 1, 'trace': []},
+            }
+
+    service.runner = object()
+    monkeypatch.setattr(service, '_provider_for', lambda definition: {
+        'id': 'p1', 'name': 'fake', 'kind': 'openai',
+        'base_url': 'http://127.0.0.1:1/v1', 'model': 'fake', 'api_key': 'x',
+    })
+    monkeypatch.setattr('agent_tools.agency.service.AgentLoop', FakeLoop)
+    result = service.run('device_agent', goal='检查设备在线状态', trigger='test')
+    assert result['status'] == 'ok'
+    assert result['mode'] == 'loop'
+    assert result['output'] == '设备正常'
+
+
+def test_loop_config_defaults_and_clamps(service):
+    agent = service.store.get_agent('device_agent')
+    config = service._loop_config(agent)
+    assert config == {'enabled': True, 'max_rounds': 4, 'max_tool_calls': 12,
+                      'timeout_seconds': 90}
+
+    updated = service.store.update_agent('device_agent', {
+        'settings': {'loop': {'enabled': False, 'max_rounds': 99,
+                              'max_tool_calls': 0, 'timeout_seconds': 1}},
+    })
+    config = service._loop_config(updated)
+    assert config == {'enabled': False, 'max_rounds': 12, 'max_tool_calls': 1,
+                      'timeout_seconds': 10}
+
+
 def test_scheduler_tick_fires_once(service):
     service.update_agent('inspection_agent', {
         'schedule': {'enabled': True, 'time': '00:00', 'type': 'daily'},

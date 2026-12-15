@@ -11,7 +11,7 @@
             <span class="agent-brand-icon"><i class="fas fa-sitemap"></i></span>
             <div>
                 <strong>Agent 中心</strong>
-                <small>主 Agent 负责派单，子 Agent 各司其职；巡检日报、日志分析可直接定时执行</small>
+                <small>主 Agent 拆解并汇总，子 Agent 可多轮调用工具；巡检日报、日志分析可直接定时执行</small>
             </div>
         </div>
         <div class="agent-topbar-actions">
@@ -44,6 +44,10 @@
                 </select>
                 <input type="text" class="form-control" id="dispatchGoal"
                        placeholder="例如：生成今天的巡检日报并推送；或分析最近 24 小时日志">
+                <label class="dispatch-parallel" title="仅当拆出的子 Agent 都是只读能力时并行">
+                    <input class="form-check-input" type="checkbox" id="dispatchParallel">
+                    <span>并行只读</span>
+                </label>
                 <button type="submit" class="btn btn-primary" id="dispatchBtn">
                     <i class="fas fa-paper-plane"></i> 派单
                 </button>
@@ -169,6 +173,32 @@
                         <div class="form-check form-switch mt-2">
                             <input class="form-check-input" type="checkbox" id="editUseLlm">
                             <label class="form-check-label" for="editUseLlm">用模型润色日报 / 日志分析</label>
+                        </div>
+                    </div>
+                    <div class="col-12 d-none" id="loopSettings">
+                        <div class="d-flex justify-content-between align-items-center">
+                            <label class="form-label mb-0">多轮执行</label>
+                            <div class="form-check form-switch mb-0">
+                                <input class="form-check-input" type="checkbox" id="editLoopEnabled">
+                                <label class="form-check-label" for="editLoopEnabled">允许反复思考与调用工具</label>
+                            </div>
+                        </div>
+                        <div class="row g-2 mt-1">
+                            <div class="col-md-4">
+                                <label class="form-label" for="editLoopRounds">最大思考轮数</label>
+                                <input type="number" class="form-control" id="editLoopRounds" min="1" max="12" value="4">
+                            </div>
+                            <div class="col-md-4">
+                                <label class="form-label" for="editLoopCalls">最多工具调用</label>
+                                <input type="number" class="form-control" id="editLoopCalls" min="1" max="60" value="12">
+                            </div>
+                            <div class="col-md-4">
+                                <label class="form-label" for="editLoopTimeout">超时（秒）</label>
+                                <input type="number" class="form-control" id="editLoopTimeout" min="10" max="600" value="90">
+                            </div>
+                            <div class="col-12">
+                                <div class="form-text">开启后模型可根据结果继续调用其他能力；写操作仍会停下等确认。</div>
+                            </div>
                         </div>
                     </div>
                     <div class="col-12">

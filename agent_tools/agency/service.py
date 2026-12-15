@@ -8,11 +8,13 @@ import re
 import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from agent_tools.agents.capabilities import CapabilityError, ConfirmationRequired
 
+from .loop import AgentLoop
 from .store import AgencyStore
 
 logger = logging.getLogger('agency')
@@ -49,6 +51,7 @@ class AgencyService:
         self.base_dir = base_dir
         self.assistant_store = assistant_store
         self.notify_factory = notify_factory
+        self.runner = None
         self._stop = threading.Event()
         self._scheduler_thread: Optional[threading.Thread] = None
         self._scheduled_running: set = set()
@@ -59,6 +62,10 @@ class AgencyService:
     # ------------------------------------------------------------------
     def attach_providers(self, assistant_store: Any) -> None:
         self.assistant_store = assistant_store
+
+    def attach_runner(self, runner: Any) -> None:
+        """复用 AI 助手的工具目录，让子 Agent 循环与对话调用同一套能力。"""
+        self.runner = runner
 
     def start_scheduler(self) -> None:
         if os.environ.get('CAOS_DISABLE_AGENT_SCHEDULER', '').lower() in ('1', 'true', 'yes'):
@@ -215,22 +222,268 @@ class AgencyService:
         return result
 
     def dispatch(self, goal: str, agent_id: str = '',
-                 arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """主 Agent 派单：显式指定优先，其次关键词规则，最后让模型选。"""
-        text = str(goal or '')
-        if not agent_id:
-            agent_id = self._rule_pick(text)
-        if not agent_id:
-            agent_id = self._llm_pick(text)
-        if not agent_id:
+                 arguments: Optional[Dict[str, Any]] = None,
+                 parallel: bool = False) -> Dict[str, Any]:
+        """主 Agent 派单：显式指定执行一个；否则规划 1-3 个子 Agent 并汇总。"""
+        args = dict(arguments or {})
+        if agent_id:
+            result = self.run(agent_id, goal=goal, arguments=args, trigger='dispatch')
+            result['dispatched_to'] = agent_id
+            return result
+
+        steps = self._plan_steps(goal)
+        if not steps:
             return {
                 'status': 'error',
                 'error': '没有匹配到合适的 Agent，请显式选择或换一种说法',
                 'agents': self.roster(),
             }
-        result = self.run(agent_id, goal=goal, arguments=arguments, trigger='dispatch')
-        result['dispatched_to'] = agent_id
+        if len(steps) == 1:
+            result = self.run(
+                steps[0]['agent_id'], goal=steps[0].get('goal') or goal,
+                arguments=args, trigger='dispatch',
+            )
+            result['dispatched_to'] = steps[0]['agent_id']
+            result['steps'] = [self._step_record(steps[0], result)]
+            if result.get('status') == 'pending_confirmation':
+                result['pending_agent'] = steps[0]['agent_id']
+            return result
+
+        return self._run_steps(goal, steps, args, parallel=parallel)
+
+    # ------------------------------------------------------------------
+    # 主 Agent 编排
+    # ------------------------------------------------------------------
+    def _plan_steps(self, goal: str) -> List[Dict[str, str]]:
+        rule_steps = self._rule_steps(goal)
+        if rule_steps:
+            return rule_steps
+        llm_steps = self._llm_plan(goal)
+        if llm_steps:
+            return llm_steps
+        picked = self._llm_pick(goal)
+        return [{'agent_id': picked, 'goal': goal}] if picked else []
+
+    def _rule_steps(self, goal: str) -> List[Dict[str, str]]:
+        text = str(goal or '')
+        picks: List[str] = []
+
+        def add(agent_id: str) -> None:
+            if not agent_id or agent_id in picks:
+                return
+            target = self.store.get_agent(agent_id)
+            if target and target.get('enabled'):
+                picks.append(agent_id)
+
+        if '考勤日报' in text:
+            add('skill_agent')
+        elif any(word in text for word in ('考勤', '通行', '门禁')):
+            add('query_agent')
+        if '健康总览' in text:
+            add('skill_agent')
+        elif any(word in text for word in ('健康', '同步', '对账')):
+            add('system_agent')
+        if '巡检' in text or ('日报' in text and '考勤日报' not in text):
+            add('inspection_agent')
+        if '日志' in text and any(word in text for word in ('分析', '异常', '排查', '错误', '告警')):
+            add('log_agent')
+        if '设备' in text or '在线' in text:
+            add('device_agent')
+        if '人脸' in text:
+            add('face_library_agent')
+        if '配置' in text or '白名单' in text:
+            add('config_agent')
+        return [{'agent_id': item, 'goal': text} for item in picks[:3]]
+
+    def _llm_plan(self, goal: str) -> List[Dict[str, str]]:
+        if not goal or self.assistant_store is None:
+            return []
+        try:
+            provider = self._provider_for({})
+            if not provider:
+                return []
+            from agent_tools.assistant.providers import ProviderClient
+            client = ProviderClient(provider)
+            roster = '\n'.join(
+                f"- {item['id']}: {item['display_name']} — {item['description']}"
+                for item in self.roster() if item['role'] != 'orchestrator'
+            )
+            prompt = (
+                '你是任务路由器。把用户请求拆成 1-3 个可独立执行的子任务，'
+                '从下面的 Agent 中选择执行者。只输出 JSON：'
+                '{"steps":[{"agent_id":"...","goal":"..."}]}。'
+                '简单任务只输出一个步骤；无法判断时输出 {"steps":[]}。\n\n'
+                f'可选 Agent：\n{roster}\n\n用户请求：{goal}'
+            )
+            answer = client.complete('你是严谨的任务路由器，只输出 JSON。',
+                                     [{'role': 'user', 'content': prompt}], max_tokens=300)
+            text = (answer or {}).get('text') or ''
+            match = re.search(r'\{.*\}', text, re.S)
+            if not match:
+                return []
+            data = json.loads(match.group(0))
+            steps: List[Dict[str, str]] = []
+            seen = set()
+            for item in (data.get('steps') or [])[:3]:
+                target_id = str(item.get('agent_id') or '').strip()
+                if not target_id or target_id in seen:
+                    continue
+                target = self.store.get_agent(target_id)
+                if not target or not target.get('enabled') or target.get('role') == 'orchestrator':
+                    continue
+                seen.add(target_id)
+                steps.append({
+                    'agent_id': target_id,
+                    'goal': str(item.get('goal') or goal).strip(),
+                })
+            return steps
+        except Exception:
+            logger.warning('主 Agent 规划失败，退回单 Agent 路由', exc_info=True)
+            return []
+
+    def _run_steps(self, goal: str, steps: List[Dict[str, str]],
+                   arguments: Dict[str, Any], parallel: bool = False) -> Dict[str, Any]:
+        readonly = all(self._is_readonly(step['agent_id']) for step in steps)
+        use_parallel = bool(parallel and readonly and len(steps) > 1)
+        results: List[Dict[str, Any]] = []
+
+        if use_parallel:
+            with ThreadPoolExecutor(max_workers=min(3, len(steps))) as pool:
+                futures = [
+                    pool.submit(
+                        self.run, step['agent_id'], step.get('goal') or goal,
+                        arguments, 'dispatch',
+                    )
+                    for step in steps
+                ]
+                for future in futures:
+                    try:
+                        results.append(future.result())
+                    except Exception as exc:
+                        logger.exception('并行子 Agent 执行失败')
+                        results.append({'status': 'error', 'error': str(exc)})
+        else:
+            for step in steps:
+                try:
+                    result = self.run(
+                        step['agent_id'], goal=step.get('goal') or goal,
+                        arguments=arguments, trigger='dispatch',
+                    )
+                except Exception as exc:
+                    logger.exception('子 Agent 执行失败')
+                    result = {'status': 'error', 'error': str(exc)}
+                results.append(result)
+                if result.get('status') == 'pending_confirmation':
+                    break
+
+        records = [
+            self._step_record(step, result)
+            for step, result in zip(steps, results)
+        ]
+        pending = next(
+            (result for result in results if result.get('status') == 'pending_confirmation'),
+            None,
+        )
+        statuses = [result.get('status') for result in results]
+        if pending:
+            status = 'pending_confirmation'
+        elif any(item in ('ok', 'exists') for item in statuses):
+            status = 'ok'
+        else:
+            status = 'error'
+        output = self._render_steps(goal, records, status)
+        synthesis = self._synthesize_steps(goal, records, status)
+        if synthesis:
+            output = f'## 综合结论\n\n{synthesis}\n\n---\n\n{output}'
+        summary = f'主 Agent 已编排 {len(records)} 个子 Agent：' + '、'.join(
+            record['display_name'] for record in records
+        )
+        result: Dict[str, Any] = {
+            'status': status,
+            'summary': summary,
+            'output': output,
+            'steps': records,
+            'data': {'goal': goal, 'steps': records, 'parallel': use_parallel},
+        }
+        if pending:
+            result['pending'] = pending.get('pending') or {}
+            result['pending_agent'] = pending.get('agent', {}).get('id') or ''
         return result
+
+    def _step_record(self, step: Dict[str, str], result: Dict[str, Any]) -> Dict[str, Any]:
+        agent = result.get('agent') or self._agent_ref(
+            self.store.get_agent(step['agent_id']) or {'id': step['agent_id'], 'display_name': step['agent_id']}
+        )
+        output = result.get('output') or ''
+        if not output and result.get('data') is not None:
+            output = json.dumps(result['data'], ensure_ascii=False, indent=2, default=str)
+        return {
+            'agent_id': step['agent_id'],
+            'display_name': agent.get('display_name') or step['agent_id'],
+            'goal': step.get('goal') or '',
+            'status': result.get('status') or 'error',
+            'summary': result.get('summary') or '',
+            'error': result.get('error') or '',
+            'output': output[:12000],
+            'run_id': result.get('run_id') or '',
+        }
+
+    @staticmethod
+    def _render_steps(goal: str, records: List[Dict[str, Any]], status: str) -> str:
+        lines = ['# 主 Agent 编排结果', '', f'**任务**：{goal}', '']
+        for index, record in enumerate(records, 1):
+            lines.append(f"## {index}. {record['display_name']}")
+            lines.append(f"- 状态：{record['status']}")
+            if record.get('summary'):
+                lines.append(f"- 摘要：{record['summary']}")
+            if record.get('error'):
+                lines.append(f"- 错误：{record['error']}")
+            if record.get('output'):
+                lines.append('')
+                lines.append(record['output'])
+            lines.append('')
+        if status == 'pending_confirmation':
+            lines.append('> 有子 Agent 需要写操作确认，确认后可继续执行。')
+        return '\n'.join(lines).strip()
+
+    def _synthesize_steps(self, goal: str, records: List[Dict[str, Any]], status: str) -> str:
+        if len(records) < 2 or status != 'ok' or self.assistant_store is None:
+            return ''
+        provider = self._provider_for({})
+        if not provider:
+            return ''
+        parts = []
+        for record in records:
+            output = str(record.get('output') or '')[:4000]
+            parts.append(
+                f"### {record['display_name']}\n"
+                f"状态：{record['status']}\n摘要：{record.get('summary') or ''}\n{output}"
+            )
+        prompt = (
+            '请根据下面各子 Agent 的执行结果，写一段中文综合结论，供运维值班人员快速阅读。\n'
+            '要求：只依据给定结果，不编造数字；先给总体判断，再列需要处理的事项；'
+            '不要重复原文全文，不要输出代码围栏，控制在 400 字以内。\n\n'
+            f'原始任务：{goal}\n\n' + '\n\n'.join(parts)
+        )
+        try:
+            from agent_tools.assistant.providers import ProviderClient
+            client = ProviderClient(provider)
+            answer = client.complete('你是严谨的运维汇总助手。', [{'role': 'user', 'content': prompt}],
+                                     max_tokens=900)
+            return str((answer or {}).get('text') or '').strip()
+        except Exception:
+            logger.warning('主 Agent 汇总失败，保留分节结果', exc_info=True)
+            return ''
+
+    def _is_readonly(self, agent_id: str) -> bool:
+        agent = self.store.get_agent(agent_id) or {}
+        caps = list(agent.get('capabilities') or [])
+        if not caps or self.runner is None:
+            return not caps
+        try:
+            return not any(self.runner.requires_confirmation(name) for name in caps)
+        except Exception:
+            return False
 
     def _rule_pick(self, goal: str) -> str:
         text = goal or ''
@@ -292,6 +545,11 @@ class AgencyService:
         return self._run_generic(definition, goal, args, confirmed, intent)
 
     def _run_orchestrator(self, definition, goal, args, confirmed, intent) -> Dict[str, Any]:
+        if goal and not intent:
+            plan = (definition.get('settings') or {}).get('plan') or {}
+            result = self.dispatch(goal, arguments=args, parallel=bool(plan.get('parallel')))
+            result['agent'] = self._agent_ref(definition)
+            return result
         result = self.system.frontstage.submit(
             goal=goal, intent=intent, arguments=args, confirmed=confirmed,
             sender='agency',
@@ -319,6 +577,74 @@ class AgencyService:
         }
 
     def _run_generic(self, definition, goal, args, confirmed, intent) -> Dict[str, Any]:
+        """通用子 Agent：有模型时走多轮工具循环，否则退回单次能力调用。"""
+        # 用户已经点过确认时，直接执行被确认的写能力，避免模型再次“只说不做”
+        if confirmed and intent and self.runner is not None:
+            try:
+                if self.runner.requires_confirmation(intent):
+                    return self._run_single(definition, goal, args, confirmed, intent)
+            except Exception:
+                pass
+        loop = self._loop_config(definition)
+        if loop['enabled'] and goal and self.runner is not None:
+            provider = self._provider_for(definition)
+            if provider:
+                return self._run_generic_loop(
+                    definition, goal, args, confirmed, intent, provider, loop,
+                )
+        return self._run_single(definition, goal, args, confirmed, intent)
+
+    def _run_generic_loop(self, definition, goal, args, confirmed, intent,
+                          provider, loop) -> Dict[str, Any]:
+        capabilities = list(definition.get('capabilities') or [])
+        allowed = [intent] if intent else capabilities
+        if intent and capabilities and intent not in capabilities:
+            return {'status': 'error', 'error': f'{definition["display_name"]} 不允许执行 {intent}'}
+        if not allowed:
+            return {
+                'status': 'error',
+                'error': '这个 Agent 还没有配置能力边界，请先在 Agent 中心勾选工具',
+            }
+
+        agent_id = definition['id']
+        persona = str(definition.get('persona') or '').strip()
+        persona = persona or f'你是 {definition.get("display_name") or agent_id}，负责执行分配给你的任务。'
+        tools_text = '\n'.join(f'- {name}' for name in allowed)
+        system_prompt = (
+            f'{persona}\n\n'
+            '你是 Caos BioGuard 的专职子 Agent，可以连续调用工具完成任务。\n'
+            '工作方式：\n'
+            '1. 先判断是否需要数据；需要就调用工具，不要凭印象编造系统状态。\n'
+            '2. 拿到工具结果后继续判断，必要时再调用其他工具；不要一次把所有工具都调完。\n'
+            '3. 写操作会返回待确认；未确认前不要声称已经执行。\n'
+            f'4. 最多思考 {loop["max_rounds"]} 轮、调用 {loop["max_tool_calls"]} 次工具，'
+            '接近上限时先汇总已有结果。\n'
+            '5. 最终用中文回答：先结论，再证据，再建议；不要输出代码围栏。\n\n'
+            f'可用能力（只能调用这些）：\n{tools_text}\n\n'
+            f'当前时间：{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}'
+        )
+        if args:
+            system_prompt += f'\n初始参数：{json.dumps(args, ensure_ascii=False, default=str)}'
+
+        try:
+            engine = AgentLoop(
+                self.runner, provider,
+                max_rounds=loop['max_rounds'],
+                max_tool_calls=loop['max_tool_calls'],
+                timeout_seconds=loop['timeout_seconds'],
+            )
+            result = engine.run(system_prompt, goal, allowed, confirmed=confirmed, actor='agency')
+        except Exception as exc:
+            logger.exception('Agent %s 多轮执行失败', agent_id)
+            return {'status': 'error', 'error': str(exc)}
+
+        result['agent'] = self._agent_ref(definition)
+        result['mode'] = 'loop'
+        if result.get('status') == 'ok':
+            result['summary'] = result.get('summary') or f'{definition["display_name"]} 已完成'
+        return result
+
+    def _run_single(self, definition, goal, args, confirmed, intent) -> Dict[str, Any]:
         intents = list(definition.get('intents') or [])
         capability = intent
         if not capability:
@@ -367,6 +693,36 @@ class AgencyService:
             'summary': f'{definition["display_name"]} 已执行 {capability}',
             'output': json.dumps(data, ensure_ascii=False, indent=2, default=str),
         }
+
+    @staticmethod
+    def _loop_config(definition: Dict[str, Any]) -> Dict[str, Any]:
+        settings = definition.get('settings') or {}
+        raw = settings.get('loop') if isinstance(settings.get('loop'), dict) else {}
+        return {
+            'enabled': bool(raw.get('enabled', True)),
+            'max_rounds': max(1, min(12, _as_int(raw.get('max_rounds'), 4))),
+            'max_tool_calls': max(1, min(60, _as_int(raw.get('max_tool_calls'), 12))),
+            'timeout_seconds': max(10, min(600, _as_int(raw.get('timeout_seconds'), 90))),
+        }
+
+    def _provider_for(self, definition: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if self.assistant_store is None:
+            return None
+        provider = None
+        provider_id = str(definition.get('model_provider_id') or '').strip()
+        if provider_id:
+            try:
+                provider = self.assistant_store.get_provider(provider_id, with_key=True)
+            except Exception:
+                provider = None
+            if provider and not provider.get('enabled'):
+                provider = None
+        if provider is None:
+            try:
+                provider = self.assistant_store.get_default_provider()
+            except Exception:
+                provider = None
+        return provider
 
     # ------------------------------------------------------------------
     # 巡检日报 Agent

@@ -57,18 +57,27 @@ Push modes: abnormal only (default), always, or never.
 
 ## Configuration and dispatch
 
-Each agent exposes capability boundaries, an optional model provider (configured in **Settings → Model
-services**), a daily schedule with a custom `HH:MM`, push mode, LLM polishing toggle and an enable switch.
-Tool-only agents do not need a model. The log agent also exposes its analysis window and log limit; its schedule
-is off by default.
+Each generic sub-agent exposes:
+
+- **Capability boundary** — the tools/skills it may call.
+- **Multi-round execution** — on by default for generic sub-agents. Configure max thinking rounds (1–12), max
+  tool calls (1–60) and timeout (10–600 s). The model can inspect a result and call another capability before
+  answering; when a limit is reached it summarizes what it has. Inspection and log agents keep their fixed
+  pipelines and do not show this option.
+- **Optional model provider** — configured in **Settings → Model services**. Tool-only agents do not need one.
+- **Daily schedule**, push mode, LLM polishing toggle and enable switch. The log agent also exposes its analysis
+  window and log limit; its schedule is off by default.
 
 Dispatch modes:
 
-1. Automatic: keyword rules first, then the default model picks from the roster when rules miss.
-2. Explicit: choose the target agent in the dispatch console.
+1. Automatic: keyword rules split the request into 1–3 sub-tasks (for example “inspect and analyze logs” becomes
+   inspection + log agents), then a model planner is used when rules miss. Results run in order and are
+   summarized. Tick **parallel read-only** to run the selected read-only agents concurrently.
+2. Explicit: choose one target agent in the dispatch console.
 
-All writes still return `pending_confirmation`; nothing executes until the operator approves it in the page or
-the assistant. Successful runs are written to `admin_logs`.
+All writes still return `pending_confirmation`; the multi-round loop stops when it reaches a write and nothing
+executes until the operator approves it in the page or the assistant. Successful runs are written to
+`admin_logs`.
 
 ## Storage and APIs
 
@@ -88,7 +97,7 @@ Admin-only endpoints:
 | DELETE | `/api/agents/<id>` | Delete a custom agent |
 | POST | `/api/agents/<id>/toggle` | Enable/disable |
 | POST | `/api/agents/<id>/run` | Run with `goal`/`intent`/`arguments`/`confirmed`/`force` |
-| POST | `/api/agents/dispatch` | Main-agent dispatch |
+| POST | `/api/agents/dispatch` | Main-agent dispatch (`goal`, optional `agent_id`, optional `parallel`) |
 | GET | `/api/agents/runs` | Run history (without large outputs) |
 | GET | `/api/agents/runs/<run_id>` | Full run detail |
 

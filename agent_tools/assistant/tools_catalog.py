@@ -215,9 +215,14 @@ class ToolRunner:
             self.refresh()
 
     # ------------------------------------------------------------------
-    def specs(self) -> List[Dict[str, Any]]:
-        """OpenAI function-calling 工具清单。"""
+    def specs(self, names: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """OpenAI function-calling 工具清单。
+
+        ``names`` 用于子 Agent 的能力边界：只暴露允许调用的工具，避免模型
+        在循环里越界调用未授权能力。
+        """
         self.ensure()
+        allowed = {str(name) for name in (names or []) if str(name).strip()} or None
         return [
             {
                 'type': 'function',
@@ -228,6 +233,7 @@ class ToolRunner:
                 },
             }
             for entry in self._entries.values()
+            if allowed is None or entry['name'] in allowed
         ]
 
     def catalog(self) -> List[Dict[str, Any]]:

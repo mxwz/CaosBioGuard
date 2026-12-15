@@ -295,6 +295,7 @@ _assistant_bp, _assistant_store, _assistant_service = build_assistant(
 )
 app.register_blueprint(_assistant_bp)
 _agency_service.attach_providers(_assistant_store)
+_agency_service.attach_runner(_assistant_service.runner)
 atexit.register(_agency_service.shutdown)
 # LS showed config.ini in arcface root AND sideUI/config.ini?
 # LS showed:

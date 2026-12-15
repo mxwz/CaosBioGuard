@@ -419,6 +419,24 @@ def test_tool_runner_unknown_tool(runner):
     assert runner.call('nope', {})['status'] == 'error'
 
 
+def test_tool_runner_specs_can_be_scoped(runner):
+    names = [item['function']['name'] for item in runner.specs(['query_devices'])]
+    assert names == ['query_devices']
+    assert len(runner.specs()) > len(names)
+
+
+def test_anthropic_payload_accepts_openai_tool_specs():
+    client = ProviderClient({
+        'kind': 'anthropic', 'base_url': 'https://api.anthropic.com', 'model': 'claude-test',
+    })
+    payload = client._payload('sys', [], [{
+        'type': 'function',
+        'function': {'name': 'query_devices', 'description': '查设备', 'parameters': {}},
+    }], stream=False)
+    assert payload['tools'][0]['name'] == 'query_devices'
+    assert payload['tools'][0]['input_schema'] == {'type': 'object', 'properties': {}}
+
+
 def test_runner_includes_mcp_tools(store):
     server = store.save_mcp_server({'name': 'ops', 'url': 'http://127.0.0.1:9/mcp'})
     store.save_mcp_tools(server['id'], [

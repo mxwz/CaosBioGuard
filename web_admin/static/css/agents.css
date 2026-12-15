@@ -171,8 +171,24 @@
 
 .dispatch-form {
     display: grid;
-    grid-template-columns: 180px minmax(0, 1fr) auto;
+    grid-template-columns: 180px minmax(0, 1fr) auto auto;
     gap: 8px;
+    align-items: center;
+}
+
+.dispatch-parallel {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--text-dim);
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.dispatch-parallel .form-check-input {
+    margin: 0;
 }
 
 /* 分区标题 -------------------------------------------------------------- */

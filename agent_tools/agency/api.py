@@ -116,6 +116,7 @@ def create_agency_blueprint(service: AgencyService, version_text: str = '') -> B
                 goal,
                 agent_id=str(data.get('agent_id') or ''),
                 arguments=data.get('arguments') or {},
+                parallel=bool(data.get('parallel')),
             )
         except Exception as exc:
             logger.exception('主 Agent 派单失败')

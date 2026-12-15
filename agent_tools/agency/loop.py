@@ -1,0 +1,246 @@
+"""子 Agent 的多轮工具循环。
+
+与 AI 助手的流式对话循环不同，这里面向后台/定时任务：不推送逐字增量，
+只返回一次完整结果。每一轮模型可以：
+
+1. 直接给出文字答案，循环结束；
+2. 请求调用一个或多个工具，工具结果回填后再进入下一轮；
+3. 请求写操作时停下，返回 ``pending_confirmation``，等调用方确认。
+
+工具范围由 Agent 的 ``capabilities`` 决定，循环本身不暴露名册、派单等
+Agent 编排工具，避免子 Agent 互相递归派单。
+"""
+from __future__ import annotations
+
+import json
+import time
+from typing import Any, Dict, List, Optional
+
+from agent_tools.assistant.providers import ProviderClient, ProviderError
+
+DEFAULT_MAX_ROUNDS = 4
+DEFAULT_MAX_TOOL_CALLS = 12
+DEFAULT_TIMEOUT_SECONDS = 90
+TOOL_RESULT_LIMIT = 8000
+TRACE_LIMIT = 4000
+
+
+def _parse_args(raw: Any) -> Dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _tool_content(result: Dict[str, Any]) -> str:
+    status = result.get('status')
+    if status == 'ok':
+        payload = {'ok': True, 'data': result.get('result')}
+    elif status == 'pending_confirmation':
+        payload = {
+            'ok': False,
+            'pending_confirmation': True,
+            'hint': result.get('hint') or '需要用户确认',
+        }
+    else:
+        payload = {'ok': False, 'error': result.get('error') or '执行失败'}
+    text = json.dumps(payload, ensure_ascii=False, default=str)
+    if len(text) > TOOL_RESULT_LIMIT:
+        text = text[:TOOL_RESULT_LIMIT] + '\n…（结果过长，已截断）'
+    return text
+
+
+def _preview(result: Dict[str, Any]) -> str:
+    status = result.get('status')
+    if status == 'ok':
+        text = json.dumps(result.get('result'), ensure_ascii=False, default=str)
+    elif status == 'pending_confirmation':
+        return result.get('hint') or '等待用户确认'
+    else:
+        return str(result.get('error') or '执行失败')
+    return text[:240] + ('…' if len(text) > 240 else '')
+
+
+class AgentLoop:
+    """带轮数、工具次数与超时上限的 ReAct 式循环。"""
+
+    def __init__(self, runner: Any, provider: Dict[str, Any], *,
+                 max_rounds: int = DEFAULT_MAX_ROUNDS,
+                 max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
+                 timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+                 client: Any = None):
+        self.runner = runner
+        self.provider = dict(provider or {})
+        self.max_rounds = max(1, min(12, int(max_rounds or DEFAULT_MAX_ROUNDS)))
+        self.max_tool_calls = max(1, min(60, int(max_tool_calls or DEFAULT_MAX_TOOL_CALLS)))
+        self.timeout_seconds = max(10, min(600, int(timeout_seconds or DEFAULT_TIMEOUT_SECONDS)))
+        if client is not None:
+            self.client = client
+        else:
+            self.client = ProviderClient(
+                self.provider,
+                timeout=(8, max(15, min(180, self.timeout_seconds))),
+            )
+
+    def run(self, system_prompt: str, goal: str, allowed_tools: List[str],
+            confirmed: bool = False, actor: str = 'agency') -> Dict[str, Any]:
+        started = time.monotonic()
+        deadline = started + self.timeout_seconds
+        specs = self.runner.specs(allowed_tools)
+        if not specs:
+            return {
+                'status': 'error',
+                'error': '该 Agent 没有可调用的工具，请先配置能力边界',
+                'rounds': 0, 'tool_calls': 0,
+            }
+
+        messages: List[Dict[str, Any]] = [{'role': 'user', 'content': goal}]
+        texts: List[str] = []
+        trace: List[str] = []
+        total_calls = 0
+        rounds_used = 0
+
+        for round_no in range(1, self.max_rounds + 1):
+            if time.monotonic() >= deadline:
+                return self._finish(
+                    texts, trace, rounds_used, total_calls,
+                    note=f'已达到 {self.timeout_seconds} 秒超时上限，先给出当前结果。',
+                )
+            rounds_used = round_no
+            round_text: List[str] = []
+            calls: List[Dict[str, Any]] = []
+            try:
+                for event in self.client.stream_chat(system_prompt, messages, specs):
+                    kind = event.get('type')
+                    if kind == 'text':
+                        round_text.append(event.get('text') or '')
+                    elif kind == 'tool_calls':
+                        calls = event.get('calls') or []
+            except ProviderError as exc:
+                return self._error(str(exc), texts, trace, rounds_used, total_calls, exc.detail)
+            except Exception as exc:  # 网络/解析异常兜底
+                return self._error(f'调用模型时出错：{exc}', texts, trace, rounds_used, total_calls)
+
+            if round_text:
+                texts.append(''.join(round_text).strip())
+
+            if not calls:
+                return self._finish(texts, trace, rounds_used, total_calls)
+
+            messages.append({
+                'role': 'assistant',
+                'content': ''.join(round_text).strip(),
+                'tool_calls': calls,
+            })
+
+            for call in calls:
+                if time.monotonic() >= deadline:
+                    return self._finish(
+                        texts, trace, rounds_used, total_calls,
+                        note=f'已达到 {self.timeout_seconds} 秒超时上限，先给出当前结果。',
+                    )
+                if total_calls >= self.max_tool_calls:
+                    return self._finish(
+                        texts, trace, rounds_used, total_calls,
+                        note=f'本轮已达到 {self.max_tool_calls} 次工具调用上限，先给出当前结果。',
+                    )
+
+                name = str(call.get('name') or '')
+                arguments = _parse_args(call.get('arguments'))
+                entry = self.runner.entry(name)
+                if entry is None:
+                    result = {'status': 'error', 'error': f'未知工具：{name}'}
+                elif entry.get('requires_confirmation') and not confirmed:
+                    return self._pending(
+                        name, arguments, texts, trace, rounds_used, total_calls,
+                        hint='该操作会修改系统数据，确认后才会执行。',
+                    )
+                else:
+                    result = self.runner.call(
+                        name, arguments, confirmed=confirmed, actor=actor,
+                    )
+
+                if result.get('status') == 'pending_confirmation':
+                    return self._pending(
+                        name, arguments, texts, trace, rounds_used, total_calls,
+                        hint=result.get('hint') or '该操作需要用户确认',
+                    )
+
+                total_calls += 1
+                status = result.get('status') or 'error'
+                trace.append(f'第 {round_no} 轮 · {name} · {status}')
+                messages.append({
+                    'role': 'tool',
+                    'tool_call_id': call.get('id') or '',
+                    'name': name,
+                    'content': _tool_content(result),
+                })
+
+        return self._finish(
+            texts, trace, rounds_used, total_calls,
+            note=f'已达到 {self.max_rounds} 轮思考上限，先给出当前结果；需要继续可以再追问。',
+        )
+
+    # ------------------------------------------------------------------
+    # 结果拼装
+    # ------------------------------------------------------------------
+    def _finish(self, texts: List[str], trace: List[str], rounds: int, calls: int,
+                note: str = '') -> Dict[str, Any]:
+        content = '\n\n'.join([text for text in texts if text]).strip()
+        if not content:
+            content = '（模型没有补充文字说明，已执行完成，可以继续追问。）'
+        if note:
+            content = f'{content}\n\n{note}'.strip()
+        content = self._with_trace(content, trace)
+        return {
+            'status': 'ok',
+            'output': content,
+            'summary': f'完成，{rounds} 轮思考 / {calls} 次工具调用',
+            'data': {'rounds': rounds, 'tool_calls': calls, 'trace': trace},
+        }
+
+    def _pending(self, name: str, arguments: Dict[str, Any], texts: List[str],
+                 trace: List[str], rounds: int, calls: int, hint: str) -> Dict[str, Any]:
+        content = '\n\n'.join([text for text in texts if text]).strip()
+        content = self._with_trace(content, trace)
+        return {
+            'status': 'pending_confirmation',
+            'summary': hint,
+            'output': content,
+            'pending': {
+                'intent': name,
+                'tool': name,
+                'arguments': arguments,
+            },
+            'data': {'rounds': rounds, 'tool_calls': calls, 'trace': trace,
+                     'pending_tool': name},
+        }
+
+    def _error(self, message: str, texts: List[str], trace: List[str],
+               rounds: int, calls: int, detail: str = '') -> Dict[str, Any]:
+        content = '\n\n'.join([text for text in texts if text]).strip()
+        content = self._with_trace(content, trace)
+        result = {
+            'status': 'error',
+            'error': message,
+            'output': content,
+            'data': {'rounds': rounds, 'tool_calls': calls, 'trace': trace},
+        }
+        if detail:
+            result['detail'] = detail
+        return result
+
+    @staticmethod
+    def _with_trace(content: str, trace: List[str]) -> str:
+        if not trace:
+            return content
+        lines = '\n'.join(f'- {item}' for item in trace)
+        if len(lines) > TRACE_LIMIT:
+            lines = lines[:TRACE_LIMIT] + '\n- …（轨迹已截断）'
+        block = f'**执行轨迹**\n{lines}'
+        return f'{content}\n\n{block}'.strip() if content else block

@@ -321,11 +321,13 @@ class ProviderClient:
             if tools:
                 payload['tools'] = [
                     {
-                        'name': tool['name'],
-                        'description': tool.get('description') or '',
-                        'input_schema': tool.get('parameters') or {'type': 'object', 'properties': {}},
+                        'name': (tool.get('function') or tool).get('name'),
+                        'description': (tool.get('function') or tool).get('description') or '',
+                        'input_schema': (tool.get('function') or tool).get('parameters')
+                        or {'type': 'object', 'properties': {}},
                     }
                     for tool in tools
+                    if (tool.get('function') or tool).get('name')
                 ]
             return payload
 
