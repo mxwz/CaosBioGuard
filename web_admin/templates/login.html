@@ -345,6 +345,8 @@
             }
             var shell = document.getElementById('loginShell');
             if (shell) shell.classList.remove('is-submitting');
+            var pForm = document.getElementById('passwordForm');
+            if (pForm) delete pForm.dataset.busy;   // 允许后退回来后重新提交
         }
         // 从 bfcache 返回（浏览器后退）时，把遮罩和按钮状态一起还原
         window.addEventListener('pageshow', function (event) {
