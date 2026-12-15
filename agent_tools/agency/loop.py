@@ -23,6 +23,7 @@ DEFAULT_MAX_TOOL_CALLS = 12
 DEFAULT_TIMEOUT_SECONDS = 90
 TOOL_RESULT_LIMIT = 8000
 TRACE_LIMIT = 4000
+MAX_CONTEXT_CHARS = 30000
 
 
 def _parse_args(raw: Any) -> Dict[str, Any]:
@@ -115,6 +116,7 @@ class AgentLoop:
             rounds_used = round_no
             round_text: List[str] = []
             calls: List[Dict[str, Any]] = []
+            self._compact(messages)
             try:
                 for event in self.client.stream_chat(system_prompt, messages, specs):
                     kind = event.get('type')
@@ -190,6 +192,34 @@ class AgentLoop:
     # ------------------------------------------------------------------
     # 结果拼装
     # ------------------------------------------------------------------
+    @staticmethod
+    def _compact(messages: List[Dict[str, Any]]) -> None:
+        """控制回填上下文体积，避免多轮工具结果撑爆模型窗口。"""
+        def total() -> int:
+            return sum(len(str(item.get('content') or '')) for item in messages)
+
+        if total() <= MAX_CONTEXT_CHARS:
+            return
+        for item in messages:
+            if item.get('role') == 'tool' and len(str(item.get('content') or '')) > 2000:
+                item['content'] = str(item['content'])[:2000] + '\n…（已压缩）'
+        if total() <= MAX_CONTEXT_CHARS:
+            return
+        # 仍然超限时，从最旧的 assistant+tool 组开始丢弃，保留首条用户消息和最近一组
+        while total() > MAX_CONTEXT_CHARS and len(messages) > 3:
+            index = next((
+                i for i, item in enumerate(messages)
+                if i > 0 and item.get('role') == 'assistant' and item.get('tool_calls')
+            ), None)
+            if index is None:
+                break
+            following = 0
+            while index + 1 + following < len(messages) and messages[index + 1 + following].get('role') == 'tool':
+                following += 1
+            if index + 1 + following >= len(messages):
+                break
+            del messages[index:index + 1 + following]
+
     def _finish(self, texts: List[str], trace: List[str], rounds: int, calls: int,
                 note: str = '') -> Dict[str, Any]:
         content = '\n\n'.join([text for text in texts if text]).strip()
