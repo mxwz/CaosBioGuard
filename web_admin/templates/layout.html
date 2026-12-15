@@ -18,6 +18,7 @@
     <link href="{{ url_for('static', filename='vendor/bootstrap/bootstrap.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='vendor/fontawesome/css/all.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/theme.css', v=theme_v) }}" rel="stylesheet">
+    {% block styles %}{% endblock %}
     <link rel="icon" href="{{ url_for('static', filename='favicon.ico', v=theme_v) }}" sizes="any">
     <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg', v=theme_v) }}">
     <link rel="apple-touch-icon" href="{{ url_for('static', filename='apple-touch-icon.png', v=theme_v) }}">
@@ -44,6 +45,7 @@
     'settings_storage': '对象存储 R2',
     'settings_security': '安全设置',
     'settings_notify': '通知设置',
+    'assistant.settings_assistant': '模型服务',
     'settings_about': '关于系统'
 } %}
 {% set crumb_title = PAGE_TITLES.get(request.endpoint, '控制台') %}
@@ -123,7 +125,7 @@
             </a>
 
             <div class="nav-label"><span>系统</span></div>
-            {% set settings_active = request.endpoint and request.endpoint.startswith('settings') %}
+            {% set settings_active = request.endpoint and (request.endpoint.startswith('settings') or request.endpoint == 'assistant.settings_assistant') %}
             <a href="#settingsSubmenu" class="nav-item {{ 'active' if settings_active else '' }}"
                data-bs-toggle="collapse" aria-expanded="{{ 'true' if settings_active else 'false' }}">
                 <span class="nav-ico"><i class="fas fa-gear"></i></span>
@@ -151,6 +153,9 @@
                 </a>
                 <a href="{{ url_for('settings_notify') }}" class="nav-item {{ 'active' if request.endpoint == 'settings_notify' else '' }}">
                     <span>通知设置</span>
+                </a>
+                <a href="{{ url_for('assistant.settings_assistant') }}" class="nav-item {{ 'active' if request.endpoint == 'assistant.settings_assistant' else '' }}">
+                    <span>模型服务</span>
                 </a>
                 <a href="{{ url_for('settings_about') }}" class="nav-item {{ 'active' if request.endpoint == 'settings_about' else '' }}">
                     <span>关于系统</span>

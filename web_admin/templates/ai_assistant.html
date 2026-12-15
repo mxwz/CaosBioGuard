@@ -1,31 +1,151 @@
 {% extends "layout.html" %}
 
-{% block content %}
-<div class="d-flex justify-content-between align-items-center mb-4">
-    <h3><i class="fas fa-robot me-2"></i> AI 助手</h3>
-    <a href="https://udify.app/agent/rb15kkmMCXYaYueN" target="_blank" class="btn btn-outline-primary btn-sm">
-        <i class="fas fa-external-link-alt me-2"></i> 新窗口打开
-    </a>
-</div>
+{% block styles %}
+<link href="{{ url_for('static', filename='css/assistant.css', v=app_version) }}" rel="stylesheet">
+{% endblock %}
 
-<div class="card assistant-card">
-    <div class="card-header d-flex justify-content-between align-items-center">
-        <span><i class="fas fa-robot me-2"></i>Dify 智能助手</span>
-        <span class="assistant-head-meta"><i class="fas fa-circle"></i> 知识库问答 · 由 Dify 提供</span>
-    </div>
-    <div class="card-body p-0">
-        <div class="assistant-frame" style="height: calc(100vh - 245px); min-height: 520px;">
-            <iframe
-                src="https://udify.app/agent/rb15kkmMCXYaYueN"
-                class="assistant-iframe"
-                frameborder="0"
-                allow="microphone;clipboard-write">
-            </iframe>
+{% block content %}
+<div class="assistant-shell" id="assistantRoot">
+
+    <!-- 顶部：标题 + 两个收缩按键（点击展开对应 Agent，再点收起） -->
+    <div class="assistant-topbar">
+        <div class="assistant-brand">
+            <span class="assistant-brand-icon"><i class="fas fa-robot"></i></span>
+            <div>
+                <strong>AI 助手</strong>
+                <small>内置 Agent 与 Dify 双实例，按需展开；内置实例直连系统工具、技能与 MCP</small>
+            </div>
+        </div>
+        <div class="assistant-switches">
+            <button type="button" class="agent-switch is-open" data-panel="native"
+                    aria-expanded="true" aria-controls="panelNative">
+                <span class="switch-dot"></span>
+                <span class="switch-text">
+                    <strong>内置 Agent</strong>
+                    <small id="nativeMeta">正在加载模型…</small>
+                </span>
+                <i class="fas fa-chevron-up switch-chev"></i>
+            </button>
+            <button type="button" class="agent-switch" data-panel="dify"
+                    aria-expanded="false" aria-controls="panelDify">
+                <span class="switch-dot"></span>
+                <span class="switch-text">
+                    <strong>Dify 助手</strong>
+                    <small id="difyName">{{ dify.title or 'Dify 智能助手' }}</small>
+                </span>
+                <i class="fas fa-chevron-up switch-chev"></i>
+            </button>
+            <a class="assistant-gear" href="{{ url_for('assistant.settings_assistant') }}" title="模型服务设置">
+                <i class="fas fa-sliders"></i>
+            </a>
         </div>
     </div>
-    <div class="card-footer d-flex justify-content-between align-items-center">
-        <span class="text-muted small">支持设备状态、巡检日报与门禁知识的自然语言问答</span>
-        <a href="https://udify.app/agent/rb15kkmMCXYaYueN" target="_blank" class="small text-decoration-none">加载异常？在新窗口打开 <i class="fas fa-arrow-up-right-from-square ms-1"></i></a>
-    </div>
+
+    <!-- 内置 Agent -->
+    <section class="agent-panel" id="panelNative" data-panel="native">
+        <div class="assistant-layout">
+            <aside class="chat-rail">
+                <div class="rail-head">
+                    <span>会话</span>
+                    <span id="toolCount" title="可用工具 / 技能 / MCP 数量">—</span>
+                </div>
+                <button type="button" class="rail-new" id="newConversation">
+                    <i class="fas fa-plus"></i>新建对话
+                </button>
+                <div class="rail-list" id="conversationList">
+                    <div class="rail-empty">正在加载会话…</div>
+                </div>
+                <div class="rail-foot">
+                    <span class="rail-stat"><i class="fas fa-screwdriver-wrench"></i>能力 <b>工具 · 技能 · MCP</b></span>
+                    <a href="{{ url_for('assistant.settings_assistant') }}"><i class="fas fa-key"></i>模型服务与密钥</a>
+                    <a href="{{ url_for('features.features_page') }}"><i class="fas fa-fingerprint"></i>特征管理</a>
+                </div>
+            </aside>
+
+            <div class="chat-main">
+                <div class="chat-stream" id="chatStream">
+                    <div class="chat-empty" id="chatEmpty">
+                        <div class="empty-orb"><i class="fas fa-robot"></i></div>
+                        <h2>内置 Agent 已就绪</h2>
+                        <p>它能读考勤、设备、日志、巡检日报，也能在确认后改配置、触发同步、维护人脸库；配置好模型提供商即可开始。</p>
+                        <div class="suggest-grid">
+                            <button type="button" class="suggest-chip" data-prompt="汇总最近 7 天的考勤情况，按日期列出出勤、迟到和拒绝通行数量"><i class="fas fa-chart-column"></i>汇总最近 7 天考勤</button>
+                            <button type="button" class="suggest-chip" data-prompt="现在有哪些设备离线？列出设备 ID 和最后心跳时间"><i class="fas fa-tower-broadcast"></i>检查设备在线状态</button>
+                            <button type="button" class="suggest-chip" data-prompt="今天有哪些人被拒绝通行？按人员汇总，并说明可能原因"><i class="fas fa-user-shield"></i>排查拒绝通行</button>
+                            <button type="button" class="suggest-chip" data-prompt="把数据同步间隔改成 60 秒"><i class="fas fa-sliders"></i>调整同步间隔</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="chat-banner" id="chatBanner" hidden></div>
+
+                <form class="composer" id="composer" autocomplete="off">
+                    <div class="attach-strip" id="attachStrip"></div>
+                    <div class="composer-box">
+                        <textarea id="chatInput" rows="1"
+                                  placeholder="问点什么，或让它查设备、改配置、整理考勤…"></textarea>
+                        <div class="composer-tools">
+                            <button type="button" class="icon-action" id="attachBtn" title="添加附件（图片/文本/PDF）">
+                                <i class="fas fa-paperclip"></i>
+                            </button>
+                            <select class="model-select" id="modelSelect" title="选择模型"></select>
+                            <button type="submit" class="send-btn" id="sendBtn" title="发送" disabled>
+                                <i class="fas fa-paper-plane"></i>
+                            </button>
+                        </div>
+                    </div>
+                    <div class="composer-hint">
+                        <span>Enter 发送 · Shift + Enter 换行 · 支持图片、文本/CSV/JSON、PDF</span>
+                        <span>写操作需二次确认，执行后写入审计日志</span>
+                    </div>
+                    <input type="file" id="fileInput" multiple hidden>
+                </form>
+            </div>
+        </div>
+    </section>
+
+    <!-- Dify 实例 -->
+    <section class="agent-panel" id="panelDify" data-panel="dify" hidden>
+        {% if dify.enabled and dify.embed_url %}
+        <div class="dify-panel">
+            <div class="dify-head">
+                <span><i class="fas fa-cube me-2"></i>{{ dify.title or 'Dify 智能助手' }}</span>
+                <span class="dify-meta">
+                    <i class="fas fa-circle"></i>独立实例 · {{ dify.note or '由 Dify 提供' }}
+                    <button type="button" class="btn btn-ghost btn-sm ms-2" id="difyReload">
+                        <i class="fas fa-rotate"></i>重载
+                    </button>
+                </span>
+            </div>
+            <div class="dify-frame">
+                <iframe id="difyFrame" data-src="{{ dify.embed_url }}"
+                        title="Dify 智能助手" allow="microphone; clipboard-write"></iframe>
+            </div>
+            <div class="dify-foot">
+                <span>嵌入地址：{{ dify.embed_url }}</span>
+                <a href="{{ url_for('assistant.settings_assistant') }}#dify">更换 Dify 应用</a>
+            </div>
+        </div>
+        {% else %}
+        <div class="dify-panel">
+            <div class="dify-empty">
+                <div class="empty-orb"><i class="fas fa-cube"></i></div>
+                <h3>Dify 实例还没有接入</h3>
+                <p>
+                    系统不再内置作者的 Dify 应用，也不会带任何密钥。把你自己 Dify 应用的
+                    「网站嵌入」地址或整段嵌入代码粘到「模型服务 → Dify」里保存即可启用；
+                    没有 Dify 也不影响使用左侧内置 Agent。
+                </p>
+                <a class="btn btn-primary" href="{{ url_for('assistant.settings_assistant') }}#dify">
+                    <i class="fas fa-plug me-2"></i>去配置 Dify
+                </a>
+            </div>
+        </div>
+        {% endif %}
+    </section>
 </div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/assistant.js', v=app_version) }}"></script>
 {% endblock %}

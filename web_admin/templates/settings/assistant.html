@@ -1,0 +1,511 @@
+{% extends "layout.html" %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-2">
+    <div>
+        <h3 class="mb-1"><i class="fas fa-sliders me-2"></i>模型服务</h3>
+        <div class="text-muted small">AI 助手的模型提供商、外部 MCP 与 Dify 实例都在这里配置</div>
+    </div>
+    <a class="btn btn-outline-secondary" href="{{ url_for('ai_assistant') }}">
+        <i class="fas fa-arrow-left me-2"></i>返回 AI 助手
+    </a>
+</div>
+
+<div class="alert alert-info">
+    <i class="fas fa-shield-halved me-2"></i>
+    所有 API Key 只保存在本机 <code>web_admin/data/assistant.db</code>，用系统加密密钥加密，页面只显示掩码；
+    公开仓库和代码里不含任何密钥，换部署环境需要各自填写。
+</div>
+
+<div class="row g-4">
+    <!-- 提供商列表 -->
+    <div class="col-lg-7">
+        <div class="card h-100">
+            <div class="card-header d-flex justify-content-between align-items-center">
+                <span><i class="fas fa-server me-2"></i>模型提供商</span>
+                <span class="text-muted small">{{ providers|length }} 个</span>
+            </div>
+            <div class="card-body">
+                {% if not providers %}
+                <div class="alert alert-warning mb-0">
+                    还没有模型提供商。右侧选一个预设，填上你自己的 API Key 即可开始对话。
+                </div>
+                {% endif %}
+
+                {% for p in providers %}
+                <details class="border rounded p-3 mb-3" {{ 'open' if loop.first and not providers[0].is_default }}>
+                    <summary class="d-flex align-items-center gap-2" style="cursor:pointer; list-style:none;">
+                        <span class="badge {{ 'bg-primary' if p.enabled else 'bg-secondary' }}">
+                            {{ '启用' if p.enabled else '停用' }}
+                        </span>
+                        <strong>{{ p.name }}</strong>
+                        {% if p.is_default %}<span class="badge bg-success">默认</span>{% endif %}
+                        <span class="text-muted small">{{ p.model }}</span>
+                        <span class="text-muted small ms-auto">{{ p.base_url }}</span>
+                    </summary>
+
+                    <form method="post" action="{{ url_for('assistant.settings_assistant') }}" class="mt-3">
+                        <input type="hidden" name="provider_id" value="{{ p.id }}">
+                        <div class="row g-3">
+                            <div class="col-md-6">
+                                <label class="form-label">名称</label>
+                                <input class="form-control" name="name" value="{{ p.name }}" required>
+                            </div>
+                            <div class="col-md-6">
+                                <label class="form-label">接口类型</label>
+                                <select class="form-select" name="kind">
+                                    <option value="openai" {{ 'selected' if p.kind == 'openai' }}>OpenAI 兼容（Chat Completions）</option>
+                                    <option value="anthropic" {{ 'selected' if p.kind == 'anthropic' }}>Anthropic（Messages）</option>
+                                </select>
+                            </div>
+                            <div class="col-12">
+                                <label class="form-label">Base URL</label>
+                                <input class="form-control" name="base_url" value="{{ p.base_url }}" required>
+                                <div class="form-text">填到 <code>/v1</code> 或网关根地址即可，系统会自动补全接口路径。</div>
+                            </div>
+                            <div class="col-md-6">
+                                <label class="form-label">默认模型</label>
+                                <input class="form-control" name="model" value="{{ p.model }}" required>
+                            </div>
+                            <div class="col-md-6">
+                                <label class="form-label">候选模型（逗号分隔）</label>
+                                <input class="form-control" name="models" value="{{ p.models|join(', ') }}">
+                            </div>
+                            <div class="col-12">
+                                <label class="form-label">API Key</label>
+                                <input class="form-control" type="password" name="api_key" value=""
+                                       placeholder="{{ p.api_key_mask or '未设置' }}（留空保持不变）">
+                                <div class="form-text">当前：{{ p.api_key_mask or '未设置' }}；填写 <code>-</code> 可清空。</div>
+                            </div>
+                            <div class="col-md-3">
+                                <label class="form-label">温度</label>
+                                <input class="form-control" type="number" step="0.1" min="0" max="2"
+                                       name="temperature" value="{{ p.temperature }}">
+                            </div>
+                            <div class="col-md-3">
+                                <label class="form-label">最大输出</label>
+                                <input class="form-control" type="number" min="64" max="32768"
+                                       name="max_tokens" value="{{ p.max_tokens }}">
+                            </div>
+                            <div class="col-md-3 d-flex align-items-end">
+                                <div class="form-check mb-2">
+                                    <input class="form-check-input" type="checkbox" name="vision" value="1"
+                                           id="vision_{{ p.id }}" {{ 'checked' if p.vision }}>
+                                    <label class="form-check-label" for="vision_{{ p.id }}">支持读图</label>
+                                </div>
+                            </div>
+                            <div class="col-md-3 d-flex align-items-end">
+                                <div class="form-check mb-2">
+                                    <input class="form-check-input" type="checkbox" name="enabled" value="1"
+                                           id="enabled_{{ p.id }}" {{ 'checked' if p.enabled }}>
+                                    <label class="form-check-label" for="enabled_{{ p.id }}">启用</label>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="d-flex flex-wrap gap-2 mt-3 align-items-center">
+                            <button class="btn btn-primary btn-sm" name="action" value="save_provider">
+                                <i class="fas fa-save me-1"></i>保存
+                            </button>
+                            <button class="btn btn-outline-secondary btn-sm" name="action"
+                                    value="default_provider" {{ 'disabled' if p.is_default }}>
+                                <i class="fas fa-star me-1"></i>设为默认
+                            </button>
+                            <button type="button" class="btn btn-outline-info btn-sm js-test-provider"
+                                    data-provider="{{ p.id }}">
+                                <i class="fas fa-plug me-1"></i>测试连接
+                            </button>
+                            <button class="btn btn-outline-danger btn-sm ms-auto" name="action"
+                                    value="delete_provider"
+                                    onclick="return confirm('删除提供商「{{ p.name }}」？会话记录会保留但不再可用。');">
+                                <i class="fas fa-trash me-1"></i>删除
+                            </button>
+                            <span class="small js-test-result text-muted"></span>
+                        </div>
+                    </form>
+                </details>
+                {% endfor %}
+            </div>
+        </div>
+    </div>
+
+    <!-- 新增提供商 -->
+    <div class="col-lg-5">
+        <div class="card">
+            <div class="card-header"><i class="fas fa-plus me-2"></i>新增提供商</div>
+            <div class="card-body">
+                <div class="mb-3">
+                    <label class="form-label">从预设开始</label>
+                    <select class="form-select" id="presetSelect">
+                        <option value="">手动填写</option>
+                        {% for preset in presets %}
+                        <option value="{{ preset.key }}">{{ preset.name }}</option>
+                        {% endfor %}
+                    </select>
+                    <div class="form-text" id="presetNote">选择预设会自动填好 Base URL 和候选模型，只需补 API Key。</div>
+                </div>
+
+                <form method="post" action="{{ url_for('assistant.settings_assistant') }}" id="providerAddForm">
+                    <input type="hidden" name="action" value="save_provider">
+                    <div class="row g-3">
+                        <div class="col-12">
+                            <label class="form-label">名称</label>
+                            <input class="form-control" name="name" id="add_name" required placeholder="例如：DeepSeek 主账号">
+                        </div>
+                        <div class="col-12">
+                            <label class="form-label">接口类型</label>
+                            <select class="form-select" name="kind" id="add_kind">
+                                <option value="openai">OpenAI 兼容</option>
+                                <option value="anthropic">Anthropic Messages</option>
+                            </select>
+                        </div>
+                        <div class="col-12">
+                            <label class="form-label">Base URL</label>
+                            <input class="form-control" name="base_url" id="add_base_url" required
+                                   placeholder="https://api.deepseek.com/v1">
+                        </div>
+                        <div class="col-12">
+                            <label class="form-label">默认模型</label>
+                            <input class="form-control" name="model" id="add_model" required
+                                   placeholder="deepseek-chat">
+                        </div>
+                        <div class="col-12">
+                            <label class="form-label">候选模型（逗号分隔）</label>
+                            <input class="form-control" name="models" id="add_models" placeholder="deepseek-chat, deepseek-reasoner">
+                        </div>
+                        <div class="col-12">
+                            <label class="form-label">API Key</label>
+                            <input class="form-control" type="password" name="api_key" id="add_api_key"
+                                   placeholder="sk-...（Ollama 等本机服务可留空）">
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label">温度</label>
+                            <input class="form-control" type="number" step="0.1" min="0" max="2" name="temperature" value="0.3">
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label">最大输出</label>
+                            <input class="form-control" type="number" min="64" max="32768" name="max_tokens" value="2048">
+                        </div>
+                        <div class="col-6">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" name="vision" value="1" id="add_vision" checked>
+                                <label class="form-check-label" for="add_vision">支持读图</label>
+                            </div>
+                        </div>
+                        <div class="col-6">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" name="enabled" value="1" id="add_enabled" checked>
+                                <label class="form-check-label" for="add_enabled">启用</label>
+                            </div>
+                        </div>
+                        <div class="col-12">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" name="is_default" value="1" id="add_default">
+                                <label class="form-check-label" for="add_default">设为默认提供商</label>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="d-flex gap-2 mt-3 align-items-center">
+                        <button class="btn btn-primary" type="submit"><i class="fas fa-plus me-1"></i>添加</button>
+                        <button type="button" class="btn btn-outline-info" id="testAddProvider">
+                            <i class="fas fa-plug me-1"></i>测试连接
+                        </button>
+                        <span class="small text-muted" id="addTestResult"></span>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- MCP -->
+<div class="card mt-4">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span><i class="fas fa-network-wired me-2"></i>外部 MCP 服务</span>
+        <span class="text-muted small">按 Streamable HTTP 接入，工具会自动并入助手能力</span>
+    </div>
+    <div class="card-body">
+        {% for server in mcp_servers %}
+        <details class="border rounded p-3 mb-3">
+            <summary class="d-flex align-items-center gap-2" style="cursor:pointer; list-style:none;">
+                <span class="badge {{ 'bg-primary' if server.enabled else 'bg-secondary' }}">
+                    {{ '启用' if server.enabled else '停用' }}
+                </span>
+                <strong>{{ server.name }}</strong>
+                <span class="text-muted small">{{ server.url }}</span>
+                <span class="badge bg-info ms-auto">{{ server.tools|length }} 个工具</span>
+            </summary>
+            {% if server.last_error %}
+            <div class="alert alert-warning mt-3 mb-0 py-2 small">最近一次同步失败：{{ server.last_error }}</div>
+            {% endif %}
+            <form method="post" action="{{ url_for('assistant.settings_assistant') }}" class="mt-3">
+                <input type="hidden" name="server_id" value="{{ server.id }}">
+                <div class="row g-3">
+                    <div class="col-md-5">
+                        <label class="form-label">名称</label>
+                        <input class="form-control" name="name" value="{{ server.name }}" required>
+                    </div>
+                    <div class="col-md-7">
+                        <label class="form-label">MCP 地址</label>
+                        <input class="form-control" name="url" value="{{ server.url }}" required>
+                        <div class="form-text">例如 <code>http://127.0.0.1:8931/mcp</code></div>
+                    </div>
+                    <div class="col-md-8">
+                        <label class="form-label">访问令牌（可选）</label>
+                        <input class="form-control" type="password" name="token"
+                               placeholder="{{ '已设置（留空保持不变）' if server.has_token else '未设置' }}">
+                    </div>
+                    <div class="col-md-2 d-flex align-items-end">
+                        <div class="form-check mb-2">
+                            <input class="form-check-input" type="checkbox" name="enabled" value="1"
+                                   id="mcp_enabled_{{ server.id }}" {{ 'checked' if server.enabled }}>
+                            <label class="form-check-label" for="mcp_enabled_{{ server.id }}">启用</label>
+                        </div>
+                    </div>
+                    <div class="col-md-2 d-flex align-items-end">
+                        <div class="form-check mb-2">
+                            <input class="form-check-input" type="checkbox" name="requires_confirmation" value="1"
+                                   id="mcp_confirm_{{ server.id }}" {{ 'checked' if server.requires_confirmation }}>
+                            <label class="form-check-label" for="mcp_confirm_{{ server.id }}">调用前确认</label>
+                        </div>
+                    </div>
+                </div>
+                <div class="d-flex flex-wrap gap-2 mt-3">
+                    <button class="btn btn-primary btn-sm" name="action" value="save_mcp">
+                        <i class="fas fa-save me-1"></i>保存
+                    </button>
+                    <button class="btn btn-outline-info btn-sm" name="action" value="sync_mcp">
+                        <i class="fas fa-rotate me-1"></i>同步工具清单
+                    </button>
+                    <button class="btn btn-outline-danger btn-sm ms-auto" name="action" value="delete_mcp"
+                            onclick="return confirm('删除 MCP 服务「{{ server.name }}」？');">
+                        <i class="fas fa-trash me-1"></i>删除
+                    </button>
+                </div>
+            </form>
+        </details>
+        {% endfor %}
+
+        <details class="border rounded p-3" {{ 'open' if not mcp_servers }}>
+            <summary style="cursor:pointer; list-style:none;">
+                <i class="fas fa-plus me-2"></i>添加 MCP 服务
+            </summary>
+            <form method="post" action="{{ url_for('assistant.settings_assistant') }}" class="mt-3">
+                <input type="hidden" name="action" value="save_mcp">
+                <div class="row g-3">
+                    <div class="col-md-5">
+                        <label class="form-label">名称</label>
+                        <input class="form-control" name="name" required placeholder="例如：内部运维 MCP">
+                    </div>
+                    <div class="col-md-7">
+                        <label class="form-label">MCP 地址</label>
+                        <input class="form-control" name="url" required placeholder="http://127.0.0.1:8931/mcp">
+                    </div>
+                    <div class="col-md-8">
+                        <label class="form-label">访问令牌（可选）</label>
+                        <input class="form-control" type="password" name="token">
+                    </div>
+                    <div class="col-md-2 d-flex align-items-end">
+                        <div class="form-check mb-2">
+                            <input class="form-check-input" type="checkbox" name="enabled" value="1" checked id="mcp_new_enabled">
+                            <label class="form-check-label" for="mcp_new_enabled">启用</label>
+                        </div>
+                    </div>
+                    <div class="col-md-2 d-flex align-items-end">
+                        <div class="form-check mb-2">
+                            <input class="form-check-input" type="checkbox" name="requires_confirmation" value="1" checked id="mcp_new_confirm">
+                            <label class="form-check-label" for="mcp_new_confirm">调用前确认</label>
+                        </div>
+                    </div>
+                </div>
+                <button class="btn btn-primary btn-sm mt-3" type="submit">
+                    <i class="fas fa-plus me-1"></i>添加
+                </button>
+            </form>
+        </details>
+    </div>
+</div>
+
+<!-- Dify -->
+<div class="card mt-4" id="dify">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span><i class="fas fa-cube me-2"></i>Dify 实例</span>
+        <span class="badge {{ 'bg-success' if dify.enabled else 'bg-secondary' }}">
+            {{ '已启用' if dify.enabled else '未启用' }}
+        </span>
+    </div>
+    <div class="card-body">
+        <p class="text-muted small">
+            系统不再硬编码作者的 Dify 应用。到你自己的 Dify 应用里打开「发布 → 嵌入网站」，
+            把整段 <code>&lt;iframe&gt;</code> 代码或其中的地址粘到下面保存即可换成你的实例；
+            需要在 Dify 侧把本站域名加进 iframe 白名单。没有 Dify 就保持停用，内置 Agent 不受影响。
+        </p>
+        <form method="post" action="{{ url_for('assistant.settings_assistant') }}">
+            <div class="row g-3">
+                <div class="col-12">
+                    <label class="form-label">嵌入代码或地址</label>
+                    <textarea class="form-control" name="embed" rows="4"
+                              placeholder='&lt;iframe src="https://udify.app/chatbot/xxxx" ...&gt;&lt;/iframe&gt; 或 https://udify.app/chatbot/xxxx'>{{ dify.embed_code or dify.embed_url }}</textarea>
+                    <div class="form-text">保存时会自动解析出 <code>src</code>；地址必须是 http/https。</div>
+                </div>
+                <div class="col-md-5">
+                    <label class="form-label">显示名称</label>
+                    <input class="form-control" name="dify_title" value="{{ dify.title }}">
+                </div>
+                <div class="col-md-7">
+                    <label class="form-label">说明文案</label>
+                    <input class="form-control" name="dify_note" value="{{ dify.note }}">
+                </div>
+                <div class="col-12">
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" name="dify_enabled" value="1"
+                               id="dify_enabled" {{ 'checked' if dify.enabled }}>
+                        <label class="form-check-label" for="dify_enabled">在 AI 助手页显示 Dify 实例</label>
+                    </div>
+                </div>
+            </div>
+            <div class="d-flex gap-2 mt-3 flex-wrap">
+                <button class="btn btn-primary" name="action" value="save_dify">
+                    <i class="fas fa-save me-1"></i>保存并解析
+                </button>
+                {% if dify.enabled %}
+                <button class="btn btn-outline-warning" name="action" value="disable_dify">
+                    <i class="fas fa-power-off me-1"></i>停用 Dify
+                </button>
+                {% endif %}
+                {% if dify.embed_url %}
+                <a class="btn btn-outline-secondary" href="{{ dify.embed_url }}" target="_blank" rel="noopener">
+                    <i class="fas fa-arrow-up-right-from-square me-1"></i>单独打开
+                </a>
+                {% endif %}
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- 能力清单 -->
+<div class="card mt-4">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span><i class="fas fa-screwdriver-wrench me-2"></i>助手能力清单</span>
+        <span class="text-muted small">
+            内置 {{ tool_summary.builtin }} · 技能 {{ tool_summary.skill }} · MCP {{ tool_summary.mcp }}
+        </span>
+    </div>
+    <div class="card-body">
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0">
+                <thead>
+                    <tr>
+                        <th style="width:34%">名称</th>
+                        <th style="width:12%">来源</th>
+                        <th>说明</th>
+                        <th style="width:12%">确认</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for tool in tools %}
+                    <tr>
+                        <td>
+                            <code>{{ tool.name }}</code>
+                            {% if tool.display_name and tool.display_name != tool.name %}
+                            <div class="text-muted small">{{ tool.display_name }}</div>
+                            {% endif %}
+                        </td>
+                        <td>
+                            <span class="badge {{ 'bg-primary' if tool.source == 'builtin' else ('bg-info' if tool.source == 'skill' else 'bg-secondary') }}">
+                                {{ {'builtin': '内置', 'skill': '技能', 'mcp': 'MCP'}.get(tool.source, tool.source) }}
+                            </span>
+                        </td>
+                        <td class="small text-muted">{{ tool.description }}</td>
+                        <td>
+                            {% if tool.requires_confirmation %}
+                            <span class="badge bg-warning text-dark">需确认</span>
+                            {% else %}
+                            <span class="badge bg-success">只读</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<script>
+(function () {
+    const PRESETS = {{ presets|tojson }};
+    const presetMap = {};
+    PRESETS.forEach((item) => { presetMap[item.key] = item; });
+
+    const presetSelect = document.getElementById('presetSelect');
+    const note = document.getElementById('presetNote');
+    if (presetSelect) {
+        presetSelect.addEventListener('change', () => {
+            const preset = presetMap[presetSelect.value];
+            if (!preset) {
+                note.textContent = '选择预设会自动填好 Base URL 和候选模型，只需补 API Key。';
+                return;
+            }
+            document.getElementById('add_name').value = preset.name;
+            document.getElementById('add_kind').value = preset.kind;
+            document.getElementById('add_base_url').value = preset.base_url;
+            const models = preset.models || [];
+            document.getElementById('add_model').value = models[0] || '';
+            document.getElementById('add_models').value = models.join(', ');
+            document.getElementById('add_vision').checked = !!preset.vision;
+            note.textContent = preset.note || '';
+        });
+    }
+
+    async function testProvider(payload, output) {
+        output.textContent = '测试中…';
+        output.className = 'small js-test-result text-muted';
+        try {
+            const response = await fetch('{{ url_for("assistant.test_provider") }}', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const data = await response.json();
+            if (data.ok) {
+                output.textContent = `连接成功 · ${data.latency_ms}ms · ${data.model || ''}`;
+                output.className = 'small js-test-result text-success';
+            } else {
+                output.textContent = `失败：${data.error || '未知错误'}`;
+                output.className = 'small js-test-result text-danger';
+            }
+        } catch (err) {
+            output.textContent = `失败：${err.message}`;
+            output.className = 'small js-test-result text-danger';
+        }
+    }
+
+    document.querySelectorAll('.js-test-provider').forEach((button) => {
+        button.addEventListener('click', () => {
+            const form = button.closest('form');
+            const output = form.querySelector('.js-test-result');
+            testProvider({
+                provider_id: button.dataset.provider,
+                kind: form.querySelector('[name=kind]').value,
+                base_url: form.querySelector('[name=base_url]').value,
+                model: form.querySelector('[name=model]').value,
+                api_key: form.querySelector('[name=api_key]').value || '',
+            }, output);
+        });
+    });
+
+    const testAdd = document.getElementById('testAddProvider');
+    if (testAdd) {
+        testAdd.addEventListener('click', () => {
+            testProvider({
+                kind: document.getElementById('add_kind').value,
+                base_url: document.getElementById('add_base_url').value,
+                model: document.getElementById('add_model').value,
+                api_key: document.getElementById('add_api_key').value,
+            }, document.getElementById('addTestResult'));
+        });
+    }
+})();
+</script>
+{% endblock %}
