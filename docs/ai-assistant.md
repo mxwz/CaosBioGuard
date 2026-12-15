@@ -1,0 +1,179 @@
+# AI 助手：自建对话、模型提供商与 MCP
+
+> 适用版本：v0.7.0 起。管理后台「智能 → AI 助手」与「系统设置 → 模型服务」。
+
+## 1. 它是什么
+
+AI 助手页现在是一个**双实例容器**，顶部有两个收缩按键，点哪个展开哪个，再点一次收起：
+
+| 实例 | 说明 | 依赖 |
+|---|---|---|
+| 内置 Agent | 项目自建的对话界面，直连本系统的工具、技能与 MCP，可查可改 | 至少一个模型提供商 |
+| Dify 助手 | 可选的第三方实例，用你自己的 Dify 应用嵌入 | 自己的 Dify 应用 |
+
+设计目标：不再把作者的 Dify 应用和额度硬编码进公开仓库；每个部署者用自己的模型 Key、自己的 Dify 应用，或者干脆只用内置 Agent。
+
+内置 Agent 的能力边界：
+
+- **查**：考勤/通行记录、统计、设备与在线状态、设备详情、人脸库、配置、管理日志、巡检日报；
+- **改**：修改白名单配置、触发同步/对账、删除人脸、录入人脸（需二次确认 + 审计）；
+- **编排**：考勤日报、系统健康总览、拒绝通行异常简报、设备在线巡检；
+- **扩展**：接入任意 MCP 服务（Streamable HTTP），工具自动并入助手；
+- **输入**：图片（视觉模型）、TXT/Markdown/CSV/JSON/日志/PDF 附件。
+
+## 2. 目录与模块
+
+```
+agent_tools/assistant/
+├─ store.py          # SQLite：提供商、会话、消息、MCP、上传、界面设置
+├─ providers.py      # 预设、端点解析、OpenAI / Anthropic 流式客户端
+├─ mcp_client.py     # 最小 MCP 客户端（initialize / tools.list / tools.call）
+├─ tools_catalog.py  # 内置工具 + 技能 + MCP 的统一目录与执行
+├─ service.py        # 历史拼装、工具循环、写操作确认与续跑
+├─ api.py            # Flask 蓝图：页面数据、SSE、上传、设置页
+└─ render.py         # Markdown 渲染（先转义再渲染）
+
+web_admin/
+├─ templates/ai_assistant.html          # 双实例页面
+├─ templates/settings/assistant.html    # 模型服务设置
+├─ static/js/assistant.js               # 会话、SSE、附件、确认卡片
+└─ static/css/assistant.css
+```
+
+## 3. 快速开始
+
+1. 进入「系统设置 → 模型服务」。
+2. 在「新增提供商」里选一个预设（DeepSeek / 通义千问 / 智谱 / Kimi / 硅基流动 / OpenRouter / OpenAI / Claude / Ollama / vLLM / 自定义）。
+3. 填上**你自己的** API Key，点「测试连接」，看到 `连接成功` 后保存，并勾选「设为默认」。
+4. 回到「AI 助手 → 内置 Agent」，直接提问即可；模型选择器里可以切换同一提供商下的其他模型。
+
+> 本机模型（Ollama / vLLM）可以不填 Key，Base URL 分别形如 `http://127.0.0.1:11434/v1`、`http://127.0.0.1:8000/v1`。
+
+### 凭据如何保存
+
+- 存放位置：`web_admin/data/assistant.db`（已被 `.gitignore` 排除）。
+- 加密方式：Fernet（`cryptography`），密钥来自 `CAOS_ENCRYPTION_KEY` 或 `[Security] EncryptionKey`；生产环境未配置密钥时会拒绝保存，避免明文落库。
+- 页面与接口只返回掩码（如 `sk-****abcd`）；留空保存表示不修改，填 `-` 表示清空。
+- 更换加密密钥后旧密文无法解密，需要重新填写 Key。
+
+### 预设
+
+| 预设 | Base URL | 说明 |
+|---|---|---|
+| DeepSeek | `https://api.deepseek.com/v1` | 国内直连，支持工具调用 |
+| 通义千问 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-vl-max` 可读图 |
+| 智谱 GLM | `https://open.bigmodel.cn/api/paas/v4` | `glm-4v-plus` 可读图 |
+| Moonshot | `https://api.moonshot.cn/v1` | 长上下文 |
+| 硅基流动 | `https://api.siliconflow.cn/v1` | 一个 Key 聚合开源模型 |
+| OpenRouter | `https://openrouter.ai/api/v1` | 海外聚合，注意网络 |
+| OpenAI | `https://api.openai.com/v1` | 官方接口 |
+| Anthropic | `https://api.anthropic.com` | 走 Messages 协议 |
+| Ollama | `http://127.0.0.1:11434/v1` | 本机离线 |
+| vLLM / 自定义 | 自填 | 任意 OpenAI 兼容网关 |
+
+## 4. 工具、技能与 MCP
+
+### 内置工具
+
+内置工具来自 `agent_tools/tools.py`，与 MCP 端点、v2 Agent 接口共用同一注册器。写工具全部标注 `requires_confirmation`：
+
+| 工具 | 类型 | 说明 |
+|---|---|---|
+| `query_statistics` / `query_access` / `query_devices` / `query_device_details` | 只读 | 统计与记录 |
+| `query_admin_logs` / `query_agent_reports` | 只读 | 审计日志、巡检日报 |
+| `list_faces` / `get_config` | 只读 | 人脸库、配置 |
+| `set_config` | 写 | 仅白名单：`General.SyncInterval`、`WebAdmin.SessionTimeout`、`General.NetworkMode` |
+| `trigger_sync` / `trigger_reconcile` | 写 | 立即同步、云端对账 |
+| `delete_face` / `add_face` | 写 | 删除/录入人脸（录入需当轮上传图片 + 已加载人脸模型） |
+
+### 确认与审计
+
+1. 模型发起写工具时，服务端**不会直接执行**，而是返回 `pending` 事件，界面弹出确认卡片；
+2. 用户点「批准执行」→ `POST /api/assistant/chat/resume` 续跑同一轮；点「拒绝」→ 把「用户拒绝」作为工具结果回填，模型改说替代方案；
+3. 执行成功写 `admin_logs`（`assistant_<来源>_call`，`sensitivity=high`），审计页可查；
+4. 单轮最多 6 次工具调用，超出后返回当前结果并提示继续追问。
+
+### MCP 接入
+
+- 传输：Streamable HTTP（POST JSON-RPC 2.0），兼容 JSON 与 SSE 响应、`Mcp-Session-Id` 会话；
+- 配置：「模型服务 → 外部 MCP 服务」填名称、地址（如 `http://127.0.0.1:8931/mcp`）、可选 Bearer Token；
+- 保存后点「同步工具清单」，工具会以 `mcp_<服务>_<工具>` 命名并入助手，避免与内置工具重名；
+- 「调用前确认」默认开启：MCP 工具来源不可控，默认按写操作处理；
+- 同步失败会在服务卡片上显示 `last_error`，修好后再同步即可。
+
+## 5. 附件与图片
+
+- 允许：PNG/JPG/WebP/GIF/BMP、TXT/MD/CSV/JSON/日志/INI/YAML/PY/SQL/XML、PDF；单文件 12MB。
+- 文本类直接抽取正文拼进消息；PDF 需要 `pypdf`，未安装时提示改用文本。
+- 图片以 base64 传给支持视觉的模型（OpenAI `image_url`、Anthropic `image` block）；每个部署者可在提供商里关闭「支持读图」。
+- 上传文件落在 `web_admin/data/assistant_uploads/`，数据库只存元信息；图片附件在对话里可直接预览。
+- 历史上下文默认保留最近约 3 万字符，超出后从最早的消息开始丢弃（工具结果单条上限 8000 字符）。
+
+## 6. Dify：保留但改为可选
+
+### 为什么不再内置作者的 Dify
+
+旧页面把 `https://udify.app/...` 写死在模板里，公开仓库的所有访问者都会消耗作者的 Dify 额度，也无法替换。Dify 的「网站嵌入」是**应用级公开访问**，本身不需要 API Key；真正的限制是它属于某个账号下的应用。
+
+### 现在如何换成你自己的
+
+1. 在 Dify 里发布应用 → 「嵌入网站」→ 复制整段 `<iframe>` 或其中的地址；
+2. 打开「模型服务 → Dify 实例」，粘贴保存（系统会自动解析 `src`）；
+3. 勾选「在 AI 助手页显示 Dify 实例」；
+4. 在 Dify 侧的嵌入设置里，把本站域名加入允许列表（否则 iframe 会被拒绝）；
+5. 回到 AI 助手页点「Dify 助手」展开；右上「重载」可重新加载 iframe。
+
+没有 Dify 就保持停用：页面会显示配置引导，不影响内置 Agent。
+
+> 关于 API Key：嵌入模式不使用 App API Key。若你希望后端代理 Dify 的 Service API（隐藏嵌入、统一鉴权），需要 App API Key + `/v1/chat-messages`；当前版本未启用该模式，保留嵌入是为了兼容 Dify 已有的知识库、工作流与会话体验。
+
+## 7. 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/assistant/bootstrap` | 提供商、会话、Dify、工具统计 |
+| GET/POST | `/api/assistant/conversations` | 列表 / 新建 |
+| PATCH/DELETE | `/api/assistant/conversations/<id>` | 重命名 / 删除 |
+| GET | `/api/assistant/conversations/<id>/messages` | 历史消息（含工具轨迹） |
+| POST | `/api/assistant/chat` | SSE 对话（`text`、`attachments`、`provider_id`、`model`） |
+| POST | `/api/assistant/chat/resume` | 批准/拒绝待确认操作并续跑 |
+| POST | `/api/assistant/upload` | 上传附件（multipart） |
+| GET | `/api/assistant/uploads/<id>` | 读取附件 |
+| GET | `/api/assistant/tools` | 能力清单 |
+| POST | `/api/assistant/providers/test` | 测试提供商连接 |
+| GET/POST | `/settings/assistant` | 模型服务设置页 |
+
+SSE 事件：`meta`、`delta`、`tool_start`、`tool`、`pending`、`done`、`error`、`end`。每个事件同时带 `type` 字段，便于非浏览器客户端解析。
+
+## 8. 安全与限制
+
+- 管理员会话鉴权与后台一致；`/api/assistant/*` 不对外网匿名开放。
+- 模型输出渲染前先做 HTML 转义，`javascript:` 链接会被降级；不允许模型直接写 HTML。
+- 写操作必须人工确认，且 `set_config` 有白名单，避免模型改坏数据库/密钥配置。
+- 工具结果进入上下文前截断，防止超长响应撑爆模型窗口。
+- 内置 Agent 不主动联网抓取外部内容；外部信息只能通过你配置的 MCP 服务获得。
+- 单进程 SQLite + WAL，足够单机/小规模云边部署；多实例高并发请把 `assistant.db` 换到 MySQL（后续版本）。
+
+## 9. 常见问题
+
+**Q：测试连接 401？**
+Key 不对、没有该模型的权限，或 Base URL 指到了错误区域（如把 DashScope 填成 OpenAI 域名）。
+
+**Q：模型不调用工具，只聊天？**
+部分小模型不支持 function calling。换 `deepseek-chat`、`qwen-plus`、`glm-4-plus`、`gpt-4o-mini` 等支持工具调用的模型。
+
+**Q：内置 Agent 说「未配置模型」？**
+到「模型服务」确认提供商已启用且设为默认；页面顶部的模型选择器也需要有值。
+
+**Q：MCP 同步报「HTTP 404」？**
+地址要填 MCP 端点（通常是 `/mcp`），不是服务首页；确认服务端启用了 Streamable HTTP。
+
+**Q：Dify 面板空白？**
+Dify 侧未把本站域名加入 iframe 白名单，或应用未发布；先在浏览器新标签直接打开嵌入地址验证。
+
+**Q：上传 PDF 提示未安装 pypdf？**
+`pip install pypdf`，或改传 TXT/Markdown。
+
+## 10. 与慧学智导的关系
+
+本模块的交互形态（会话 + 工具/MCP/Skills + 提供商配置）参照慧学智导项目的设计思路，但**没有复制或修改其源代码**：实现基于本项目的 Flask + 原生 JS 技术栈重写，数据模型、工具协议与安全策略均按 Caos BioGuard 现有结构落地。慧学智导仓库始终保持只读。

@@ -78,6 +78,8 @@ docs/*
 !docs/aliyun-integration.md
 !docs/hardware-apk-deployment.md
 !docs/release-guide.md
+!docs/ai-assistant.md
+!docs/ai-assistant_en.md
 !docs/git-notes.md
 !docs/x2000-protocol-dump.txt
 !docs/architecture.md
