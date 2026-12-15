@@ -56,17 +56,6 @@ def _tool_content(result: Dict[str, Any]) -> str:
     return text
 
 
-def _preview(result: Dict[str, Any]) -> str:
-    status = result.get('status')
-    if status == 'ok':
-        text = json.dumps(result.get('result'), ensure_ascii=False, default=str)
-    elif status == 'pending_confirmation':
-        return result.get('hint') or '等待用户确认'
-    else:
-        return str(result.get('error') or '执行失败')
-    return text[:240] + ('…' if len(text) > 240 else '')
-
-
 class AgentLoop:
     """带轮数、工具次数与超时上限的 ReAct 式循环。"""
 
