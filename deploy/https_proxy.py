@@ -12,7 +12,7 @@ localhost）里开放，而 Waitress 本身不带 TLS；现场树莓派又没有
 用法::
 
     python deploy/https_proxy.py                          # 默认 0.0.0.0:8443 → 127.0.0.1:6100
-    python deploy/https_proxy.py --port 9443              # 换端口
+    python deploy/https_proxy.py --port 443 8443          # 同时听 443 与 8443（443 需特权）
     python deploy/https_proxy.py --cert dd/tls/cert.pem --key dd/tls/key.pem
 """
 
@@ -72,26 +72,35 @@ async def _serve(args: argparse.Namespace) -> None:
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(args.cert, args.key)
 
-    server = await asyncio.start_server(
-        lambda reader, writer: _handle(reader, writer, args.upstream_host, args.upstream_port),
-        args.bind,
-        args.port,
-        ssl=context,
-        ssl_handshake_timeout=15,
-    )
-    addresses = ', '.join(
-        f'{sock.getsockname()[0]}:{sock.getsockname()[1]}' for sock in server.sockets
-    )
-    print(f'[https] 监听 {addresses} → http://{args.upstream_host}:{args.upstream_port}'
-          f'  （证书 {args.cert}）', flush=True)
-    async with server:
-        await server.serve_forever()
+    servers = []
+    for port in args.port:
+        try:
+            server = await asyncio.start_server(
+                lambda reader, writer: _handle(reader, writer, args.upstream_host, args.upstream_port),
+                args.bind,
+                port,
+                ssl=context,
+                ssl_handshake_timeout=15,
+            )
+        except OSError as exc:
+            # 典型场景：请求了 443 但没有绑定特权端口的权限；其它端口继续起
+            print(f'[https] 端口 {port} 绑定失败：{exc}', file=sys.stderr, flush=True)
+            continue
+        servers.append(server)
+        print(f'[https] 监听 {args.bind}:{port} → http://{args.upstream_host}:{args.upstream_port}'
+              f'  （证书 {args.cert}）', flush=True)
+
+    if not servers:
+        raise OSError('没有任何端口监听成功')
+
+    await asyncio.gather(*(server.serve_forever() for server in servers))
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description='Caos BioGuard 本地 HTTPS 终止代理（标准库实现）')
     parser.add_argument('--bind', default='0.0.0.0', help='监听地址，默认 0.0.0.0')
-    parser.add_argument('--port', type=int, default=8443, help='监听端口，默认 8443')
+    parser.add_argument('--port', type=int, nargs='+', default=[8443],
+                        help='监听端口，可给多个：--port 443 8443；默认 8443')
     parser.add_argument('--upstream-host', default='127.0.0.1', help='回源地址，默认 127.0.0.1')
     parser.add_argument('--upstream-port', type=int, default=6100, help='回源端口，默认 6100')
     parser.add_argument('--cert', default=str(ROOT / 'dd' / 'tls' / 'cert.pem'), help='证书链路径')

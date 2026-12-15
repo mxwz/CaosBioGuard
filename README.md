@@ -187,6 +187,26 @@ python deploy/https_proxy.py &     # https://<ip>:8443 → 127.0.0.1:6100
 
 之后改用 `https://<ip>:8443` 访问，自签证书让浏览器点一次「继续访问」即可，仍是安全上下文。`dd/tls/` 下同时存在 `cert.pem` 和 `key.pem` 时，`python autostart.py enable` 会把代理一并写进桌面自启，开机后 HTTPS 自动就绪；签名登录不受此限制，只取决于终端有没有触摸屏或数位板。
 
+三条入口并存，互不干扰，出问题可以随时退回上一条：
+
+| 入口 | 谁在监听 | 需要权限 | 摄像头 / 麦克风 | 适用 |
+|---|---|---|---|---|
+| `http://<ip>:6100` | `web_admin.app`（Waitress） | 无 | 否（非安全上下文） | 本机排障、内网临时访问 |
+| `https://<ip>:8443` | `deploy/https_proxy.py`（桌面自启） | 无 | 是 | 默认推荐 |
+| `https://<ip>:443` | 同一个代理，systemd 服务 | root 安装一次 | 是 | 想去掉端口号时 |
+
+443 用 systemd 的 `CAP_NET_BIND_SERVICE` 让普通用户也能绑特权端口，不用把代理跑成 root：
+
+```bash
+sudo .venv/bin/python deploy/https_service.py install     # 装好并立即启动
+sudo .venv/bin/python deploy/https_service.py status
+sudo .venv/bin/python deploy/https_service.py uninstall
+```
+
+明文 HTTP 的启动代码在 `web_admin/app.py` 末尾，文件里用 `[A]` / `[B]` 两段注释标出了「明文直连」和「代理终止 TLS」的关系；想只保留 HTTPS，把 `_run_waitress` 的绑定地址从 `0.0.0.0` 改成 `127.0.0.1` 即可，不需要删代码。
+
+自签证书在客户端点一次「继续访问」后浏览器会记住；想彻底消掉警告，把 `dd/tls/cert.pem` 导入系统的「受信任的根证书颁发机构」即可（该证书带 `CA:TRUE`，可直接作为根证书使用）。换了 IP 记得重签，`subjectAltName` 里必须包含实际访问的 IP 或域名。
+
 ## 快速开始
 
 ### 环境要求

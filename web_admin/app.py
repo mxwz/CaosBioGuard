@@ -3163,6 +3163,22 @@ def _serve_with_retry(runner, port: int, attempts: int = 5, wait: float = 2.0) -
             time.sleep(wait)
 
 
+# ---------------------------------------------------------------------------
+# 对外入口：两条路径都保留，按现场需要启用（排障时先看这里）
+#
+# [A] 明文 HTTP —— 当前默认，Waitress 直接监听 0.0.0.0:6100
+#     http://<ip>:6100 可访问；除本机 localhost 外浏览器视为不安全上下文，
+#     摄像头 / 麦克风不可用，登录页的人脸、声纹会标成「需 HTTPS」。
+#     实现即下面的 dev / prod 两个分支，未经改动，任何时候都能单独跑。
+#
+# [B] HTTPS —— 局域网人脸 / 声纹登录必需，不写在这个文件里
+#     deploy/https_proxy.py 在前面终止 TLS（8443 用户态 / 443 系统服务），
+#     回源到 127.0.0.1:6100；本文件继续跑明文，Flask 的 ssl_context 不要开
+#     （开了会和代理抢同一个端口）。安装方式见 README「局域网 HTTPS」。
+#
+# 想只留 HTTPS：把 _run_waitress 的绑定地址从 0.0.0.0 改成 127.0.0.1，
+# 6100 就只对回环开放，外部必须经代理进来。
+# ---------------------------------------------------------------------------
 if __name__ == '__main__':
     load_dotenv(find_dotenv())
     # context = (r'C:\Users\yang\localhost.pem', r'C:\Users\yang\localhost-key.pem')
