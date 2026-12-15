@@ -474,18 +474,419 @@ document.getElementById('dev_admin').addEventListener('change', e => syncDeviceC
 document.querySelectorAll('.device-checkbox').forEach(cb =>
     cb.addEventListener('change', e => syncDeviceChecks(e.target)));
 
+/* ---------- 在线录入：仅开放浏览器真能采到的模态 ---------- */
+const ONLINE_KIND = {face: 'camera', voiceprint: 'audio', signature: 'draw'};
+const ONLINE_FILES = {};
+const ONLINE_MEDIA = {};
+
+function onlineCapability(m) {
+    const kind = ONLINE_KIND[m];
+    if (!kind) {
+        return {ok: false, label: '不支持', reason: '该模态需要专用采集硬件，浏览器无法直接录入，请使用导入文件'};
+    }
+    if (!window.isSecureContext) {
+        return {ok: false, label: '需 HTTPS', reason: '在线录入需要 HTTPS 才能调用摄像头或麦克风'};
+    }
+    const md = navigator.mediaDevices;
+    if ((kind === 'camera' || kind === 'audio') && !(md && md.getUserMedia)) {
+        return {ok: false, label: '浏览器不支持', reason: '当前浏览器不允许网页调用' + (kind === 'camera' ? '摄像头' : '麦克风')};
+    }
+    return {ok: true, kind};
+}
+
+function sampleTitle(m) {
+    return m === 'face' ? '人脸图片' : (SPEC_MAP[m] ? SPEC_MAP[m].label : m) + ' 样本';
+}
+
+function onlinePaneHtml(m, cap) {
+    if (!cap.ok) {
+        return `<div class="sample-pane d-none" data-pane="online">
+            <div class="online-unsupported"><i class="fas fa-ban me-1"></i>${escHtml(cap.reason)}</div>
+        </div>`;
+    }
+    if (cap.kind === 'camera') {
+        return `<div class="sample-pane d-none" data-pane="online">
+            <div class="online-cam">
+                <video class="online-video" playsinline muted autoplay hidden></video>
+                <img class="online-preview" alt="已采集预览" hidden>
+                <div class="online-empty"><i class="fas fa-camera"></i><span>开启摄像头后正对镜头，露出完整正脸</span></div>
+            </div>
+            <div class="online-actions">
+                <button type="button" class="btn btn-sm btn-outline-info online-start"><i class="fas fa-video me-1"></i>开启摄像头</button>
+                <button type="button" class="btn btn-sm btn-primary online-shot" disabled><i class="fas fa-camera me-1"></i>拍摄</button>
+            </div>
+            <div class="online-hint">拍摄当前画面生成注册样本；光线均匀、不戴帽子口罩效果最好。</div>
+        </div>`;
+    }
+    if (cap.kind === 'audio') {
+        return `<div class="sample-pane d-none" data-pane="online">
+            <div class="online-rec">
+                <button type="button" class="btn btn-sm btn-outline-info online-record"><i class="fas fa-microphone me-1"></i>开始录音</button>
+                <span class="online-timer">00:00</span>
+                <audio class="online-audio" controls hidden></audio>
+            </div>
+            <div class="online-hint">朗读「1、2、3、4、5，今天天气很好」，录 3–8 秒，停止后自动生成样本。</div>
+        </div>`;
+    }
+    return `<div class="sample-pane d-none" data-pane="online">
+        <canvas class="online-pad" width="600" height="220"></canvas>
+        <div class="online-actions">
+            <button type="button" class="btn btn-sm btn-outline-secondary online-clear"><i class="fas fa-eraser me-1"></i>清除</button>
+            <button type="button" class="btn btn-sm btn-primary online-sign" disabled><i class="fas fa-check me-1"></i>确认签名</button>
+        </div>
+        <div class="online-hint">用鼠标、触摸屏或数位板在框内签名，签完点“确认签名”。</div>
+    </div>`;
+}
+
+function stopStream(rt) {
+    if (rt && rt.stream) {
+        rt.stream.getTracks().forEach(t => t.stop());
+        rt.stream = null;
+    }
+}
+
+function stopVoice(rt) {
+    if (!rt) return;
+    if (rt.recording) rt.recording = false;
+    if (rt.tick) { clearInterval(rt.tick); rt.tick = null; }
+    if (rt.autoStop) { clearTimeout(rt.autoStop); rt.autoStop = null; }
+    try { rt.processor && rt.processor.disconnect(); } catch (e) { /* ignore */ }
+    try { rt.source && rt.source.disconnect(); } catch (e) { /* ignore */ }
+    if (rt.audioCtx) { try { rt.audioCtx.close(); } catch (e) { /* ignore */ } rt.audioCtx = null; }
+    stopStream(rt);
+}
+
+function stopOnline(m) {
+    const rt = ONLINE_MEDIA[m];
+    if (!rt) return;
+    stopVoice(rt);
+    stopStream(rt);
+}
+
+function stopAllOnline() {
+    Object.keys(ONLINE_MEDIA).forEach(stopOnline);
+    document.querySelectorAll('.online-video').forEach(v => {
+        v.srcObject = null;
+        v.hidden = true;
+        const block = v.closest('.sample-block');
+        if (!block) return;
+        const preview = block.querySelector('.online-preview');
+        if (preview && !preview.hidden) return;   // 已拍摄，保留预览
+        const empty = block.querySelector('.online-empty');
+        if (empty) empty.hidden = false;
+        const start = block.querySelector('.online-start');
+        if (start) {
+            start.disabled = false;
+            start.classList.remove('d-none');
+            start.innerHTML = '<i class="fas fa-video me-1"></i>开启摄像头';
+        }
+        const shot = block.querySelector('.online-shot');
+        if (shot) {
+            shot.disabled = true;
+            shot.innerHTML = '<i class="fas fa-camera me-1"></i>拍摄';
+        }
+    });
+}
+
+function resetOnlineUI(m) {
+    const block = document.querySelector(`.sample-block[data-sample="${m}"]`);
+    if (!block) return;
+    const video = block.querySelector('.online-video');
+    if (video) { video.srcObject = null; video.hidden = true; }
+    const preview = block.querySelector('.online-preview');
+    if (preview) { preview.hidden = true; preview.removeAttribute('src'); }
+    const empty = block.querySelector('.online-empty');
+    if (empty) empty.hidden = false;
+    const start = block.querySelector('.online-start');
+    if (start) { start.disabled = false; start.classList.remove('d-none'); start.innerHTML = '<i class="fas fa-video me-1"></i>开启摄像头'; }
+    const shot = block.querySelector('.online-shot');
+    if (shot) { shot.disabled = true; shot.innerHTML = '<i class="fas fa-camera me-1"></i>拍摄'; }
+    const timer = block.querySelector('.online-timer');
+    if (timer) timer.textContent = '00:00';
+    const audio = block.querySelector('.online-audio');
+    if (audio) { audio.hidden = true; audio.removeAttribute('src'); }
+    const record = block.querySelector('.online-record');
+    if (record) { record.classList.remove('is-recording'); record.innerHTML = '<i class="fas fa-microphone me-1"></i>开始录音'; }
+    const clearBtn = block.querySelector('.online-clear');
+    if (clearBtn) clearBtn.click();
+    if (ONLINE_MEDIA[m] && ONLINE_MEDIA[m].url) {
+        URL.revokeObjectURL(ONLINE_MEDIA[m].url);
+        ONLINE_MEDIA[m].url = null;
+    }
+}
+
+function setSampleMode(block, mode) {
+    block.dataset.mode = mode;
+    block.querySelectorAll('.sample-switch button').forEach(b => {
+        b.classList.toggle('is-active', b.dataset.mode === mode);
+    });
+    block.querySelectorAll('.sample-pane').forEach(p => {
+        p.classList.toggle('d-none', p.dataset.pane !== mode);
+    });
+    if (mode === 'file') {
+        const m = block.dataset.sample;
+        stopOnline(m);
+        delete ONLINE_FILES[m];
+        resetOnlineUI(m);
+    }
+}
+
+function initFaceCapture(block) {
+    const m = 'face';
+    const rt = ONLINE_MEDIA[m] || (ONLINE_MEDIA[m] = {});
+    const video = block.querySelector('.online-video');
+    const preview = block.querySelector('.online-preview');
+    const empty = block.querySelector('.online-empty');
+    const startBtn = block.querySelector('.online-start');
+    const shotBtn = block.querySelector('.online-shot');
+    if (!video || !preview || !startBtn || !shotBtn) return;
+
+    const startCamera = async () => {
+        try {
+            rt.stream = await navigator.mediaDevices.getUserMedia({
+                video: {width: {ideal: 1280}, height: {ideal: 720}}, audio: false
+            });
+            video.srcObject = rt.stream;
+            video.hidden = false;
+            preview.hidden = true;
+            empty.hidden = true;
+            shotBtn.disabled = false;
+            shotBtn.innerHTML = '<i class="fas fa-camera me-1"></i>拍摄';
+            startBtn.classList.add('d-none');
+        } catch (err) {
+            empty.hidden = false;
+            empty.innerHTML = '<i class="fas fa-triangle-exclamation"></i><span>无法打开摄像头：' + escHtml(err.message) + '</span>';
+        }
+    };
+
+    startBtn.addEventListener('click', startCamera);
+    shotBtn.addEventListener('click', async () => {
+        if (!rt.stream) { await startCamera(); return; }
+        if (!preview.hidden) {
+            // 已经拍过 → 回到取景，方便再拍一张
+            preview.hidden = true;
+            video.hidden = false;
+            shotBtn.innerHTML = '<i class="fas fa-camera me-1"></i>拍摄';
+            return;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = video.videoWidth || 1280;
+        canvas.height = video.videoHeight || 720;
+        canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob(blob => {
+            if (!blob) return;
+            if (rt.url) URL.revokeObjectURL(rt.url);
+            rt.url = URL.createObjectURL(blob);
+            ONLINE_FILES[m] = new File([blob], 'face_online.jpg', {type: 'image/jpeg'});
+            preview.src = rt.url;
+            preview.hidden = false;
+            video.hidden = true;
+            empty.hidden = true;
+            shotBtn.innerHTML = '<i class="fas fa-rotate-right me-1"></i>重新拍摄';
+        }, 'image/jpeg', 0.92);
+    });
+}
+
+function initVoiceCapture(block) {
+    const m = 'voiceprint';
+    const rt = ONLINE_MEDIA[m] || (ONLINE_MEDIA[m] = {});
+    const btn = block.querySelector('.online-record');
+    const timer = block.querySelector('.online-timer');
+    const audio = block.querySelector('.online-audio');
+    if (!btn) return;
+
+    const fmt = sec => '0' + Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+
+    const finish = () => {
+        if (!rt.recording) return;
+        rt.recording = false;
+        if (rt.tick) { clearInterval(rt.tick); rt.tick = null; }
+        if (rt.autoStop) { clearTimeout(rt.autoStop); rt.autoStop = null; }
+        stopVoice(rt);
+        btn.classList.remove('is-recording');
+        btn.innerHTML = '<i class="fas fa-microphone me-1"></i>重新录音';
+        const total = (rt.chunks || []).reduce((n, c) => n + c.length, 0);
+        if (total < (rt.sampleRate || 44100) * 0.8) {
+            timer.textContent = '录音太短';
+            return;
+        }
+        const merged = new Float32Array(total);
+        let offset = 0;
+        (rt.chunks || []).forEach(c => { merged.set(c, offset); offset += c.length; });
+        const wav = encodeWav(merged, rt.sampleRate || 44100);
+        const blob = new Blob([wav], {type: 'audio/wav'});
+        ONLINE_FILES[m] = new File([blob], 'voiceprint_online.wav', {type: 'audio/wav'});
+        if (rt.url) URL.revokeObjectURL(rt.url);
+        rt.url = URL.createObjectURL(blob);
+        audio.src = rt.url;
+        audio.hidden = false;
+        timer.textContent = fmt(Math.round(total / (rt.sampleRate || 44100)));
+    };
+
+    btn.addEventListener('click', async () => {
+        if (rt.recording) { finish(); return; }
+        try {
+            rt.stream = await navigator.mediaDevices.getUserMedia({audio: true});
+            rt.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            if (rt.audioCtx.state === 'suspended') await rt.audioCtx.resume();
+            rt.sampleRate = rt.audioCtx.sampleRate;
+            rt.chunks = [];
+            rt.source = rt.audioCtx.createMediaStreamSource(rt.stream);
+            rt.processor = rt.audioCtx.createScriptProcessor(4096, 1, 1);
+            rt.processor.onaudioprocess = e => {
+                if (rt.recording) rt.chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+            };
+            rt.source.connect(rt.processor);
+            rt.processor.connect(rt.audioCtx.destination);
+            rt.recording = true;
+            btn.classList.add('is-recording');
+            btn.innerHTML = '<i class="fas fa-stop me-1"></i>停止并生成样本';
+            audio.hidden = true;
+            const started = Date.now();
+            timer.textContent = '00:00';
+            rt.tick = setInterval(() => {
+                timer.textContent = fmt(Math.min(8, Math.floor((Date.now() - started) / 1000)));
+            }, 200);
+            rt.autoStop = setTimeout(finish, 8000);
+        } catch (err) {
+            timer.textContent = '无法访问麦克风：' + err.message;
+        }
+    });
+}
+
+function encodeWav(samples, sampleRate) {
+    const buffer = new ArrayBuffer(44 + samples.length * 2);
+    const view = new DataView(buffer);
+    const writeString = (offset, text) => {
+        for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+    };
+    writeString(0, 'RIFF');
+    view.setUint32(4, 36 + samples.length * 2, true);
+    writeString(8, 'WAVE');
+    writeString(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeString(36, 'data');
+    view.setUint32(40, samples.length * 2, true);
+    let offset = 44;
+    for (let i = 0; i < samples.length; i++, offset += 2) {
+        const s = Math.max(-1, Math.min(1, samples[i]));
+        view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    }
+    return new Uint8Array(buffer);
+}
+
+function initSignatureCapture(block) {
+    const m = 'signature';
+    const pad = block.querySelector('.online-pad');
+    const clearBtn = block.querySelector('.online-clear');
+    const confirmBtn = block.querySelector('.online-sign');
+    if (!pad || !clearBtn || !confirmBtn) return;
+    const ctx = pad.getContext('2d');
+    const ink = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#22d3ee';
+    ctx.lineWidth = 2.4;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = ink;
+    let drawing = false;
+    let hasInk = false;
+
+    const pos = ev => {
+        const rect = pad.getBoundingClientRect();
+        return {
+            x: (ev.clientX - rect.left) * pad.width / rect.width,
+            y: (ev.clientY - rect.top) * pad.height / rect.height
+        };
+    };
+    pad.addEventListener('pointerdown', ev => {
+        ev.preventDefault();
+        drawing = true;
+        hasInk = true;
+        confirmBtn.disabled = false;
+        confirmBtn.innerHTML = '<i class="fas fa-check me-1"></i>确认签名';
+        pad.setPointerCapture(ev.pointerId);
+        const p = pos(ev);
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
+    });
+    pad.addEventListener('pointermove', ev => {
+        if (!drawing) return;
+        const p = pos(ev);
+        ctx.lineTo(p.x, p.y);
+        ctx.stroke();
+    });
+    const end = () => { drawing = false; };
+    pad.addEventListener('pointerup', end);
+    pad.addEventListener('pointercancel', end);
+
+    clearBtn.addEventListener('click', () => {
+        ctx.clearRect(0, 0, pad.width, pad.height);
+        hasInk = false;
+        confirmBtn.disabled = true;
+        confirmBtn.innerHTML = '<i class="fas fa-check me-1"></i>确认签名';
+        delete ONLINE_FILES[m];
+    });
+    confirmBtn.addEventListener('click', () => {
+        if (!hasInk) return;
+        pad.toBlob(blob => {
+            if (!blob) return;
+            ONLINE_FILES[m] = new File([blob], 'signature_online.png', {type: 'image/png'});
+            confirmBtn.innerHTML = '<i class="fas fa-check-double me-1"></i>已采集，可重新签名';
+        }, 'image/png');
+    });
+}
+
+function initSampleBlock(block) {
+    const m = block.dataset.sample;
+    block.querySelectorAll('.sample-switch button').forEach(btn => {
+        btn.addEventListener('click', () => {
+            if (btn.disabled) return;
+            setSampleMode(block, btn.dataset.mode);
+        });
+    });
+    if (m === 'face') initFaceCapture(block);
+    else if (m === 'voiceprint') initVoiceCapture(block);
+    else if (m === 'signature') initSignatureCapture(block);
+}
+
+document.getElementById('enrollModal').addEventListener('hidden.bs.modal', stopAllOnline);
+
 function renderSampleFields() {
+    stopAllOnline();
     const box = document.getElementById('sampleFields');
     const checked = [...document.querySelectorAll('.modality-check:checked')].map(c => c.value);
-    box.innerHTML = checked.map(m => `
-        <div class="border rounded p-2" data-sample="${m}">
-            <div class="d-flex justify-content-between">
-                <span class="fw-semibold">${m === 'face' ? '人脸图片' : (SPEC_MAP[m] ? SPEC_MAP[m].label : m) + ' 样本'} <span class="text-danger">*</span></span>
-                <span class="text-muted small">${SAMPLE_HINT[m] || '样本文件'}</span>
-            </div>
-            <input class="form-control form-control-sm mt-1 sample-input" type="file"
-                   data-modality="${m}" accept="${SAMPLE_ACCEPT[m] || 'image/*'}">
-        </div>`).join('');
+    if (!checked.length) {
+        box.innerHTML = '';
+        syncAdminKeyAvailability();
+        return;
+    }
+    box.innerHTML = `<div class="sample-tip"><i class="fas fa-circle-info me-1"></i>
+            可以导入现成文件，也可以直接在浏览器里在线录入；灰掉的「在线录入」表示当前设备或浏览器不支持。</div>` +
+        checked.map(m => {
+            const cap = onlineCapability(m);
+            return `<div class="border rounded p-2 sample-block" data-sample="${m}" data-mode="file">
+                <div class="sample-head">
+                    <span class="fw-semibold">${sampleTitle(m)} <span class="text-danger">*</span></span>
+                    <div class="sample-switch" role="group" aria-label="${escHtml(sampleTitle(m))}注册方式">
+                        <button type="button" class="is-active" data-mode="file">导入文件</button>
+                        <button type="button" data-mode="online" ${cap.ok ? '' : 'disabled'}
+                                title="${escHtml(cap.reason || '')}">在线录入${cap.ok ? '' : ' · ' + cap.label}</button>
+                    </div>
+                </div>
+                <div class="sample-pane" data-pane="file">
+                    <input class="form-control form-control-sm sample-input" type="file"
+                           data-modality="${m}" accept="${SAMPLE_ACCEPT[m] || 'image/*'}">
+                    <div class="online-hint">${SAMPLE_HINT[m] || '样本文件'}</div>
+                </div>
+                ${onlinePaneHtml(m, cap)}
+            </div>`;
+        }).join('');
+    box.querySelectorAll('.sample-block').forEach(initSampleBlock);
     syncAdminKeyAvailability();
 }
 
@@ -794,9 +1195,19 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
     form.append('info_template', JSON.stringify(infoTemplate));
     form.append('modalities', JSON.stringify(checked));
     for (const m of checked) {
+        const block = document.querySelector(`.sample-block[data-sample="${m}"]`);
+        const mode = block && block.dataset.mode === 'online' ? 'online' : 'file';
+        if (mode === 'online') {
+            const file = ONLINE_FILES[m];
+            if (!file) {
+                return show('alert-warning', `请先完成「${sampleTitle(m)}」的在线采集`);
+            }
+            form.append(`file_${m}`, file, file.name);
+            continue;
+        }
         const input = document.querySelector(`.sample-input[data-modality="${m}"]`);
         if (!input || !input.files.length) {
-            return show('alert-warning', `请为「${m === 'face' ? '人脸图片' : (SPEC_MAP[m]?.label || m)}」选择样本`);
+            return show('alert-warning', `请为「${sampleTitle(m)}」选择样本文件，或切换到在线录入`);
         }
         form.append(`file_${m}`, input.files[0]);
     }
