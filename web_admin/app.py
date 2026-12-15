@@ -8,6 +8,7 @@ import hashlib
 import base64
 import configparser
 import time
+import atexit
 from typing import List, Optional
 from functools import wraps
 from datetime import timedelta
@@ -26,7 +27,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from managers import SyncDatabaseManager, ConfigManager, DatabaseLogHandler, LocalFaceStore, CloudFaceStore, FaceStoreRegistry, auto_migrate_local_faces_to_cloud, migrate_cloud_faces_to_local, check_cloud_mode_switch
 from agent_tools.tools import agent_bp, init_agent_tools, build_tool_registry
 from agent_tools.mcp import mcp_bp
-from agent_tools import build_agent_system, build_assistant, create_agent_v2_blueprint
+from agent_tools import build_agent_system, build_assistant, build_agency, create_agent_v2_blueprint
 from notify import init_notify_center, get_notify_center, Event
 from registry import init_registry_center, get_registry_center
 from biometrics import BioSample, BioTemplate, CaptureRepository
@@ -274,17 +275,27 @@ _registry_center.register(_tool_registry)
 _agent_system = build_agent_system(_tool_registry)
 app.register_blueprint(create_agent_v2_blueprint(_agent_system))
 
-# AI 助手：自建对话（模型提供商 + 工具/技能/MCP）与模型服务设置页
 try:
     from version import CURRENT_VERSION as _CURRENT_VERSION
     _assistant_version = str(_CURRENT_VERSION)
 except Exception:
     _assistant_version = ''
-_assistant_bp, _assistant_store, _assistant_service = build_assistant(
+
+# Agent 中心：可管理的名册、定时巡检日报、运行日志分析与 Web 管理页
+_agency_bp, _agency_store, _agency_service = build_agency(
     db_manager, config_manager, _tool_registry, _agent_system, BASE_DIR,
     version_text=_assistant_version,
 )
+app.register_blueprint(_agency_bp)
+
+# AI 助手：自建对话（模型提供商 + 工具/技能/MCP）与模型服务设置页
+_assistant_bp, _assistant_store, _assistant_service = build_assistant(
+    db_manager, config_manager, _tool_registry, _agent_system, BASE_DIR,
+    version_text=_assistant_version, agency=_agency_service,
+)
 app.register_blueprint(_assistant_bp)
+_agency_service.attach_providers(_assistant_store)
+atexit.register(_agency_service.shutdown)
 # LS showed config.ini in arcface root AND sideUI/config.ini?
 # LS showed:
 # arcface/config.ini
@@ -1061,7 +1072,11 @@ def ai_assistant():
 def agent_reports():
     """巡检日报列表"""
     reports = db_manager.get_agent_reports(limit=100)
-    return render_template('agent_reports.html', reports=reports)
+    try:
+        agent_info = _agency_service.page_brief('inspection_agent')
+    except Exception:
+        agent_info = {}
+    return render_template('agent_reports.html', reports=reports, agent_info=agent_info)
 
 
 @app.route('/api/agent/report', methods=['POST'])
@@ -1562,6 +1577,14 @@ def api_device_camera_apply(device_id):
         return jsonify({'ok': False,
                         'message': f'切换请求失败（边缘端不可达）：{exc}'}), 502
 
+def _agent_brief(agent_id):
+    """页面头部展示 Agent 状态；Agent 中心异常时不阻断业务页面。"""
+    try:
+        return _agency_service.page_brief(agent_id)
+    except Exception:
+        return {}
+
+
 @app.route('/run_logs')
 def run_logs():
     """Run Logs Page"""
@@ -1582,7 +1605,7 @@ def run_logs():
             'device_id': log[5] if len(log) > 5 else 'local'
         })
         
-    return render_template('logs.html', logs=formatted_logs, page=page)
+    return render_template('logs.html', logs=formatted_logs, page=page, agent_info=_agent_brief('log_agent'))
 
 @app.route('/api/clear_logs', methods=['POST'])
 def clear_logs():
@@ -3223,6 +3246,10 @@ def _serve_with_retry(runner, port: int, attempts: int = 5, wait: float = 2.0) -
 # ---------------------------------------------------------------------------
 if __name__ == '__main__':
     load_dotenv(find_dotenv())
+    try:
+        _agency_service.start_scheduler()
+    except Exception:
+        app.logger.exception('Agent 定时调度启动失败')
     # context = (r'C:\Users\yang\localhost.pem', r'C:\Users\yang\localhost-key.pem')
     flask_port = int(os.environ.get('FLASK_PORT', 6100))
     

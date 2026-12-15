@@ -1,0 +1,108 @@
+# Agent Center: main agent + sub-agents
+
+The Agent Center turns inspection reports, log analysis and device checks into managed agents. A main agent
+routes work; sub-agents own one domain each. Agents can be run manually, on a daily schedule, or from the
+built-in AI assistant through `delegate_agent`. Source code lives in `agent_tools/agency/` and reuses the
+existing tool registry and capability catalog from `agent_tools/agents/`.
+
+## Entry points
+
+- Sidebar **Intelligent → Agent Center** (`/agents`).
+- Inspection report page: **Generate now** / **Agent settings**.
+- Runtime logs page: **Agent analysis**.
+- Device management page: **Agent inspection**.
+- In the AI assistant, ask for an inspection report or log analysis and it delegates to the matching agent.
+
+## Built-in agents
+
+| Agent | Responsibility | Default schedule |
+| --- | --- | --- |
+| Main agent | Understand, route, summarize | — |
+| Inspection agent | Health, devices, denied access, attendance and logs → report + push | Daily 08:30 |
+| Log agent | Error/warning aggregation, noisy modules, troubleshooting order | Off |
+| Query agent | Attendance, access, statistics, system/admin logs | — |
+| Device agent | Device list, details and online check | — |
+| Face library agent | List/add/delete faces (writes require confirmation) | — |
+| Config agent | Read config, change whitelisted fields (confirmation required) | — |
+| System agent | Health check, sync, face reconciliation | — |
+| Skill agent | Composite skills such as attendance report | — |
+
+Built-in agents can be renamed, re-scoped, scheduled, enabled/disabled, but not deleted. Custom agents can be
+deleted; their run history is retained.
+
+## Inspection report flow
+
+1. Read-only tools for the current day: `health_check`, `query_devices`, `query_access(Denied)`,
+   `query_attendance`, `query_statistics`, `query_system_logs`.
+2. Status: `critical` when health fails, ≥ 3 devices are offline and ≥ 50% of the fleet, or ≥ 10 errors;
+   `warning` when any device is offline, any denial exists, or any error exists; otherwise `normal`.
+3. Render Markdown with health, devices, access anomalies, attendance, logs and suggestions. If a model is
+   configured and polishing is enabled, the model rewrites the narrative **without changing numbers**; any
+   model failure falls back to the rule-based text.
+4. Save to `agent_reports` and optionally notify via the existing `agent_report` subscription.
+5. Duplicate protection: one report per day unless the operator explicitly forces a regeneration. Scheduled
+   runs are de-duplicated by `agent_schedule_fires(agent_id, run_date)`, with one catch-up run after a restart.
+
+Push modes: abnormal only (default), always, or never.
+
+## Log analysis
+
+- Reads the last 24 hours (configurable), up to 500 system logs.
+- Reports ERROR/WARNING counts, error ratio, noisy modules, repeated messages and troubleshooting advice.
+- `critical` when ERROR ≥ 20, or sample ≥ 20 with an error ratio ≥ 25%; `warning` when any ERROR exists.
+
+## Configuration and dispatch
+
+Each agent exposes capability boundaries, an optional model provider (configured in **Settings → Model
+services**), a daily schedule, push mode, LLM polishing toggle and an enable switch. Tool-only agents do not
+need a model.
+
+Dispatch modes:
+
+1. Automatic: keyword rules first, then the default model picks from the roster when rules miss.
+2. Explicit: choose the target agent in the dispatch console.
+
+All writes still return `pending_confirmation`; nothing executes until the operator approves it in the page or
+the assistant. Successful runs are written to `admin_logs`.
+
+## Storage and APIs
+
+Database: `web_admin/data/agents.db` (override with `CAOS_AGENCY_DB`).
+
+- `agent_definitions` — roster and settings
+- `agent_runs` — trigger, status, input/output, duration
+- `agent_schedule_fires` — per-day schedule de-duplication
+
+Admin-only endpoints:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/agents` | Snapshot: agents, counts, catalog, providers, recent runs |
+| POST | `/api/agents` | Create a custom agent |
+| PATCH | `/api/agents/<id>` | Update configuration |
+| DELETE | `/api/agents/<id>` | Delete a custom agent |
+| POST | `/api/agents/<id>/toggle` | Enable/disable |
+| POST | `/api/agents/<id>/run` | Run with `goal`/`intent`/`arguments`/`confirmed`/`force` |
+| POST | `/api/agents/dispatch` | Main-agent dispatch |
+| GET | `/api/agents/runs` | Run history (without large outputs) |
+| GET | `/api/agents/runs/<run_id>` | Full run detail |
+
+Assistant tools: `agent_roster` and `delegate_agent`.
+
+## Safety
+
+- No model keys are stored in the agent database; providers are referenced by id.
+- Log analysis is read-only. When LLM polishing is enabled, only statistics and masked samples are sent to the
+  configured model.
+- Reports never include passwords, tokens or face embeddings.
+- The scheduler runs inside the web process. In multi-process deployments, run the scheduler in one process or
+  set `CAOS_DISABLE_AGENT_SCHEDULER=1` elsewhere.
+
+## Troubleshooting
+
+- **No scheduled report**: check the agent is enabled, the schedule is on, and the time is correct. If a report
+  already exists for the day, the scheduler skips it.
+- **No notification**: check the push mode and the `agent_report` subscription under **Settings → Notifications**.
+- **Polishing failed**: test the provider in **Model services**; the rule-based report is still saved.
+- **Assistant does not delegate**: confirm the target agent is enabled and mention the task explicitly
+  (inspection report / log analysis).

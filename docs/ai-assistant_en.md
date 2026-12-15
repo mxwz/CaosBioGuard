@@ -19,6 +19,8 @@ Built-in Agent capabilities:
 - **Write**: whitelisted configuration, sync/reconcile triggers, delete face, add face — always confirmed and audited.
 - **Skills**: attendance daily report, health overview, access-anomaly brief, device fleet status.
 - **MCP**: any Streamable HTTP MCP server; its tools are merged into the assistant.
+- **Delegation**: `agent_roster` / `delegate_agent` hand inspection reports, log analysis and device checks to
+  specialised agents in the Agent Center; writes still require confirmation in the chat.
 - **Input**: images (vision models), TXT/Markdown/CSV/JSON/log/PDF attachments.
 
 ## 2. Layout

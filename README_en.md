@@ -353,7 +353,7 @@ Deployers are responsible for notice, separate consent, data minimization, reten
 | Deployment and usage | [Deployment guide](docs/beginner-deployment-and-usage-guide_en.md) · [Environment setup](docs/environment-setup_en.md) · [Requirements](docs/deployment-requirements_en.md) · [Deployment modes](docs/deployment-modes_en.md) |
 | Architecture and sync | [Architecture](docs/architecture_en.md) · [Cloud-edge sync](docs/cloud-edge-sync_en.md) · [Sync architecture](docs/sync-architecture_en.md) |
 | Edge and hardware | [Terminal UI](docs/terminal-ui_en.md) · [Terminal selection](docs/terminal-ui-selection_en.md) · [Terminal deployment](docs/terminal-deployment_en.md) · [Hardware design](docs/hardware-design_en.md) |
-| APIs and extensions | [Biometrics API](docs/biometrics-api_en.md) · [Agent deployment](docs/agent-deployment_en.md) · [Plugin SDK](docs/plugin-sdk_en.md) |
+| APIs and extensions | [Biometrics API](docs/biometrics-api_en.md) · [Agent deployment](docs/agent-deployment_en.md) · [Agent Center](docs/agent-center_en.md) · [Plugin SDK](docs/plugin-sdk_en.md) |
 | Operations and release | [Docker and CI](docs/docker-cicd_en.md) · [Release guide](docs/release-guide_en.md) · [Web service](web_admin/README_en.md) |
 | Security and compliance | [Consent and PIA](docs/consent-and-pia_en.md) · [Security policy](.github/SECURITY_en.md) · [Disclaimer](DISCLAIMER_en.md) |
 

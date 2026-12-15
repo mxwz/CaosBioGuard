@@ -36,6 +36,7 @@
     'statistics': '数据统计',
     'run_logs': '运行日志',
     'ai_assistant': 'AI 助手',
+    'agency.agents_page': 'Agent 中心',
     'agent_reports': '巡检日报',
     'biometrics': '多模态识别',
     'settings_general': '常规设置',
@@ -118,6 +119,10 @@
             <a href="{{ url_for('ai_assistant') }}" class="nav-item {{ 'active' if request.endpoint == 'ai_assistant' else '' }}">
                 <span class="nav-ico"><i class="fas fa-robot"></i></span>
                 <span>AI 助手</span>
+            </a>
+            <a href="{{ url_for('agency.agents_page') }}" class="nav-item {{ 'active' if request.endpoint == 'agency.agents_page' else '' }}">
+                <span class="nav-ico"><i class="fas fa-sitemap"></i></span>
+                <span>Agent 中心</span>
             </a>
             <a href="{{ url_for('agent_reports') }}" class="nav-item {{ 'active' if request.endpoint == 'agent_reports' else '' }}">
                 <span class="nav-ico"><i class="fas fa-clipboard-check"></i></span>

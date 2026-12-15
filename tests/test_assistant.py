@@ -104,6 +104,60 @@ def test_mcp_and_settings(store):
     assert store.get_setting('dify')['enabled'] is True
 
 
+class StubAgency:
+    def __init__(self, status='ok'):
+        self.status = status
+        self.calls = []
+
+    def roster(self):
+        return [{'id': 'log_agent', 'display_name': '运行日志 Agent', 'role': 'sub',
+                 'description': '分析日志', 'intents': ['log_insight']}]
+
+    def run(self, agent_id, goal='', arguments=None, trigger='assistant',
+            confirmed=False, intent=''):
+        self.calls.append({'agent_id': agent_id, 'goal': goal, 'trigger': trigger,
+                           'confirmed': confirmed, 'intent': intent})
+        if self.status == 'pending_confirmation':
+            return {
+                'status': 'pending_confirmation',
+                'confirm_hint': '确认修改配置？',
+                'pending': {'intent': 'set_config', 'arguments': {'sync_interval': 60}},
+            }
+        return {
+            'status': 'ok',
+            'agent': {'id': agent_id, 'display_name': '运行日志 Agent', 'role': 'sub'},
+            'summary': '分析完成',
+            'output': '# 结果',
+            'run_id': 'r1',
+        }
+
+
+def test_runner_exposes_agent_tools():
+    agency = StubAgency()
+    runner = ToolRunner(None, catalog=None, store=None, agency=agency)
+    runner.refresh()
+    names = [entry['name'] for entry in runner.catalog()]
+    assert 'agent_roster' in names
+    assert 'delegate_agent' in names
+
+    roster = runner.call('agent_roster', {})
+    assert roster['status'] == 'ok'
+    assert roster['result']['agents'][0]['id'] == 'log_agent'
+
+    result = runner.call('delegate_agent', {'agent_id': 'log_agent', 'goal': '分析日志'})
+    assert result['status'] == 'ok'
+    assert result['result']['summary'] == '分析完成'
+    assert agency.calls[0]['trigger'] == 'assistant'
+
+
+def test_runner_delegate_pending_confirmation():
+    runner = ToolRunner(None, catalog=None, store=None, agency=StubAgency('pending_confirmation'))
+    result = runner.call('delegate_agent', {'agent_id': 'config_agent', 'goal': '改配置'})
+    assert result['status'] == 'pending_confirmation'
+    assert result['arguments']['intent'] == 'set_config'
+    assert result['arguments']['arguments']['sync_interval'] == 60
+
+
 def test_mcp_client_roundtrip():
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

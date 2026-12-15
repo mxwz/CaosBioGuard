@@ -5,6 +5,11 @@
     <div class="d-flex justify-content-between align-items-center mb-4">
         <h3>运行日志</h3>
         <div>
+            <button type="button" class="btn btn-outline-primary btn-sm me-2"
+                    data-agent-run="log_agent"
+                    data-agent-goal="分析最近 24 小时运行日志，指出异常与排查建议">
+                <i class="fas fa-wand-magic-sparkles"></i> Agent 分析
+            </button>
             <form action="{{ url_for('clear_logs') }}" method="post" class="d-inline" onsubmit="return confirmClear();">
                 <input type="hidden" name="type" value="system">
                 <button type="submit" class="btn btn-outline-danger btn-sm me-2">
@@ -74,7 +79,9 @@
         });
     }
     setTimeout(function () {
-        location.reload();
+        if (!document.querySelector('.modal.show')) {
+            location.reload();
+        }
     }, 30000);
 
     function confirmClear() {
@@ -84,4 +91,8 @@
         return false;
     }
 </script>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/agent-actions.js', v=app_version) }}"></script>
 {% endblock %}

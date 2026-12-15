@@ -1,0 +1,211 @@
+{% extends "layout.html" %}
+
+{% block styles %}
+<link href="{{ url_for('static', filename='css/agents.css', v=app_version) }}" rel="stylesheet">
+{% endblock %}
+
+{% block content %}
+<div class="agent-center" id="agentCenter">
+    <div class="agent-topbar">
+        <div class="agent-brand">
+            <span class="agent-brand-icon"><i class="fas fa-sitemap"></i></span>
+            <div>
+                <strong>Agent 中心</strong>
+                <small>主 Agent 负责派单，子 Agent 各司其职；巡检日报、日志分析可直接定时执行</small>
+            </div>
+        </div>
+        <div class="agent-topbar-actions">
+            <a class="btn btn-ghost btn-sm" href="{{ url_for('assistant.settings_assistant') }}">
+                <i class="fas fa-key"></i> 模型服务
+            </a>
+            <button type="button" class="btn btn-ghost btn-sm" id="agentRefresh">
+                <i class="fas fa-rotate"></i> 刷新
+            </button>
+            <button type="button" class="btn btn-primary btn-sm" id="agentCreate">
+                <i class="fas fa-plus"></i> 新建 Agent
+            </button>
+        </div>
+    </div>
+
+    <div class="agent-stats" id="agentStats"></div>
+
+    <div class="agent-dispatch card">
+        <div class="card-body">
+            <div class="dispatch-head">
+                <div>
+                    <strong><i class="fas fa-diagram-project me-2"></i>主 Agent 派单台</strong>
+                    <small>用一句话说明任务，主 Agent 自己挑子 Agent；也可以指定目标。</small>
+                </div>
+                <span class="dispatch-hint"><i class="fas fa-shield-halved"></i> 写操作仍会二次确认</span>
+            </div>
+            <form class="dispatch-form" id="dispatchForm">
+                <select class="form-select dispatch-agent" id="dispatchAgent">
+                    <option value="">自动选择</option>
+                </select>
+                <input type="text" class="form-control" id="dispatchGoal"
+                       placeholder="例如：生成今天的巡检日报并推送；或分析最近 24 小时日志">
+                <button type="submit" class="btn btn-primary" id="dispatchBtn">
+                    <i class="fas fa-paper-plane"></i> 派单
+                </button>
+            </form>
+        </div>
+    </div>
+
+    <div class="agent-section-head">
+        <div>
+            <strong>主 Agent</strong>
+            <span>编排 / 路由 / 汇总</span>
+        </div>
+    </div>
+    <div id="mainAgent" class="agent-main-slot"></div>
+
+    <div class="agent-section-head">
+        <div>
+            <strong>子 Agent</strong>
+            <span id="subAgentCount">各司其职，可单独启停与配置</span>
+        </div>
+    </div>
+    <div class="agent-grid" id="agentGrid"></div>
+
+    <div class="agent-section-head">
+        <div>
+            <strong>最近运行</strong>
+            <span>每次手动、定时或对话派单都会留痕</span>
+        </div>
+        <select class="form-select form-select-sm agent-run-filter" id="runFilter">
+            <option value="">全部 Agent</option>
+        </select>
+    </div>
+    <div class="card agent-runs-card">
+        <div class="table-responsive">
+            <table class="table agent-runs-table mb-0">
+                <thead>
+                    <tr>
+                        <th>时间</th>
+                        <th>Agent</th>
+                        <th>触发</th>
+                        <th>状态</th>
+                        <th>摘要</th>
+                        <th>耗时</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody id="runRows">
+                    <tr><td colspan="7" class="text-muted text-center py-4">正在加载…</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<!-- 配置 / 新建 -->
+<div class="modal fade" id="agentModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="agentModalTitle">配置 Agent</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="editAgentId">
+                <div class="row g-3">
+                    <div class="col-md-6">
+                        <label class="form-label">名称</label>
+                        <input type="text" class="form-control" id="editName" maxlength="40">
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">模型（可选）</label>
+                        <select class="form-select" id="editModel"></select>
+                        <div class="form-text">用于日报/日志润色；不选则用默认提供商，未配置模型时用规则结果。</div>
+                    </div>
+                    <div class="col-12">
+                        <label class="form-label">职责描述</label>
+                        <input type="text" class="form-control" id="editDescription" maxlength="200">
+                    </div>
+                    <div class="col-12">
+                        <label class="form-label">人格 / 指令</label>
+                        <textarea class="form-control" id="editPersona" rows="3"
+                                  placeholder="告诉它该用什么口吻、遵守什么边界"></textarea>
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">启用</label>
+                        <div class="form-check form-switch">
+                            <input class="form-check-input" type="checkbox" id="editEnabled">
+                            <label class="form-check-label" for="editEnabled">参与派单与定时执行</label>
+                        </div>
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label">定时</label>
+                        <div class="d-flex gap-2 align-items-center">
+                            <div class="form-check form-switch mb-0">
+                                <input class="form-check-input" type="checkbox" id="editScheduleEnabled">
+                            </div>
+                            <input type="time" class="form-control" id="editScheduleTime" value="08:30">
+                        </div>
+                        <div class="form-text">每天到点执行；重启后会补跑当天未执行的一次。</div>
+                    </div>
+                    <div class="col-12" id="inspectionSettings">
+                        <div id="pushModeWrap">
+                            <label class="form-label">日报推送策略</label>
+                            <select class="form-select" id="editPushMode">
+                                <option value="abnormal">仅告警/严重时推送</option>
+                                <option value="always">每天都推送</option>
+                                <option value="never">只存档不推送</option>
+                            </select>
+                        </div>
+                        <div class="form-check form-switch mt-2">
+                            <input class="form-check-input" type="checkbox" id="editUseLlm">
+                            <label class="form-check-label" for="editUseLlm">用模型润色日报 / 日志分析</label>
+                        </div>
+                    </div>
+                    <div class="col-12">
+                        <div class="d-flex justify-content-between align-items-center mb-2">
+                            <label class="form-label mb-0">能力边界</label>
+                            <span class="form-text mb-0" id="capabilityCount"></span>
+                        </div>
+                        <div class="capability-picker" id="capabilityPicker"></div>
+                    </div>
+                </div>
+                <div class="alert alert-danger py-2 mt-3 d-none" id="agentFormError"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline-danger me-auto d-none" id="agentDelete">
+                    删除
+                </button>
+                <button type="button" class="btn btn-ghost" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-primary" id="agentSave">保存</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 运行结果 -->
+<div class="modal fade" id="agentResultModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="agentResultTitle">运行结果</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+            </div>
+            <div class="modal-body">
+                <div class="agent-result-meta" id="agentResultMeta"></div>
+                <pre class="agent-output" id="agentResultOutput"></pre>
+            </div>
+            <div class="modal-footer">
+                <a class="btn btn-ghost d-none" id="agentResultLink" href="#">打开相关页面</a>
+                <button type="button" class="btn btn-warning d-none" id="agentApprove">
+                    <i class="fas fa-check"></i> 批准执行
+                </button>
+                <button type="button" class="btn btn-primary" data-bs-dismiss="modal">知道了</button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+window.__AGENT_SNAPSHOT__ = {{ snapshot|tojson }};
+</script>
+<script src="{{ url_for('static', filename='js/agents.js', v=app_version) }}"></script>
+{% endblock %}

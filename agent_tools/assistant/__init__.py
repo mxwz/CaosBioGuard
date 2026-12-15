@@ -24,7 +24,8 @@ __all__ = [
 
 
 def build_assistant(db_manager, config_manager, tool_registry, agent_system,
-                    base_dir: str, version_text: str = '') -> Tuple[Any, AssistantStore, ChatService]:
+                    base_dir: str, version_text: str = '',
+                    agency: Any = None) -> Tuple[Any, AssistantStore, ChatService]:
     """组装 AI 助手：存储 → 工具目录 → 对话服务 → HTTP 蓝图。"""
     db_path = os.environ.get('CAOS_ASSISTANT_DB') or os.path.join(
         base_dir, 'web_admin', 'data', 'assistant.db',
@@ -43,6 +44,7 @@ def build_assistant(db_manager, config_manager, tool_registry, agent_system,
         store=store,
         audit=_audit,
         upload_root=os.path.join(base_dir, 'web_admin', 'data', 'assistant_uploads'),
+        agency=agency,
     )
     runner.refresh()
 

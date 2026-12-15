@@ -69,17 +69,38 @@ SKILL_SPECS: Dict[str, Dict[str, Any]] = {
     },
 }
 
+AGENT_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
+    'agent_roster': {
+        'description': '列出当前可用的主/子 Agent（巡检日报、运行日志、设备、人脸库、配置、系统运维等）及其职责。',
+        'parameters': {'type': 'object', 'properties': {}},
+    },
+    'delegate_agent': {
+        'description': '把任务派给指定子 Agent 执行，例如让巡检日报 Agent 生成日报、让运行日志 Agent 分析异常。写操作会返回待确认。',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'agent_id': {'type': 'string', 'description': '目标 Agent ID，可从 agent_roster 获取'},
+                'goal': {'type': 'string', 'description': '用一句话说明要它做什么'},
+                'intent': {'type': 'string', 'description': '可选：明确指定能力名，多个能力的 Agent 建议填写'},
+                'arguments': {'type': 'object', 'description': '可选：传给该 Agent 的参数'},
+            },
+            'required': ['agent_id', 'goal'],
+        },
+    },
+}
+
 
 class ToolRunner:
     """工具目录 + 执行器。"""
 
     def __init__(self, tool_registry, catalog=None, store=None, audit: Optional[Callable] = None,
-                 upload_root: str = ''):
+                 upload_root: str = '', agency: Any = None):
         self.tool_registry = tool_registry
         self.capability_catalog = catalog
         self.store = store
         self.audit = audit
         self.upload_root = upload_root
+        self.agency = agency
         self._entries: Dict[str, Dict[str, Any]] = {}
         self._mcp_cache: Dict[str, MCPClient] = {}
 
@@ -134,7 +155,31 @@ class ToolRunner:
                     'display_name': name,
                 }
 
-        # 3) MCP
+        # 3) Agent 中心：名册与派单
+        if self.agency is not None:
+            roster = []
+            try:
+                roster = self.agency.roster()
+            except Exception:
+                roster = []
+            roster_text = '、'.join(
+                f"{item['id']}={item['display_name']}" for item in roster
+                if item.get('role') != 'orchestrator'
+            ) or '尚未配置'
+            for name in ('agent_roster', 'delegate_agent'):
+                spec = AGENT_TOOL_SPECS[name]
+                entries[name] = {
+                    'name': name,
+                    'source': 'agent',
+                    'kind': 'agent',
+                    'description': spec['description'] + f'（可用：{roster_text}）',
+                    'parameters': spec['parameters'],
+                    'requires_confirmation': False,
+                    'tags': ['Agent', '派单'],
+                    'display_name': 'Agent 名册' if name == 'agent_roster' else '派单给子 Agent',
+                }
+
+        # 4) MCP
         if self.store is not None:
             for server in self.store.list_mcp_servers(with_token=False):
                 if not server.get('enabled'):
@@ -224,6 +269,8 @@ class ToolRunner:
                 result = self._call_builtin(entry, args, confirmed, actor, attachments)
             elif entry['source'] == 'skill':
                 result = self._call_skill(entry, args, confirmed)
+            elif entry['source'] == 'agent':
+                result = self._call_agent(entry, args, confirmed)
             else:
                 result = self._call_mcp(entry, args)
         except Exception as exc:  # 工具内部异常不打断整轮对话
@@ -270,6 +317,56 @@ class ToolRunner:
             if hint:
                 return {'status': 'pending_confirmation', 'hint': hint, 'arguments': args}
             return {'status': 'error', 'error': str(exc)}
+
+    def _call_agent(self, entry, args, confirmed) -> Dict[str, Any]:
+        if self.agency is None:
+            return {'status': 'error', 'error': 'Agent 中心未加载'}
+        if entry['name'] == 'agent_roster':
+            try:
+                return {'status': 'ok', 'result': {'agents': self.agency.roster()}}
+            except Exception as exc:
+                return {'status': 'error', 'error': f'读取 Agent 名册失败：{exc}'}
+
+        agent_id = str(args.get('agent_id') or '').strip()
+        if not agent_id:
+            return {'status': 'error', 'error': '缺少 agent_id，请先调用 agent_roster'}
+        goal = str(args.get('goal') or '').strip()
+        intent = str(args.get('intent') or '').strip()
+        extra = args.get('arguments') if isinstance(args.get('arguments'), dict) else {}
+        try:
+            result = self.agency.run(
+                agent_id, goal=goal, arguments=extra, trigger='assistant',
+                confirmed=confirmed, intent=intent,
+            )
+        except Exception as exc:
+            return {'status': 'error', 'error': f'Agent 执行失败：{exc}'}
+
+        status = result.get('status')
+        if status in ('ok', 'exists'):
+            return {
+                'status': 'ok',
+                'result': {
+                    'agent': result.get('agent'),
+                    'summary': result.get('summary'),
+                    'output': _truncate(result.get('output') or result.get('data'), 12000),
+                    'data': result.get('data'),
+                    'run_id': result.get('run_id'),
+                    'existing': status == 'exists',
+                },
+            }
+        if status == 'pending_confirmation':
+            pending = result.get('pending') or {}
+            return {
+                'status': 'pending_confirmation',
+                'hint': result.get('confirm_hint') or '该操作需要确认',
+                'arguments': {
+                    'agent_id': agent_id,
+                    'goal': goal,
+                    'intent': pending.get('intent') or intent,
+                    'arguments': pending.get('arguments') or extra,
+                },
+            }
+        return {'status': 'error', 'error': result.get('error') or 'Agent 执行失败'}
 
     def _call_mcp(self, entry, args) -> Dict[str, Any]:
         if self.store is None:
