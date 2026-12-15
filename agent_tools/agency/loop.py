@@ -17,13 +17,15 @@ import time
 from typing import Any, Dict, List, Optional
 
 from agent_tools.assistant.providers import ProviderClient, ProviderError
+from agent_tools.runtime import SPECS as RUNTIME_SPECS
 
-DEFAULT_MAX_ROUNDS = 4
-DEFAULT_MAX_TOOL_CALLS = 12
-DEFAULT_TIMEOUT_SECONDS = 90
-TOOL_RESULT_LIMIT = 8000
-TRACE_LIMIT = 4000
-MAX_CONTEXT_CHARS = 30000
+DEFAULT_MAX_ROUNDS = RUNTIME_SPECS['loop_max_rounds']['default']
+DEFAULT_MAX_TOOL_CALLS = RUNTIME_SPECS['loop_max_tool_calls']['default']
+DEFAULT_TIMEOUT_SECONDS = RUNTIME_SPECS['loop_timeout_seconds']['default']
+TOOL_RESULT_LIMIT = RUNTIME_SPECS['tool_result_chars']['default']
+TOOL_COMPACT_LIMIT = RUNTIME_SPECS['tool_compact_chars']['default']
+TRACE_LIMIT = RUNTIME_SPECS['trace_chars']['default']
+MAX_CONTEXT_CHARS = RUNTIME_SPECS['context_max_chars']['default']
 
 
 def _parse_args(raw: Any) -> Dict[str, Any]:
@@ -38,7 +40,7 @@ def _parse_args(raw: Any) -> Dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _tool_content(result: Dict[str, Any]) -> str:
+def _tool_content(result: Dict[str, Any], limit: int = TOOL_RESULT_LIMIT) -> str:
     status = result.get('status')
     if status == 'ok':
         payload = {'ok': True, 'data': result.get('result')}
@@ -51,8 +53,9 @@ def _tool_content(result: Dict[str, Any]) -> str:
     else:
         payload = {'ok': False, 'error': result.get('error') or '执行失败'}
     text = json.dumps(payload, ensure_ascii=False, default=str)
-    if len(text) > TOOL_RESULT_LIMIT:
-        text = text[:TOOL_RESULT_LIMIT] + '\n…（结果过长，已截断）'
+    limit = max(100, int(limit or TOOL_RESULT_LIMIT))
+    if len(text) > limit:
+        text = text[:limit] + '\n…（结果过长，已截断）'
     return text
 
 
@@ -63,18 +66,26 @@ class AgentLoop:
                  max_rounds: int = DEFAULT_MAX_ROUNDS,
                  max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
                  timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+                 max_context_chars: int = MAX_CONTEXT_CHARS,
+                 tool_result_chars: int = TOOL_RESULT_LIMIT,
+                 tool_compact_chars: int = TOOL_COMPACT_LIMIT,
+                 trace_chars: int = TRACE_LIMIT,
                  client: Any = None):
         self.runner = runner
         self.provider = dict(provider or {})
-        self.max_rounds = max(1, min(12, int(max_rounds or DEFAULT_MAX_ROUNDS)))
-        self.max_tool_calls = max(1, min(60, int(max_tool_calls or DEFAULT_MAX_TOOL_CALLS)))
-        self.timeout_seconds = max(10, min(600, int(timeout_seconds or DEFAULT_TIMEOUT_SECONDS)))
+        self.max_rounds = max(1, int(max_rounds or DEFAULT_MAX_ROUNDS))
+        self.max_tool_calls = max(1, int(max_tool_calls or DEFAULT_MAX_TOOL_CALLS))
+        self.timeout_seconds = max(1, int(timeout_seconds or DEFAULT_TIMEOUT_SECONDS))
+        self.max_context_chars = max(1000, int(max_context_chars or MAX_CONTEXT_CHARS))
+        self.tool_result_chars = max(100, int(tool_result_chars or TOOL_RESULT_LIMIT))
+        self.tool_compact_chars = max(50, int(tool_compact_chars or TOOL_COMPACT_LIMIT))
+        self.trace_chars = max(50, int(trace_chars or TRACE_LIMIT))
         if client is not None:
             self.client = client
         else:
             self.client = ProviderClient(
                 self.provider,
-                timeout=(8, max(15, min(180, self.timeout_seconds))),
+                timeout=(8, max(15, self.timeout_seconds)),
             )
 
     def run(self, system_prompt: str, goal: str, allowed_tools: List[str],
@@ -170,7 +181,7 @@ class AgentLoop:
                     'role': 'tool',
                     'tool_call_id': call.get('id') or '',
                     'name': name,
-                    'content': _tool_content(result),
+                    'content': _tool_content(result, self.tool_result_chars),
                 })
 
         return self._finish(
@@ -181,21 +192,20 @@ class AgentLoop:
     # ------------------------------------------------------------------
     # 结果拼装
     # ------------------------------------------------------------------
-    @staticmethod
-    def _compact(messages: List[Dict[str, Any]]) -> None:
+    def _compact(self, messages: List[Dict[str, Any]]) -> None:
         """控制回填上下文体积，避免多轮工具结果撑爆模型窗口。"""
         def total() -> int:
             return sum(len(str(item.get('content') or '')) for item in messages)
 
-        if total() <= MAX_CONTEXT_CHARS:
+        if total() <= self.max_context_chars:
             return
         for item in messages:
-            if item.get('role') == 'tool' and len(str(item.get('content') or '')) > 2000:
-                item['content'] = str(item['content'])[:2000] + '\n…（已压缩）'
-        if total() <= MAX_CONTEXT_CHARS:
+            if item.get('role') == 'tool' and len(str(item.get('content') or '')) > self.tool_compact_chars:
+                item['content'] = str(item['content'])[:self.tool_compact_chars] + '\n…（已压缩）'
+        if total() <= self.max_context_chars:
             return
         # 仍然超限时，从最旧的 assistant+tool 组开始丢弃，保留首条用户消息和最近一组
-        while total() > MAX_CONTEXT_CHARS and len(messages) > 3:
+        while total() > self.max_context_chars and len(messages) > 3:
             index = next((
                 i for i, item in enumerate(messages)
                 if i > 0 and item.get('role') == 'assistant' and item.get('tool_calls')
@@ -256,12 +266,11 @@ class AgentLoop:
             result['detail'] = detail
         return result
 
-    @staticmethod
-    def _with_trace(content: str, trace: List[str]) -> str:
+    def _with_trace(self, content: str, trace: List[str]) -> str:
         if not trace:
             return content
         lines = '\n'.join(f'- {item}' for item in trace)
-        if len(lines) > TRACE_LIMIT:
-            lines = lines[:TRACE_LIMIT] + '\n- …（轨迹已截断）'
+        if len(lines) > self.trace_chars:
+            lines = lines[:self.trace_chars] + '\n- …（轨迹已截断）'
         block = f'**执行轨迹**\n{lines}'
         return f'{content}\n\n{block}'.strip() if content else block

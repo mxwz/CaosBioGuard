@@ -12,15 +12,11 @@ import base64
 import json
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set
 
+from agent_tools.runtime import effective_value, normalize_runtime
+
 from .providers import ProviderClient, ProviderError
 from .render import render_markdown
 from .tools_catalog import ToolRunner
-
-MAX_ROUNDS = 6
-HISTORY_CHAR_BUDGET = 30000
-TOOL_RESULT_LIMIT = 8000
-PREVIEW_LIMIT = 600
-MAX_IMAGES_PER_MESSAGE = 3
 
 SYSTEM_PROMPT = """你是 Caos BioGuard（门禁考勤系统）管理后台的内置 AI 助手，服务对象是系统管理员。
 
@@ -52,10 +48,22 @@ SYSTEM_PROMPT = """你是 Caos BioGuard（门禁考勤系统）管理后台的�
 
 
 class ChatService:
-    def __init__(self, store, runner: ToolRunner, context_provider=None):
+    def __init__(self, store, runner: ToolRunner, context_provider=None,
+                 limits_provider=None):
         self.store = store
         self.runner = runner
         self.context_provider = context_provider or (lambda: {})
+        # 由 Agent 中心注入，返回管理员保存的全局运行参数；单独使用助手时回退默认值。
+        self.limits_provider = limits_provider or (lambda: {})
+
+    def _runtime(self) -> Dict[str, Any]:
+        try:
+            return normalize_runtime(self.limits_provider() or {})
+        except Exception:
+            return normalize_runtime({})
+
+    def _limit(self, key: str) -> int:
+        return effective_value(self._runtime(), key)
 
     # ------------------------------------------------------------------
     # 对外入口
@@ -241,7 +249,8 @@ class ChatService:
         usage: Dict[str, Any] = dict(initial_usage)
         meta = dict(assistant_message.get('meta') or {})
 
-        for _round in range(MAX_ROUNDS):
+        max_rounds = self._limit('chat_max_rounds')
+        for _round in range(max_rounds):
             round_text: List[str] = []
             calls: List[Dict[str, Any]] = []
             try:
@@ -361,7 +370,7 @@ class ChatService:
 
         # 超出单轮工具调用上限
         content = self._final_text(texts, all_results)
-        note = f'（本轮工具调用已达 {MAX_ROUNDS} 次上限，先给出当前结果；需要继续可以再追问。）'
+        note = f'（本轮思考已达 {max_rounds} 轮上限，先给出当前结果；需要继续可以再追问。）'
         content = f'{content}\n\n{note}'.strip()
         meta.update({
             'status': 'done', 'tool_calls': all_calls, 'tool_results': all_results,
@@ -434,7 +443,7 @@ class ChatService:
 
     def _trim(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         total = sum(len(str(m.get('content') or '')) for m in messages)
-        while total > HISTORY_CHAR_BUDGET and len(messages) > 4:
+        while total > self._limit('chat_history_chars') and len(messages) > 4:
             removed = messages.pop(0)
             total -= len(str(removed.get('content') or ''))
         # 清掉没有配对 assistant 的 tool 消息，避免协议错误
@@ -459,7 +468,7 @@ class ChatService:
         if include_images:
             images = 0
             for item in attachments:
-                if item.get('kind') != 'image' or images >= MAX_IMAGES_PER_MESSAGE:
+                if item.get('kind') != 'image' or images >= self._limit('chat_max_images'):
                     continue
                 record = self.store.get_upload(item.get('id') or '')
                 if not record:
@@ -517,12 +526,12 @@ class ChatService:
         else:
             payload = {'ok': False, 'error': result.get('error') or '执行失败'}
         text = json.dumps(payload, ensure_ascii=False, default=str)
-        if len(text) > TOOL_RESULT_LIMIT:
-            text = text[:TOOL_RESULT_LIMIT] + '\n…（已截断）'
+        limit = self._limit('chat_tool_result_chars')
+        if len(text) > limit:
+            text = text[:limit] + '\n…（已截断）'
         return text
 
-    @staticmethod
-    def _preview(result: Dict[str, Any]) -> str:
+    def _preview(self, result: Dict[str, Any]) -> str:
         status = result.get('status')
         if status == 'ok':
             text = json.dumps(result.get('result'), ensure_ascii=False, default=str)
@@ -532,7 +541,8 @@ class ChatService:
             return result.get('hint') or '等待用户确认'
         else:
             return str(result.get('error') or '执行失败')
-        return text[:PREVIEW_LIMIT] + ('…' if len(text) > PREVIEW_LIMIT else '')
+        limit = self._limit('chat_preview_chars')
+        return text[:limit] + ('…' if len(text) > limit else '')
 
     @staticmethod
     def _confirm_hint(name: str) -> str:

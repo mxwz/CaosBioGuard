@@ -74,7 +74,10 @@ def build_assistant(db_manager, config_manager, tool_registry, agent_system,
             pass
         return context
 
-    service = ChatService(store, runner, _context)
+    service = ChatService(
+        store, runner, _context,
+        limits_provider=getattr(agency, 'runtime_settings', None),
+    )
     blueprint = create_assistant_blueprint(
         store=store,
         service=service,

@@ -466,6 +466,15 @@ class FakeProvider:
             yield event
 
 
+def test_chat_service_uses_runtime_limits(store):
+    service = ChatService(
+        store, None,
+        limits_provider=lambda: {'chat_max_rounds': {'default': 9, 'min': 2, 'max': 12}},
+    )
+    assert service._limit('chat_max_rounds') == 9
+    assert service._limit('chat_max_images') == 3
+
+
 @pytest.fixture()
 def chat(store, runner, monkeypatch):
     provider = store.save_provider({

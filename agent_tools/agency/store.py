@@ -64,6 +64,12 @@ CREATE TABLE IF NOT EXISTS agent_schedule_fires (
     fired_at TEXT DEFAULT '',
     PRIMARY KEY (agent_id, run_date)
 );
+
+CREATE TABLE IF NOT EXISTS agency_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT DEFAULT '{}',
+    updated_at TEXT DEFAULT ''
+);
 """
 
 
@@ -276,6 +282,28 @@ class AgencyStore:
         with self._connect() as conn:
             conn.execute('DELETE FROM agent_definitions WHERE id = ?', (agent_id,))
         return True
+
+    # ------------------------------------------------------------------
+    # 全局运行参数
+    # ------------------------------------------------------------------
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        if not key:
+            return default
+        with self._connect() as conn:
+            row = conn.execute(
+                'SELECT value FROM agency_settings WHERE key = ?', (key,),
+            ).fetchone()
+        if not row:
+            return default
+        return _loads(row['value'], default)
+
+    def set_setting(self, key: str, value: Any) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                'INSERT INTO agency_settings (key, value, updated_at) VALUES (?,?,?) '
+                'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+                (key, _dumps(value), _now()),
+            )
 
     # ------------------------------------------------------------------
     # 运行记录

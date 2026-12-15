@@ -20,7 +20,7 @@ def create_agency_blueprint(service: AgencyService, version_text: str = '') -> B
             snapshot = service.snapshot()
         except Exception:
             logger.exception('加载 Agent 中心失败')
-            snapshot = {'agents': [], 'counts': {}, 'providers': [], 'catalog': [], 'runs': []}
+            snapshot = {'agents': [], 'counts': {}, 'providers': [], 'catalog': [], 'runtime': {}, 'runs': []}
         return render_template('agents.html', snapshot=snapshot, version_text=version_text)
 
     @bp.route('/api/agents', methods=['GET'])
@@ -43,6 +43,20 @@ def create_agency_blueprint(service: AgencyService, version_text: str = '') -> B
             logger.exception('新建 Agent 失败')
             return jsonify({'status': 'error', 'error': str(exc)}), 500
         return jsonify({'status': 'ok', 'agent': agent}), 201
+
+    @bp.route('/api/agents/runtime', methods=['GET', 'PATCH', 'POST'])
+    def api_runtime():
+        if request.method == 'GET':
+            return jsonify({'status': 'ok', 'runtime': service.public_runtime_settings()})
+        data = request.get_json(silent=True) or {}
+        try:
+            runtime = service.update_runtime_settings(data)
+        except ValueError as exc:
+            return jsonify({'status': 'error', 'error': str(exc)}), 400
+        except Exception as exc:
+            logger.exception('保存运行参数失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        return jsonify({'status': 'ok', 'runtime': service.public_runtime_settings(), 'saved': runtime})
 
     @bp.route('/api/agents/<agent_id>', methods=['GET'])
     def api_get(agent_id):

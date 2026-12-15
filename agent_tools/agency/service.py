@@ -13,6 +13,10 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from agent_tools.agents.capabilities import CapabilityError, ConfirmationRequired
+from agent_tools.runtime import (
+    clamp_value, effective_value, normalize_runtime,
+    public_runtime, storage_payload, validate_runtime,
+)
 
 from .loop import AgentLoop
 from .store import AgencyStore
@@ -66,6 +70,36 @@ class AgencyService:
     def attach_runner(self, runner: Any) -> None:
         """复用 AI 助手的工具目录，让子 Agent 循环与对话调用同一套能力。"""
         self.runner = runner
+
+    # ------------------------------------------------------------------
+    # 全局运行参数
+    # ------------------------------------------------------------------
+    def runtime_settings(self) -> Dict[str, Dict[str, Any]]:
+        try:
+            raw = self.store.get_setting('runtime_limits', {})
+        except Exception:
+            raw = {}
+        return normalize_runtime(raw)
+
+    def public_runtime_settings(self) -> Dict[str, Dict[str, Any]]:
+        return public_runtime(self.runtime_settings())
+
+    def update_runtime_settings(self, payload: Any) -> Dict[str, Dict[str, Any]]:
+        current = self.runtime_settings()
+        if isinstance(payload, dict) and 'limits' in payload:
+            payload = payload.get('limits')
+        merged = dict(current)
+        if isinstance(payload, dict):
+            merged.update(payload)
+        runtime = validate_runtime(merged)
+        self.store.set_setting('runtime_limits', storage_payload(runtime))
+        return runtime
+
+    def _runtime_limit(self, key: str, value: Any = None) -> int:
+        runtime = self.runtime_settings()
+        if value is None:
+            return effective_value(runtime, key)
+        return clamp_value(runtime, key, value)
 
     def start_scheduler(self) -> None:
         if os.environ.get('CAOS_DISABLE_AGENT_SCHEDULER', '').lower() in ('1', 'true', 'yes'):
@@ -144,6 +178,7 @@ class AgencyService:
             },
             'providers': providers,
             'catalog': catalog,
+            'runtime': self.public_runtime_settings(),
             'runs': self.store.list_runs(limit=40, include_output=False),
         }
 
@@ -293,7 +328,7 @@ class AgencyService:
             add('face_library_agent')
         if '配置' in text or '白名单' in text:
             add('config_agent')
-        return [{'agent_id': item, 'goal': text} for item in picks[:3]]
+        return [{'agent_id': item, 'goal': text} for item in picks[:self._runtime_limit('plan_max_steps')]]
 
     def _llm_plan(self, goal: str) -> List[Dict[str, str]]:
         if not goal or self.assistant_store is None:
@@ -309,7 +344,7 @@ class AgencyService:
                 for item in self.roster() if item['role'] != 'orchestrator'
             )
             prompt = (
-                '你是任务路由器。把用户请求拆成 1-3 个可独立执行的子任务，'
+                f'你是任务路由器。把用户请求拆成 1-{self._runtime_limit("plan_max_steps")} 个可独立执行的子任务，'
                 '从下面的 Agent 中选择执行者。只输出 JSON：'
                 '{"steps":[{"agent_id":"...","goal":"..."}]}。'
                 '简单任务只输出一个步骤；无法判断时输出 {"steps":[]}。\n\n'
@@ -324,7 +359,7 @@ class AgencyService:
             data = json.loads(match.group(0))
             steps: List[Dict[str, str]] = []
             seen = set()
-            for item in (data.get('steps') or [])[:3]:
+            for item in (data.get('steps') or [])[:self._runtime_limit('plan_max_steps')]:
                 target_id = str(item.get('agent_id') or '').strip()
                 if not target_id or target_id in seen:
                     continue
@@ -348,7 +383,7 @@ class AgencyService:
         results: List[Dict[str, Any]] = []
 
         if use_parallel:
-            with ThreadPoolExecutor(max_workers=min(3, len(steps))) as pool:
+            with ThreadPoolExecutor(max_workers=min(self._runtime_limit('plan_parallel_workers'), len(steps))) as pool:
                 futures = [
                     pool.submit(
                         self.run, step['agent_id'], step.get('goal') or goal,
@@ -637,6 +672,10 @@ class AgencyService:
                 max_rounds=loop['max_rounds'],
                 max_tool_calls=loop['max_tool_calls'],
                 timeout_seconds=loop['timeout_seconds'],
+                max_context_chars=loop['context_max_chars'],
+                tool_result_chars=loop['tool_result_chars'],
+                tool_compact_chars=loop['tool_compact_chars'],
+                trace_chars=loop['trace_chars'],
             )
             result = engine.run(system_prompt, goal, allowed, confirmed=confirmed, actor='agency')
         except Exception as exc:
@@ -699,15 +738,23 @@ class AgencyService:
             'output': json.dumps(data, ensure_ascii=False, indent=2, default=str),
         }
 
-    @staticmethod
-    def _loop_config(definition: Dict[str, Any]) -> Dict[str, Any]:
+    def _loop_config(self, definition: Dict[str, Any]) -> Dict[str, Any]:
         settings = definition.get('settings') or {}
         raw = settings.get('loop') if isinstance(settings.get('loop'), dict) else {}
+        runtime = self.runtime_settings()
+
+        def pick(setting_key: str, raw_key: str, fallback: int) -> int:
+            return clamp_value(runtime, setting_key, raw.get(raw_key, fallback))
+
         return {
             'enabled': bool(raw.get('enabled', True)),
-            'max_rounds': max(1, min(12, _as_int(raw.get('max_rounds'), 4))),
-            'max_tool_calls': max(1, min(60, _as_int(raw.get('max_tool_calls'), 12))),
-            'timeout_seconds': max(10, min(600, _as_int(raw.get('timeout_seconds'), 90))),
+            'max_rounds': pick('loop_max_rounds', 'max_rounds', effective_value(runtime, 'loop_max_rounds')),
+            'max_tool_calls': pick('loop_max_tool_calls', 'max_tool_calls', effective_value(runtime, 'loop_max_tool_calls')),
+            'timeout_seconds': pick('loop_timeout_seconds', 'timeout_seconds', effective_value(runtime, 'loop_timeout_seconds')),
+            'context_max_chars': pick('context_max_chars', 'context_max_chars', effective_value(runtime, 'context_max_chars')),
+            'tool_result_chars': pick('tool_result_chars', 'tool_result_chars', effective_value(runtime, 'tool_result_chars')),
+            'tool_compact_chars': pick('tool_compact_chars', 'tool_compact_chars', effective_value(runtime, 'tool_compact_chars')),
+            'trace_chars': pick('trace_chars', 'trace_chars', effective_value(runtime, 'trace_chars')),
         }
 
     def _provider_for(self, definition: Dict[str, Any]) -> Optional[Dict[str, Any]]:

@@ -60,19 +60,27 @@ Push modes: abnormal only (default), always, or never.
 Each generic sub-agent exposes:
 
 - **Capability boundary** — the tools/skills it may call.
-- **Multi-round execution** — on by default for generic sub-agents. Configure max thinking rounds (1–12), max
-  tool calls (1–60) and timeout (10–600 s). The model can inspect a result and call another capability before
-  answering; when a limit is reached it summarizes what it has. Inspection and log agents keep their fixed
-  pipelines and do not show this option.
+- **Multi-round execution** — on by default for generic sub-agents. Configure max thinking rounds, max tool
+  calls and timeout. Their allowed ranges come from **Agent Center → Runtime settings**, not hard-coded
+  values. The model can inspect a result and call another capability before answering; when a limit is reached
+  it summarizes what it has. Inspection and log agents keep their fixed pipelines and do not show this option.
 - **Optional model provider** — configured in **Settings → Model services**. Tool-only agents do not need one.
 - **Daily schedule**, push mode, LLM polishing toggle and enable switch. The log agent also exposes its analysis
   window and log limit; its schedule is off by default.
 
+**Agent Center → Runtime settings** stores all tunable limits in `agency_settings` and applies them immediately:
+
+- Each parameter has a default, minimum and maximum; agents without an override use the default, while
+  per-agent values are clamped into the configured range.
+- Covers sub-agent rounds, tool calls, timeout, context budget, tool-result and trace limits, context
+  compaction, main-agent step/parallel counts, and assistant chat rounds, history budget, tool-result,
+  preview and image limits.
+
 Dispatch modes:
 
-1. Automatic: keyword rules split the request into 1–3 sub-tasks (for example “inspect and analyze logs” becomes
-   inspection + log agents), then a model planner is used when rules miss. Results run in order and are
-   summarized. Tick **parallel read-only** to run the selected read-only agents concurrently.
+1. Automatic: keyword rules split the request into sub-tasks (the count is the **main-agent max steps** runtime
+   setting, default 3), then a model planner is used when rules miss. Results run in order and are summarized.
+   Tick **parallel read-only** to run selected read-only agents concurrently; concurrency is also configurable.
 2. Explicit: choose one target agent in the dispatch console.
 
 All writes still return `pending_confirmation`; the multi-round loop stops when it reaches a write and nothing
@@ -86,18 +94,21 @@ Database: `web_admin/data/agents.db` (override with `CAOS_AGENCY_DB`).
 - `agent_definitions` — roster and settings
 - `agent_runs` — trigger, status, input/output, duration
 - `agent_schedule_fires` — per-day schedule de-duplication
+- `agency_settings` — global runtime limits saved by the administrator (`runtime_limits`)
 
 Admin-only endpoints:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/agents` | Snapshot: agents, counts, catalog, providers, recent runs |
+| GET | `/api/agents` | Snapshot: agents, counts, catalog, providers, runtime limits, recent runs |
 | POST | `/api/agents` | Create a custom agent |
 | PATCH | `/api/agents/<id>` | Update configuration |
 | DELETE | `/api/agents/<id>` | Delete a custom agent |
 | POST | `/api/agents/<id>/toggle` | Enable/disable |
 | POST | `/api/agents/<id>/run` | Run with `goal`/`intent`/`arguments`/`confirmed`/`force` |
 | POST | `/api/agents/dispatch` | Main-agent dispatch (`goal`, optional `agent_id`, optional `parallel`) |
+| GET | `/api/agents/runtime` | Read global runtime limits |
+| PATCH | `/api/agents/runtime` | Save global runtime limits (`limits`) |
 | GET | `/api/agents/runs` | Run history (without large outputs) |
 | GET | `/api/agents/runs/<run_id>` | Full run detail |
 

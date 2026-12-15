@@ -7,6 +7,7 @@
     let catalog = snapshot.catalog || [];
     let providers = snapshot.providers || [];
     let runs = snapshot.runs || [];
+    let runtime = snapshot.runtime || {};
     let editingId = '';
     let pendingRun = null;
 
@@ -49,6 +50,10 @@
 
     function agentById(id) {
         return agents.find((item) => item.id === id) || null;
+    }
+
+    function runtimeSpec(key, fallback) {
+        return runtime[key] || fallback || {default: 0, min: 0, max: 0, label: key, unit: ''};
     }
 
     function providerName(id) {
@@ -218,6 +223,70 @@
         renderStats();
         renderAgents();
         renderRuns();
+        renderRuntime();
+    }
+
+    function applyLoopBounds() {
+        const map = {
+            editLoopRounds: 'loop_max_rounds',
+            editLoopCalls: 'loop_max_tool_calls',
+            editLoopTimeout: 'loop_timeout_seconds',
+        };
+        Object.keys(map).forEach((id) => {
+            const input = $('#' + id);
+            const spec = runtimeSpec(map[id]);
+            if (!input) return;
+            input.min = spec.min;
+            input.max = spec.max;
+            input.title = '可填 ' + spec.min + '–' + spec.max + spec.unit;
+        });
+    }
+
+    function renderRuntime() {
+        const keys = Object.keys(runtime);
+        const body = $('#runtimeRows');
+        if (!body) return;
+        if (!keys.length) {
+            body.innerHTML = '<tr><td colspan="4" class="text-muted text-center py-4">'
+                + '运行参数尚未加载，请刷新页面</td></tr>';
+            return;
+        }
+        body.innerHTML = keys.map((key) => {
+            const spec = runtime[key];
+            const cell = (field) => '<td><input type="number" step="1" class="form-control form-control-sm"'
+                + ' data-key="' + esc(key) + '" data-field="' + field + '"'
+                + ' value="' + esc(spec[field]) + '"></td>';
+            return '<tr data-key="' + esc(key) + '">'
+                + '<td>' + esc(spec.label) + (spec.unit ? ' <small class="text-muted">（' + esc(spec.unit) + '）</small>' : '') + '</td>'
+                + cell('default') + cell('min') + cell('max') + '</tr>';
+        }).join('');
+        applyLoopBounds();
+    }
+
+    async function saveRuntime() {
+        const payload = {};
+        $$('#runtimeRows tr[data-key]').forEach((row) => {
+            const key = row.dataset.key;
+            const value = {};
+            $$('input[data-field]', row).forEach((input) => {
+                value[input.dataset.field] = Number(input.value);
+            });
+            payload[key] = value;
+        });
+        const errorEl = $('#runtimeError');
+        errorEl.classList.add('d-none');
+        try {
+            const data = await api('/api/agents/runtime', {
+                method: 'PATCH', body: {limits: payload},
+            });
+            runtime = data.runtime || runtime;
+            snapshot.runtime = runtime;
+            renderRuntime();
+            bootstrap.Modal.getOrCreateInstance($('#runtimeModal')).hide();
+        } catch (error) {
+            errorEl.textContent = error.message;
+            errorEl.classList.remove('d-none');
+        }
     }
 
     // ------------------------------------------------------------------
@@ -402,12 +471,16 @@
         $('#editScheduleTime').value = (item.schedule && item.schedule.time) || '08:30';
         const settings = item.settings || {};
         const loop = settings.loop || {};
+        const roundSpec = runtimeSpec('loop_max_rounds', {default: 4, min: 1, max: 12});
+        const callSpec = runtimeSpec('loop_max_tool_calls', {default: 12, min: 1, max: 60});
+        const timeoutSpec = runtimeSpec('loop_timeout_seconds', {default: 90, min: 10, max: 600});
         $('#editPushMode').value = settings.push_mode || 'abnormal';
         $('#editUseLlm').checked = settings.use_llm !== false;
         $('#editLoopEnabled').checked = loop.enabled !== false;
-        $('#editLoopRounds').value = loop.max_rounds || 4;
-        $('#editLoopCalls').value = loop.max_tool_calls || 12;
-        $('#editLoopTimeout').value = loop.timeout_seconds || 90;
+        $('#editLoopRounds').value = loop.max_rounds || roundSpec.default;
+        $('#editLoopCalls').value = loop.max_tool_calls || callSpec.default;
+        $('#editLoopTimeout').value = loop.timeout_seconds || timeoutSpec.default;
+        applyLoopBounds();
         fillModelSelect(item.model_provider_id || '');
         renderCapabilityPicker(item.capabilities || []);
         const showInspection = item.id === 'inspection_agent';
@@ -437,9 +510,10 @@
         $('#editPushMode').value = 'abnormal';
         $('#editUseLlm').checked = false;
         $('#editLoopEnabled').checked = true;
-        $('#editLoopRounds').value = 4;
-        $('#editLoopCalls').value = 12;
-        $('#editLoopTimeout').value = 90;
+        $('#editLoopRounds').value = runtimeSpec('loop_max_rounds', {default: 4}).default;
+        $('#editLoopCalls').value = runtimeSpec('loop_max_tool_calls', {default: 12}).default;
+        $('#editLoopTimeout').value = runtimeSpec('loop_timeout_seconds', {default: 90}).default;
+        applyLoopBounds();
         $('#editLogHours').value = 24;
         $('#editLogLimit').value = 500;
         fillModelSelect('');
@@ -469,14 +543,17 @@
         }
         const isFixed = editingId === 'inspection_agent' || editingId === 'log_agent';
         if (!isFixed && editingId !== 'orchestrator') {
-            const rounds = Number($('#editLoopRounds').value || 4);
-            const calls = Number($('#editLoopCalls').value || 12);
-            const timeout = Number($('#editLoopTimeout').value || 90);
+            const roundSpec = runtimeSpec('loop_max_rounds', {default: 4, min: 1, max: 12});
+            const callSpec = runtimeSpec('loop_max_tool_calls', {default: 12, min: 1, max: 60});
+            const timeoutSpec = runtimeSpec('loop_timeout_seconds', {default: 90, min: 10, max: 600});
+            const rounds = Number($('#editLoopRounds').value || roundSpec.default);
+            const calls = Number($('#editLoopCalls').value || callSpec.default);
+            const timeout = Number($('#editLoopTimeout').value || timeoutSpec.default);
             settings.loop = {
                 enabled: $('#editLoopEnabled').checked,
-                max_rounds: Math.max(1, Math.min(12, rounds || 4)),
-                max_tool_calls: Math.max(1, Math.min(60, calls || 12)),
-                timeout_seconds: Math.max(10, Math.min(600, timeout || 90)),
+                max_rounds: Math.max(roundSpec.min, Math.min(roundSpec.max, rounds || roundSpec.default)),
+                max_tool_calls: Math.max(callSpec.min, Math.min(callSpec.max, calls || callSpec.default)),
+                timeout_seconds: Math.max(timeoutSpec.min, Math.min(timeoutSpec.max, timeout || timeoutSpec.default)),
             };
         }
         return settings;
@@ -581,6 +658,12 @@
     // ------------------------------------------------------------------
     function bind() {
         $('#agentRefresh').addEventListener('click', load);
+        $('#runtimeSettings').addEventListener('click', () => {
+            $('#runtimeError').classList.add('d-none');
+            renderRuntime();
+            bootstrap.Modal.getOrCreateInstance($('#runtimeModal')).show();
+        });
+        $('#runtimeSave').addEventListener('click', saveRuntime);
         $('#agentCreate').addEventListener('click', openCreate);
         $('#agentSave').addEventListener('click', saveAgent);
         $('#agentDelete').addEventListener('click', deleteAgent);
@@ -691,6 +774,7 @@
             catalog = data.catalog || [];
             providers = data.providers || [];
             runs = data.runs || [];
+            runtime = data.runtime || runtime;
             Object.assign(snapshot, data);
             renderAll();
         } catch (error) {
