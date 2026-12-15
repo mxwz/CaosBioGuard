@@ -222,6 +222,8 @@ visudo -c -f /tmp/caos.sudo && sudo install -m 0440 -o root -g root /tmp/caos.su
 
 自签证书在客户端点一次「继续访问」后浏览器会记住；想彻底消掉警告，把 `dd/tls/cert.pem` 导入系统的「受信任的根证书颁发机构」即可（该证书带 `CA:TRUE`，可直接作为根证书使用）。换了 IP 记得重签，`subjectAltName` 里必须包含实际访问的 IP 或域名。
 
+自签名、自建 CA、公网 CA 的选型，证书的导入与撤销，换 IP 后重签，以及排障速查，见[HTTPS 与证书配置指南](docs/https-and-certificates.md)。
+
 ## 快速开始
 
 ### 环境要求
@@ -403,7 +405,7 @@ CaosBioGuard/
 | 架构与同步 | [架构说明](docs/architecture.md) · [云边同步协议](docs/cloud-edge-sync.md) · [同步架构](docs/sync-architecture.md) |
 | 端侧与硬件 | [终端 UI](docs/terminal-ui.md) · [终端选型](docs/terminal-ui-selection.md) · [终端部署](docs/terminal-deployment.md) · [硬件设计](docs/hardware-design.md) |
 | 接口与扩展 | [多模态 API](docs/biometrics-api.md) · [Agent 部署](docs/agent-deployment.md) · [插件 SDK](docs/plugin-sdk.md) |
-| 运维与发布 | [Docker 与 CI](docs/docker-cicd.md) · [发布指南](docs/release-guide.md) · [Web 服务端](web_admin/README.md) |
+| 运维与发布 | [Docker 与 CI](docs/docker-cicd.md) · [发布指南](docs/release-guide.md) · [HTTPS 与证书](docs/https-and-certificates.md) · [Web 服务端](web_admin/README.md) |
 | 安全与合规 | [同意与 PIA](docs/consent-and-pia.md) · [安全策略](.github/SECURITY.md) · [免责声明](DISCLAIMER.md) |
 
 ## 贡献
