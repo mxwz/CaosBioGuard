@@ -196,6 +196,7 @@ def test_dispatch_can_plan_multiple_agents(service):
         'inspection_agent', 'log_agent',
     ]
     assert '主 Agent 编排结果' in result['output']
+    assert service._is_readonly('inspection_agent') is False
 
 
 def test_generic_agent_uses_loop_when_provider(service, monkeypatch):

@@ -477,6 +477,9 @@ class AgencyService:
 
     def _is_readonly(self, agent_id: str) -> bool:
         agent = self.store.get_agent(agent_id) or {}
+        # 巡检日报会落库并可能推送，虽然工具本身不需要确认，也不能算纯只读
+        if agent_id == 'inspection_agent':
+            return False
         caps = list(agent.get('capabilities') or [])
         if not caps or self.runner is None:
             return not caps
