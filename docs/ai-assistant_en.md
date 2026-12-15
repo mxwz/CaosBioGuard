@@ -19,7 +19,7 @@ Built-in Agent capabilities:
 - **Write**: whitelisted configuration, sync/reconcile triggers, delete face, add face — always confirmed and audited.
 - **Skills**: attendance daily report, health overview, access-anomaly brief, device fleet status.
 - **MCP**: any Streamable HTTP MCP server; its tools are merged into the assistant.
-- **Web search**: configure Tavily, Bocha or a custom gateway; the assistant gains `web_search`, keeps source URLs and flags results as unverified.
+- **Web search**: provider-native search (such as DeepSeek `deepseek-flash`) runs on the vendor side and returns citations automatically; alternatively configure Tavily, Bocha or a custom gateway to expose `web_search`, keeping source URLs and flagging results as unverified.
 - **Delegation**: `agent_roster` / `delegate_agent` hand inspection reports, log analysis and device checks to
   specialised agents in the Agent Center; writes still require confirmation in the chat.
 - **Input**: images (vision models), TXT/Markdown/CSV/JSON/log/PDF attachments.
@@ -161,7 +161,8 @@ Data is stored in a separate `telemetry.db`, not in the business database. See [
 - Model output is HTML-escaped before Markdown rendering; `javascript:` links are neutralised.
 - Writes require human confirmation; configuration changes are whitelisted.
 - Tool results are truncated before entering the context.
-- The built-in Agent does not browse the web by default. `web_search` is exposed only after an admin configures and enables a search source; results are third-party and must keep their source URLs.
+- The built-in Agent has two web paths: provider-native search (currently DeepSeek `deepseek-flash` via `deepseek_web_search`, executed server-side with citations) and the local `web_search` tool exposed only after an admin configures and enables a search source. Native search is declared only for tool-enabled chat/agent calls; title and summary completions never trigger it.
+- Native search sends the query to the model vendor and is billed by that vendor. Disable **Native web search** for sensitive data and use a controlled search source or no web access instead.
 
 ## 10. FAQ
 
@@ -171,7 +172,7 @@ Data is stored in a separate `telemetry.db`, not in the business database. See [
 
 **"No model provider"** — enable a provider and mark it default.
 
-**Web search is missing** — enable a search source and mark it default; refresh the Agent Center or assistant page. Disabling the source removes `web_search` immediately.
+**Web search is missing** — provider-native search is not listed as a local tool; check that the provider uses a native-search model (such as DeepSeek `deepseek-flash`) and that **Native web search** is enabled. For Tavily/Bocha/custom sources, enable one and mark it default; disabling the source removes `web_search` immediately.
 
 **MCP 404** — point to the MCP endpoint (usually `/mcp`), not the service homepage.
 

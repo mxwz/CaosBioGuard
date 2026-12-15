@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from agent_tools.agents.capabilities import CapabilityError, ConfirmationRequired
+from agent_tools.assistant.providers import supports_native_web_search
 from agent_tools.runtime import (
     clamp_value, effective_value, normalize_runtime,
     public_runtime, storage_payload, validate_runtime,
@@ -698,6 +699,8 @@ class AgencyService:
         tools_text += '\n- wait_for（运行时工具：等待外部任务，单次最长由管理员配置）'
         if getattr(self.runner, 'telemetry', None) is not None:
             tools_text += '\n- tool_logs（运行时工具：查看工具心跳与进度）'
+        if supports_native_web_search(provider):
+            tools_text += '\n- 厂商原生联网搜索（服务端自动执行，结果附来源，不需要客户端调用）'
         system_prompt = (
             f'{persona}\n\n'
             '你是 Caos BioGuard 的专职子 Agent，可以连续调用工具完成任务。\n'

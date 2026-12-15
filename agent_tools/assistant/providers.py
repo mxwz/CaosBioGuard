@@ -35,9 +35,10 @@ PRESETS: List[Dict[str, Any]] = [
     {
         'key': 'deepseek', 'name': 'DeepSeek', 'kind': 'openai',
         'base_url': 'https://api.deepseek.com/v1',
-        'models': ['deepseek-chat', 'deepseek-reasoner'],
-        'vision': False,
-        'note': '国内直连，按量计费；deepseek-chat 支持工具调用',
+        'models': ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat', 'deepseek-reasoner'],
+        'vision': True,
+        'native_web_search': True,
+        'note': 'deepseek-flash 支持原生联网搜索、图片输入与工具调用；旧模型名仍可手填',
     },
     {
         'key': 'dashscope', 'name': '通义千问（DashScope 兼容模式）', 'kind': 'openai',
@@ -114,6 +115,86 @@ PRESETS: List[Dict[str, Any]] = [
 
 def list_presets() -> List[Dict[str, Any]]:
     return [dict(item) for item in PRESETS]
+
+
+def supports_native_web_search(config: Dict[str, Any]) -> bool:
+    """判断是否启用厂商服务端联网搜索。
+
+    DeepSeek 的 ``deepseek_web_search`` 由服务端执行，不需要本项目提供搜索源；
+    管理员也可以在提供商卡片的 ``extra.native_web_search`` 里显式打开或关闭。
+    """
+    config = config or {}
+    extra = config.get('extra') if isinstance(config.get('extra'), dict) else {}
+    explicit = str(extra.get('native_web_search')).lower() in ('1', 'true', 'on', 'yes') \
+        if 'native_web_search' in extra else None
+    if str(config.get('kind') or 'openai').lower() != 'openai':
+        return False
+    if explicit is False:
+        return False
+    base_url = str(config.get('base_url') or '').lower()
+    model = str(config.get('model') or '').strip().lower()
+    flash_model = model == 'deepseek-flash' or model.startswith('deepseek-flash-') \
+        or model.startswith('deepseek-v4-flash')
+    if 'deepseek.com' in base_url:
+        # DeepSeek 官方 Chat Completions 的 deepseek_web_search 目前要求 deepseek-flash；
+        # 即使预设里勾了开关，换成 deepseek-chat 等旧模型也不能强行声明。
+        return flash_model
+    return bool(explicit)
+
+
+def _citation_items(raw: Any) -> List[Dict[str, str]]:
+    """把 OpenAI/DeepSeek 的 annotations 归一成标题 + URL。"""
+    items: List[Dict[str, str]] = []
+    seen = set()
+    for entry in raw or []:
+        if not isinstance(entry, dict):
+            continue
+        body = entry.get('url_citation') if isinstance(entry.get('url_citation'), dict) else entry
+        url = str(body.get('url') or '').strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        items.append({'url': url, 'title': str(body.get('title') or url).strip()[:200]})
+    return items
+
+
+def _server_call_citations(raw: Any) -> List[Dict[str, str]]:
+    """从 DeepSeek ``server_tool_calls`` 的 sources/page 提取来源。"""
+    collected: List[Dict[str, str]] = []
+    for step in raw or []:
+        if not isinstance(step, dict):
+            continue
+        for call in step.get('calls') or []:
+            if not isinstance(call, dict):
+                continue
+            for source in call.get('sources') or []:
+                collected.append(source)
+            page = call.get('page')
+            if isinstance(page, dict):
+                collected.append(page)
+    return _citation_items(collected)
+
+
+def _merge_citations(*groups: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    merged: List[Dict[str, str]] = []
+    seen = set()
+    for group in groups:
+        for item in group or []:
+            url = str(item.get('url') or '').strip()
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            merged.append({'url': url, 'title': str(item.get('title') or url)[:200]})
+    return merged
+
+
+def citations_markdown(citations: List[Dict[str, str]]) -> str:
+    items = _merge_citations(citations)
+    if not items:
+        return ''
+    lines = ['来源：']
+    lines.extend(f'- [{item["title"]}]({item["url"]})' for item in items[:8])
+    return '\n'.join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +364,7 @@ class ProviderClient:
         self.base_url = str(self.config.get('base_url') or '')
         self.model = str(self.config.get('model') or '')
         self.api_key = str(self.config.get('api_key') or '')
+        self.native_web_search = supports_native_web_search(self.config)
         self.temperature = float(self.config.get('temperature') or 0.3)
         self.max_tokens = int(self.config.get('max_tokens') or 2048)
         self.timeout = timeout
@@ -338,6 +420,13 @@ class ProviderClient:
             'max_tokens': limit,
             'stream': stream,
         }
+        requested_tools = tools
+        tools = list(tools or [])
+        if self.native_web_search and requested_tools is not None and not any(
+            isinstance(tool, dict) and tool.get('type') == 'deepseek_web_search' for tool in tools
+        ):
+            # DeepSeek 的服务端联网工具：搜索与抓取都在厂商侧完成，客户端无需执行。
+            tools.append({'type': 'deepseek_web_search'})
         if tools:
             payload['tools'] = tools
             payload['tool_choice'] = 'auto'
@@ -383,6 +472,7 @@ class ProviderClient:
     def _stream_openai(self, response) -> Iterable[Dict[str, Any]]:
         calls: Dict[int, Dict[str, str]] = {}
         usage: Dict[str, Any] = {}
+        citations: List[Dict[str, str]] = []
         for raw_line in response.iter_lines(decode_unicode=False):
             if not raw_line:
                 continue
@@ -396,6 +486,9 @@ class ProviderClient:
                 chunk = json.loads(data)
             except ValueError:
                 continue
+            if chunk.get('error'):
+                error = chunk.get('error') or {}
+                raise ProviderError(error.get('message') or '模型返回错误')
             if chunk.get('usage'):
                 usage = chunk['usage']
             for choice in chunk.get('choices') or []:
@@ -403,6 +496,12 @@ class ProviderClient:
                 text = delta.get('content')
                 if isinstance(text, str) and text:
                     yield {'type': 'text', 'text': text}
+                annotations = delta.get('annotations')
+                if annotations:
+                    citations = _merge_citations(citations, _citation_items(annotations))
+                server_calls = delta.get('server_tool_calls')
+                if server_calls:
+                    citations = _merge_citations(citations, _server_call_citations(server_calls))
                 for call_delta in delta.get('tool_calls') or []:
                     index = int(call_delta.get('index') or 0)
                     item = calls.setdefault(index, {'id': '', 'name': '', 'arguments': ''})
@@ -415,6 +514,8 @@ class ProviderClient:
                         item['arguments'] += function['arguments']
         if calls:
             yield {'type': 'tool_calls', 'calls': self._finalize_calls(calls)}
+        if citations:
+            yield {'type': 'citations', 'citations': citations}
         if usage:
             yield {'type': 'usage', 'usage': usage}
 
@@ -508,6 +609,12 @@ class ProviderClient:
             message = choices[0].get('message') or {}
             if message.get('content'):
                 yield {'type': 'text', 'text': message['content']}
+            citations = _merge_citations(
+                _citation_items(message.get('annotations')),
+                _server_call_citations(message.get('server_tool_calls')),
+            )
+            if citations:
+                yield {'type': 'citations', 'citations': citations}
             calls = []
             for index, call in enumerate(message.get('tool_calls') or []):
                 function = call.get('function') or {}

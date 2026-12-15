@@ -19,7 +19,7 @@ AI 助手页现在是一个**双实例容器**，顶部有两个收缩按键，�
 - **改**：修改白名单配置、触发同步/对账、删除人脸、录入人脸（需二次确认 + 审计）；
 - **编排**：考勤日报、系统健康总览、拒绝通行异常简报、设备在线巡检；
 - **扩展**：接入任意 MCP 服务（Streamable HTTP），工具自动并入助手；
-- **联网**：配置 Tavily / 博查 / 自建搜索网关后，助手自动获得 `web_search`，回答保留原始链接并提示交叉验证；
+- **联网**：模型提供商支持原生联网时（如 DeepSeek `deepseek-flash`）由厂商服务端自动搜索并附来源；也可配置 Tavily / 博查 / 自建搜索网关获得 `web_search`，回答保留原始链接并提示交叉验证；
 - **派单**：通过 `agent_roster` / `delegate_agent` 把巡检日报、日志分析、设备巡检交给 Agent 中心的专职子 Agent，写操作仍在助手里二次确认。
 - **输入**：图片（视觉模型）、TXT/Markdown/CSV/JSON/日志/PDF 附件。
 
@@ -71,7 +71,7 @@ web_admin/
 
 | 预设 | Base URL | 说明 |
 |---|---|---|
-| DeepSeek | `https://api.deepseek.com/v1` | 国内直连，支持工具调用 |
+| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-flash` 支持原生联网、图片输入与工具调用 |
 | 通义千问 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-vl-max` 可读图 |
 | 智谱 GLM | `https://open.bigmodel.cn/api/paas/v4` | `glm-4v-plus` 可读图 |
 | Moonshot | `https://api.moonshot.cn/v1` | 长上下文 |
@@ -193,7 +193,9 @@ SSE 事件：`meta`、`delta`、`tool_start`、`tool`、`pending`、`done`、`er
 - 模型输出渲染前先做 HTML 转义，`javascript:` 链接会被降级；不允许模型直接写 HTML。
 - 写操作必须人工确认，且 `set_config` 有白名单，避免模型改坏数据库/密钥配置。
 - 工具结果进入上下文前截断，防止超长响应撑爆模型窗口。
-- 内置 Agent 默认不联网；只有管理员在「模型服务 → 联网搜索」配置并启用搜索源后，才会暴露 `web_search`。搜索结果是第三方内容，回答必须保留来源并提示核实。
+- 联网有两条路：提供商原生联网（目前 DeepSeek `deepseek-flash` 的 `deepseek_web_search`，由厂商服务端搜索并返回来源）和本系统搜索源（Tavily / 博查 / 自建网关的 `web_search`）。原生联网按厂商规则计费；第三方搜索结果必须保留来源并提示核实。
+- 原生联网只在对话/子 Agent 的工具请求里声明，标题生成、摘要等非工具补全不会触发搜索。
+- 原生联网会把查询内容发送给模型厂商，并按厂商规则计费；涉及敏感数据时请先关掉「厂商原生联网」，改用受控搜索源或不联网。
 - 单进程 SQLite + WAL，足够单机/小规模云边部署；多实例高并发请把 `assistant.db` 换到 MySQL（后续版本）。
 
 ## 10. 常见问题
@@ -202,13 +204,13 @@ SSE 事件：`meta`、`delta`、`tool_start`、`tool`、`pending`、`done`、`er
 Key 不对、没有该模型的权限，或 Base URL 指到了错误区域（如把 DashScope 填成 OpenAI 域名）。
 
 **Q：模型不调用工具，只聊天？**
-部分小模型不支持 function calling。换 `deepseek-chat`、`qwen-plus`、`glm-4-plus`、`gpt-4o-mini` 等支持工具调用的模型。
+部分小模型不支持 function calling。换 `deepseek-flash`、`qwen-plus`、`glm-4-plus`、`gpt-4o-mini` 等支持工具调用的模型。
 
 **Q：内置 Agent 说「未配置模型」？**
 到「模型服务 → 模型提供商」确认提供商已启用且设为默认；页面顶部的模型选择器也需要有值。
 
 **Q：联网搜索没有出现在能力里？**
-先确认「模型服务 → 联网搜索」有启用且设为默认的搜索源；保存后刷新 Agent 中心或 AI 助手页面。停用搜索源会立即移除 `web_search`。
+先看模型提供商是否使用支持原生联网的模型（如 DeepSeek `deepseek-flash`）并打开「厂商原生联网」；这类搜索由厂商服务端执行，不会出现在本地工具清单里。若要用 Tavily / 博查 / 自建网关，再到「模型服务 → 联网搜索」启用并设为默认搜索源，之后才会出现 `web_search`。
 
 **Q：MCP 同步报「HTTP 404」？**
 地址要填 MCP 端点（通常是 `/mcp`），不是服务首页；确认服务端启用了 Streamable HTTP。

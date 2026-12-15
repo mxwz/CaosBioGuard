@@ -69,6 +69,19 @@
         return kind === 'anthropic' ? 'Anthropic' : 'OpenAI 兼容';
     }
 
+    function nativeSearchValue(p) {
+        const extra = (p && p.extra) || {};
+        const explicit = Object.prototype.hasOwnProperty.call(extra, 'native_web_search')
+            ? ['1', 'true', 'on', 'yes'].includes(String(extra.native_web_search).toLowerCase())
+            : null;
+        const base = String((p && p.base_url) || '').toLowerCase();
+        const model = String((p && p.model) || '').toLowerCase();
+        const flash = model === 'deepseek-flash' || model.startsWith('deepseek-flash-') || model.startsWith('deepseek-v4-flash');
+        if (explicit === false) return false;
+        if (base.includes('deepseek.com')) return flash;
+        return explicit === true;
+    }
+
     function balanceText(balance) {
         if (!balance) return '点击查询余额';
         if (balance.supported === false) return balance.detail || '余额接口不支持';
@@ -148,6 +161,7 @@
                 + '<span class="mc-tag ' + (p.enabled ? 'on' : '') + '">' + (p.enabled ? '启用' : '停用') + '</span>'
                 + '<span class="mc-tag">' + esc(providerLabel(p.kind)) + '</span>'
                 + (p.vision ? '<span class="mc-tag">视觉</span>' : '')
+                + (nativeSearchValue(p) ? '<span class="mc-tag">原生联网</span>' : '')
                 + '</div></div></div>'
                 + '<div class="mc-card-body">'
                 + '<div class="mc-line"><i class="fas fa-microchip"></i><span>默认模型 <b>' + esc(p.model || '未设置') + '</b></span></div>'
@@ -201,7 +215,7 @@
 
     function providerSignature(payload) {
         return [payload.kind || '', payload.base_url || '', payload.model || '',
-            payload.api_key || 'stored'].join('|');
+            payload.api_key || 'stored', $('pvNativeSearch').checked ? 'native' : ''].join('|');
     }
 
     function providerProbePayload() {
@@ -236,6 +250,7 @@
         $('pvEnabled').checked = p ? !!p.enabled : true;
         $('pvDefault').checked = p ? !!p.is_default : false;
         $('pvVision').checked = p ? !!p.vision : true;
+        $('pvNativeSearch').checked = p ? nativeSearchValue(p) : false;
         $('pvDelete').hidden = !p;
         setModelOptions(p ? (p.models || []) : [], p ? p.model : '');
         lastProbe = { sig: '', ok: false };
@@ -258,6 +273,11 @@
             let html = '<div>连接成功 · ' + (data.latency_ms != null ? data.latency_ms + 'ms' : '已响应')
                 + ' · 模型 <b>' + esc(data.model || payload.model) + '</b></div>';
             if (data.reply) html += '<div class="mc-muted">回复：' + esc(data.reply) + '</div>';
+            if (data.usage && data.usage.total_tokens != null) {
+                html += '<div class="mc-muted">本次用量：' + esc(data.usage.total_tokens) + ' tokens（输入 '
+                    + esc(data.usage.prompt_tokens != null ? data.usage.prompt_tokens : (data.usage.input_tokens != null ? data.usage.input_tokens : '—'))
+                    + ' / 输出 ' + esc(data.usage.completion_tokens != null ? data.usage.completion_tokens : (data.usage.output_tokens != null ? data.usage.output_tokens : '—')) + '）</div>';
+            }
             if (data.models && data.models.length) {
                 html += '<div class="mc-muted">获取到 ' + data.models.length + ' 个模型，已填入选择器。</div>';
                 setModelOptions(data.models, currentModel());
@@ -306,6 +326,9 @@
 
     async function saveProvider() {
         const id = $('pvId').value;
+        const existing = providers.find((x) => x.id === id);
+        const extra = Object.assign({}, (existing && existing.extra) || {});
+        extra.native_web_search = $('pvNativeSearch').checked;
         const payload = {
             name: $('pvName').value.trim(),
             kind: $('pvKind').value,
@@ -318,6 +341,7 @@
             enabled: $('pvEnabled').checked,
             is_default: $('pvDefault').checked,
             vision: $('pvVision').checked,
+            extra: extra,
         };
         if (!payload.name) { setProbe($('pvProbeBody'), '请填写名称。', 'bad'); return; }
         if (!payload.base_url) { setProbe($('pvProbeBody'), '请填写 Base URL。', 'bad'); return; }
@@ -413,6 +437,7 @@
             $('pvBaseUrl').value = preset.base_url || '';
             $('pvModels').value = (preset.models || []).join(', ');
             $('pvVision').checked = !!preset.vision;
+            $('pvNativeSearch').checked = !!preset.native_web_search;
             $('pvPresetNote').textContent = preset.note || '已填入预设，可继续手动修改。';
             setModelOptions(preset.models || [], (preset.models || [])[0] || '');
         });

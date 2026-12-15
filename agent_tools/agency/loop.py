@@ -17,7 +17,7 @@ import json
 import time
 from typing import Any, Dict, List, Optional
 
-from agent_tools.assistant.providers import ProviderClient, ProviderError
+from agent_tools.assistant.providers import ProviderClient, ProviderError, citations_markdown
 from agent_tools.runtime import SPECS as RUNTIME_SPECS
 
 DEFAULT_MAX_ROUNDS = RUNTIME_SPECS['loop_max_rounds']['default']
@@ -143,6 +143,7 @@ class AgentLoop:
             round_text: List[str] = []
             calls: List[Dict[str, Any]] = []
             round_usage: Dict[str, Any] = {}
+            round_citations: List[Dict[str, str]] = []
             self._compact(messages)
             try:
                 for event in self.client.stream_chat(system_prompt, messages, specs):
@@ -153,6 +154,8 @@ class AgentLoop:
                         deadline = max(deadline, time.monotonic() + self.timeout_seconds)
                     elif kind == 'tool_calls':
                         calls = event.get('calls') or []
+                    elif kind == 'citations':
+                        round_citations = event.get('citations') or []
                     elif kind == 'usage':
                         round_usage = event.get('usage') or {}
             except ProviderError as exc:
@@ -163,6 +166,10 @@ class AgentLoop:
             self._record_usage(round_usage, run_id, agent_id)
             if round_text:
                 texts.append(''.join(round_text).strip())
+            if round_citations:
+                source_text = citations_markdown(round_citations)
+                if source_text:
+                    texts.append(source_text)
 
             if not calls:
                 return self._finish(texts, trace, rounds_used, total_calls)

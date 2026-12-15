@@ -7,6 +7,7 @@ from flask import Flask
 
 from agent_tools.assistant import provider_probe, websearch
 from agent_tools.assistant.models_api import create_model_center_blueprint
+from agent_tools.assistant.providers import ProviderClient, supports_native_web_search
 from agent_tools.assistant.store import AssistantStore
 from agent_tools.assistant.tools_catalog import ToolRunner
 
@@ -35,6 +36,40 @@ def test_models_endpoint_variants():
     assert provider_probe.models_endpoint('https://api.anthropic.com') == 'https://api.anthropic.com/v1/models'
     assert provider_probe.models_endpoint('https://api.deepseek.com') == 'https://api.deepseek.com/models'
     assert provider_probe.models_endpoint('https://x.example/chat/completions') == 'https://x.example/v1/models'
+
+
+def test_native_web_search_payload_and_citations():
+    config = {
+        'kind': 'openai', 'base_url': 'https://api.deepseek.com/v1',
+        'model': 'deepseek-flash', 'api_key': 'sk-x',
+    }
+    assert supports_native_web_search(config)
+    assert not supports_native_web_search({**config, 'model': 'deepseek-chat'})
+    assert not supports_native_web_search({**config, 'extra': {'native_web_search': False}})
+    client = ProviderClient(config)
+    tools = [{'type': 'function', 'function': {'name': 'query_devices', 'parameters': {}}}]
+    payload = client._payload('sys', [{'role': 'user', 'content': '最近有什么新闻'}], tools, True)
+    assert {'type': 'deepseek_web_search'} in payload['tools']
+    assert payload['tool_choice'] == 'auto'
+
+    # 标题/摘要这类非对话补全不传 tools，不应触发厂商联网。
+    plain = client._payload('sys', [{'role': 'user', 'content': '生成标题'}], None, False)
+    assert 'tools' not in plain
+
+    events = list(client._consume_full({
+        'choices': [{'message': {
+            'content': '答案',
+            'annotations': [
+                {'type': 'url_citation', 'url_citation': {'url': 'https://example.com/a', 'title': '来源 A'}},
+            ],
+            'server_tool_calls': [{'calls': [{'sources': [
+                {'url': 'https://example.com/b', 'title': '来源 B'},
+            ]}]}],
+        }}],
+        'usage': {'total_tokens': 12},
+    }))
+    citations = next(event for event in events if event['type'] == 'citations')['citations']
+    assert [item['url'] for item in citations] == ['https://example.com/a', 'https://example.com/b']
 
 
 def test_fetch_models_and_balance(monkeypatch):

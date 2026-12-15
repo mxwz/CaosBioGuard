@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Set
 
 from agent_tools.runtime import effective_value, normalize_runtime
 
-from .providers import ProviderClient, ProviderError
+from .providers import ProviderClient, ProviderError, citations_markdown, supports_native_web_search
 from .render import render_markdown
 from .tools_catalog import ToolRunner
 
@@ -25,7 +25,7 @@ SYSTEM_PROMPT = """你是 Caos BioGuard（门禁考勤系统）管理后台的�
 2. 技能：把多个工具编排成完整动作，例如生成考勤日报、系统健康总览、拒绝通行异常简报、设备在线状态。
 3. 外部 MCP 工具（如果管理员接入了 MCP 服务）。
 4. Agent 中心：用 agent_roster 查看专职子 Agent，用 delegate_agent 把巡检日报、运行日志分析、设备巡检等派给它们执行。
-5. 联网搜索：配置了搜索源后可以调用 web_search 查系统外的公开资料。
+5. 联网搜索：模型提供商支持原生联网时（如 DeepSeek deepseek-flash），服务端会自动搜索并返回来源；本系统另配了搜索源时还可以调用 web_search。
 6. 运行时工具：wait_for 等待外部任务（单次最长 {wait_max} 秒），tool_logs 查看工具心跳与进度。
 
 工作规则：
@@ -274,6 +274,7 @@ class ChatService:
             round_text: List[str] = []
             calls: List[Dict[str, Any]] = []
             round_usage: Dict[str, Any] = {}
+            round_citations: List[Dict[str, str]] = []
             try:
                 for event in client.stream_chat(system_prompt, working, self.runner.specs()):
                     kind = event.get('type')
@@ -282,6 +283,8 @@ class ChatService:
                         yield {'type': 'delta', 'text': event.get('text') or ''}
                     elif kind == 'tool_calls':
                         calls = event.get('calls') or []
+                    elif kind == 'citations':
+                        round_citations = event.get('citations') or []
                     elif kind == 'usage':
                         round_usage = event.get('usage') or {}
                         usage = round_usage or usage
@@ -308,6 +311,11 @@ class ChatService:
             self._record_usage(round_usage, provider, model, conversation_id, message_id)
             if round_text:
                 texts.append(''.join(round_text).strip())
+            if round_citations:
+                source_text = citations_markdown(round_citations)
+                if source_text:
+                    texts.append(source_text)
+                meta['citations'] = round_citations
 
             if not calls:
                 content = self._final_text(texts, all_results)
@@ -599,7 +607,7 @@ class ChatService:
         catalog = self.runner.catalog()
         mcp_count = len([item for item in catalog if item.get('source') == 'mcp'])
         web_count = len([item for item in catalog if item.get('source') == 'web'])
-        return SYSTEM_PROMPT.format(
+        prompt = SYSTEM_PROMPT.format(
             version=context.get('version') or '未知',
             mode=context.get('mode') or '未知',
             cloud='开启' if context.get('cloud_enabled') else '关闭',
@@ -612,6 +620,12 @@ class ChatService:
             heartbeat=self._limit('tool_heartbeat_seconds'),
             now=context.get('now') or '',
         )
+        if supports_native_web_search(provider):
+            prompt += (
+                '\n当前提供商已启用厂商原生联网搜索：需要查系统外公开资料时直接回答，'
+                '厂商会在服务端搜索并在回答后附带来源；不要把来源说成本系统内部数据。'
+            )
+        return prompt
 
     def _maybe_title(self, conversation_id: str, content: str) -> str:
         conversation = self.store.get_conversation(conversation_id)
