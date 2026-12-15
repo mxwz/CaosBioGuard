@@ -22,6 +22,10 @@ from typing import Dict, List
 
 ROOT = Path(__file__).resolve().parent
 LAUNCHER = ROOT / 'deploy' / 'launch.py'
+HTTPS_PROXY = ROOT / 'deploy' / 'https_proxy.py'
+TLS_CERT = ROOT / 'dd' / 'tls' / 'cert.pem'
+TLS_KEY = ROOT / 'dd' / 'tls' / 'key.pem'
+HTTPS_PORT = 8443
 
 NAME = 'CaosBioGuard'
 APP_ID = 'caos-bioguard'
@@ -49,6 +53,27 @@ def launcher_argv() -> List[str]:
 
 def _shell_line() -> str:
     return ' '.join(shlex.quote(part) for part in launcher_argv())
+
+
+def _https_proxy_line() -> str:
+    """有自签证书时顺带拉起 HTTPS 代理。
+
+    浏览器只在安全上下文（HTTPS / localhost）里开放摄像头与麦克风，
+    没有这层代理，人脸和声纹登录在局域网里会被直接禁掉。
+    """
+    if os.name == 'nt' or not TLS_CERT.exists():
+        return ''
+    argv = [
+        python_for_launch(), str(HTTPS_PROXY),
+        '--cert', str(TLS_CERT),
+        '--key', str(TLS_KEY),
+        '--port', str(HTTPS_PORT),
+    ]
+    log_dir = ROOT / 'logs'
+    log_dir.mkdir(exist_ok=True)
+    log = log_dir / 'https_proxy.log'
+    return (' '.join(shlex.quote(str(part)) for part in argv)
+            + f' >> {shlex.quote(str(log))} 2>&1 &')
 
 
 # ----------------------------------------------------------------------
@@ -139,11 +164,22 @@ def _write_labwc_block() -> None:
     path = labwc_autostart_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     body = _read(path)
+
+    lines = [f'{_shell_line()} &']
+    proxy_line = _https_proxy_line()
+    if proxy_line:
+        lines.append(proxy_line)
+    block = f'{BEGIN}\n' + '\n'.join(lines) + f'\n{END}\n'
+
     if BEGIN in body:
-        return
-    block = f'{BEGIN}\n{_shell_line()} &\n{END}\n'
-    path.write_text(body + ('\n' if body and not body.endswith('\n') else '') + block,
-                    encoding='utf-8')
+        # 已有块就原地替换，这样再次 enable 能补上/更新 HTTPS 代理行
+        head, rest = body.split(BEGIN, 1)
+        tail = rest.split(END, 1)[1] if END in rest else ''
+        new_body = head + block + tail
+    else:
+        new_body = body + ('\n' if body and not body.endswith('\n') else '') + block
+
+    path.write_text(new_body, encoding='utf-8')
     path.chmod(0o755)
 
 

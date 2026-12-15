@@ -173,6 +173,20 @@ python deployment.py
 
 输出会给出 `services`、`cloud_enabled`、`sync_endpoint` 和当前能力集合；运行态可以用 `GET /api/health` 交叉确认。
 
+### 局域网 HTTPS
+
+人脸和声纹登录依赖 `getUserMedia`，浏览器只在安全上下文（HTTPS 或 `localhost`）里开放。用明文 `http://<ip>:6100` 从别的机器打开时，登录页会把这两种方式标成「需 HTTPS」。现场没有 root 装 nginx 时，可以直接用自带的纯标准库代理：
+
+```bash
+mkdir -p dd/tls
+openssl req -x509 -newkey rsa:2048 -nodes -days 825 \
+  -keyout dd/tls/key.pem -out dd/tls/cert.pem \
+  -subj "/CN=caos-bioguard" -addext "subjectAltName=IP:192.168.0.20,DNS:caos.local"
+python deploy/https_proxy.py &     # https://<ip>:8443 → 127.0.0.1:6100
+```
+
+之后改用 `https://<ip>:8443` 访问，自签证书让浏览器点一次「继续访问」即可，仍是安全上下文。`dd/tls/` 下同时存在 `cert.pem` 和 `key.pem` 时，`python autostart.py enable` 会把代理一并写进桌面自启，开机后 HTTPS 自动就绪；签名登录不受此限制，只取决于终端有没有触摸屏或数位板。
+
 ## 快速开始
 
 ### 环境要求
