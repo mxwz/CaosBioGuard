@@ -169,6 +169,10 @@
     function enhanceFileFields() {
         document.querySelectorAll('input[type="file"]').forEach(function (input) {
             if (input.dataset.caosFile || !input.parentNode) return;
+            // 模板里 hidden / d-none 的文件框由自定义按钮触发，不能再套一层可见的“选择文件”
+            if (input.hidden || input.classList.contains('d-none')) return;
+            var computed = window.getComputedStyle ? window.getComputedStyle(input) : null;
+            if (computed && (computed.display === 'none' || computed.visibility === 'hidden')) return;
             input.dataset.caosFile = '1';
 
             var field = document.createElement('div');

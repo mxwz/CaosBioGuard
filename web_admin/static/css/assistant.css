@@ -811,6 +811,10 @@
     background: linear-gradient(180deg, transparent, rgba(0, 0, 0, 0.16));
 }
 
+.composer input[type="file"] {
+    display: none;
+}
+
 .attach-strip {
     display: flex;
     flex-wrap: wrap;

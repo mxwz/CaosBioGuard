@@ -988,6 +988,8 @@
                 await openConversation(state.conversations[0].id);
             } else {
                 state.conversationId = '';
+                // 模板里已经渲染了一份空态；这里先移除，避免首屏出现上下两份一样的欢迎界面
+                el.stream.querySelectorAll('.chat-empty').forEach((node) => node.remove());
                 const empty = buildEmptyState();
                 empty.id = 'chatEmpty';
                 el.stream.appendChild(empty);
