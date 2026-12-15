@@ -203,6 +203,21 @@ sudo .venv/bin/python deploy/https_service.py status
 sudo .venv/bin/python deploy/https_service.py uninstall
 ```
 
+装好后如果不想每次重启都输密码，可以只给这一个服务开免密。**不要写 `systemctl *`**，那等于把 root 直接交出去（`systemctl` 能启动任意单元、也能调起编辑器）：
+
+```bash
+cat >/tmp/caos.sudo <<'EOF'
+hakan ALL=(root) NOPASSWD: /usr/bin/systemctl start caos-https.service, \
+    /usr/bin/systemctl stop caos-https.service, \
+    /usr/bin/systemctl restart caos-https.service, \
+    /usr/bin/systemctl is-active caos-https.service, \
+    /usr/bin/systemctl is-enabled caos-https.service
+EOF
+visudo -c -f /tmp/caos.sudo && sudo install -m 0440 -o root -g root /tmp/caos.sudo /etc/sudoers.d/caos
+```
+
+先校验再落地：`/etc/sudoers.d/` 里写坏语法会连 sudo 一起锁死，所以用 `visudo -c -f` 验过再 `install` 进去。安装 unit 本身仍然要一次密码——`https_service.py` 放在用户目录里，把它放进免密名单等于"改脚本即提权"，所以刻意不加。
+
 明文 HTTP 的启动代码在 `web_admin/app.py` 末尾，文件里用 `[A]` / `[B]` 两段注释标出了「明文直连」和「代理终止 TLS」的关系；想只保留 HTTPS，把 `_run_waitress` 的绑定地址从 `0.0.0.0` 改成 `127.0.0.1` 即可，不需要删代码。
 
 自签证书在客户端点一次「继续访问」后浏览器会记住；想彻底消掉警告，把 `dd/tls/cert.pem` 导入系统的「受信任的根证书颁发机构」即可（该证书带 `CA:TRUE`，可直接作为根证书使用）。换了 IP 记得重签，`subjectAltName` 里必须包含实际访问的 IP 或域名。
