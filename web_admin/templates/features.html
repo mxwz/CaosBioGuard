@@ -529,6 +529,46 @@ function sampleTitle(m) {
     return m === 'face' ? '人脸图片' : (SPEC_MAP[m] ? SPEC_MAP[m].label : m) + ' 样本';
 }
 
+function deviceLabel(dev, index, kind) {
+    const label = dev.label || '';
+    if (/facing\s*front|front camera|user facing|前置/i.test(label)) return '前置摄像头';
+    if (/facing\s*back|rear camera|environment|后置/i.test(label)) return '后置摄像头';
+    if (label) return label;
+    return (kind === 'videoinput' ? '摄像头 ' : '麦克风 ') + (index + 1);
+}
+
+async function listInputDevices(kind) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return [];
+    try {
+        const list = await navigator.mediaDevices.enumerateDevices();
+        return list.filter(d => d.kind === kind);
+    } catch (e) {
+        return [];
+    }
+}
+
+function fillDeviceSelect(select, devices, selectedId, kind, placeholder) {
+    if (!select) return;
+    if (!devices.length) {
+        select.innerHTML = `<option value="">${escHtml(placeholder)}</option>`;
+        select.disabled = true;
+        return;
+    }
+    select.innerHTML = devices.map((d, i) => {
+        const id = d.deviceId || '';
+        return `<option value="${escHtml(id)}" ${id === selectedId ? 'selected' : ''}>${escHtml(deviceLabel(d, i, kind))}</option>`;
+    }).join('');
+    select.disabled = devices.length < 2;
+}
+
+function setDeviceState(block, text, tone) {
+    const el = block.querySelector('.online-device-state');
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle('is-ok', tone === 'ok');
+    el.classList.toggle('is-error', tone === 'error');
+}
+
 function onlinePaneHtml(m, cap) {
     if (!cap.ok) {
         return `<div class="sample-pane d-none" data-pane="online">
@@ -537,6 +577,13 @@ function onlinePaneHtml(m, cap) {
     }
     if (cap.kind === 'camera') {
         return `<div class="sample-pane d-none" data-pane="online">
+            <div class="online-device">
+                <select class="form-select form-select-sm online-cam-select" disabled>
+                    <option value="">开启摄像头后可选择设备</option>
+                </select>
+                <button type="button" class="btn btn-outline-secondary online-cam-refresh" title="重新检测摄像头列表"><i class="fas fa-rotate"></i></button>
+                <span class="online-device-state">未检测</span>
+            </div>
             <div class="online-cam">
                 <video class="online-video" playsinline muted autoplay hidden></video>
                 <img class="online-preview" alt="已采集预览" hidden>
@@ -546,32 +593,46 @@ function onlinePaneHtml(m, cap) {
                 <button type="button" class="btn btn-sm btn-outline-info online-start"><i class="fas fa-video me-1"></i>开启摄像头</button>
                 <button type="button" class="btn btn-sm btn-primary online-shot" disabled><i class="fas fa-camera me-1"></i>拍摄</button>
             </div>
-            <div class="online-hint">拍摄当前画面生成注册样本；光线均匀、不戴帽子口罩效果最好。</div>
+            <div class="online-hint">拍摄当前画面生成注册样本；有多个摄像头时可先开启，再在左上角切换前后置或外接摄像头。</div>
         </div>`;
     }
     if (cap.kind === 'audio') {
         return `<div class="sample-pane d-none" data-pane="online">
+            <div class="online-device">
+                <select class="form-select form-select-sm online-mic-select" disabled>
+                    <option value="">检测后可选择麦克风</option>
+                </select>
+                <button type="button" class="btn btn-outline-secondary online-mic-refresh" title="请求麦克风权限并检测设备"><i class="fas fa-sliders"></i> 检测</button>
+                <span class="online-device-state">未检测</span>
+            </div>
             <div class="online-rec">
                 <button type="button" class="btn btn-sm btn-outline-info online-record"><i class="fas fa-microphone me-1"></i>开始录音</button>
                 <span class="online-timer">00:00</span>
                 <audio class="online-audio" controls hidden></audio>
             </div>
-            <div class="online-hint">朗读「1、2、3、4、5，今天天气很好」，录 3–8 秒，停止后自动生成样本。</div>
+            <div class="online-hint">朗读「1、2、3、4、5，今天天气很好」，录 3–8 秒，停止后自动生成样本。切换麦克风会先做一次可用性检测。</div>
         </div>`;
     }
     return `<div class="sample-pane d-none" data-pane="online">
-        <canvas class="online-pad" width="600" height="220"></canvas>
+        <div class="online-device">
+            <span class="online-input-state"><i class="fas fa-pen-nib me-1"></i>输入：等待落笔</span>
+        </div>
+        <canvas class="online-pad" width="1200" height="440"></canvas>
         <div class="online-actions">
             <button type="button" class="btn btn-sm btn-outline-secondary online-clear"><i class="fas fa-eraser me-1"></i>清除</button>
             <button type="button" class="btn btn-sm btn-primary online-sign" disabled><i class="fas fa-check me-1"></i>确认签名</button>
         </div>
-        <div class="online-hint">用鼠标、触摸屏或数位板在框内签名，签完点“确认签名”。</div>
+        <div class="online-hint">鼠标、触摸屏、数位板、笔记本触摸板都能直接写；浏览器不暴露具体设备型号，落笔后这里会显示识别到的输入类型。</div>
     </div>`;
 }
 
 function stopStream(rt) {
     if (rt && rt.stream) {
-        rt.stream.getTracks().forEach(t => t.stop());
+        if (!rt.intentional) rt.intentional = new WeakSet();
+        rt.stream.getTracks().forEach(t => {
+            rt.intentional.add(t);
+            t.stop();
+        });
         rt.stream = null;
     }
 }
@@ -638,6 +699,17 @@ function resetOnlineUI(m) {
     if (audio) { audio.hidden = true; audio.removeAttribute('src'); }
     const record = block.querySelector('.online-record');
     if (record) { record.classList.remove('is-recording'); record.innerHTML = '<i class="fas fa-microphone me-1"></i>开始录音'; }
+    const camSelect = block.querySelector('.online-cam-select');
+    if (camSelect) camSelect.disabled = true;
+    const micSelect = block.querySelector('.online-mic-select');
+    if (micSelect) micSelect.disabled = true;
+    const micRefresh = block.querySelector('.online-mic-refresh');
+    if (micRefresh) micRefresh.disabled = false;
+    const devState = block.querySelector('.online-device-state');
+    if (devState) {
+        devState.textContent = '未检测';
+        devState.classList.remove('is-ok', 'is-error');
+    }
     const clearBtn = block.querySelector('.online-clear');
     if (clearBtn) clearBtn.click();
     if (ONLINE_MEDIA[m] && ONLINE_MEDIA[m].url) {
@@ -662,6 +734,15 @@ function setSampleMode(block, mode) {
     }
 }
 
+function mediaErrorText(err) {
+    const name = (err && err.name) || '';
+    if (name === 'NotAllowedError' || name === 'SecurityError') return '权限被拒绝，请在地址栏允许访问';
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') return '未找到设备，可能已被拔出';
+    if (name === 'NotReadableError' || name === 'TrackStartError') return '设备被其他程序占用或系统拒绝访问';
+    if (name === 'OverconstrainedError') return '该设备当前不可用';
+    return (err && err.message) || '未知错误';
+}
+
 function initFaceCapture(block) {
     const m = 'face';
     const rt = ONLINE_MEDIA[m] || (ONLINE_MEDIA[m] = {});
@@ -670,29 +751,105 @@ function initFaceCapture(block) {
     const empty = block.querySelector('.online-empty');
     const startBtn = block.querySelector('.online-start');
     const shotBtn = block.querySelector('.online-shot');
+    const select = block.querySelector('.online-cam-select');
+    const refreshBtn = block.querySelector('.online-cam-refresh');
     if (!video || !preview || !startBtn || !shotBtn) return;
 
-    const startCamera = async () => {
+    const refreshList = async (selectedId, quiet) => {
+        const devices = await listInputDevices('videoinput');
+        rt.devices = devices;
+        const current = selectedId || rt.deviceId || '';
+        fillDeviceSelect(select, devices, current, 'videoinput', '未检测到摄像头');
+        if (!quiet) {
+            if (devices.length) setDeviceState(block, '检测到 ' + devices.length + ' 个摄像头');
+            else setDeviceState(block, '未检测到摄像头', 'error');
+        }
+        return devices;
+    };
+
+    const openCamera = async (deviceId) => {
+        startBtn.disabled = true;
+        setDeviceState(block, '正在打开摄像头…');
+        const videoConstraint = deviceId
+            ? {deviceId: {exact: deviceId}, width: {ideal: 1280}, height: {ideal: 720}}
+            : {width: {ideal: 1280}, height: {ideal: 720}};
         try {
-            rt.stream = await navigator.mediaDevices.getUserMedia({
-                video: {width: {ideal: 1280}, height: {ideal: 720}}, audio: false
-            });
-            video.srcObject = rt.stream;
+            const stream = await navigator.mediaDevices.getUserMedia({video: videoConstraint, audio: false});
+            const track = stream.getVideoTracks()[0];
+            const actualId = (track && track.getSettings && track.getSettings().deviceId) || deviceId || '';
+            if (rt.stream) stopStream(rt);
+            rt.stream = stream;
+            rt.deviceId = actualId;
+            rt.track = track;
+            video.srcObject = stream;
             video.hidden = false;
             preview.hidden = true;
             empty.hidden = true;
+            delete ONLINE_FILES[m];   // 换设备后旧的拍摄样本作废
             shotBtn.disabled = false;
             shotBtn.innerHTML = '<i class="fas fa-camera me-1"></i>拍摄';
             startBtn.classList.add('d-none');
+            startBtn.disabled = false;
+            video.play().catch(() => {});
+            if (track) {
+                track.addEventListener('ended', () => {
+                    if (rt.intentional && rt.intentional.has(track)) return;   // 主动切换/关闭，不算掉线
+                    if (rt.track !== track) return;   // 已被新设备替换
+                    rt.stream = null;
+                    rt.track = null;
+                    rt.deviceId = '';
+                    setDeviceState(block, '摄像头已断开，请刷新或重新开启', 'error');
+                    startBtn.classList.remove('d-none');
+                    shotBtn.disabled = true;
+                });
+            }
+            await refreshList(actualId, true);
+            const opt = select && select.options[select.selectedIndex];
+            setDeviceState(block, '已连接 · ' + (opt ? opt.text : '默认摄像头'), 'ok');
+            return true;
         } catch (err) {
-            empty.hidden = false;
-            empty.innerHTML = '<i class="fas fa-triangle-exclamation"></i><span>无法打开摄像头：' + escHtml(err.message) + '</span>';
+            startBtn.disabled = false;
+            if (!rt.stream) {
+                empty.hidden = false;
+                empty.innerHTML = '<i class="fas fa-triangle-exclamation"></i><span>无法打开摄像头：' + escHtml(mediaErrorText(err)) + '</span>';
+            }
+            setDeviceState(block, '打开失败：' + mediaErrorText(err), 'error');
+            await refreshList(rt.deviceId || '', true);
+            return false;
         }
     };
 
-    startBtn.addEventListener('click', startCamera);
+    startBtn.addEventListener('click', () => openCamera(rt.deviceId || (select && select.value) || null));
+
+    if (select) {
+        select.addEventListener('change', async () => {
+            const id = select.value;
+            if (!id) return;
+            const prev = rt.deviceId;
+            select.disabled = true;
+            const ok = await openCamera(id);
+            if (!ok && prev) {
+                rt.deviceId = prev;
+                await refreshList(prev, true);
+            }
+            select.disabled = false;
+        });
+    }
+
+    if (refreshBtn) {
+        refreshBtn.addEventListener('click', async () => {
+            if (rt.stream) {
+                const list = await refreshList(rt.deviceId, true);
+                if (list.length) setDeviceState(block, '已刷新，检测到 ' + list.length + ' 个摄像头', 'ok');
+                else setDeviceState(block, '未检测到摄像头', 'error');
+            } else {
+                await openCamera(rt.deviceId || (select && select.value) || null);
+            }
+        });
+    }
+
     shotBtn.addEventListener('click', async () => {
-        if (!rt.stream) { await startCamera(); return; }
+        if (!rt.stream) { await openCamera(rt.deviceId || null); return; }
         if (!preview.hidden) {
             // 已经拍过 → 回到取景，方便再拍一张
             preview.hidden = true;
@@ -724,9 +881,49 @@ function initVoiceCapture(block) {
     const btn = block.querySelector('.online-record');
     const timer = block.querySelector('.online-timer');
     const audio = block.querySelector('.online-audio');
+    const select = block.querySelector('.online-mic-select');
+    const refreshBtn = block.querySelector('.online-mic-refresh');
     if (!btn) return;
 
     const fmt = sec => '0' + Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+
+    const refreshList = async (selectedId, quiet) => {
+        const devices = await listInputDevices('audioinput');
+        rt.devices = devices;
+        const current = selectedId || rt.deviceId || '';
+        fillDeviceSelect(select, devices, current, 'audioinput', '未检测到麦克风');
+        if (!rt.recording && !quiet) {
+            if (devices.length) setDeviceState(block, '检测到 ' + devices.length + ' 个麦克风');
+            else setDeviceState(block, '未检测到麦克风', 'error');
+        }
+        return devices;
+    };
+
+    const probe = async (deviceId) => {
+        if (rt.recording) return false;
+        setDeviceState(block, '正在检测麦克风…');
+        if (refreshBtn) refreshBtn.disabled = true;
+        if (select) select.disabled = true;
+        try {
+            const constraints = deviceId ? {audio: {deviceId: {exact: deviceId}}} : {audio: true};
+            const stream = await navigator.mediaDevices.getUserMedia(constraints);
+            const track = stream.getAudioTracks()[0];
+            const actualId = (track && track.getSettings && track.getSettings().deviceId) || deviceId || '';
+            stream.getTracks().forEach(t => t.stop());
+            rt.deviceId = actualId;
+            await refreshList(actualId, true);
+            const opt = select && select.options[select.selectedIndex];
+            setDeviceState(block, '可用 · ' + (opt ? opt.text : '默认麦克风'), 'ok');
+            return true;
+        } catch (err) {
+            setDeviceState(block, '不可用：' + mediaErrorText(err), 'error');
+            await refreshList(rt.deviceId || '', true);
+            return false;
+        } finally {
+            if (refreshBtn) refreshBtn.disabled = false;
+            if (select) select.disabled = !rt.devices || rt.devices.length < 2;
+        }
+    };
 
     const finish = () => {
         if (!rt.recording) return;
@@ -736,9 +933,12 @@ function initVoiceCapture(block) {
         stopVoice(rt);
         btn.classList.remove('is-recording');
         btn.innerHTML = '<i class="fas fa-microphone me-1"></i>重新录音';
+        if (refreshBtn) refreshBtn.disabled = false;
+        if (select) select.disabled = !rt.devices || rt.devices.length < 2;
         const total = (rt.chunks || []).reduce((n, c) => n + c.length, 0);
         if (total < (rt.sampleRate || 44100) * 0.8) {
             timer.textContent = '录音太短';
+            setDeviceState(block, '录音太短，请至少录 1 秒', 'error');
             return;
         }
         const merged = new Float32Array(total);
@@ -752,12 +952,21 @@ function initVoiceCapture(block) {
         audio.src = rt.url;
         audio.hidden = false;
         timer.textContent = fmt(Math.round(total / (rt.sampleRate || 44100)));
+        const opt = select && select.options[select.selectedIndex];
+        setDeviceState(block, '录音完成 · ' + (opt ? opt.text : '默认麦克风'), 'ok');
     };
 
     btn.addEventListener('click', async () => {
         if (rt.recording) { finish(); return; }
         try {
-            rt.stream = await navigator.mediaDevices.getUserMedia({audio: true});
+            const constraints = rt.deviceId ? {audio: {deviceId: {exact: rt.deviceId}}} : {audio: true};
+            rt.stream = await navigator.mediaDevices.getUserMedia(constraints);
+            const track = rt.stream.getAudioTracks()[0];
+            const actualId = (track && track.getSettings && track.getSettings().deviceId) || rt.deviceId || '';
+            rt.deviceId = actualId;
+            await refreshList(actualId, true);
+            if (select) select.disabled = true;
+            if (refreshBtn) refreshBtn.disabled = true;
             rt.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
             if (rt.audioCtx.state === 'suspended') await rt.audioCtx.resume();
             rt.sampleRate = rt.audioCtx.sampleRate;
@@ -775,14 +984,35 @@ function initVoiceCapture(block) {
             audio.hidden = true;
             const started = Date.now();
             timer.textContent = '00:00';
+            setDeviceState(block, '录音中…', 'ok');
             rt.tick = setInterval(() => {
                 timer.textContent = fmt(Math.min(8, Math.floor((Date.now() - started) / 1000)));
             }, 200);
             rt.autoStop = setTimeout(finish, 8000);
         } catch (err) {
-            timer.textContent = '无法访问麦克风：' + err.message;
+            timer.textContent = '无法访问麦克风';
+            setDeviceState(block, '无法录音：' + mediaErrorText(err), 'error');
+            if (refreshBtn) refreshBtn.disabled = false;
+            if (select) select.disabled = !rt.devices || rt.devices.length < 2;
         }
     });
+
+    if (select) {
+        select.addEventListener('change', async () => {
+            const id = select.value;
+            if (!id) return;
+            const prev = rt.deviceId;
+            const ok = await probe(id);
+            if (!ok && prev) {
+                rt.deviceId = prev;
+                await refreshList(prev, true);
+            }
+        });
+    }
+
+    if (refreshBtn) {
+        refreshBtn.addEventListener('click', () => probe(select && select.value ? select.value : rt.deviceId || null));
+    }
 }
 
 function encodeWav(samples, sampleRate) {
@@ -817,15 +1047,29 @@ function initSignatureCapture(block) {
     const pad = block.querySelector('.online-pad');
     const clearBtn = block.querySelector('.online-clear');
     const confirmBtn = block.querySelector('.online-sign');
+    const inputState = block.querySelector('.online-input-state');
     if (!pad || !clearBtn || !confirmBtn) return;
     const ctx = pad.getContext('2d');
     const ink = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#22d3ee';
-    ctx.lineWidth = 2.4;
+    const baseWidth = 4.8;
+    ctx.lineWidth = baseWidth;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.strokeStyle = ink;
     let drawing = false;
     let hasInk = false;
+
+    const paintInput = ev => {
+        if (!inputState) return;
+        const type = ev.pointerType || 'mouse';
+        const name = {pen: '触控笔', touch: '手指 / 触摸屏', mouse: '鼠标 / 触摸板'}[type] || type;
+        let text = '输入：' + name;
+        if (type === 'pen' && ev.pressure > 0) text += ' · 压感 ' + Math.round(ev.pressure * 100) + '%';
+        inputState.innerHTML = '<i class="fas fa-pen-nib me-1"></i>' + escHtml(text);
+    };
+
+    const strokeWidth = ev => (ev.pointerType === 'pen' && ev.pressure > 0)
+        ? 2.2 + ev.pressure * 7 : baseWidth;
 
     const pos = ev => {
         const rect = pad.getBoundingClientRect();
@@ -840,14 +1084,18 @@ function initSignatureCapture(block) {
         hasInk = true;
         confirmBtn.disabled = false;
         confirmBtn.innerHTML = '<i class="fas fa-check me-1"></i>确认签名';
+        paintInput(ev);
         pad.setPointerCapture(ev.pointerId);
         const p = pos(ev);
+        ctx.lineWidth = strokeWidth(ev);
         ctx.beginPath();
         ctx.moveTo(p.x, p.y);
     });
     pad.addEventListener('pointermove', ev => {
         if (!drawing) return;
+        paintInput(ev);
         const p = pos(ev);
+        ctx.lineWidth = strokeWidth(ev);
         ctx.lineTo(p.x, p.y);
         ctx.stroke();
     });
@@ -860,6 +1108,7 @@ function initSignatureCapture(block) {
         hasInk = false;
         confirmBtn.disabled = true;
         confirmBtn.innerHTML = '<i class="fas fa-check me-1"></i>确认签名';
+        if (inputState) inputState.innerHTML = '<i class="fas fa-pen-nib me-1"></i>输入：等待落笔';
         delete ONLINE_FILES[m];
     });
     confirmBtn.addEventListener('click', () => {
