@@ -10,6 +10,16 @@
     var mqMobile = window.matchMedia('(max-width: 992px)');
     var reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
+    // ---------- 弹窗统一直挂到 body ----------
+    // 页面入场动画、卡片 transform 等都会给祖先造出层叠上下文，
+    // 让 position:fixed 的 .modal 被 body 上的 .modal-backdrop 盖住，看起来“点不动”。
+    // 把 .modal 提出来是最稳的做法，和 Bootstrap 文档里“弹窗放 body 末尾”一致。
+    document.querySelectorAll('.modal').forEach(function (modal) {
+        if (modal.parentElement !== body) {
+            body.appendChild(modal);
+        }
+    });
+
     function isMobile() {
         return mqMobile.matches;
     }

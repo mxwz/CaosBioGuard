@@ -2472,6 +2472,16 @@ html[data-theme="daybreak"] .stage-foot {
     padding: 20px 24px;
 }
 
+/* 可滚动弹窗按内容自适应高度，别强行撑满整屏；超过视口再滚 */
+.modal-dialog-scrollable {
+    height: auto;
+    max-height: calc(100vh - 3.5rem);
+}
+
+.modal-dialog-scrollable .modal-content {
+    max-height: calc(100vh - 3.5rem);
+}
+
 .modal-backdrop.show {
     opacity: 0.62;
     backdrop-filter: blur(5px);
@@ -2678,7 +2688,10 @@ html[data-theme="daybreak"] .accordion-button::after {
 }
 
 .content > * {
-    animation: rise-in 0.5s var(--ease) both;
+    /* 用 backwards：动画结束后不保留 transform。
+       若用 both/forwards，.content-inner 会永久带着 translateY(0)，
+       形成层叠上下文，把 fixed 的 Bootstrap 弹窗压在 .modal-backdrop 下面（按钮点不动）。 */
+    animation: rise-in 0.5s var(--ease) backwards;
 }
 
 .content > *:nth-child(2) {
