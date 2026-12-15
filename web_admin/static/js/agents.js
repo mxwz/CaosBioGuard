@@ -240,6 +240,19 @@
             input.max = spec.max;
             input.title = '可填 ' + spec.min + '–' + spec.max + spec.unit;
         });
+        // 硬约束：单次超时必须大于工具等待上限，避免 wait_for 正常等待被当成超时。
+        const timeoutInput = $('#editLoopTimeout');
+        const waitSpec = runtimeSpec('tool_wait_max_seconds', {default: 60});
+        if (timeoutInput) {
+            const minTimeout = Number(waitSpec.default || 60) + 1;
+            timeoutInput.min = Math.max(Number(timeoutInput.min || 0), minTimeout);
+            timeoutInput.max = Math.max(Number(timeoutInput.max || 0), timeoutInput.min);
+            if (Number(timeoutInput.value || 0) < timeoutInput.min) {
+                timeoutInput.value = timeoutInput.min;
+            }
+            timeoutInput.title = '必须大于单次工具等待上限（当前 ' + waitSpec.default
+                + ' 秒），可填 ' + timeoutInput.min + '–' + timeoutInput.max + ' 秒';
+        }
     }
 
     function renderRuntime() {

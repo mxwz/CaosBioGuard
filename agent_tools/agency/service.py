@@ -1,6 +1,7 @@
 """Agent 执行服务：把名册、能力目录、巡检/日志技能与定时调度串起来。"""
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -56,6 +57,7 @@ class AgencyService:
         self.assistant_store = assistant_store
         self.notify_factory = notify_factory
         self.runner = None
+        self.telemetry = None
         self._stop = threading.Event()
         self._scheduler_thread: Optional[threading.Thread] = None
         self._scheduled_running: set = set()
@@ -70,6 +72,24 @@ class AgencyService:
     def attach_runner(self, runner: Any) -> None:
         """复用 AI 助手的工具目录，让子 Agent 循环与对话调用同一套能力。"""
         self.runner = runner
+        self.telemetry = getattr(runner, 'telemetry', None)
+
+    def _complete(self, client: Any, provider: Dict[str, Any], system_prompt: str,
+                  messages: List[Dict[str, Any]], *, max_tokens: int,
+                  run_id: str = '', agent_id: str = '', source: str = 'agent') -> Dict[str, Any]:
+        """非流式补全并记录 usage；遥测失败不能影响主流程。"""
+        answer = client.complete(system_prompt, messages, max_tokens=max_tokens)
+        if self.telemetry is not None and answer:
+            try:
+                self.telemetry.record_usage(
+                    source=source, provider_id=provider.get('id') or '',
+                    provider_name=provider.get('name') or '',
+                    model=provider.get('model') or '', usage=answer.get('usage'),
+                    run_id=run_id, agent_id=agent_id,
+                )
+            except Exception:
+                pass
+        return answer
 
     # ------------------------------------------------------------------
     # 全局运行参数
@@ -239,6 +259,9 @@ class AgencyService:
         run_id = self.store.start_run(
             agent_id, definition['display_name'], trigger, goal, intent, args,
         )
+        # 只改本次运行的内存副本，供多轮循环把工具调用和 token 归到同一条 run。
+        definition = dict(definition)
+        definition['_run_id'] = run_id
         started = time.time()
         try:
             result = self._execute(definition, goal, args, trigger, confirmed, intent)
@@ -366,8 +389,10 @@ class AgencyService:
                 '简单任务只输出一个步骤；无法判断时输出 {"steps":[]}。\n\n'
                 f'可选 Agent：\n{roster}\n\n用户请求：{goal}'
             )
-            answer = client.complete('你是严谨的任务路由器，只输出 JSON。',
-                                     [{'role': 'user', 'content': prompt}], max_tokens=300)
+            answer = self._complete(
+                client, provider, '你是严谨的任务路由器，只输出 JSON。',
+                [{'role': 'user', 'content': prompt}], max_tokens=300,
+            )
             text = (answer or {}).get('text') or ''
             match = re.search(r'\{.*\}', text, re.S)
             if not match:
@@ -519,8 +544,10 @@ class AgencyService:
         try:
             from agent_tools.assistant.providers import ProviderClient
             client = ProviderClient(provider)
-            answer = client.complete('你是严谨的运维汇总助手。', [{'role': 'user', 'content': prompt}],
-                                     max_tokens=900)
+            answer = self._complete(
+                client, provider, '你是严谨的运维汇总助手。',
+                [{'role': 'user', 'content': prompt}], max_tokens=900,
+            )
             return str((answer or {}).get('text') or '').strip()
         except Exception:
             logger.warning('主 Agent 汇总失败，保留分节结果', exc_info=True)
@@ -573,8 +600,10 @@ class AgencyService:
                 '只输出 JSON：{"agent_id": "..."}。无法判断时输出 {"agent_id": ""}。\n\n'
                 f'可选 Agent：\n{roster}\n\n用户请求：{goal}'
             )
-            answer = client.complete('你是严谨的任务路由器，只输出 JSON。',
-                                     [{'role': 'user', 'content': prompt}], max_tokens=80)
+            answer = self._complete(
+                client, provider, '你是严谨的任务路由器，只输出 JSON。',
+                [{'role': 'user', 'content': prompt}], max_tokens=80,
+            )
             text = (answer or {}).get('text') or ''
             match = re.search(r'\{.*?\}', text, re.S)
             if not match:
@@ -666,6 +695,9 @@ class AgencyService:
         persona = str(definition.get('persona') or '').strip()
         persona = persona or f'你是 {definition.get("display_name") or agent_id}，负责执行分配给你的任务。'
         tools_text = '\n'.join(f'- {name}' for name in allowed)
+        tools_text += '\n- wait_for（运行时工具：等待外部任务，单次最长由管理员配置）'
+        if getattr(self.runner, 'telemetry', None) is not None:
+            tools_text += '\n- tool_logs（运行时工具：查看工具心跳与进度）'
         system_prompt = (
             f'{persona}\n\n'
             '你是 Caos BioGuard 的专职子 Agent，可以连续调用工具完成任务。\n'
@@ -688,12 +720,22 @@ class AgencyService:
                 max_rounds=loop['max_rounds'],
                 max_tool_calls=loop['max_tool_calls'],
                 timeout_seconds=loop['timeout_seconds'],
+                wait_max_seconds=effective_value(self.runtime_settings(), 'tool_wait_max_seconds'),
                 max_context_chars=loop['context_max_chars'],
                 tool_result_chars=loop['tool_result_chars'],
                 tool_compact_chars=loop['tool_compact_chars'],
                 trace_chars=loop['trace_chars'],
             )
-            result = engine.run(system_prompt, goal, allowed, confirmed=confirmed, actor='agency')
+            run_kwargs = {'confirmed': confirmed, 'actor': 'agency'}
+            try:
+                params = inspect.signature(engine.run).parameters
+                if 'run_id' in params:
+                    run_kwargs['run_id'] = str(definition.get('_run_id') or '')
+                if 'agent_id' in params:
+                    run_kwargs['agent_id'] = agent_id
+            except (TypeError, ValueError):
+                pass
+            result = engine.run(system_prompt, goal, allowed, **run_kwargs)
         except Exception as exc:
             logger.exception('Agent %s 多轮执行失败', agent_id)
             return {'status': 'error', 'error': str(exc)}
@@ -762,11 +804,14 @@ class AgencyService:
         def pick(setting_key: str, raw_key: str, fallback: int) -> int:
             return clamp_value(runtime, setting_key, raw.get(raw_key, fallback))
 
+        timeout = pick('loop_timeout_seconds', 'timeout_seconds',
+                       effective_value(runtime, 'loop_timeout_seconds'))
         return {
             'enabled': bool(raw.get('enabled', True)),
             'max_rounds': pick('loop_max_rounds', 'max_rounds', effective_value(runtime, 'loop_max_rounds')),
             'max_tool_calls': pick('loop_max_tool_calls', 'max_tool_calls', effective_value(runtime, 'loop_max_tool_calls')),
-            'timeout_seconds': pick('loop_timeout_seconds', 'timeout_seconds', effective_value(runtime, 'loop_timeout_seconds')),
+            # 与等待上限的关系由 AgentLoop 再做一次硬约束，这里保留管理员配置值。
+            'timeout_seconds': timeout,
             'context_max_chars': pick('context_max_chars', 'context_max_chars', effective_value(runtime, 'context_max_chars')),
             'tool_result_chars': pick('tool_result_chars', 'tool_result_chars', effective_value(runtime, 'tool_result_chars')),
             'tool_compact_chars': pick('tool_compact_chars', 'tool_compact_chars', effective_value(runtime, 'tool_compact_chars')),
@@ -1229,10 +1274,12 @@ class AgencyService:
                 return ''
             from agent_tools.assistant.providers import ProviderClient
             client = ProviderClient(config)
-            answer = client.complete(
+            answer = self._complete(
+                client, config,
                 (definition.get('persona') or '') + '\n只输出最终正文，不要解释过程。',
-                [{'role': 'user', 'content': prompt}],
-                max_tokens=max_tokens,
+                [{'role': 'user', 'content': prompt}], max_tokens=max_tokens,
+                run_id=str(definition.get('_run_id') or ''),
+                agent_id=str(definition.get('id') or ''),
             )
             text = (answer or {}).get('text') or ''
             text = re.sub(r'^```[a-zA-Z]*\s*|\s*```$', '', text.strip())

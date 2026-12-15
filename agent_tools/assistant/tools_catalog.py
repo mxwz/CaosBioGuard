@@ -14,10 +14,16 @@ import base64
 import json
 import os
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
 from .mcp_client import MCPClient, MCPError
+from agent_tools.tool_runtime import (
+    bind as bind_tool_context,
+    report_progress as report_tool_progress,
+    reset as reset_tool_context,
+)
 
 WEB_SEARCH_SPEC: Dict[str, Any] = {
     'description': (
@@ -31,6 +37,37 @@ WEB_SEARCH_SPEC: Dict[str, Any] = {
             'max_results': {'type': 'integer', 'description': '返回条数，默认使用搜索源配置，最多 10'},
         },
         'required': ['query'],
+    },
+}
+
+TOOL_LOG_SPEC: Dict[str, Any] = {
+    'description': (
+        '查看最近工具调用及其心跳/进度日志。用于确认一个耗时工具是在正常运行、'
+        '还是已经卡住；返回工具名、状态、耗时、心跳次数和事件。'
+    ),
+    'parameters': {
+        'type': 'object',
+        'properties': {
+            'call_id': {'type': 'string', 'description': '可选：查看某次工具调用的完整事件'},
+            'tool': {'type': 'string', 'description': '可选：按工具名过滤'},
+            'status': {'type': 'string', 'description': '可选：running/ok/error/pending_confirmation'},
+            'limit': {'type': 'integer', 'description': '返回条数，默认 20，最多 100'},
+        },
+    },
+}
+
+WAIT_FOR_SPEC: Dict[str, Any] = {
+    'description': (
+        '等待一段时间后继续（最长 60 秒，受管理员运行参数限制）。适合轮询长任务、'
+        '等待外部系统完成；等待期间工具会持续写心跳日志，不会把正常长任务误判为卡死。'
+    ),
+    'parameters': {
+        'type': 'object',
+        'properties': {
+            'seconds': {'type': 'integer', 'description': '等待秒数，1–60'},
+            'reason': {'type': 'string', 'description': '等待原因，便于日志排查'},
+        },
+        'required': ['seconds'],
     },
 }
 
@@ -109,13 +146,17 @@ class ToolRunner:
     """工具目录 + 执行器。"""
 
     def __init__(self, tool_registry, catalog=None, store=None, audit: Optional[Callable] = None,
-                 upload_root: str = '', agency: Any = None):
+                 upload_root: str = '', agency: Any = None, telemetry: Any = None,
+                 heartbeat_seconds: int = 15, limits_provider=None):
         self.tool_registry = tool_registry
         self.capability_catalog = catalog
         self.store = store
         self.audit = audit
         self.upload_root = upload_root
         self.agency = agency
+        self.telemetry = telemetry
+        self.heartbeat_seconds = max(5, int(heartbeat_seconds or 15))
+        self.limits_provider = limits_provider or (lambda: {})
         self._entries: Dict[str, Dict[str, Any]] = {}
         self._mcp_cache: Dict[str, MCPClient] = {}
 
@@ -146,6 +187,25 @@ class ToolRunner:
                 'tags': list(meta.get('tags') or []),
                 'display_name': meta.get('display_name') or name,
             }
+
+        # 1.1) 运行时可观测性工具：工具日志与可配置等待
+        if self.telemetry is not None:
+            entries['tool_logs'] = {
+                'name': 'tool_logs', 'source': 'runtime', 'kind': 'tool',
+                'description': TOOL_LOG_SPEC['description'],
+                'parameters': TOOL_LOG_SPEC['parameters'],
+                'requires_confirmation': False,
+                'tags': ['运行时', '日志', '心跳'],
+                'display_name': '工具运行日志',
+            }
+        entries['wait_for'] = {
+            'name': 'wait_for', 'source': 'runtime', 'kind': 'tool',
+            'description': WAIT_FOR_SPEC['description'],
+            'parameters': WAIT_FOR_SPEC['parameters'],
+            'requires_confirmation': False,
+            'tags': ['运行时', '等待'],
+            'display_name': '等待一段时间',
+        }
 
         # 2) 技能
         if self.capability_catalog is not None:
@@ -292,19 +352,67 @@ class ToolRunner:
         entry = self.entry(name)
         return bool(entry and entry.get('requires_confirmation'))
 
+    def _limit(self, key: str, fallback: int) -> int:
+        try:
+            from agent_tools.runtime import effective_value, normalize_runtime
+            return effective_value(normalize_runtime(self.limits_provider() or {}), key)
+        except Exception:
+            return fallback
+
+    def _heartbeat_interval(self) -> int:
+        return max(5, int(self._limit('tool_heartbeat_seconds', self.heartbeat_seconds) or self.heartbeat_seconds))
+
     # ------------------------------------------------------------------
     # 执行
     # ------------------------------------------------------------------
     def call(self, name: str, arguments: Optional[Dict[str, Any]], confirmed: bool = False,
-             actor: str = 'assistant', attachments: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+             actor: str = 'assistant', attachments: Optional[List[Dict[str, Any]]] = None,
+             source: str = 'tool', run_id: str = '', conversation_id: str = '',
+             agent_id: str = '') -> Dict[str, Any]:
         entry = self.entry(name)
         if entry is None:
             return {'status': 'error', 'error': f'未知工具：{name}'}
         args = dict(arguments or {})
         started = time.time()
+        call_id = ''
+        stop_event = None
+        beat_thread = None
+        heartbeat_count = 0
+        context_token = None
+        if self.telemetry is not None:
+            try:
+                call_id = self.telemetry.start_tool(
+                    source=source, tool=name, label=entry.get('display_name') or name,
+                    arguments=args, run_id=run_id, conversation_id=conversation_id,
+                    agent_id=agent_id,
+                )
+                self.telemetry.event(call_id, '工具开始执行')
+                context_token = bind_tool_context(self.telemetry, call_id)
+                stop_event = threading.Event()
+
+                def _beat(call=call_id, event=stop_event):
+                    nonlocal heartbeat_count
+                    interval = self._heartbeat_interval()
+                    while not event.wait(interval):
+                        elapsed = time.time() - started
+                        heartbeat_count = self.telemetry.heartbeat(
+                            call, elapsed, progress=0,
+                        )
+
+                beat_thread = threading.Thread(
+                    target=_beat, name=f'tool-heartbeat-{name}', daemon=True,
+                )
+                beat_thread.start()
+            except Exception:
+                if context_token is not None:
+                    reset_tool_context(context_token)
+                    context_token = None
+                call_id = ''
 
         try:
-            if entry['source'] == 'builtin':
+            if entry['source'] == 'runtime':
+                result = self._call_runtime(entry, args)
+            elif entry['source'] == 'builtin':
                 result = self._call_builtin(entry, args, confirmed, actor, attachments)
             elif entry['source'] == 'skill':
                 result = self._call_skill(entry, args, confirmed)
@@ -316,12 +424,82 @@ class ToolRunner:
                 result = self._call_mcp(entry, args)
         except Exception as exc:  # 工具内部异常不打断整轮对话
             result = {'status': 'error', 'error': str(exc)}
+        finally:
+            if context_token is not None:
+                reset_tool_context(context_token)
+            if stop_event is not None:
+                stop_event.set()
+            if beat_thread is not None:
+                beat_thread.join(timeout=1.5)
 
         result['duration_ms'] = int((time.time() - started) * 1000)
         result['tool'] = name
+        if call_id:
+            try:
+                self.telemetry.finish_tool(
+                    call_id, status=result.get('status') or 'error',
+                    duration_ms=result['duration_ms'], error=result.get('error') or '',
+                    result=result.get('result') if result.get('status') == 'ok' else result,
+                    heartbeat_count=heartbeat_count,
+                )
+                self.telemetry.event(
+                    call_id,
+                    f"工具结束：{result.get('status')}，耗时 {result['duration_ms']} ms",
+                    level='info' if result.get('status') == 'ok' else 'warning',
+                    progress=100,
+                )
+            except Exception:
+                pass
         if result.get('status') == 'ok' and actor:
             self._audit(entry, args, actor, result)
         return result
+
+    def _call_runtime(self, entry, args) -> Dict[str, Any]:
+        if entry['name'] == 'tool_logs':
+            if self.telemetry is None:
+                return {'status': 'error', 'error': '遥测库未启用'}
+            call_id = str(args.get('call_id') or '').strip()
+            if call_id:
+                detail = self.telemetry.tool_call(call_id)
+                if detail is None:
+                    return {'status': 'error', 'error': f'找不到工具调用：{call_id}'}
+                return {'status': 'ok', 'result': detail}
+            try:
+                limit = max(1, min(int(args.get('limit') or 20), 100))
+            except (TypeError, ValueError):
+                limit = 20
+            items = self.telemetry.recent_tool_logs(
+                limit=limit, tool=str(args.get('tool') or ''),
+                status=str(args.get('status') or ''),
+            )
+            return {'status': 'ok', 'result': {'calls': items, 'count': len(items)}}
+
+        if entry['name'] == 'wait_for':
+            max_wait = self._limit('tool_wait_max_seconds', 60)
+            try:
+                seconds = int(args.get('seconds') or 0)
+            except (TypeError, ValueError):
+                seconds = 0
+            seconds = max(1, min(seconds, max_wait))
+            reason = str(args.get('reason') or '').strip()
+            started = time.time()
+            for remaining in range(seconds, 0, -1):
+                time.sleep(1)
+                done = seconds - remaining + 1
+                if done == 1 or done % 5 == 0 or remaining == 1:
+                    report_tool_progress(
+                        f"等待中 {done}/{seconds} 秒" + (f"：{reason}" if reason else ''),
+                        progress=min(95, int(done / max(1, seconds) * 90)),
+                    )
+            return {
+                'status': 'ok',
+                'result': {
+                    'waited_seconds': round(time.time() - started, 1),
+                    'reason': reason,
+                    'note': '等待已结束；如任务仍未完成，可再次调用 wait_for 或查看 tool_logs。',
+                },
+            }
+        return {'status': 'error', 'error': f'未知运行时工具：{entry["name"]}'}
 
     def _call_builtin(self, entry, args, confirmed, actor, attachments) -> Dict[str, Any]:
         args = dict(args)

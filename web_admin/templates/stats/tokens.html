@@ -1,0 +1,95 @@
+{% extends "layout.html" %}
+
+{% block styles %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/models.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/stats.css') }}">
+{% endblock %}
+
+{% block content %}
+<div class="st-page">
+    <div class="st-head">
+        <div>
+            <div class="st-kicker"><i class="fas fa-chart-line"></i> 统计 / Token 用量</div>
+            <h1>Token 用量</h1>
+            <p>对话助手与子 Agent 的模型调用明细。每次模型返回 usage 就记一条，按天、模型、提供商汇总；数据只落本机遥测库。</p>
+        </div>
+        <div class="st-tabs">
+            <a class="active" href="{{ url_for('stats.tokens_page') }}"><i class="fas fa-coins"></i> Token 用量</a>
+            <a href="{{ url_for('stats.tools_page') }}"><i class="fas fa-screwdriver-wrench"></i> 工具调用</a>
+        </div>
+    </div>
+
+    <div class="st-filter">
+        <label>范围
+            <select id="usageDays">
+                <option value="7">最近 7 天</option>
+                <option value="30" selected>最近 30 天</option>
+                <option value="90">最近 90 天</option>
+                <option value="365">最近 1 年</option>
+            </select>
+        </label>
+        <label>来源
+            <select id="usageSource">
+                <option value="">全部</option>
+                <option value="assistant">对话助手</option>
+                <option value="agent">子 Agent</option>
+                <option value="chat">其他对话</option>
+            </select>
+        </label>
+        <label>模型
+            <input id="usageModel" placeholder="按模型名精确筛选" autocomplete="off">
+        </label>
+        <span class="st-spacer"></span>
+        <button class="st-refresh" type="button" id="usageRefresh"><i class="fas fa-rotate"></i> 刷新</button>
+    </div>
+
+    <div class="st-cards">
+        <div class="st-card"><div class="k"><i class="fas fa-coins"></i> 总 Token</div><div class="v" id="uTotal">—</div><div class="s" id="uCalls">— 次调用</div></div>
+        <div class="st-card"><div class="k"><i class="fas fa-arrow-down-long"></i> 输入 Token</div><div class="v" id="uPrompt">—</div><div class="s">含系统提示、历史与工具结果</div></div>
+        <div class="st-card"><div class="k"><i class="fas fa-arrow-up-long"></i> 输出 Token</div><div class="v" id="uCompletion">—</div><div class="s">模型生成的正文与工具参数</div></div>
+        <div class="st-card"><div class="k"><i class="fas fa-bolt"></i> 缓存命中</div><div class="v" id="uCached">—</div><div class="s">厂商返回缓存字段时才有值</div></div>
+    </div>
+
+    <div class="st-grid">
+        <div class="st-panel">
+            <h3>每日用量</h3>
+            <div class="sub">柱高按当天总 Token 折算，悬停看具体数值</div>
+            <div class="st-bars" id="usageBars"><div class="st-empty">加载中…</div></div>
+        </div>
+        <div class="st-panel">
+            <h3>按提供商</h3>
+            <div class="sub">便于判断哪个账号在承担主要调用</div>
+            <div class="st-list" id="usageProviders"><div class="st-empty">加载中…</div></div>
+        </div>
+    </div>
+
+    <div class="st-table-wrap" style="margin-bottom:16px">
+        <div class="st-table-head"><h3>按模型汇总</h3><span id="usageModelCount">—</span></div>
+        <div class="st-table-scroll">
+            <table class="st-table">
+                <thead><tr><th>模型</th><th>来源</th><th>调用次数</th><th>总 Token</th><th>占比</th></tr></thead>
+                <tbody id="usageModelRows"><tr><td colspan="5" class="st-empty">加载中…</td></tr></tbody>
+            </table>
+        </div>
+    </div>
+
+    <div class="st-table-wrap">
+        <div class="st-table-head"><h3>最近调用</h3><span>最多 100 条</span></div>
+        <div class="st-table-scroll">
+            <table class="st-table">
+                <thead><tr><th>时间</th><th>来源</th><th>提供商</th><th>模型</th><th>输入</th><th>输出</th><th>合计</th></tr></thead>
+                <tbody id="usageRecentRows"><tr><td colspan="7" class="st-empty">加载中…</td></tr></tbody>
+            </table>
+        </div>
+    </div>
+
+    <div class="mc-note" style="margin-top:16px">
+        <i class="fas fa-circle-info"></i>
+        <span>统计只记录模型明确返回的 usage；厂商不返回用量时不会估算。工具调用与心跳、进度可在「工具调用」页查看。</span>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/stats_tokens.js') }}"></script>
+{% endblock %}

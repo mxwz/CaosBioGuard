@@ -1,0 +1,98 @@
+{% extends "layout.html" %}
+
+{% block styles %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/models.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/stats.css') }}">
+{% endblock %}
+
+{% block content %}
+<div class="st-page">
+    <div class="st-head">
+        <div>
+            <div class="st-kicker"><i class="fas fa-chart-line"></i> 统计 / 工具调用</div>
+            <h1>工具调用</h1>
+            <p>记录每次工具的开始、结束、耗时、状态与心跳。长任务会持续写心跳，便于区分“确实在跑”和“真的卡住”。</p>
+        </div>
+        <div class="st-tabs">
+            <a href="{{ url_for('stats.tokens_page') }}"><i class="fas fa-coins"></i> Token 用量</a>
+            <a class="active" href="{{ url_for('stats.tools_page') }}"><i class="fas fa-screwdriver-wrench"></i> 工具调用</a>
+        </div>
+    </div>
+
+    <div class="st-filter">
+        <label>范围
+            <select id="toolDays">
+                <option value="7">最近 7 天</option>
+                <option value="30" selected>最近 30 天</option>
+                <option value="90">最近 90 天</option>
+                <option value="365">最近 1 年</option>
+            </select>
+        </label>
+        <label>状态
+            <select id="toolStatus">
+                <option value="">全部</option>
+                <option value="ok">成功</option>
+                <option value="error">失败</option>
+                <option value="pending_confirmation">待确认</option>
+                <option value="running">运行中</option>
+            </select>
+        </label>
+        <label>工具
+            <input id="toolName" placeholder="按工具名模糊筛选" autocomplete="off">
+        </label>
+        <span class="st-spacer"></span>
+        <button class="st-refresh" type="button" id="toolRefresh"><i class="fas fa-rotate"></i> 刷新</button>
+    </div>
+
+    <div class="st-cards">
+        <div class="st-card"><div class="k"><i class="fas fa-screwdriver-wrench"></i> 调用次数</div><div class="v" id="tCalls">—</div><div class="s" id="tRate">— 成功率</div></div>
+        <div class="st-card"><div class="k"><i class="fas fa-circle-check"></i> 成功</div><div class="v" id="tOk">—</div><div class="s">返回 ok 的工具调用</div></div>
+        <div class="st-card"><div class="k"><i class="fas fa-triangle-exclamation"></i> 失败</div><div class="v" id="tErr">—</div><div class="s" id="tPending">— 次待确认</div></div>
+        <div class="st-card"><div class="k"><i class="fas fa-heart-pulse"></i> 进程心跳</div><div class="v" id="tBeat">—</div><div class="s" id="tAvg">平均耗时 —</div></div>
+    </div>
+
+    <div class="st-table-wrap" style="margin-bottom:16px">
+        <div class="st-table-head"><h3>按工具汇总</h3><span>按调用次数排序</span></div>
+        <div class="st-table-scroll">
+            <table class="st-table">
+                <thead><tr><th>工具</th><th>调用次数</th><th>成功</th><th>平均耗时</th></tr></thead>
+                <tbody id="toolSummaryRows"><tr><td colspan="4" class="st-empty">加载中…</td></tr></tbody>
+            </table>
+        </div>
+    </div>
+
+    <div class="st-table-wrap">
+        <div class="st-table-head"><h3>最近调用</h3><span>点一行查看心跳与事件</span></div>
+        <div class="st-table-scroll">
+            <table class="st-table">
+                <thead><tr><th>时间</th><th>工具</th><th>来源</th><th>状态</th><th>耗时</th><th>进程心跳</th><th>Agent / 对话</th></tr></thead>
+                <tbody id="toolCallRows"><tr><td colspan="7" class="st-empty">加载中…</td></tr></tbody>
+            </table>
+        </div>
+    </div>
+
+    <div class="mc-note" style="margin-top:16px">
+        <i class="fas fa-circle-info"></i>
+        <span>工具是黑盒时，Agent 可调用 <code>tool_logs</code> 查看这里的事件；等待外部任务时用 <code>wait_for</code>，等待上限由管理员在 Agent 中心 → 运行参数里配置。进程心跳只说明执行线程还活着，业务进度看工具主动上报的事件。</span>
+    </div>
+</div>
+
+<div class="modal fade" id="toolDetailModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content mc-modal">
+            <div class="modal-header">
+                <div>
+                    <h5 class="modal-title" id="toolDetailTitle">工具调用详情</h5>
+                    <div class="mc-modal-sub" id="toolDetailSub">—</div>
+                </div>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+            </div>
+            <div class="modal-body" id="toolDetailBody"><div class="st-empty">加载中…</div></div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/stats_tools.js') }}"></script>
+{% endblock %}

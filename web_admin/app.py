@@ -289,12 +289,14 @@ _agency_bp, _agency_store, _agency_service = build_agency(
 app.register_blueprint(_agency_bp)
 
 # AI 助手：自建对话（模型提供商 + 工具/技能/MCP）与模型服务设置页
-_assistant_bp, _model_center_bp, _assistant_store, _assistant_service = build_assistant(
+_assistant_bp, _model_center_bp, _assistant_store, _assistant_service, _telemetry = build_assistant(
     db_manager, config_manager, _tool_registry, _agent_system, BASE_DIR,
     version_text=_assistant_version, agency=_agency_service,
 )
 app.register_blueprint(_assistant_bp)
 app.register_blueprint(_model_center_bp)
+from agent_tools.stats import create_stats_blueprint
+app.register_blueprint(create_stats_blueprint(_telemetry, version_text=_assistant_version))
 _agency_service.attach_providers(_assistant_store)
 _agency_service.attach_runner(_assistant_service.runner)
 atexit.register(_agency_service.shutdown)

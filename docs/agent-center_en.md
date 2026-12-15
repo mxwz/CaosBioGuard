@@ -64,9 +64,11 @@ Each generic sub-agent exposes:
 
 - **Capability boundary** — the tools/skills it may call.
 - **Multi-round execution** — on by default for generic sub-agents. Configure max thinking rounds, max tool
-  calls and timeout. Their allowed ranges come from **Agent Center → Runtime settings**, not hard-coded
-  values. The model can inspect a result and call another capability before answering; when a limit is reached
-  it summarizes what it has. Inspection and log agents keep their fixed pipelines and do not show this option.
+  calls and timeout. The timeout is a no-progress timeout: streaming text or a tool returning normally resets
+  it; tools write a heartbeat every 15 seconds and agents can use `wait_for` in 60-second slices. Their allowed
+  ranges come from **Agent Center → Runtime settings**, not hard-coded values. The model can inspect a result
+  and call another capability before answering; when a limit is reached it summarizes what it has. Inspection
+  and log agents keep their fixed pipelines and do not show this option.
 - **Optional model provider** — configured in **Model Services → Providers**. Tool-only agents do not need one.
 - **Daily schedule**, push mode, LLM polishing toggle and enable switch. The log agent also exposes its analysis
   window and log limit; its schedule is off by default.
@@ -75,9 +77,11 @@ Each generic sub-agent exposes:
 
 - Each parameter has a default, minimum and maximum; agents without an override use the default, while
   per-agent values are clamped into the configured range.
-- Covers sub-agent rounds, tool calls, timeout, context budget, tool-result and trace limits, context
-  compaction, main-agent step/parallel counts, and assistant chat rounds, history budget, tool-result,
-  preview and image limits.
+- Covers sub-agent rounds, tool calls, timeout, heartbeat interval, wait limit, context budget, tool-result
+  and trace limits, context compaction, main-agent step/parallel counts, and assistant chat rounds, history
+  budget, tool-result, preview and image limits.
+- Code enforces `timeout > wait limit` even if an operator saves a smaller timeout. Tool heartbeats and
+  progress events are visible in **Statistics → Tool calls**.
 
 Dispatch modes:
 
@@ -115,7 +119,8 @@ Admin-only endpoints:
 | GET | `/api/agents/runs` | Run history (without large outputs) |
 | GET | `/api/agents/runs/<run_id>` | Full run detail |
 
-Assistant tools: `agent_roster` and `delegate_agent`.
+Assistant tools: `agent_roster` and `delegate_agent`. Runtime tools available to sub-agents regardless of the
+capability boundary: `wait_for` (heartbeat-backed waiting) and `tool_logs` (inspect recent tool events).
 
 ## Safety
 

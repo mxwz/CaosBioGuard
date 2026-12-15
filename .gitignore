@@ -82,6 +82,8 @@ docs/*
 !docs/ai-assistant_en.md
 !docs/agent-center.md
 !docs/agent-center_en.md
+!docs/telemetry.md
+!docs/telemetry_en.md
 !docs/git-notes.md
 !docs/x2000-protocol-dump.txt
 !docs/architecture.md

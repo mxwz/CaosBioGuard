@@ -28,6 +28,14 @@ SPECS: Dict[str, Dict[str, Any]] = {
         'label': '子 Agent 单次运行超时', 'unit': '秒',
         'default': 90, 'min': 10, 'max': 600, 'abs_min': 1, 'abs_max': 86400,
     },
+    'tool_heartbeat_seconds': {
+        'label': '工具心跳间隔', 'unit': '秒',
+        'default': 15, 'min': 5, 'max': 120, 'abs_min': 1, 'abs_max': 600,
+    },
+    'tool_wait_max_seconds': {
+        'label': '单次工具最长等待', 'unit': '秒',
+        'default': 60, 'min': 1, 'max': 60, 'abs_min': 1, 'abs_max': 600,
+    },
     'context_max_chars': {
         'label': '子 Agent 回填上下文预算', 'unit': '字符',
         'default': 30000, 'min': 4000, 'max': 200000, 'abs_min': 1000, 'abs_max': 1000000,

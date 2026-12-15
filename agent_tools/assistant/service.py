@@ -20,15 +20,18 @@ from .tools_catalog import ToolRunner
 
 SYSTEM_PROMPT = """你是 Caos BioGuard（门禁考勤系统）管理后台的内置 AI 助手，服务对象是系统管理员。
 
-你可以使用五类能力：
+你可以使用六类能力：
 1. 内置工具：查询考勤/通行记录、设备、日志、人脸库、配置、巡检日报；修改配置、触发同步/对账、删除人脸、录入人脸。
 2. 技能：把多个工具编排成完整动作，例如生成考勤日报、系统健康总览、拒绝通行异常简报、设备在线状态。
 3. 外部 MCP 工具（如果管理员接入了 MCP 服务）。
 4. Agent 中心：用 agent_roster 查看专职子 Agent，用 delegate_agent 把巡检日报、运行日志分析、设备巡检等派给它们执行。
 5. 联网搜索：配置了搜索源后可以调用 web_search 查系统外的公开资料。
+6. 运行时工具：wait_for 等待外部任务（单次最长 {wait_max} 秒），tool_logs 查看工具心跳与进度。
 
 工作规则：
 - 回答涉及系统事实时必须先调用工具，不要凭印象编造数字；工具失败就如实说明失败原因。
+- 遇到确实耗时的任务，用 wait_for 分段等待并查看 tool_logs；不要假装已经完成。工具每隔约 {heartbeat} 秒会写一次心跳，心跳还在说明进程没有退出。
+- 工具执行超时与“卡住”不是一回事：长命令正常跑完就可以继续总结；只有连续没有心跳、没有进展时才提示管理员排查。
 - 用 web_search 查外部信息时，回答里必须保留原始链接，并说明“联网结果未经本站核实，需打开原文核对”；不要把搜索结果当成系统内部事实。
 - 用户要「巡检日报」「日志分析」「设备巡检」时，优先用 delegate_agent 交给对应子 Agent，不要把派单说成自己直接执行。
 - 运行日志 Agent 的定时默认关闭；这不影响对话里用 query_system_logs 直接查询日志，用户问日志时正常调用即可。
@@ -66,6 +69,20 @@ class ChatService:
 
     def _limit(self, key: str) -> int:
         return effective_value(self._runtime(), key)
+
+    def _record_usage(self, usage: Any, provider: Dict[str, Any], model: str,
+                      conversation_id: str = '', run_id: str = '') -> None:
+        telemetry = getattr(self.runner, 'telemetry', None)
+        if telemetry is None or not usage:
+            return
+        try:
+            telemetry.record_usage(
+                source='assistant', provider_id=provider.get('id') or '',
+                provider_name=provider.get('name') or '', model=model,
+                usage=usage, conversation_id=conversation_id, run_id=run_id,
+            )
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # 对外入口
@@ -183,6 +200,7 @@ class ChatService:
                        'arguments': arguments}
                 result = self.runner.call(
                     call.get('name'), arguments, confirmed=True, actor=actor,
+                    source='assistant', conversation_id=conversation_id,
                 )
                 yield {
                     'type': 'tool', 'name': call.get('name'),
@@ -255,6 +273,7 @@ class ChatService:
         for _round in range(max_rounds):
             round_text: List[str] = []
             calls: List[Dict[str, Any]] = []
+            round_usage: Dict[str, Any] = {}
             try:
                 for event in client.stream_chat(system_prompt, working, self.runner.specs()):
                     kind = event.get('type')
@@ -264,7 +283,8 @@ class ChatService:
                     elif kind == 'tool_calls':
                         calls = event.get('calls') or []
                     elif kind == 'usage':
-                        usage = event.get('usage') or usage
+                        round_usage = event.get('usage') or {}
+                        usage = round_usage or usage
             except ProviderError as exc:
                 text = '\n\n'.join([t for t in texts + round_text if t]).strip()
                 meta.update({
@@ -285,6 +305,7 @@ class ChatService:
                 yield {'type': 'error', 'message': f'调用模型时出错：{exc}', 'message_id': message_id}
                 return
 
+            self._record_usage(round_usage, provider, model, conversation_id, message_id)
             if round_text:
                 texts.append(''.join(round_text).strip())
 
@@ -327,6 +348,7 @@ class ChatService:
                     result = self.runner.call(
                         name, arguments, confirmed=call.get('id') in preconfirmed,
                         actor=actor, attachments=attachments,
+                        source='assistant', conversation_id=conversation_id,
                     )
                     yield {
                         'type': 'tool', 'name': name, 'label': display,
@@ -586,6 +608,8 @@ class ChatService:
             tool_count=len(catalog),
             mcp_count=mcp_count,
             web_count=web_count,
+            wait_max=self._limit('tool_wait_max_seconds'),
+            heartbeat=self._limit('tool_heartbeat_seconds'),
             now=context.get('now') or '',
         )
 

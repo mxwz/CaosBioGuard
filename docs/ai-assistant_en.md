@@ -1,6 +1,6 @@
 # AI Assistant: Built-in Chat, Model Providers and MCP
 
-> Applies to v0.9.0 and later. Entry points: **Intelligence → AI Assistant** and the top-level **Model Services** menu.
+> Applies to v0.10.0 and later. Entry points: **Intelligence → AI Assistant**, the top-level **Model Services** menu and the **Statistics** menu.
 
 ## 1. Overview
 
@@ -146,7 +146,16 @@ Leave it disabled if you do not use Dify; the built-in Agent is unaffected.
 
 SSE events: `meta`, `delta`, `tool_start`, `tool`, `pending`, `done`, `error`, `end`.
 
-## 8. Security notes
+## 8. Statistics
+
+The top-level **Statistics** menu has two read-only pages:
+
+- `/stats/tokens` — token usage by day, provider and model;
+- `/stats/tools` — tool calls with status, duration, heartbeats, progress events and details.
+
+Data is stored in a separate `telemetry.db`, not in the business database. See [telemetry](telemetry_en.md) for details.
+
+## 9. Security notes
 
 - Admin session authentication applies to every route.
 - Model output is HTML-escaped before Markdown rendering; `javascript:` links are neutralised.
@@ -154,7 +163,7 @@ SSE events: `meta`, `delta`, `tool_start`, `tool`, `pending`, `done`, `error`, `
 - Tool results are truncated before entering the context.
 - The built-in Agent does not browse the web by default. `web_search` is exposed only after an admin configures and enables a search source; results are third-party and must keep their source URLs.
 
-## 9. FAQ
+## 10. FAQ
 
 **401 on test connection** — wrong key/region, or the Base URL points at the wrong host.
 
@@ -168,6 +177,6 @@ SSE events: `meta`, `delta`, `tool_start`, `tool`, `pending`, `done`, `error`, `
 
 **Blank Dify panel** — add this domain to Dify's iframe allowlist, or open the embed URL directly to verify.
 
-## 10. Relation to HuiXueZhiDao
+## 11. Relation to HuiXueZhiDao
 
 The interaction model (chat + tools/MCP/skills + provider settings) follows the design of the HuiXueZhiDao project, but no source code was copied or modified. This implementation is rewritten on Caos BioGuard's Flask + vanilla JS stack, and the HuiXueZhiDao repository remains read-only.

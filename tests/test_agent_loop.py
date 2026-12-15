@@ -2,6 +2,7 @@
 import json
 
 from agent_tools.agency.loop import AgentLoop
+from agent_tools.telemetry import TelemetryStore
 
 
 class FakeRunner:
@@ -105,3 +106,22 @@ def test_loop_filters_tool_scope():
     engine = AgentLoop(runner, {}, client=SequenceClient([]))
     specs = runner.specs(['query_devices'])
     assert [item['function']['name'] for item in specs] == ['query_devices']
+
+
+def test_loop_records_usage(tmp_path):
+    runner = FakeRunner()
+    runner.telemetry = TelemetryStore(str(tmp_path / 'telemetry.db'))
+    client = SequenceClient([
+        [{'type': 'text', 'text': '完成'}, {'type': 'usage', 'usage': {
+            'prompt_tokens': 11, 'completion_tokens': 5, 'total_tokens': 16,
+        }}],
+    ])
+    engine = AgentLoop(runner, {'id': 'p1', 'name': 'fake', 'model': 'm'},
+                       max_rounds=2, client=client)
+    result = engine.run('你是设备 Agent', '检查设备', ['query_devices'],
+                        run_id='r1', agent_id='device_agent')
+    assert result['status'] == 'ok'
+    report = runner.telemetry.usage_report(days=1)
+    assert report['totals']['total'] == 16
+    assert report['by_provider'][0]['provider'] == 'fake'
+    assert report['recent'][0]['model'] == 'm'

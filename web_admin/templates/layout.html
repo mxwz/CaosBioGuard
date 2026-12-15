@@ -52,6 +52,8 @@
     'model_center.search_page': '联网搜索',
     'model_center.dify_page': 'Dify 重载',
     'model_center.tools_page': '能力清单',
+    'stats.tokens_page': 'Token 用量',
+    'stats.tools_page': '工具调用',
     'settings_about': '关于系统'
 } %}
 {% set crumb_title = PAGE_TITLES.get(request.endpoint, '控制台') %}
@@ -157,6 +159,21 @@
                 <span class="nav-ico"><i class="fas fa-clipboard-check"></i></span>
                 <span>巡检日报</span>
             </a>
+            {% set stats_active = request.endpoint and request.endpoint.startswith('stats.') %}
+            <a href="#statsSubmenu" class="nav-item {{ 'active' if stats_active else '' }}"
+               data-bs-toggle="collapse" aria-expanded="{{ 'true' if stats_active else 'false' }}">
+                <span class="nav-ico"><i class="fas fa-chart-line"></i></span>
+                <span>统计</span>
+                <i class="fas fa-chevron-down nav-chev"></i>
+            </a>
+            <div class="collapse submenu {{ 'show' if stats_active else '' }}" id="statsSubmenu" data-persist-key="stats">
+                <a href="{{ url_for('stats.tokens_page') }}" class="nav-item {{ 'active' if request.endpoint == 'stats.tokens_page' else '' }}">
+                    <span>Token 用量</span>
+                </a>
+                <a href="{{ url_for('stats.tools_page') }}" class="nav-item {{ 'active' if request.endpoint == 'stats.tools_page' else '' }}">
+                    <span>工具调用</span>
+                </a>
+            </div>
 
             <div class="nav-label"><span>系统</span></div>
             {% set settings_active = request.endpoint and request.endpoint.startswith('settings') %}

@@ -34,7 +34,8 @@ Caos BioGuard 是一套面向园区、工地、机房、实验室等现场的门
 - **云边一致**：云端负责全局视图和跨设备协调，边缘保留本地决策；同字段冲突进入审计表，不直接覆盖现场数据。
 - **多端管理**：Web 后台、PWA、微信小程序、Android APK 和 MCP Agent 共用同一套服务端接口。
 - **内置 AI 助手**：后台自带对话界面，直连系统工具、技能、MCP 与联网搜索；可查询、可在确认后修改配置/人脸/同步，模型提供商、搜索源与 Dify 实例均由部署者自配，仓库不含任何密钥。
-- **Agent 中心（多 Agent）**：主 Agent 可把任务拆成多个子任务并汇总，通用子 Agent 支持多轮思考与连续工具调用；轮数、次数、超时、上下文预算、拆单数、并发数以及对话轮数等限制都在「运行参数」里由管理员定义并持久保存，不再写死；巡检日报、运行日志、设备、人脸库、配置、系统运维等子 Agent 各司其职；日报可定时生成并推送，日志可一键分析，全部运行留痕。
+- **Agent 中心（多 Agent）**：主 Agent 可把任务拆成多个子任务并汇总，通用子 Agent 支持多轮思考与连续工具调用；轮数、次数、超时、上下文预算、拆单数、并发数以及对话轮数等限制都在「运行参数」里由管理员定义并持久保存，不再写死；工具执行期间持续写心跳，Agent 可用 `wait_for` 等待、用 `tool_logs` 查看进度，长任务不会被误判成卡死；巡检日报、运行日志、设备、人脸库、配置、系统运维等子 Agent 各司其职；日报可定时生成并推送，日志可一键分析，全部运行留痕。
+- **运行统计**：一级菜单「统计」提供 Token 用量与工具调用两个只读页面，按天 / 提供商 / 模型 / 工具汇总，并保留每次调用的耗时、状态、心跳与事件，数据独立落 `telemetry.db`。
 
 ## 目录
 
@@ -406,7 +407,7 @@ CaosBioGuard/
 | 部署与使用 | [从零部署与使用指南](docs/小白部署与使用指南.md) · [环境安装](docs/environment-setup.md) · [部署要求](docs/deployment-requirements.md) · [部署模式](docs/deployment-modes.md) |
 | 架构与同步 | [架构说明](docs/architecture.md) · [云边同步协议](docs/cloud-edge-sync.md) · [同步架构](docs/sync-architecture.md) |
 | 端侧与硬件 | [终端 UI](docs/terminal-ui.md) · [终端选型](docs/terminal-ui-selection.md) · [终端部署](docs/terminal-deployment.md) · [硬件设计](docs/hardware-design.md) |
-| 接口与扩展 | [多模态 API](docs/biometrics-api.md) · [Agent 部署](docs/agent-deployment.md) · [Agent 中心](docs/agent-center.md) · [AI 助手](docs/ai-assistant.md) · [插件 SDK](docs/plugin-sdk.md) |
+| 接口与扩展 | [多模态 API](docs/biometrics-api.md) · [Agent 部署](docs/agent-deployment.md) · [Agent 中心](docs/agent-center.md) · [AI 助手](docs/ai-assistant.md) · [运行统计](docs/telemetry.md) · [插件 SDK](docs/plugin-sdk.md) |
 | 运维与发布 | [Docker 与 CI](docs/docker-cicd.md) · [发布指南](docs/release-guide.md) · [HTTPS 与证书](docs/https-and-certificates.md) · [Web 服务端](web_admin/README.md) |
 | 安全与合规 | [同意与 PIA](docs/consent-and-pia.md) · [安全策略](.github/SECURITY.md) · [免责声明](DISCLAIMER.md) |
 
