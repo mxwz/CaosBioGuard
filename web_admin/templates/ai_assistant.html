@@ -35,7 +35,7 @@
                 </span>
                 <i class="fas fa-chevron-up switch-chev"></i>
             </button>
-            <a class="assistant-gear" href="{{ url_for('assistant.settings_assistant') }}" title="模型服务设置">
+            <a class="assistant-gear" href="{{ url_for('model_center.providers_page') }}" title="模型服务设置">
                 <i class="fas fa-sliders"></i>
             </a>
         </div>
@@ -57,7 +57,7 @@
                 </div>
                 <div class="rail-foot">
                     <span class="rail-stat"><i class="fas fa-screwdriver-wrench"></i>能力 <b>工具 · 技能 · MCP</b></span>
-                    <a href="{{ url_for('assistant.settings_assistant') }}"><i class="fas fa-key"></i>模型服务与密钥</a>
+                    <a href="{{ url_for('model_center.providers_page') }}"><i class="fas fa-key"></i>模型服务与密钥</a>
                     <a href="{{ url_for('agency.agents_page') }}"><i class="fas fa-sitemap"></i>Agent 中心</a>
                     <a href="{{ url_for('features.features_page') }}"><i class="fas fa-fingerprint"></i>特征管理</a>
                 </div>
@@ -124,7 +124,7 @@
             </div>
             <div class="dify-foot">
                 <span>嵌入地址：{{ dify.embed_url }}</span>
-                <a href="{{ url_for('assistant.settings_assistant') }}#dify">更换 Dify 应用</a>
+                <a href="{{ url_for('model_center.dify_page') }}">更换 Dify 应用</a>
             </div>
         </div>
         {% else %}
@@ -137,7 +137,7 @@
                     「网站嵌入」地址或整段嵌入代码粘到「模型服务 → Dify」里保存即可启用；
                     没有 Dify 也不影响使用左侧内置 Agent。
                 </p>
-                <a class="btn btn-primary" href="{{ url_for('assistant.settings_assistant') }}#dify">
+                <a class="btn btn-primary" href="{{ url_for('model_center.dify_page') }}">
                     <i class="fas fa-plug me-2"></i>去配置 Dify
                 </a>
             </div>
