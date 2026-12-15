@@ -600,6 +600,8 @@ class AgencyService:
         allowed = [intent] if intent else capabilities
         if intent and capabilities and intent not in capabilities:
             return {'status': 'error', 'error': f'{definition["display_name"]} 不允许执行 {intent}'}
+        # 子 Agent 循环里禁止再派单，避免 Agent 间递归调用
+        allowed = [name for name in allowed if name not in ('agent_roster', 'delegate_agent')]
         if not allowed:
             return {
                 'status': 'error',
