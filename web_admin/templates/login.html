@@ -153,7 +153,7 @@
             <div class="tab-content" id="loginTabContent">
                 <!-- 密码登录 -->
                 <div class="tab-pane fade show active" id="password-pane" role="tabpanel" aria-labelledby="password-tab">
-                    <form action="{{ url_for('login') }}" method="post" autocomplete="off">
+                    <form id="passwordForm" action="{{ url_for('login') }}" method="post" autocomplete="off">
                         <input type="hidden" name="login_type" value="password">
                         <div class="login-field">
                             <div class="field-label">
@@ -167,7 +167,7 @@
                                 <i class="fas fa-eye"></i>
                             </button>
                         </div>
-                        <button type="submit" class="btn-login">
+                        <button type="submit" class="btn-login" id="passwordSubmit">
                             <span>登 录</span>
                             <i class="fas fa-arrow-right"></i>
                         </button>
@@ -221,6 +221,12 @@
                         <input type="hidden" name="login_type" value="face">
                         <input type="hidden" name="image_data" id="imageData">
                     </form>
+
+                    <div class="bio-busy" id="faceBusy" hidden role="status" aria-live="polite">
+                        <div class="bio-busy-ring" aria-hidden="true"></div>
+                        <p class="bio-busy-title">正在比对面部特征</p>
+                        <p class="bio-busy-sub">首次识别需要加载模型，通常 1–3 秒</p>
+                    </div>
                     </div>
 
                     <div class="bio-capture" data-capture="voiceprint" hidden>
@@ -244,6 +250,12 @@
                         <input type="hidden" name="login_type" value="voiceprint">
                         <input type="hidden" name="sample_data" id="voiceData">
                     </form>
+
+                    <div class="bio-busy" id="voiceBusy" hidden role="status" aria-live="polite">
+                        <div class="bio-busy-ring" aria-hidden="true"></div>
+                        <p class="bio-busy-title">正在校验声纹</p>
+                        <p class="bio-busy-sub">正在比对声纹模板，请稍候</p>
+                    </div>
                     </div>
 
                     <div class="bio-capture" data-capture="signature" hidden>
@@ -258,6 +270,12 @@
                         <input type="hidden" name="login_type" value="signature">
                         <input type="hidden" name="sample_data" id="signatureData">
                     </form>
+
+                    <div class="bio-busy" id="signatureBusy" hidden role="status" aria-live="polite">
+                        <div class="bio-busy-ring" aria-hidden="true"></div>
+                        <p class="bio-busy-title">正在比对签名</p>
+                        <p class="bio-busy-sub">正在与注册样本比对，请稍候</p>
+                    </div>
                     </div>
                 </div>
             </div>
@@ -290,6 +308,58 @@
             if (type === 'ok') el.classList.add('is-ok');
         }
 
+        // ---------- 提交态：采集区盖玻璃 + 双环 + 分阶段文案 ----------
+        var busyTimers = {};
+        function showBusy(el, title, sub, slowText) {
+            if (!el) return;
+            var titleEl = el.querySelector('.bio-busy-title');
+            var subEl = el.querySelector('.bio-busy-sub');
+            if (titleEl && title) titleEl.textContent = title;
+            if (subEl && sub) subEl.textContent = sub;
+            el.hidden = false;
+            void el.offsetWidth;            // 先让浏览器落到 0 透明度，过渡才生效
+            el.classList.add('is-on');
+            // 提交期间锁住顶部“密码/多模态”与子模态切换，避免中途改模式
+            var shell = document.getElementById('loginShell');
+            if (shell) shell.classList.add('is-submitting');
+            clearTimeout(busyTimers[el.id]);
+            if (slowText) {
+                busyTimers[el.id] = setTimeout(function () {
+                    if (subEl) subEl.textContent = slowText;
+                }, 4000);
+            }
+        }
+        function resetBusy() {
+            ['faceBusy', 'voiceBusy', 'signatureBusy'].forEach(function (id) {
+                var el = document.getElementById(id);
+                if (!el) return;
+                clearTimeout(busyTimers[id]);
+                el.classList.remove('is-on');
+                el.hidden = true;
+            });
+            var pwdBtn = document.getElementById('passwordSubmit');
+            if (pwdBtn) {
+                pwdBtn.classList.remove('is-loading');
+                pwdBtn.disabled = false;
+                pwdBtn.innerHTML = '<span>登 录</span><i class="fas fa-arrow-right"></i>';
+            }
+            var shell = document.getElementById('loginShell');
+            if (shell) shell.classList.remove('is-submitting');
+        }
+        // 从 bfcache 返回（浏览器后退）时，把遮罩和按钮状态一起还原
+        window.addEventListener('pageshow', function (event) {
+            if (!event.persisted) return;
+            resetBusy();
+            var startEl = document.getElementById('startCameraBtn');
+            var captureEl = document.getElementById('captureBtn');
+            var videoEl = document.getElementById('videoElement');
+            var frameEl = document.getElementById('bioFrame');
+            if (videoEl) videoEl.srcObject = null;
+            if (frameEl) frameEl.classList.remove('live');
+            if (startEl) startEl.style.display = '';
+            if (captureEl) captureEl.disabled = true;
+        });
+
         // ---------- 密码可见性 ----------
         var eyeBtn = document.getElementById('passwordEye');
         var pwdInput = document.getElementById('password');
@@ -303,6 +373,24 @@
             });
         }
 
+        // ---------- 密码登录：提交后按钮转圈，避免“点了没反应”的错觉 ----------
+        var passwordForm = document.getElementById('passwordForm');
+        var passwordSubmit = document.getElementById('passwordSubmit');
+        if (passwordForm && passwordSubmit) {
+            passwordForm.addEventListener('submit', function (event) {
+                if (passwordForm.dataset.busy === '1') {
+                    event.preventDefault();     // 重复点击不再发第二次请求
+                    return;
+                }
+                passwordForm.dataset.busy = '1';
+                passwordSubmit.classList.add('is-loading');
+                passwordSubmit.setAttribute('aria-busy', 'true');
+                passwordSubmit.innerHTML = '<i class="btn-spin" aria-hidden="true"></i><span>验证中…</span>';
+                var shell = document.getElementById('loginShell');
+                if (shell) shell.classList.add('is-submitting');
+            });
+        }
+
         // ---------- 人脸登录 ----------
         var video = document.getElementById('videoElement');
         var startBtn = document.getElementById('startCameraBtn');
@@ -311,6 +399,7 @@
         var faceStatus = document.getElementById('faceStatus');
         var imageDataInput = document.getElementById('imageData');
         var faceForm = document.getElementById('faceForm');
+        var faceBusy = document.getElementById('faceBusy');
         var stream = null;
 
         if (video && startBtn && captureBtn && faceStatus && imageDataInput && faceForm) {
@@ -335,12 +424,24 @@
                 if (!stream) return;
                 setStatus(faceStatus, '正在识别…');
                 captureBtn.disabled = true;
+                startBtn.disabled = true;
                 var canvas = document.createElement('canvas');
                 canvas.width = video.videoWidth;
                 canvas.height = video.videoHeight;
                 var ctx = canvas.getContext('2d');
                 ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
                 imageDataInput.value = canvas.toDataURL('image/jpeg');
+
+                // 提交后到服务端返回之间页面是静止的，这里给出可见的进行中状态
+                showBusy(faceBusy, '正在比对面部特征', '首次识别需要加载模型，通常 1–3 秒',
+                         '仍在比对，请不要关闭或刷新页面');
+                // 先释放摄像头，避免遮罩盖着一帧冻结画面、也防止设备被占住
+                if (stream) {
+                    stream.getTracks().forEach(function (track) { track.stop(); });
+                    stream = null;
+                }
+                video.srcObject = null;
+                if (bioFrame) bioFrame.classList.remove('live');
                 faceForm.submit();
             });
 
@@ -362,6 +463,7 @@
         var voiceStatus = document.getElementById('voiceStatus');
         var voiceData = document.getElementById('voiceData');
         var voiceForm = document.getElementById('voiceForm');
+        var voiceBusy = document.getElementById('voiceBusy');
         var voiceWave = document.getElementById('voiceWave');
         if (recordBtn && voiceStatus && voiceData && voiceForm) {
             var mediaStream = null, audioCtx = null, source = null, processor = null;
@@ -420,6 +522,9 @@
                 wav.forEach(function (b) { binary += String.fromCharCode(b); });
                 voiceData.value = 'data:audio/wav;base64,' + btoa(binary);
                 setStatus(voiceStatus, '录音完成，正在验证声纹…', 'ok');
+                showBusy(voiceBusy, '正在校验声纹', '正在比对声纹模板，请稍候',
+                         '仍在处理，请不要关闭或刷新页面');
+                recordBtn.disabled = true;
                 voiceForm.submit();
             };
             recordBtn.addEventListener('click', async function () {
@@ -455,6 +560,7 @@
         var signatureStatus = document.getElementById('signatureStatus');
         var signatureData = document.getElementById('signatureData');
         var signatureForm = document.getElementById('signatureForm');
+        var signatureBusy = document.getElementById('signatureBusy');
         if (pad && clearBtn && submitBtn && signatureStatus && signatureData && signatureForm) {
             var ctx2d = pad.getContext('2d');
             var ink = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#22d3ee';
@@ -501,6 +607,10 @@
                 }
                 signatureData.value = pad.toDataURL('image/png');
                 setStatus(signatureStatus, '正在验证签名…', 'ok');
+                showBusy(signatureBusy, '正在比对签名', '正在与注册样本比对，请稍候',
+                         '仍在比对，请不要关闭或刷新页面');
+                submitBtn.disabled = true;
+                clearBtn.disabled = true;
                 signatureForm.submit();
             });
         }
