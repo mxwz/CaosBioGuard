@@ -72,6 +72,7 @@ def test_loop_stops_on_write_confirmation():
 
     assert result['status'] == 'pending_confirmation'
     assert result['pending']['tool'] == 'set_config'
+    assert result['confirm_hint']
     assert runner.calls == []
 
 
@@ -84,6 +85,19 @@ def test_loop_respects_round_limit():
     assert result['status'] == 'ok'
     assert '2 轮思考上限' in result['output']
     assert result['data']['tool_calls'] == 2
+
+
+def test_loop_rejects_tool_outside_scope():
+    runner = FakeRunner()
+    client = SequenceClient([
+        _call('set_config'),
+        [{'type': 'text', 'text': '没有权限，改用只读检查。'}],
+    ])
+    engine = AgentLoop(runner, {}, max_rounds=3, client=client)
+    result = engine.run('你是设备 Agent', '改配置', ['query_devices'])
+
+    assert result['status'] == 'ok'
+    assert runner.calls == []
 
 
 def test_loop_filters_tool_scope():

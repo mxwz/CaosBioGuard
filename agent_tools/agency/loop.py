@@ -98,6 +98,7 @@ class AgentLoop:
                 'error': '该 Agent 没有可调用的工具，请先配置能力边界',
                 'rounds': 0, 'tool_calls': 0,
             }
+        allowed_set = {str(name) for name in allowed_tools if str(name).strip()}
 
         messages: List[Dict[str, Any]] = [{'role': 'user', 'content': goal}]
         texts: List[str] = []
@@ -153,8 +154,8 @@ class AgentLoop:
                 name = str(call.get('name') or '')
                 arguments = _parse_args(call.get('arguments'))
                 entry = self.runner.entry(name)
-                if entry is None:
-                    result = {'status': 'error', 'error': f'未知工具：{name}'}
+                if entry is None or name not in allowed_set:
+                    result = {'status': 'error', 'error': f'未知或未授权的工具：{name}'}
                 elif entry.get('requires_confirmation') and not confirmed:
                     return self._pending(
                         name, arguments, texts, trace, rounds_used, total_calls,
@@ -211,6 +212,7 @@ class AgentLoop:
         return {
             'status': 'pending_confirmation',
             'summary': hint,
+            'confirm_hint': hint,
             'output': content,
             'pending': {
                 'intent': name,
