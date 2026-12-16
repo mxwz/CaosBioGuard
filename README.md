@@ -15,7 +15,7 @@
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/compose/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-[**简体中文**](README.md) · [**English**](README_en.md) · [部署指南](docs/小白部署与使用指南.md) · [架构说明](docs/architecture.md)
+[**简体中文**](README.md) · [**English**](README_en.md) · [**Gitee 国内镜像**](https://gitee.com/hundunait/CaosBioGuard) · [部署指南](docs/小白部署与使用指南.md) · [架构说明](docs/architecture.md)
 
 </div>
 
@@ -26,6 +26,8 @@ Caos BioGuard 是一套面向园区、工地、机房、实验室等现场的门
 项目采用**单一代码库 + 运行角色配置**。同一份代码可以只运行云端、只运行边缘，或在一台机器上同时承担两种角色；角色由 `[Deployment] services` 决定，而不是维护两套分支。人脸识别使用 InsightFace + ONNX Runtime 本地推理，不依赖公有云；其余八种模态已经打通引擎接口、模板存储和同步链路，接入对应采集设备与厂商 SDK 后仍需完成现场验收。
 
 > **项目定位**：工程实践与自用部署，按 Apache License 2.0 开源。默认配置面向受控网络，不宣称企业级安全加固；投入真实业务前，请完成安全评估、个人信息保护影响评估和现场验收。详见 [免责与使用条款](DISCLAIMER.md)。
+>
+> **国内镜像**：如果 GitHub 访问缓慢或无法打开，可使用 Gitee 镜像仓库 [gitee.com/hundunait/CaosBioGuard](https://gitee.com/hundunait/CaosBioGuard)。GitHub 为主仓库，推送时会同步更新 Gitee 镜像；Web 管理端的登录页和侧栏底部也提供两个仓库入口。
 
 ## 项目特点
 
@@ -33,8 +35,10 @@ Caos BioGuard 是一套面向园区、工地、机房、实验室等现场的门
 - **九种模态，一套模板**：人脸是当前生产主链路，其余模态共享质量门控、特征存储、融合策略和同步通道，可按点位逐步启用。
 - **云边一致**：云端负责全局视图和跨设备协调，边缘保留本地决策；同字段冲突进入审计表，不直接覆盖现场数据。
 - **多端管理**：Web 后台、PWA、微信小程序、Android APK 和 MCP Agent 共用同一套服务端接口。
-- **内置 AI 助手**：后台自带对话界面，直连系统工具、技能、MCP 与联网搜索；可查询、可在确认后修改配置/人脸/同步，模型提供商、搜索源与 Dify 实例均由部署者自配，仓库不含任何密钥。
-- **Agent 中心（多 Agent）**：主 Agent 可把任务拆成多个子任务并汇总，通用子 Agent 支持多轮思考与连续工具调用；轮数、次数、超时、上下文预算、拆单数、并发数以及对话轮数等限制都在「运行参数」里由管理员定义并持久保存，不再写死；工具执行期间持续写心跳，Agent 可用 `wait_for` 等待、用 `tool_logs` 查看进度，长任务不会被误判成卡死；巡检日报、运行日志、设备、人脸库、配置、系统运维等子 Agent 各司其职；日报可定时生成并推送，日志可一键分析，全部运行留痕。
+- **多模态登录**：Web 管理端支持密码、人脸、声纹、签名登录；生物识别入口按当前浏览器与本机硬件自动检测，未注册、未启用或硬件不支持的模态会置灰并标注原因。
+- **内置 AI 助手**：后台自带对话界面，直连系统工具、技能、MCP 与联网搜索；可查询、可在确认后修改配置/人脸/同步，模型提供商、搜索源与 Dify 实例均由部署者自配，仓库不含任何密钥；支持会话搜索与上下文管理、停止 / 中断以及从断点继续生成。
+- **Agent 中心（多 Agent）**：主 Agent 可把任务拆成多个子任务并汇总，通用子 Agent 支持多轮思考与连续工具调用；轮数、次数、超时、上下文预算、拆单数、并发数以及对话轮数等限制都在「运行参数」里由管理员定义并持久保存，不再写死；工具执行期间持续写心跳，Agent 可用 `wait_for` 等待、用 `tool_logs` 查看进度，长任务不会被误判成卡死；任务异步运行，可随时停止 / 中断；巡检日报、运行日志、设备、人脸库、配置、系统运维等子 Agent 各司其职；日报可定时生成并推送，日志可一键分析，全部运行留痕。
+- **巡检日报**：每日汇总设备在线、门禁异常、考勤和运行日志，按严重度与异常类别（如门禁未注册人员、考勤迟到、设备离线）给出结论、原因和处置建议，支持定时推送与历史日报结构化查看。
 - **运行统计**：一级菜单「统计」提供 Token 用量与工具调用两个只读页面，按天 / 提供商 / 模型 / 工具汇总，并保留每次调用的耗时、状态、心跳与事件，数据独立落 `telemetry.db`。
 
 ## 目录
@@ -228,6 +232,15 @@ visudo -c -f /tmp/caos.sudo && sudo install -m 0440 -o root -g root /tmp/caos.su
 自签名、自建 CA、公网 CA 的选型，证书的导入与撤销，换 IP 后重签，以及排障速查，见[HTTPS 与证书配置指南](docs/https-and-certificates.md)。
 
 ## 快速开始
+
+### 获取代码
+
+```bash
+# GitHub 主仓库
+git clone https://github.com/mxwz/CaosBioGuard.git
+# 国内网络可使用 Gitee 镜像
+git clone https://gitee.com/hundunait/CaosBioGuard.git
+```
 
 ### 环境要求
 

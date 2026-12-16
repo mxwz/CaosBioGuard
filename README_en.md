@@ -15,7 +15,7 @@
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/compose/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-[**简体中文**](README.md) · [**English**](README_en.md) · [Deployment guide](docs/beginner-deployment-and-usage-guide_en.md) · [Architecture](docs/architecture_en.md)
+[**简体中文**](README.md) · [**English**](README_en.md) · [**Gitee mirror (China)**](https://gitee.com/hundunait/CaosBioGuard) · [Deployment guide](docs/beginner-deployment-and-usage-guide_en.md) · [Architecture](docs/architecture_en.md)
 
 </div>
 
@@ -26,6 +26,8 @@ Caos BioGuard is an access control and attendance platform for sites such as cam
 The project uses a **single codebase with role-based runtime configuration**. The same source can run as cloud only, edge only, or both on one machine; the role is selected by `[Deployment] services` rather than maintained as separate branches. Face recognition runs locally with InsightFace + ONNX Runtime and does not depend on a public cloud. The other eight modalities already have engine interfaces, template storage, and sync paths; production accuracy still requires the matching capture hardware and vendor SDK, followed by on-site acceptance.
 
 > **Project scope**: an engineering and self-hosted deployment project released under Apache License 2.0. The default configuration targets controlled networks and does not claim enterprise-grade hardening. Before using it in a real business, complete a security review, a privacy impact assessment, and on-site acceptance. See the [disclaimer](DISCLAIMER_en.md).
+>
+> **China mirror**: if GitHub is slow or unreachable, use the Gitee mirror at [gitee.com/hundunait/CaosBioGuard](https://gitee.com/hundunait/CaosBioGuard). GitHub is the primary repository and the Gitee mirror is updated on push; the web console login page and sidebar footer also provide both links.
 
 ## Highlights
 
@@ -33,6 +35,11 @@ The project uses a **single codebase with role-based runtime configuration**. Th
 - **Nine modalities, one template store**: face is the current production path; the other modalities share the quality gate, feature storage, fusion policies, and sync channel, so they can be enabled site by site.
 - **Cloud-edge consistency**: the cloud owns the global view and cross-device coordination while the edge keeps local decisions. Same-field conflicts go to an audit table instead of overwriting live data.
 - **Multi-client management**: web console, PWA, WeChat mini program, Android APK, and MCP agents share the same service APIs.
+- **Multimodal login**: the web console supports password, face, voiceprint, and signature login. Biometric entries are probed against the current browser and local hardware; unavailable or unenrolled modalities are disabled with a reason.
+- **Built-in AI assistant**: the console includes a chat interface wired to system tools, skills, MCP, and web search; it can inspect data and, after confirmation, change configuration, faces, or sync settings. Model providers, search sources, and Dify instances are configured by the deployer; no keys ship with the repository. It supports session search and context management, stop / interrupt, and resuming from an interrupted message.
+- **Agent Hub (multi-agent)**: the main agent can split a task into subtasks and aggregate results, while general sub-agents support multi-turn reasoning and consecutive tool calls. Turn counts, call limits, timeouts, context budgets, split limits, concurrency, and conversation length are defined and persisted by administrators under runtime settings. Heartbeats are written during tool execution, and agents can wait with `wait_for` and inspect progress with `tool_logs`. Runs are asynchronous and can be stopped / interrupted at any time. Inspection, log analysis, device, face library, configuration, and operations sub-agents have dedicated roles; inspection reports can be scheduled and pushed, logs can be analyzed in one click, and every run is recorded.
+- **Inspection reports**: daily summaries across device online status, access anomalies, attendance, and runtime logs, grouped by severity and category (such as unregistered visitors at access points, late attendance, or offline devices) with conclusions, reasons, and suggested actions. Supports scheduled push and a structured historical report view.
+- **Run statistics**: the top-level Statistics section provides read-only Token usage and tool-call pages grouped by day / provider / model / tool, retaining latency, status, heartbeat, and events per call in a separate `telemetry.db`.
 
 ## Contents
 
@@ -174,6 +181,15 @@ python deployment.py
 The output reports `services`, `cloud_enabled`, `sync_endpoint`, and the enabled capability set. Cross-check the running process with `GET /api/health`.
 
 ## Quick start
+
+### Get the code
+
+```bash
+# Primary repository on GitHub
+git clone https://github.com/mxwz/CaosBioGuard.git
+# China mirror on Gitee
+git clone https://gitee.com/hundunait/CaosBioGuard.git
+```
 
 ### Requirements
 
