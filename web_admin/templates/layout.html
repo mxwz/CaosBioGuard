@@ -3,18 +3,22 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="theme-color" content="#f2efe7">
+    <meta name="theme-color" content="#efe6d4">
     <title>Caos BioGuard · 门禁考勤管理后台</title>
     <script>
         try {
             var q = new URLSearchParams(location.search).get('theme');
             var saved = localStorage.getItem('caos-theme');
-            var t = q || saved || 'paper';
-            if (t !== 'paper' && t !== 'carbon') { t = 'paper'; }
-            if (q && (q === 'paper' || q === 'carbon')) localStorage.setItem('caos-theme', q);
+            var t = q || saved || 'amber';
+            if (t === 'paper') { t = 'amber'; }
+            if (t === 'carbon') { t = 'midnight'; }
+            if (t !== 'amber' && t !== 'midnight') { t = 'amber'; }
+            if (q && (q === 'amber' || q === 'midnight' || q === 'paper' || q === 'carbon')) {
+                localStorage.setItem('caos-theme', t);
+            }
             document.documentElement.setAttribute('data-theme', t);
         } catch (e) {
-            document.documentElement.setAttribute('data-theme', 'paper');
+            document.documentElement.setAttribute('data-theme', 'amber');
         }
     </script>
     <link href="{{ url_for('static', filename='vendor/bootstrap/bootstrap.min.css') }}" rel="stylesheet">
@@ -272,8 +276,8 @@
                 <span class="date" id="tbDate">载入中</span>
             </div>
             <div class="theme-dots" role="group" aria-label="切换主题">
-                <button type="button" class="theme-dot" data-theme-key="paper" aria-pressed="true" title="暖纸 · 日间"></button>
-                <button type="button" class="theme-dot" data-theme-key="carbon" aria-pressed="false" title="石墨 · 夜间"></button>
+                <button type="button" class="theme-dot" data-theme-key="amber" aria-pressed="true" title="琥珀 · 日间"></button>
+                <button type="button" class="theme-dot" data-theme-key="midnight" aria-pressed="false" title="墨夜 · 夜间"></button>
             </div>
             <div class="tb-divider"></div>
             <div class="dropdown">

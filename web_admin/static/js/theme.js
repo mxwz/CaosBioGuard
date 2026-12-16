@@ -1,17 +1,32 @@
 /* Caos BioGuard · Web Admin 主题系统
- * 2 套主题：paper 暖纸日间 / carbon 石墨夜间
+ * 2 套主题：amber 琥珀日间（默认，品牌橘猫+盾牌）/ midnight 墨夜夜间
  * 支持旧版 <select id="themeSelect"> 与新版圆点切换器 #themeDots。
- * 旧主题键（obsidian/aurora/ember/daybreak）自动回落到 paper。
+ * 旧主题键（obsidian/aurora/ember/daybreak/paper/carbon）自动归一化到 amber / midnight。
  */
 (function () {
     'use strict';
 
     var KEY = 'caos-theme';
-    var DEFAULT_THEME = 'paper';
+    var DEFAULT_THEME = 'amber';
     var THEMES = [
-        { key: 'paper', label: '暖纸 · 日间', short: '暖纸' },
-        { key: 'carbon', label: '石墨 · 夜间', short: '石墨' }
+        { key: 'amber', label: '琥珀 · 日间', short: '琥珀' },
+        { key: 'midnight', label: '墨夜 · 夜间', short: '墨夜' }
     ];
+    var ALIASES = {
+        paper: 'amber',
+        carbon: 'midnight',
+        obsidian: 'amber',
+        aurora: 'midnight',
+        ember: 'amber',
+        daybreak: 'amber'
+    };
+
+    function normalize(key) {
+        if (!key) return null;
+        if (exists(key)) return key;
+        if (ALIASES[key]) return ALIASES[key];
+        return null;
+    }
 
     function exists(key) {
         return THEMES.some(function (t) { return t.key === key; });
@@ -20,7 +35,7 @@
     function queryTheme() {
         try {
             var q = new URLSearchParams(window.location.search).get('theme');
-            return q && exists(q) ? q : null;
+            return normalize(q);
         } catch (e) {
             return null;
         }
@@ -33,15 +48,14 @@
             return fromQuery;
         }
         try {
-            var stored = localStorage.getItem(KEY);
-            if (stored && exists(stored)) return stored;
+            var stored = normalize(localStorage.getItem(KEY));
+            if (stored) return stored;
         } catch (e) { /* ignore */ }
-        var attr = document.documentElement.getAttribute('data-theme');
-        return exists(attr) ? attr : DEFAULT_THEME;
+        return normalize(document.documentElement.getAttribute('data-theme')) || DEFAULT_THEME;
     }
 
     function apply(key) {
-        var valid = exists(key) ? key : DEFAULT_THEME;
+        var valid = normalize(key) || DEFAULT_THEME;
         document.documentElement.setAttribute('data-theme', valid);
         try { localStorage.setItem(KEY, valid); } catch (e) { /* ignore */ }
 
@@ -57,7 +71,7 @@
         });
 
         var metaTheme = document.querySelector('meta[name="theme-color"]');
-        if (metaTheme) metaTheme.setAttribute('content', valid === 'carbon' ? '#151715' : '#f2efe7');
+        if (metaTheme) metaTheme.setAttribute('content', valid === 'midnight' ? '#0b1916' : '#efe6d4');
 
         window.dispatchEvent(new CustomEvent('caos:theme', { detail: valid }));
     }
