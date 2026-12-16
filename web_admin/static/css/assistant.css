@@ -8,7 +8,9 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
-    min-height: calc(100vh - 150px);
+    height: calc(100vh - 136px);
+    min-height: 520px;
+    overflow: hidden;
 }
 
 /* --------------------------------------------------------------------------
@@ -168,6 +170,8 @@
 .agent-panel {
     flex: 1;
     min-height: 0;
+    display: flex;
+    flex-direction: column;
     animation: agentPanelIn 0.24s var(--ease);
 }
 
@@ -181,10 +185,13 @@
 }
 
 .assistant-layout {
+    flex: 1;
     display: grid;
     grid-template-columns: 252px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
     gap: 14px;
-    min-height: calc(100vh - 235px);
+    min-height: 0;
+    height: 100%;
 }
 
 /* --------------------------------------------------------------------------
@@ -409,6 +416,7 @@
    右侧对话区
    -------------------------------------------------------------------------- */
 .chat-main {
+    position: relative;
     display: flex;
     flex-direction: column;
     min-width: 0;
@@ -422,12 +430,172 @@
     overflow: hidden;
 }
 
-.chat-stream {
+.chat-stage {
+    position: relative;
     flex: 1;
     min-height: 0;
+    display: flex;
+}
+
+.chat-stream {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
     overflow-y: auto;
-    padding: 20px 22px 10px;
+    padding: 20px 22px 14px;
     scroll-behavior: smooth;
+    overscroll-behavior: contain;
+}
+
+.chat-stage.has-minimap .chat-stream {
+    padding-right: 62px;
+}
+
+/* 右侧对话缩略导航（minimap）：每条消息一根短条，悬停预览、点击跳转 */
+.chat-minimap {
+    position: absolute;
+    top: 12px;
+    bottom: 12px;
+    right: 6px;
+    z-index: 6;
+    width: 30px;
+    display: flex;
+    justify-content: center;
+    border-radius: 999px;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.025), rgba(255, 255, 255, 0.01));
+    border: 1px solid transparent;
+    transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+
+.chat-minimap:hover {
+    border-color: var(--border);
+    background: rgba(255, 255, 255, 0.035);
+}
+
+.chat-minimap[hidden] { display: none; }
+
+.mini-track {
+    width: 100%;
+    height: 100%;
+    padding: 8px 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-width: none;
+}
+
+.mini-track::-webkit-scrollbar { display: none; }
+
+.mini-mark {
+    flex: 0 0 auto;
+    width: 100%;
+    min-height: 4px;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.mini-mark::before {
+    content: "";
+    display: block;
+    width: 14px;
+    height: 100%;
+    min-height: 4px;
+    max-height: 26px;
+    border-radius: 999px;
+    background: var(--text-dim);
+    opacity: 0.3;
+    transition: opacity 0.18s var(--ease), transform 0.18s var(--ease),
+                background 0.18s var(--ease), box-shadow 0.18s var(--ease);
+}
+
+.mini-mark.is-user::before {
+    width: 18px;
+    background: linear-gradient(90deg, var(--accent), #4f8cff);
+    opacity: 0.55;
+}
+
+.mini-mark:hover::before {
+    opacity: 0.85;
+    transform: scaleX(1.08);
+}
+
+.mini-mark.is-active::before {
+    opacity: 1;
+    transform: scaleX(1.12);
+    background: var(--accent);
+    box-shadow: 0 0 10px var(--accent-glow);
+}
+
+.mini-mark.is-user.is-active::before {
+    background: linear-gradient(90deg, var(--accent), #4f8cff);
+    box-shadow: 0 0 12px var(--accent-glow);
+}
+
+.mini-hover {
+    position: absolute;
+    right: calc(100% + 10px);
+    top: 0;
+    width: 264px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-solid, var(--surface));
+    box-shadow: var(--shadow-2, 0 16px 40px rgba(0, 0, 0, 0.35));
+    pointer-events: none;
+    z-index: 20;
+}
+
+.mini-hover[hidden] { display: none; }
+
+.mini-hover-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+    font-size: 10.5px;
+    color: var(--muted);
+}
+
+.mini-hover-role {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+}
+
+.mini-hover-role.is-user {
+    color: var(--accent);
+    background: var(--accent-soft);
+}
+
+.mini-hover-role.is-assistant {
+    color: var(--text-dim);
+    background: rgba(255, 255, 255, 0.06);
+}
+
+.mini-hover-text {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--text);
+    display: -webkit-box;
+    -webkit-line-clamp: 5;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    white-space: pre-wrap;
+    word-break: break-word;
 }
 
 .chat-empty {
@@ -1013,9 +1181,11 @@
    Dify 面板
    -------------------------------------------------------------------------- */
 .dify-panel {
+    flex: 1;
     display: flex;
     flex-direction: column;
-    min-height: calc(100vh - 235px);
+    min-height: 0;
+    height: 100%;
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--surface);
@@ -1049,7 +1219,7 @@
 
 .dify-frame {
     flex: 1;
-    min-height: 480px;
+    min-height: 0;
     background: #fff;
 }
 
@@ -1057,7 +1227,7 @@
     display: block;
     width: 100%;
     height: 100%;
-    min-height: 480px;
+    min-height: 0;
     border: 0;
 }
 
@@ -1548,6 +1718,11 @@
 }
 
 @media (max-width: 860px) {
+    .assistant-shell {
+        height: auto;
+        min-height: calc(100vh - 114px);
+        overflow: visible;
+    }
     .assistant-topbar {
         flex-direction: column;
         align-items: stretch;
@@ -1555,12 +1730,13 @@
     .assistant-switches { justify-content: flex-start; }
     .assistant-layout {
         grid-template-columns: 1fr;
-        min-height: auto;
+        grid-template-rows: auto minmax(60vh, 1fr);
     }
     .chat-rail {
         max-height: 210px;
     }
-    .chat-main { min-height: 62vh; }
+    .chat-main { min-height: 60vh; }
+    .chat-stage.has-minimap .chat-stream { padding-right: 54px; }
     .suggest-grid { grid-template-columns: 1fr; }
     .msg-body { max-width: 92%; }
     .composer-hint span:last-child { display: none; }

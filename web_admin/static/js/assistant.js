@@ -1006,6 +1006,7 @@
                 clearTimeout(state.cancelTimer);
                 state.cancelTimer = null;
             }
+            scheduleMiniRefresh(120);
         }
         const button = qs('#sendBtn');
         if (!button) return;
@@ -1362,6 +1363,195 @@
     }
 
     // ------------------------------------------------------------------
+    // 当前对话缩略导航（minimap）：右侧短条对应每条消息，悬停预览、点击跳转
+    // ------------------------------------------------------------------
+    let miniItems = [];
+    let miniActive = -1;
+    let miniRefreshTimer = null;
+    let miniScrollRaf = 0;
+
+    function scheduleMiniRefresh(delay) {
+        clearTimeout(miniRefreshTimer);
+        miniRefreshTimer = setTimeout(refreshMinimap, delay == null ? 60 : delay);
+    }
+
+    function messagePreviewText(node) {
+        const textNode = qs('.msg-text', node);
+        let text = (textNode ? (textNode.innerText || textNode.textContent) : '') || '';
+        text = text.replace(/\s+/g, ' ').trim();
+        if (!text) {
+            const pending = qs('.pending-head', node);
+            const error = qs('.msg-error-detail', node);
+            const tool = qs('.tool-card .tool-name', node);
+            if (pending) text = '需要确认：' + pending.textContent.trim();
+            else if (error) text = '生成失败：' + error.textContent.trim();
+            else if (tool) text = '工具调用：' + tool.textContent.trim();
+            else text = node.classList.contains('user') ? '（空消息）' : '（回答生成中…）';
+        }
+        const attachments = node.querySelectorAll('.attach-chip .name');
+        if (attachments.length) {
+            const names = Array.from(attachments).map((item) => item.textContent.trim()).filter(Boolean);
+            if (names.length) text = `${text} [附件：${names.join('、')}]`;
+        }
+        return text;
+    }
+
+    function hideMiniHover() {
+        const hover = qs('#miniHover');
+        if (hover) hover.hidden = true;
+    }
+
+    function showMiniHover(index, button) {
+        const hover = qs('#miniHover');
+        const minimap = qs('#chatMinimap');
+        const item = miniItems[index];
+        if (!hover || !minimap || !item) return;
+        const preview = messagePreviewText(item.node);
+        const roleLabel = item.isUser ? '我' : 'Agent';
+        hover.innerHTML = `
+            <div class="mini-hover-head">
+                <span class="mini-hover-role ${item.isUser ? 'is-user' : 'is-assistant'}">
+                    <i class="fas ${item.isUser ? 'fa-user' : 'fa-robot'}"></i>${roleLabel}
+                </span>
+                <span>第 ${index + 1} / ${miniItems.length} 条</span>
+            </div>
+            <p class="mini-hover-text">${esc(preview.slice(0, 260) || '（无内容）')}</p>`;
+        hover.hidden = false;
+        const mapRect = minimap.getBoundingClientRect();
+        const btnRect = button.getBoundingClientRect();
+        let top = btnRect.top - mapRect.top - 8;
+        const maxTop = Math.max(4, minimap.clientHeight - hover.offsetHeight - 4);
+        top = Math.max(4, Math.min(top, maxTop));
+        hover.style.top = `${top}px`;
+    }
+
+    function scrollToMiniItem(index) {
+        const stream = qs('#chatStream');
+        const item = miniItems[index];
+        if (!stream || !item) return;
+        const streamRect = stream.getBoundingClientRect();
+        const nodeRect = item.node.getBoundingClientRect();
+        const top = stream.scrollTop + (nodeRect.top - streamRect.top) - 14;
+        stream.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+        setMiniActive(index, true);
+    }
+
+    function setMiniActive(index, force) {
+        if (!miniItems.length) return;
+        const safe = Math.max(0, Math.min(index, miniItems.length - 1));
+        if (!force && safe === miniActive) return;
+        miniActive = safe;
+        miniItems.forEach((item, idx) => {
+            item.button.classList.toggle('is-active', idx === safe);
+        });
+        const track = qs('#miniTrack');
+        const activeBtn = miniItems[safe] && miniItems[safe].button;
+        if (!track || !activeBtn) return;
+        const top = activeBtn.offsetTop - track.offsetTop;
+        const bottom = top + activeBtn.offsetHeight;
+        if (top < track.scrollTop + 12) {
+            track.scrollTop = Math.max(0, top - 16);
+        } else if (bottom > track.scrollTop + track.clientHeight - 12) {
+            track.scrollTop = bottom - track.clientHeight + 16;
+        }
+    }
+
+    function syncMiniActive() {
+        const stream = qs('#chatStream');
+        if (!stream || !miniItems.length) return;
+        const rect = stream.getBoundingClientRect();
+        const line = rect.top + Math.min(150, rect.height * 0.34);
+        let active = 0;
+        for (let i = 0; i < miniItems.length; i += 1) {
+            const nodeRect = miniItems[i].node.getBoundingClientRect();
+            if (nodeRect.top <= line) active = i;
+            else break;
+        }
+        setMiniActive(active, false);
+    }
+
+    function refreshMinimap() {
+        const stream = qs('#chatStream');
+        const minimap = qs('#chatMinimap');
+        const track = qs('#miniTrack');
+        if (!stream || !minimap || !track) return;
+        const stage = minimap.closest('.chat-stage');
+        const nodes = Array.from(stream.querySelectorAll('.msg'));
+        if (!nodes.length) {
+            track.innerHTML = '';
+            minimap.hidden = true;
+            if (stage) stage.classList.remove('has-minimap');
+            miniItems = [];
+            miniActive = -1;
+            hideMiniHover();
+            return;
+        }
+        minimap.hidden = false;
+        if (stage) stage.classList.add('has-minimap');
+        const usable = Math.max(120, minimap.clientHeight - 20);
+        const weights = nodes.map((node) => Math.max(30, node.offsetHeight || 60));
+        const total = weights.reduce((sum, value) => sum + value, 0) || 1;
+        const gap = 3;
+        const gaps = Math.max(0, nodes.length - 1) * gap;
+        const budget = Math.max(nodes.length * 4, usable - gaps);
+        const fragment = document.createDocumentFragment();
+        miniItems = nodes.map((node, index) => {
+            const isUser = node.classList.contains('user');
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = `mini-mark ${isUser ? 'is-user' : 'is-assistant'}`;
+            button.dataset.index = String(index);
+            button.setAttribute('aria-label', `第 ${index + 1} 条消息`);
+            const height = Math.max(4, Math.min(26, Math.round((weights[index] / total) * budget)));
+            button.style.height = `${height}px`;
+            fragment.appendChild(button);
+            return { node, button, isUser };
+        });
+        track.innerHTML = '';
+        track.appendChild(fragment);
+        miniActive = -1;
+        syncMiniActive();
+    }
+
+    function bindMinimap() {
+        const stream = qs('#chatStream');
+        const minimap = qs('#chatMinimap');
+        const track = qs('#miniTrack');
+        if (!stream || !minimap || !track) return;
+
+        stream.addEventListener('scroll', () => {
+            if (miniScrollRaf) return;
+            miniScrollRaf = requestAnimationFrame(() => {
+                miniScrollRaf = 0;
+                syncMiniActive();
+            });
+        }, { passive: true });
+
+        track.addEventListener('click', (event) => {
+            const button = event.target.closest('.mini-mark');
+            if (!button) return;
+            scrollToMiniItem(Number(button.dataset.index));
+        });
+        track.addEventListener('mouseover', (event) => {
+            const button = event.target.closest('.mini-mark');
+            if (!button) return;
+            showMiniHover(Number(button.dataset.index), button);
+        });
+        track.addEventListener('focusin', (event) => {
+            const button = event.target.closest('.mini-mark');
+            if (!button) return;
+            showMiniHover(Number(button.dataset.index), button);
+        });
+        track.addEventListener('scroll', hideMiniHover, { passive: true });
+        minimap.addEventListener('mouseleave', hideMiniHover);
+
+        const observer = new MutationObserver(() => scheduleMiniRefresh(60));
+        observer.observe(stream, { childList: true });
+        window.addEventListener('resize', () => scheduleMiniRefresh(100));
+        scheduleMiniRefresh(0);
+    }
+
+    // ------------------------------------------------------------------
     // 启动
     // ------------------------------------------------------------------
     async function init() {
@@ -1373,6 +1563,7 @@
         bindModelSelect();
         bindContextModal();
         bindConversationSearch();
+        bindMinimap();
 
         let savedPanel = 'native';
         try { savedPanel = localStorage.getItem('caos-assistant-panel') || 'native'; } catch (err) { /* ignore */ }

@@ -81,18 +81,24 @@
                         </button>
                     </div>
                 </div>
-                <div class="chat-stream" id="chatStream">
-                    <div class="chat-empty" id="chatEmpty">
-                        <div class="empty-orb"><i class="fas fa-robot"></i></div>
-                        <h2>内置 Agent 已就绪</h2>
-                        <p>它能读考勤、设备、日志、巡检日报，也能在确认后改配置、触发同步、维护人脸库；配置好模型提供商即可开始。</p>
-                        <div class="suggest-grid">
-                            <button type="button" class="suggest-chip" data-prompt="汇总最近 7 天的考勤情况，按日期列出出勤、迟到和拒绝通行数量"><i class="fas fa-chart-column"></i>汇总最近 7 天考勤</button>
-                            <button type="button" class="suggest-chip" data-prompt="现在有哪些设备离线？列出设备 ID 和最后心跳时间"><i class="fas fa-tower-broadcast"></i>检查设备在线状态</button>
-                            <button type="button" class="suggest-chip" data-prompt="今天有哪些人被拒绝通行？按人员汇总，并说明可能原因"><i class="fas fa-user-shield"></i>排查拒绝通行</button>
-                            <button type="button" class="suggest-chip" data-prompt="把数据同步间隔改成 60 秒"><i class="fas fa-sliders"></i>调整同步间隔</button>
+                <div class="chat-stage">
+                    <div class="chat-stream" id="chatStream">
+                        <div class="chat-empty" id="chatEmpty">
+                            <div class="empty-orb"><i class="fas fa-robot"></i></div>
+                            <h2>内置 Agent 已就绪</h2>
+                            <p>它能读考勤、设备、日志、巡检日报，也能在确认后改配置、触发同步、维护人脸库；配置好模型提供商即可开始。</p>
+                            <div class="suggest-grid">
+                                <button type="button" class="suggest-chip" data-prompt="汇总最近 7 天的考勤情况，按日期列出出勤、迟到和拒绝通行数量"><i class="fas fa-chart-column"></i>汇总最近 7 天考勤</button>
+                                <button type="button" class="suggest-chip" data-prompt="现在有哪些设备离线？列出设备 ID 和最后心跳时间"><i class="fas fa-tower-broadcast"></i>检查设备在线状态</button>
+                                <button type="button" class="suggest-chip" data-prompt="今天有哪些人被拒绝通行？按人员汇总，并说明可能原因"><i class="fas fa-user-shield"></i>排查拒绝通行</button>
+                                <button type="button" class="suggest-chip" data-prompt="把数据同步间隔改成 60 秒"><i class="fas fa-sliders"></i>调整同步间隔</button>
+                            </div>
                         </div>
                     </div>
+                    <aside class="chat-minimap" id="chatMinimap" aria-label="当前对话消息缩略导航" hidden>
+                        <div class="mini-track" id="miniTrack"></div>
+                        <div class="mini-hover" id="miniHover" hidden></div>
+                    </aside>
                 </div>
 
                 <div class="chat-banner" id="chatBanner" hidden></div>
