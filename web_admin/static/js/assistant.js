@@ -1363,12 +1363,18 @@
     }
 
     // ------------------------------------------------------------------
-    // 当前对话缩略导航（minimap）：右侧短条对应每条消息，悬停预览、点击跳转
+    // 当前对话缩略导航（minimap）：右侧轮播转盘
+    // - 只渲染当前消息附近的一段标记，其余随当前消息切换滑入/滑出
+    // - 当前消息最大最亮，离当前越远越小越暗，超过范围完全淡出
     // ------------------------------------------------------------------
     let miniItems = [];
     let miniActive = -1;
     let miniRefreshTimer = null;
     let miniScrollRaf = 0;
+    const MINI_ITEM_H = 12;
+    const MINI_GAP = 18;
+    const MINI_PITCH = MINI_ITEM_H + MINI_GAP;
+    const MINI_VISIBLE_RANGE = 7;
 
     function scheduleMiniRefresh(delay) {
         clearTimeout(miniRefreshTimer);
@@ -1436,24 +1442,33 @@
         setMiniActive(index, true);
     }
 
+    function applyMiniCarousel(active) {
+        const track = qs('#miniTrack');
+        const reel = qs('#miniReel');
+        if (!track || !reel || !miniItems.length) return;
+        miniItems.forEach((item, idx) => {
+            const dist = Math.abs(idx - active);
+            const hidden = dist > MINI_VISIBLE_RANGE;
+            const scale = hidden ? 0.3 : (dist === 0 ? 1.45 : Math.max(0.32, 0.95 - (dist - 1) * 0.11));
+            const opacity = hidden ? 0 : (dist === 0 ? 1 : Math.max(0.08, 0.86 - (dist - 1) * 0.13));
+            item.button.style.setProperty('--mini-scale', scale.toFixed(2));
+            item.button.style.setProperty('--mini-op', opacity.toFixed(2));
+            item.button.style.pointerEvents = hidden ? 'none' : '';
+            item.button.tabIndex = hidden ? -1 : 0;
+            item.button.setAttribute('aria-hidden', hidden ? 'true' : 'false');
+            item.button.classList.toggle('is-active', idx === active);
+        });
+        const center = track.clientHeight / 2;
+        const offset = center - (active * MINI_PITCH + MINI_ITEM_H / 2);
+        reel.style.transform = `translateY(${offset}px)`;
+    }
+
     function setMiniActive(index, force) {
         if (!miniItems.length) return;
         const safe = Math.max(0, Math.min(index, miniItems.length - 1));
         if (!force && safe === miniActive) return;
         miniActive = safe;
-        miniItems.forEach((item, idx) => {
-            item.button.classList.toggle('is-active', idx === safe);
-        });
-        const track = qs('#miniTrack');
-        const activeBtn = miniItems[safe] && miniItems[safe].button;
-        if (!track || !activeBtn) return;
-        const top = activeBtn.offsetTop - track.offsetTop;
-        const bottom = top + activeBtn.offsetHeight;
-        if (top < track.scrollTop + 12) {
-            track.scrollTop = Math.max(0, top - 16);
-        } else if (bottom > track.scrollTop + track.clientHeight - 12) {
-            track.scrollTop = bottom - track.clientHeight + 16;
-        }
+        applyMiniCarousel(safe);
     }
 
     function syncMiniActive() {
@@ -1474,11 +1489,12 @@
         const stream = qs('#chatStream');
         const minimap = qs('#chatMinimap');
         const track = qs('#miniTrack');
-        if (!stream || !minimap || !track) return;
+        const reel = qs('#miniReel');
+        if (!stream || !minimap || !track || !reel) return;
         const stage = minimap.closest('.chat-stage');
         const nodes = Array.from(stream.querySelectorAll('.msg'));
         if (!nodes.length) {
-            track.innerHTML = '';
+            reel.innerHTML = '';
             minimap.hidden = true;
             if (stage) stage.classList.remove('has-minimap');
             miniItems = [];
@@ -1488,12 +1504,7 @@
         }
         minimap.hidden = false;
         if (stage) stage.classList.add('has-minimap');
-        const usable = Math.max(120, minimap.clientHeight - 20);
-        const weights = nodes.map((node) => Math.max(30, node.offsetHeight || 60));
-        const total = weights.reduce((sum, value) => sum + value, 0) || 1;
-        const gap = 3;
-        const gaps = Math.max(0, nodes.length - 1) * gap;
-        const budget = Math.max(nodes.length * 4, usable - gaps);
+        reel.classList.add('is-instant');
         const fragment = document.createDocumentFragment();
         miniItems = nodes.map((node, index) => {
             const isUser = node.classList.contains('user');
@@ -1502,15 +1513,14 @@
             button.className = `mini-mark ${isUser ? 'is-user' : 'is-assistant'}`;
             button.dataset.index = String(index);
             button.setAttribute('aria-label', `第 ${index + 1} 条消息`);
-            const height = Math.max(4, Math.min(26, Math.round((weights[index] / total) * budget)));
-            button.style.height = `${height}px`;
             fragment.appendChild(button);
             return { node, button, isUser };
         });
-        track.innerHTML = '';
-        track.appendChild(fragment);
+        reel.innerHTML = '';
+        reel.appendChild(fragment);
         miniActive = -1;
         syncMiniActive();
+        requestAnimationFrame(() => reel.classList.remove('is-instant'));
     }
 
     function bindMinimap() {
@@ -1542,8 +1552,16 @@
             if (!button) return;
             showMiniHover(Number(button.dataset.index), button);
         });
-        track.addEventListener('scroll', hideMiniHover, { passive: true });
         minimap.addEventListener('mouseleave', hideMiniHover);
+
+        // 在缩略导航上滚动滚轮：直接带动对话滚动，轮播转盘随当前消息旋转
+        minimap.addEventListener('wheel', (event) => {
+            if (!miniItems.length) return;
+            event.preventDefault();
+            hideMiniHover();
+            const delta = event.deltaMode === 1 ? event.deltaY * 32 : event.deltaY;
+            stream.scrollTo({ top: stream.scrollTop + delta * 1.6, behavior: 'instant' });
+        }, { passive: false });
 
         const observer = new MutationObserver(() => scheduleMiniRefresh(60));
         observer.observe(stream, { childList: true });
