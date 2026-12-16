@@ -3,22 +3,25 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="theme-color" content="#05070d">
+    <meta name="theme-color" content="#f2efe7">
     <title>Caos BioGuard · 门禁考勤管理后台</title>
     <script>
         try {
             var q = new URLSearchParams(location.search).get('theme');
-            var t = q || localStorage.getItem('caos-theme') || 'obsidian';
-            if (q) localStorage.setItem('caos-theme', q);
+            var saved = localStorage.getItem('caos-theme');
+            var t = q || saved || 'paper';
+            if (t !== 'paper' && t !== 'carbon') { t = 'paper'; }
+            if (q && (q === 'paper' || q === 'carbon')) localStorage.setItem('caos-theme', q);
             document.documentElement.setAttribute('data-theme', t);
         } catch (e) {
-            document.documentElement.setAttribute('data-theme', 'obsidian');
+            document.documentElement.setAttribute('data-theme', 'paper');
         }
     </script>
     <link href="{{ url_for('static', filename='vendor/bootstrap/bootstrap.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='vendor/fontawesome/css/all.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/theme.css', v=theme_v) }}" rel="stylesheet">
     {% block styles %}{% endblock %}
+    <link href="{{ url_for('static', filename='css/field.css', v=theme_v) }}" rel="stylesheet">
     <link rel="icon" href="{{ url_for('static', filename='favicon.ico', v=theme_v) }}" sizes="any">
     <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg', v=theme_v) }}">
     <link rel="apple-touch-icon" href="{{ url_for('static', filename='apple-touch-icon.png', v=theme_v) }}">
@@ -73,7 +76,7 @@
                 </span>
                 <span class="brand-text">
                     <span class="brand-name">Caos BioGuard</span>
-                    <span class="brand-sub">Access Control</span>
+                    <span class="brand-sub">门禁考勤管理后台</span>
                 </span>
             </a>
             <button type="button" class="sidebar-close" id="sidebarClose" aria-label="关闭导航">
@@ -220,7 +223,7 @@
                 <span class="pulse-dot"></span>
                 <span class="side-status-text">
                     <strong>服务运行中</strong>
-                    <small>WEB ADMIN · ONLINE</small>
+                    <small>Web 管理后台在线</small>
                 </span>
             </div>
             <div class="side-version">CAOS {{ app_version or 'BIOGUARD' }}</div>
@@ -258,11 +261,6 @@
             <button type="button" class="icon-btn" id="sidebarToggle" aria-label="切换导航">
                 <i class="fas fa-bars"></i>
             </button>
-            <div class="tb-brand">
-                <strong>CAOS BIOGUARD</strong>
-                <span>ACCESS CONTROL</span>
-            </div>
-            <div class="tb-sep"></div>
             <div class="tb-crumb">
                 <span>控制台</span>
                 <i class="fas fa-chevron-right"></i>
@@ -274,10 +272,8 @@
                 <span class="date" id="tbDate">载入中</span>
             </div>
             <div class="theme-dots" role="group" aria-label="切换主题">
-                <button type="button" class="theme-dot" data-theme-key="obsidian" aria-pressed="true" title="深空青 · Obsidian"></button>
-                <button type="button" class="theme-dot" data-theme-key="aurora" aria-pressed="false" title="极光紫 · Aurora"></button>
-                <button type="button" class="theme-dot" data-theme-key="ember" aria-pressed="false" title="熔金橙 · Ember"></button>
-                <button type="button" class="theme-dot" data-theme-key="daybreak" aria-pressed="false" title="晨雾白 · Daybreak"></button>
+                <button type="button" class="theme-dot" data-theme-key="paper" aria-pressed="true" title="暖纸 · 日间"></button>
+                <button type="button" class="theme-dot" data-theme-key="carbon" aria-pressed="false" title="石墨 · 夜间"></button>
             </div>
             <div class="tb-divider"></div>
             <div class="dropdown">
@@ -291,7 +287,7 @@
                     {% endif %}
                     <span class="user-meta">
                         <strong>{{ session.get('user', '管理员') }}</strong>
-                        <small>Administrator</small>
+                        <small>管理员</small>
                     </span>
                 </a>
                 <ul class="dropdown-menu dropdown-menu-end" aria-labelledby="userDropdown">

@@ -1,16 +1,16 @@
 /* Caos BioGuard · Web Admin 主题系统
- * 4 套主题：obsidian 深空青 / aurora 极光紫 / ember 熔金橙 / daybreak 晨雾白
+ * 2 套主题：paper 暖纸日间 / carbon 石墨夜间
  * 支持旧版 <select id="themeSelect"> 与新版圆点切换器 #themeDots。
+ * 旧主题键（obsidian/aurora/ember/daybreak）自动回落到 paper。
  */
 (function () {
     'use strict';
 
     var KEY = 'caos-theme';
+    var DEFAULT_THEME = 'paper';
     var THEMES = [
-        { key: 'obsidian', label: '深空青 · Obsidian', short: '深空青' },
-        { key: 'aurora', label: '极光紫 · Aurora', short: '极光紫' },
-        { key: 'ember', label: '熔金橙 · Ember', short: '熔金橙' },
-        { key: 'daybreak', label: '晨雾白 · Daybreak', short: '晨雾白' }
+        { key: 'paper', label: '暖纸 · 日间', short: '暖纸' },
+        { key: 'carbon', label: '石墨 · 夜间', short: '石墨' }
     ];
 
     function exists(key) {
@@ -37,11 +37,11 @@
             if (stored && exists(stored)) return stored;
         } catch (e) { /* ignore */ }
         var attr = document.documentElement.getAttribute('data-theme');
-        return exists(attr) ? attr : 'obsidian';
+        return exists(attr) ? attr : DEFAULT_THEME;
     }
 
     function apply(key) {
-        var valid = exists(key) ? key : 'obsidian';
+        var valid = exists(key) ? key : DEFAULT_THEME;
         document.documentElement.setAttribute('data-theme', valid);
         try { localStorage.setItem(KEY, valid); } catch (e) { /* ignore */ }
 
@@ -55,6 +55,9 @@
             var meta = THEMES.filter(function (t) { return t.key === dotKey; })[0];
             dot.title = meta ? meta.label : '';
         });
+
+        var metaTheme = document.querySelector('meta[name="theme-color"]');
+        if (metaTheme) metaTheme.setAttribute('content', valid === 'carbon' ? '#151715' : '#f2efe7');
 
         window.dispatchEvent(new CustomEvent('caos:theme', { detail: valid }));
     }

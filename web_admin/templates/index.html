@@ -1,14 +1,15 @@
 {% extends "layout.html" %}
 
 {% block content %}
+{% set cpu = system_status.cpu_percent %}
+{% set mem = system_status.memory_percent %}
+{% set disk = system_status.storage_percent %}
 <div class="dash">
 
-    <!-- 欢迎区 -->
-    <section class="dash-hero">
-        <div>
-            <span class="eyebrow"><span class="dot-live"></span>System Overview</span>
-            <h2 class="dash-title"><span id="dashGreeting">欢迎回来</span>，<span class="accent">管理员</span></h2>
-            <p class="dash-sub">门禁终端与生物特征库的实时运行概览 <span class="mono">/ CAOS BIOGUARD</span></p>
+    <section class="page-head">
+        <div class="page-head-main">
+            <h1 class="page-title">运行总览</h1>
+            <p class="page-sub">云端后台与已注册边缘终端的当前状态</p>
         </div>
         <div class="hero-actions">
             <a class="btn btn-ghost" href="{{ url_for('records') }}">
@@ -20,102 +21,80 @@
         </div>
     </section>
 
-    <!-- 核心指标 -->
-    <section class="kpi-grid">
-        <article class="kpi kpi--cyan">
-            <div class="kpi-top">
-                <span class="kpi-label">人脸档案</span>
-                <span class="kpi-icon"><i class="fas fa-face-smile"></i></span>
-            </div>
-            <div class="kpi-value js-count" data-value="{{ total_users }}">{{ total_users }}</div>
-            <div class="kpi-foot"><i class="fas fa-database"></i>已注册人脸数据总量</div>
-        </article>
-
-        <article class="kpi kpi--blue">
-            <div class="kpi-top">
-                <span class="kpi-label">今日考勤</span>
-                <span class="kpi-icon"><i class="fas fa-user-check"></i></span>
-            </div>
-            <div class="kpi-value js-count" data-value="{{ today_attendance }}">{{ today_attendance }}</div>
-            <div class="kpi-foot"><i class="fas fa-calendar-day"></i>今日打卡人次</div>
-        </article>
-
-        <article class="kpi kpi--violet">
-            <div class="kpi-top">
-                <span class="kpi-label">今日门禁</span>
-                <span class="kpi-icon"><i class="fas fa-door-open"></i></span>
-            </div>
-            <div class="kpi-value js-count" data-value="{{ today_access }}">{{ today_access }}</div>
-            <div class="kpi-foot"><i class="fas fa-shield-halved"></i>今日通过门禁总人次</div>
-        </article>
-
-        <article class="kpi kpi--emerald">
-            <div class="kpi-top">
-                <span class="kpi-label">边缘终端在线</span>
-                <span class="kpi-icon"><i class="fas fa-desktop"></i></span>
-            </div>
-            <div class="kpi-value">
+    <section class="overview-strip" aria-label="核心指标">
+        <article class="ov-cell ov-cell--lead">
+            <span class="ov-label">边缘终端在线</span>
+            <div class="ov-value">
                 <span class="js-count" data-value="{{ online_devices }}">{{ online_devices }}</span><small>/ {{ total_devices }}</small>
             </div>
-            <div class="kpi-foot">
-                <i class="fas fa-signal"></i>
-                {% if total_devices %}{{ ((online_devices / total_devices) * 100) | round(0) | int }}% 在线率{% else %}暂未注册边缘终端{% endif %}
-            </div>
+            <span class="ov-foot">
+                {% if total_devices %}在线率 {{ ((online_devices / total_devices) * 100) | round(0) | int }}%{% else %}尚未注册边缘终端{% endif %}
+            </span>
+        </article>
+
+        <article class="ov-cell">
+            <span class="ov-label">人脸档案</span>
+            <div class="ov-value js-count" data-value="{{ total_users }}">{{ total_users }}</div>
+            <span class="ov-foot">已注册人脸特征总量</span>
+        </article>
+
+        <article class="ov-cell">
+            <span class="ov-label">今日考勤</span>
+            <div class="ov-value js-count" data-value="{{ today_attendance }}">{{ today_attendance }}</div>
+            <span class="ov-foot">今日打卡人次</span>
+        </article>
+
+        <article class="ov-cell">
+            <span class="ov-label">今日门禁</span>
+            <div class="ov-value js-count" data-value="{{ today_access }}">{{ today_access }}</div>
+            <span class="ov-foot">今日通过门禁人次</span>
         </article>
     </section>
 
-    <!-- 云端服务状态 -->
-    <section class="panel">
+    <section class="panel overview-panel">
         <div class="panel-head">
             <div>
-                <h3><i class="fas fa-server me-2 text-primary"></i>云端服务状态</h3>
-                <p>只统计运行 Web 后台的这台云端主机；边缘设备硬件与在线状态见「设备管理」</p>
+                <h3>云端服务状态</h3>
+                <p>统计运行 Web 后台的云端主机；边缘设备硬件与在线状态见「设备管理」</p>
             </div>
-            <span class="pill pill--live"><span class="dot"></span>云端运行中</span>
+            <span class="pill pill--live"><span class="dot"></span>运行中</span>
         </div>
 
         <div class="panel-body">
-            <div class="health-grid">
-                <div class="health-item">
-                    <div class="ring" data-value="{{ system_status.cpu_percent or 0 }}" style="--rc:#2dd4e8">
-                        <b>{{ system_status.cpu_percent if system_status.cpu_percent is not none else '—' }}{% if system_status.cpu_percent is not none %}<i>%</i>{% endif %}</b>
+            <div class="metric-grid">
+                <div class="metric-cell">
+                    <div class="metric-head">
+                        <span>CPU 负载</span>
+                        <strong>{{ cpu if cpu is not none else '—' }}{% if cpu is not none %}%{% endif %}</strong>
                     </div>
-                    <div class="health-meta">
-                        <strong>CPU 负载</strong>
-                        <span>{{ system_status.cpu_count or '—' }} 核 · 云端主机</span>
-                        <em>PROCESSOR</em>
-                    </div>
+                    <div class="meter"><span class="{{ 'is-high' if cpu is not none and cpu >= 85 else '' }}" style="width: {{ cpu or 0 }}%"></span></div>
+                    <span class="metric-note">{{ system_status.cpu_count or '—' }} 核 · 云端主机</span>
                 </div>
 
-                <div class="health-item">
-                    <div class="ring" data-value="{{ system_status.memory_percent or 0 }}" style="--rc:#a78bfa">
-                        <b>{{ system_status.memory_percent if system_status.memory_percent is not none else '—' }}{% if system_status.memory_percent is not none %}<i>%</i>{% endif %}</b>
+                <div class="metric-cell">
+                    <div class="metric-head">
+                        <span>内存占用</span>
+                        <strong>{{ mem if mem is not none else '—' }}{% if mem is not none %}%{% endif %}</strong>
                     </div>
-                    <div class="health-meta">
-                        <strong>内存占用</strong>
-                        <span>{{ system_status.memory_used_gb or '—' }} / {{ system_status.memory_total_gb or '—' }} GB</span>
-                        <em>MEMORY</em>
-                    </div>
+                    <div class="meter"><span class="{{ 'is-high' if mem is not none and mem >= 85 else '' }}" style="width: {{ mem or 0 }}%"></span></div>
+                    <span class="metric-note">{{ system_status.memory_used_gb or '—' }} / {{ system_status.memory_total_gb or '—' }} GB</span>
                 </div>
 
-                <div class="health-item">
-                    <div class="ring" data-value="{{ system_status.storage_percent or 0 }}" style="--rc:#ffc857">
-                        <b>{{ system_status.storage_percent if system_status.storage_percent is not none else '—' }}{% if system_status.storage_percent is not none %}<i>%</i>{% endif %}</b>
+                <div class="metric-cell">
+                    <div class="metric-head">
+                        <span>系统盘</span>
+                        <strong>{{ disk if disk is not none else '—' }}{% if disk is not none %}%{% endif %}</strong>
                     </div>
-                    <div class="health-meta">
-                        <strong>系统盘</strong>
-                        <span>{{ system_status.storage_used_gb or '—' }} / {{ system_status.storage_total_gb or '—' }} GB</span>
-                        <em>STORAGE</em>
-                    </div>
+                    <div class="meter"><span class="{{ 'is-high' if disk is not none and disk >= 85 else '' }}" style="width: {{ disk or 0 }}%"></span></div>
+                    <span class="metric-note">{{ system_status.storage_used_gb or '—' }} / {{ system_status.storage_total_gb or '—' }} GB</span>
                 </div>
 
-                <div class="uptime">
-                    <span class="uptime-ico"><i class="fas fa-bolt"></i></span>
-                    <div class="uptime-meta">
-                        <span>WEB 服务运行</span>
+                <div class="metric-cell metric-cell--service">
+                    <div class="metric-head">
+                        <span>Web 服务运行</span>
                         <strong>{{ system_status.process_uptime or '—' }}</strong>
-                        <span>进程 {{ system_status.process_memory_mb or '—' }} MB · {{ system_status.thread_count or '—' }} 线程</span>
                     </div>
+                    <span class="metric-note">进程 {{ system_status.process_memory_mb or '—' }} MB · {{ system_status.thread_count or '—' }} 线程</span>
                 </div>
             </div>
 
@@ -126,7 +105,7 @@
                     <div class="meta-row"><span>云端数据库</span><strong>{{ system_status.database }}</strong></div>
                     <div class="meta-row">
                         <span>Web 后台</span>
-                        <strong><span class="badge bg-success me-1">运行中</span><span class="mono">{{ system_status.web }}</span></strong>
+                        <strong><span class="state-ok">运行中</span><span class="mono">{{ system_status.web }}</span></strong>
                     </div>
                 </div>
                 <div class="meta-col">
