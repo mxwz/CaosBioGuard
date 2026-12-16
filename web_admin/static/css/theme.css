@@ -695,6 +695,27 @@ hr {
     color: rgba(255, 255, 255, 0.22);
 }
 
+.side-github {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    margin-top: 4px;
+    font-size: 9.5px;
+    letter-spacing: 0.02em;
+    color: rgba(255, 255, 255, 0.22);
+    text-decoration: none;
+    transition: color var(--dur) var(--ease);
+}
+
+.side-github i {
+    font-size: 11px;
+}
+
+.side-github:hover {
+    color: var(--accent);
+}
+
 .sidebar-toggle-rail,
 .sidebar-close {
     margin-left: auto;
@@ -733,7 +754,8 @@ body.rail-collapsed .nav-label::after,
 body.rail-collapsed .nav-item > span:not(.nav-ico),
 body.rail-collapsed .nav-chev,
 body.rail-collapsed .side-status-text,
-body.rail-collapsed .side-version {
+body.rail-collapsed .side-version,
+body.rail-collapsed .side-github {
     display: none;
 }
 
