@@ -180,6 +180,9 @@ def _query_system_logs(args):
         limit=args.get('limit', 100),
         offset=args.get('offset', 0),
         device_id=args.get('device_id', ''),
+        start_date=args.get('start_date'),
+        end_date=args.get('end_date'),
+        level=args.get('level', ''),
     )
     return {'total': len(rows), 'records': _rows_to_dicts(rows, _SYSTEM_LOG_COLS)}
 
@@ -470,12 +473,15 @@ TOOLS = [
     },
     {
         'name': 'query_system_logs',
-        'description': '查询系统日志，可按设备过滤。',
+        'description': '查询系统日志，可按设备、时间范围（YYYY-MM-DD HH:MM:SS）与级别过滤。',
         'requires_confirmation': False,
         'parameters': {
             'type': 'object',
             'properties': {
                 'device_id': {'type': 'string'},
+                'start_date': {'type': 'string', 'description': '起始时间（含），如 2026-12-16 00:00:00'},
+                'end_date': {'type': 'string', 'description': '结束时间（含），如 2026-12-16 23:59:59'},
+                'level': {'type': 'string', 'description': '日志级别，如 ERROR / WARNING'},
                 'limit': {'type': 'integer'},
                 'offset': {'type': 'integer'},
             },

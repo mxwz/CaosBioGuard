@@ -2959,16 +2959,9 @@ html[data-theme="daybreak"] .accordion-button::after {
     to { opacity: 1; }
 }
 
-.content > * {
-    /* 用 backwards：动画结束后不保留 transform。
-       若用 both/forwards，.content-inner 会永久带着 translateY(0)，
-       形成层叠上下文，把 fixed 的 Bootstrap 弹窗压在 .modal-backdrop 下面（按钮点不动）。 */
-    animation: rise-in 0.5s var(--ease) backwards;
-}
-
-.content > *:nth-child(2) {
-    animation-delay: 0.05s;
-}
+/* 内容区不再每次整页载入都播 rise-in 上浮动画：
+   以前每次点击侧栏菜单，内容都会整体淡入上移一下，看起来像“刷新”。
+   页面切换的过渡交给末尾「跨页面导航过渡」一节（View Transitions）。 */
 
 /* --------------------------------------------------------------------------
    12. 错误页 / 通用工具
@@ -4819,4 +4812,386 @@ html[data-theme="daybreak"] .btn-login {
 @keyframes drift-c {
     from { transform: translate3d(0, 0, 0); }
     to { transform: translate3d(40px, -50px, 0); }
+}
+
+/* --------------------------------------------------------------------------
+   16. 跨页面导航过渡（View Transitions）
+   --------------------------------------------------------------------------
+   侧栏菜单是普通链接，点击即整页重载。Cross-document View Transitions 让
+   Chromium 系浏览器对旧/新页面快照做过渡：
+   - 侧栏、顶栏各自命名成独立分组并禁用动画，整页切换时原地不动、不闪烁；
+   - 只有内容区（root）做一次很短的交叉淡入。
+   不支持的浏览器会自动忽略下面的规则，退化为普通跳转。 */
+
+@view-transition {
+    navigation: auto;
+}
+
+.sidebar {
+    view-transition-name: sidebar;
+}
+
+.topbar {
+    view-transition-name: topbar;
+}
+
+::view-transition-group(sidebar),
+::view-transition-group(topbar) {
+    animation: none;
+}
+
+::view-transition-old(sidebar),
+::view-transition-new(sidebar),
+::view-transition-old(topbar),
+::view-transition-new(topbar) {
+    animation: none;
+    mix-blend-mode: normal;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+    animation-duration: 0.18s;
+    animation-timing-function: ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    ::view-transition-group(*),
+    ::view-transition-old(*),
+    ::view-transition-new(*) {
+        animation-duration: 0.001ms !important;
+    }
+}
+
+/* ==========================================================================
+   17. 巡检日报（agent_reports.html）
+   ========================================================================== */
+
+.rpt-card {
+    position: relative;
+    margin-bottom: 16px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    box-shadow: var(--shadow-1);
+    overflow: hidden;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.rpt-card::before {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 3px;
+    background: var(--accent);
+    opacity: 0.75;
+}
+
+.rpt-card.rpt-warning::before { background: var(--warning); }
+.rpt-card.rpt-critical::before { background: var(--danger); }
+.rpt-card.rpt-normal::before { background: var(--success); }
+
+.rpt-card.is-open {
+    border-color: var(--border-strong);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.36), 0 0 0 1px var(--border-strong);
+}
+
+.rpt-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 18px 20px 16px 22px;
+}
+
+.rpt-head-main { min-width: 0; flex: 1; }
+
+.rpt-title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+}
+
+.rpt-title {
+    margin: 0;
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: var(--text);
+    letter-spacing: 0.01em;
+}
+
+.rpt-date {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 0.78rem;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.rpt-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 10px;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    border: 1px solid transparent;
+    line-height: 1.6;
+}
+
+.rpt-badge.is-normal { color: var(--success); background: var(--success-soft); border-color: rgba(47, 224, 168, 0.30); }
+.rpt-badge.is-warning { color: var(--warning); background: var(--warning-soft); border-color: rgba(255, 200, 87, 0.34); }
+.rpt-badge.is-critical { color: var(--danger); background: var(--danger-soft); border-color: rgba(255, 107, 128, 0.38); }
+
+.rpt-summary {
+    margin: 8px 0 0;
+    font-size: 0.87rem;
+    line-height: 1.65;
+    color: var(--text-dim);
+}
+
+.rpt-cats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    margin-top: 11px;
+}
+
+.rpt-cat {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 9px 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.025);
+    font-size: 0.74rem;
+    color: var(--text-dim);
+    cursor: default;
+    transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.rpt-cat i { font-size: 0.7rem; opacity: 0.9; }
+.rpt-cat-label { font-weight: 600; color: var(--text); }
+.rpt-cat-state { color: var(--muted); }
+
+.rpt-cat.is-normal { border-color: rgba(47, 224, 168, 0.22); background: var(--success-soft); }
+.rpt-cat.is-normal i, .rpt-cat.is-normal .rpt-cat-state { color: var(--success); }
+.rpt-cat.is-warning { border-color: rgba(255, 200, 87, 0.30); background: var(--warning-soft); }
+.rpt-cat.is-warning i, .rpt-cat.is-warning .rpt-cat-state { color: var(--warning); }
+.rpt-cat.is-critical { border-color: rgba(255, 107, 128, 0.34); background: var(--danger-soft); }
+.rpt-cat.is-critical i, .rpt-cat.is-critical .rpt-cat-state { color: var(--danger); }
+
+.rpt-toggle {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-dim);
+    font-size: 0.8rem;
+    font-weight: 600;
+    line-height: 1.4;
+    transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.rpt-toggle:hover {
+    border-color: var(--border-strong);
+    color: var(--text);
+    background: var(--surface-3);
+}
+
+.rpt-toggle i { transition: transform 0.22s ease; font-size: 0.72rem; }
+.rpt-toggle[aria-expanded="true"] i { transform: rotate(180deg); }
+
+.rpt-body {
+    padding: 4px 20px 18px 22px;
+    border-top: 1px solid var(--border);
+}
+
+/* 正文导语 */
+.rpt-lead {
+    margin: 14px 0 16px;
+    padding: 12px 14px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    background: var(--accent-soft);
+}
+
+.rpt-lead p {
+    margin: 0;
+    font-size: 0.86rem;
+    line-height: 1.7;
+    color: var(--text-dim);
+}
+
+.rpt-lead p + p { margin-top: 4px; }
+.rpt-lead strong { color: var(--text); }
+
+/* 分节卡片网格 */
+.rpt-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 12px;
+    margin-top: 14px;
+}
+
+.rpt-sec {
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    padding: 14px 16px 13px;
+    min-width: 0;
+}
+
+.rpt-sec-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 10px;
+    padding: 0;
+    font-size: 0.89rem;
+    font-weight: 700;
+    color: var(--text);
+    letter-spacing: 0.01em;
+}
+
+.rpt-sec-ico {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 0.74rem;
+    flex-shrink: 0;
+}
+
+.rpt-sec-body {
+    font-size: 0.84rem;
+    line-height: 1.7;
+    color: var(--text-dim);
+    word-break: break-word;
+}
+
+.rpt-sec-body > :last-child { margin-bottom: 0; }
+.rpt-sec-body p { margin: 0 0 8px; }
+
+.rpt-sec-body ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.rpt-sec-body ul ul {
+    margin: 4px 0 2px 4px;
+    padding-left: 12px;
+    border-left: 1px dashed var(--border);
+}
+
+.rpt-sec-body li {
+    position: relative;
+    padding-left: 12px;
+    margin-bottom: 3px;
+}
+
+.rpt-sec-body li::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0.72em;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: var(--muted);
+    opacity: 0.8;
+}
+
+.rpt-sec-body ul ul li::before { background: var(--accent); opacity: 0.65; }
+
+.rpt-sec-body strong { color: var(--text); }
+
+.rpt-sec-body code {
+    padding: 1px 6px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: rgba(120, 190, 230, 0.08);
+    color: var(--accent);
+    font-size: 0.8em;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+.rpt-sec-body a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+
+.rpt-sec-body blockquote {
+    margin: 12px 0 0;
+    padding: 8px 12px;
+    border-left: 2px solid var(--border-strong);
+    border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+    background: rgba(255, 255, 255, 0.02);
+    color: var(--muted);
+    font-size: 0.78rem;
+    line-height: 1.65;
+}
+
+.rpt-muted { color: var(--muted); font-style: italic; }
+
+.rpt-raw {
+    margin: 14px 0 0;
+    padding: 14px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: rgba(0, 0, 0, 0.18);
+    color: var(--text-dim);
+    font-size: 0.8rem;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.rpt-foot {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px 16px;
+    margin-top: 14px;
+    padding-top: 10px;
+    border-top: 1px dashed var(--border);
+    font-size: 0.75rem;
+    color: var(--muted);
+}
+
+.rpt-foot-hint { opacity: 0.85; }
+
+/* 亮色主题下减弱玻璃感、保证对比度 */
+html[data-theme="daybreak"] .rpt-card,
+:root:not([data-theme]) .rpt-card {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
+
+html[data-theme="daybreak"] .rpt-card,
+html[data-theme="daybreak"] .rpt-sec {
+    background: #ffffff;
+}
+
+html[data-theme="daybreak"] .rpt-toggle {
+    background: #f6f8fb;
+}
+
+@media (max-width: 720px) {
+    .rpt-head { flex-direction: column; padding: 14px 14px 12px 16px; }
+    .rpt-body { padding: 4px 14px 14px 16px; }
+    .rpt-grid { grid-template-columns: 1fr; }
+    .rpt-toggle { align-self: flex-start; }
 }

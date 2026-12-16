@@ -20,6 +20,13 @@ from agent_tools.runtime import (
     public_runtime, storage_payload, validate_runtime,
 )
 
+from .inspection_report import (
+    attendance_kind,
+    evaluate_inspection,
+    is_unregistered_denied,
+    render_inspection_markdown,
+    summarize_attendance_kinds,
+)
 from .loop import AgentLoop
 from .planner import Planner, RulePlanner
 from .store import AgencyStore
@@ -859,22 +866,32 @@ class AgencyService:
             }
 
         data = self._collect_inspection(report_date)
-        status = self._inspection_status(data)
-        content = self._render_inspection(report_date, data, status)
+        data['agent_name'] = definition.get('display_name') or '巡检日报 Agent'
+        evaluation = evaluate_inspection(data)
+        status = evaluation['status']
+        summary = evaluation['summary']
+        categories = evaluation['categories']
+        content = self._render_inspection(report_date, data, evaluation)
         if use_llm:
             polished = self._polish(
                 definition,
-                '请把下面的巡检数据写成一份中文 Markdown 巡检日报，保留所有关键数字，'
-                '不要编造不存在的数据。结构：结论、设备、门禁、考勤、日志、建议。'
-                '不要输出代码围栏。\n\n' + json.dumps(data, ensure_ascii=False, default=str),
+                '请润色下面这份 Markdown 巡检日报：保留全部 "## " 二级标题、列表结构、'
+                '所有关键数字和结论，不要增删板块，不要编造不存在的数据，不要输出代码围栏。\n\n'
+                + content,
                 1800,
             )
-            if polished:
-                content = f'# 巡检日报 {report_date}\n\n{polished.lstrip("# ").strip()}'
+            # 模型输出跑偏（丢了板块结构）时宁可用规则正文，保证页面分块渲染可靠
+            if polished and polished.count('## ') >= 3:
+                content = polished if polished.lstrip().startswith('# ') else f'# 巡检日报 {report_date}\n\n{polished}'
 
         title = f'巡检日报 {report_date}'
         saved = False
         try:
+            saved = bool(self.db_manager.save_agent_report(
+                report_date, title, content, status, summary=summary, categories=categories,
+            ))
+        except TypeError:
+            # 兼容尚未升级的老 db_manager（只接受 4 个参数）
             saved = bool(self.db_manager.save_agent_report(report_date, title, content, status))
         except Exception:
             logger.exception('保存巡检日报失败')
@@ -888,6 +905,8 @@ class AgencyService:
                 'report_date': report_date,
                 'title': title,
                 'status': status,
+                'summary_text': summary,
+                'categories': categories,
                 'saved': saved,
                 'notify': notify,
                 'metrics': data.get('metrics', {}),
@@ -895,31 +914,43 @@ class AgencyService:
         }
 
     def _collect_inspection(self, report_date: str) -> Dict[str, Any]:
+        """采集巡检数据。所有人都按「报告日期当日」过滤，不再把历史日志当成当日新增。"""
         start = f'{report_date} 00:00:00'
         end = f'{report_date} 23:59:59'
         health = self._tool('health_check', {}) or {}
         devices = self._tool('query_devices', {}) or {}
         denied = self._tool('query_access', {
-            'status': 'Denied', 'start_date': start, 'end_date': end, 'limit': 300,
+            'status': 'Denied', 'start_date': start, 'end_date': end, 'limit': 500,
         }) or {}
         attendance = self._tool('query_attendance', {
-            'start_date': start, 'end_date': end, 'limit': 800,
+            'start_date': start, 'end_date': end, 'limit': 1000,
         }) or {}
         stats = self._tool('query_statistics', {
             'start_date': start, 'end_date': end,
         }) or {}
-        logs = self._tool('query_system_logs', {'limit': 300}) or {}
+        logs = self._tool('query_system_logs', {
+            'start_date': start, 'end_date': end, 'limit': 1000,
+        }) or {}
 
         device_list = devices.get('devices') or []
         online = [d for d in device_list if d.get('is_online')]
         offline = [d for d in device_list if not d.get('is_online')]
         denied_records = denied.get('records') or []
         denied_users = Counter(str(r.get('user_name') or '未知') for r in denied_records)
+        denied_unregistered = sum(1 for r in denied_records if is_unregistered_denied(r))
         attendance_records = attendance.get('records') or []
         attendance_status = Counter(str(r.get('status') or '未知') for r in attendance_records)
+        attendance_kinds: Counter = Counter()
+        attendance_anomalies = 0
+        for record in attendance_records:
+            kind = attendance_kind(record.get('status'), record.get('remark') or record.get('remarks'))
+            if kind:
+                attendance_kinds[kind] += 1
+                attendance_anomalies += 1
         log_records = logs.get('records') or []
         log_levels = Counter(str(r.get('level') or 'INFO').upper() for r in log_records)
         error_logs = [r for r in log_records if str(r.get('level') or '').upper() == 'ERROR']
+        error_modules = Counter(str(r.get('module') or '未分类') for r in error_logs)
 
         return {
             'report_date': report_date,
@@ -928,124 +959,37 @@ class AgencyService:
             'online': len(online),
             'offline': offline,
             'denied_total': len(denied_records),
+            'denied_unregistered': denied_unregistered,
             'denied_users': denied_users.most_common(8),
             'attendance_total': len(attendance_records),
             'attendance_status': dict(attendance_status),
+            'attendance_kinds': summarize_attendance_kinds(dict(attendance_kinds)),
+            'attendance_anomalies': attendance_anomalies,
             'statistics': stats,
             'logs': log_records,
             'log_levels': dict(log_levels),
+            'error_modules': error_modules.most_common(5),
             'errors': error_logs[:10],
             'metrics': {
                 'devices_total': len(device_list),
                 'devices_online': len(online),
                 'devices_offline': len(offline),
                 'denied_total': len(denied_records),
+                'denied_unregistered': denied_unregistered,
                 'attendance_total': len(attendance_records),
-                'error_count': _as_int((stats.get('system') or {}).get('error_count'))
-                or len(error_logs),
+                'attendance_anomalies': attendance_anomalies,
+                'error_count': len(error_logs),
+                'warning_count': _as_int(log_levels.get('WARNING')),
             },
         }
 
     def _inspection_status(self, data: Dict[str, Any]) -> str:
-        health = data.get('health') or {}
-        metrics = data.get('metrics') or {}
-        total = _as_int(metrics.get('devices_total'))
-        offline = _as_int(metrics.get('devices_offline'))
-        errors = _as_int(metrics.get('error_count'))
-        if health.get('service') != 'ok':
-            return 'critical'
-        if total >= 3 and offline / max(total, 1) >= 0.5:
-            return 'critical'
-        if errors >= 10:
-            return 'critical'
-        if offline or _as_int(metrics.get('denied_total')) or errors:
-            return 'warning'
-        return 'normal'
+        return evaluate_inspection(data)['status']
 
-    def _render_inspection(self, report_date: str, data: Dict[str, Any], status: str) -> str:
-        labels = {'normal': '正常', 'warning': '告警', 'critical': '严重'}
-        health = data.get('health') or {}
-        metrics = data.get('metrics') or {}
-        devices = data.get('devices') or []
-        offline = data.get('offline') or []
-        denied_users = data.get('denied_users') or []
-        attendance_status = data.get('attendance_status') or {}
-        errors = data.get('errors') or []
-
-        lines = [
-            f'# 巡检日报 {report_date}',
-            '',
-            f"**总体结论：{labels.get(status, status)}**　生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-            '',
-            '## 一、系统健康',
-            f"- 服务状态：{health.get('service') or '未知'}",
-            f"- 云端同步：{'已启用' if health.get('cloud_enabled') else '未启用'}",
-            f"- MySQL：{'可连接' if health.get('mysql_connectable') else '未连接/未配置'}",
-            f"- 对象存储：{'已配置' if health.get('s3_configured') else '未配置'}",
-            '',
-            '## 二、设备在线',
-            f"- 设备总数：{_as_int(metrics.get('devices_total'))}，在线 {_as_int(metrics.get('devices_online'))}，"
-            f"离线 {_as_int(metrics.get('devices_offline'))}",
-        ]
-        if offline:
-            lines.append('- 离线清单：')
-            for device in offline[:10]:
-                lines.append(
-                    f"  - `{device.get('device_id') or device.get('machine_code') or '未知'}`"
-                    f"（最近心跳：{device.get('last_seen') or '无'}）"
-                )
-        else:
-            lines.append('- 离线清单：无')
-        lines += [
-            '',
-            '## 三、门禁异常',
-            f"- 拒绝通行：{_as_int(metrics.get('denied_total'))} 次",
-        ]
-        if denied_users:
-            lines.append('- 高频被拒人员：')
-            for name, count in denied_users:
-                lines.append(f'  - {name}：{count} 次')
-        else:
-            lines.append('- 高频被拒人员：无')
-        lines += [
-            '',
-            '## 四、考勤概览',
-            f"- 今日考勤记录：{_as_int(metrics.get('attendance_total'))} 条",
-        ]
-        if attendance_status:
-            for name, count in sorted(attendance_status.items(), key=lambda item: -item[1])[:8]:
-                lines.append(f'  - {name}：{count}')
-        else:
-            lines.append('  - 暂无记录')
-        lines += [
-            '',
-            '## 五、运行日志',
-            f"- ERROR：{_as_int((data.get('log_levels') or {}).get('ERROR'))} 条，"
-            f"WARNING：{_as_int((data.get('log_levels') or {}).get('WARNING'))} 条",
-        ]
-        if errors:
-            lines.append('- 最近错误：')
-            for item in errors[:6]:
-                lines.append(f"  - `{item.get('timestamp') or ''}` [{item.get('module') or '-'}] "
-                             f"{str(item.get('message') or '')[:160]}")
-        else:
-            lines.append('- 最近错误：无')
-        lines += ['', '## 六、建议']
-        suggestions = []
-        if health.get('service') != 'ok':
-            suggestions.append('服务健康检查未通过，先检查后台进程与数据库连接。')
-        if offline:
-            suggestions.append(f'有 {len(offline)} 台设备离线，检查网络、电源与心跳服务。')
-        if _as_int(metrics.get('denied_total')):
-            suggestions.append('存在拒绝通行，核对被拒人员权限与黑名单设置。')
-        if _as_int(metrics.get('error_count')):
-            suggestions.append('运行日志有错误，按「运行日志 → Agent 分析」定位高频模块。')
-        if not suggestions:
-            suggestions.append('各项指标正常，保持当前巡检频率。')
-        lines += [f'- {item}' for item in suggestions]
-        lines.append(f"\n> 本报告由「{data.get('agent_name') or '巡检日报 Agent'}」自动生成，"
-                     '数据来自考勤/门禁/设备/日志只读查询。')
-        return '\n'.join(lines)
+    def _render_inspection(self, report_date: str, data: Dict[str, Any], evaluation: Any) -> str:
+        if isinstance(evaluation, str):
+            evaluation = evaluate_inspection(data)
+        return render_inspection_markdown(report_date, data, evaluation)
 
     def _find_report(self, report_date: str) -> Optional[Dict[str, Any]]:
         try:

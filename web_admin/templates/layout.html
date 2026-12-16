@@ -24,7 +24,7 @@
     <link rel="apple-touch-icon" href="{{ url_for('static', filename='apple-touch-icon.png', v=theme_v) }}">
     <link rel="manifest" href="{{ url_for('static', filename='site.webmanifest') }}">
 </head>
-<body>
+<body{% if nav_rail_collapsed %} class="rail-collapsed"{% endif %}>
 
 {% set PAGE_TITLES = {
     'index': '仪表盘',
@@ -57,6 +57,10 @@
     'settings_about': '关于系统'
 } %}
 {% set crumb_title = PAGE_TITLES.get(request.endpoint, '控制台') %}
+{# 折叠态与二级菜单开合由 Cookie 持久化，服务端直接渲染出来，避免整页切换后再由 JS 补类名造成闪动 #}
+{% set nav_rail_collapsed = request.cookies.get('caos_rail') == '1' %}
+{% macro submenu_open(active, key) -%}{{ 'show' if (active or request.cookies.get('caos_sub_' ~ key) == '1') else '' }}{%- endmacro %}
+{% macro submenu_expanded(active, key) -%}{{ 'true' if (active or request.cookies.get('caos_sub_' ~ key) == '1') else 'false' }}{%- endmacro %}
 
 <div class="sidebar-scrim" id="sidebarScrim"></div>
 
@@ -77,7 +81,7 @@
             </button>
         </div>
 
-        <nav class="sidebar-nav">
+        <nav class="sidebar-nav" id="sidebarNav">
             <div class="nav-label"><span>总览</span></div>
             <a href="{{ url_for('index') }}" class="nav-item {{ 'active' if request.endpoint == 'index' else '' }}">
                 <span class="nav-ico"><i class="fas fa-gauge-high"></i></span>
@@ -87,12 +91,12 @@
             <div class="nav-label"><span>生物识别</span></div>
             {% set multimodal_active = request.endpoint in ('features.features_page', 'features.compare_page', 'features.availability_page') %}
             <a href="#multimodalSubmenu" class="nav-item {{ 'active' if multimodal_active else '' }}"
-               data-bs-toggle="collapse" aria-expanded="{{ 'true' if multimodal_active else 'false' }}">
+               data-bs-toggle="collapse" aria-expanded="{{ submenu_expanded(multimodal_active, 'multimodal') }}">
                 <span class="nav-ico"><i class="fas fa-fingerprint"></i></span>
                 <span>多模态管理</span>
                 <i class="fas fa-chevron-down nav-chev"></i>
             </a>
-            <div class="collapse submenu {{ 'show' if multimodal_active else '' }}" id="multimodalSubmenu" data-persist-key="multimodal">
+            <div class="collapse submenu {{ submenu_open(multimodal_active, 'multimodal') }}" id="multimodalSubmenu" data-persist-key="multimodal">
                 <a href="{{ url_for('features.features_page') }}" class="nav-item {{ 'active' if request.endpoint == 'features.features_page' else '' }}">
                     <span>特征管理</span>
                 </a>
@@ -129,12 +133,12 @@
             </a>
             {% set models_active = request.endpoint and request.endpoint.startswith('model_center.') %}
             <a href="#modelsSubmenu" class="nav-item {{ 'active' if models_active else '' }}"
-               data-bs-toggle="collapse" aria-expanded="{{ 'true' if models_active else 'false' }}">
+               data-bs-toggle="collapse" aria-expanded="{{ submenu_expanded(models_active, 'models') }}">
                 <span class="nav-ico"><i class="fas fa-brain"></i></span>
                 <span>模型服务</span>
                 <i class="fas fa-chevron-down nav-chev"></i>
             </a>
-            <div class="collapse submenu {{ 'show' if models_active else '' }}" id="modelsSubmenu" data-persist-key="models">
+            <div class="collapse submenu {{ submenu_open(models_active, 'models') }}" id="modelsSubmenu" data-persist-key="models">
                 <a href="{{ url_for('model_center.providers_page') }}" class="nav-item {{ 'active' if request.endpoint == 'model_center.providers_page' else '' }}">
                     <span>模型提供商</span>
                 </a>
@@ -161,12 +165,12 @@
             </a>
             {% set stats_active = request.endpoint and request.endpoint.startswith('stats.') %}
             <a href="#statsSubmenu" class="nav-item {{ 'active' if stats_active else '' }}"
-               data-bs-toggle="collapse" aria-expanded="{{ 'true' if stats_active else 'false' }}">
+               data-bs-toggle="collapse" aria-expanded="{{ submenu_expanded(stats_active, 'stats') }}">
                 <span class="nav-ico"><i class="fas fa-chart-line"></i></span>
                 <span>统计</span>
                 <i class="fas fa-chevron-down nav-chev"></i>
             </a>
-            <div class="collapse submenu {{ 'show' if stats_active else '' }}" id="statsSubmenu" data-persist-key="stats">
+            <div class="collapse submenu {{ submenu_open(stats_active, 'stats') }}" id="statsSubmenu" data-persist-key="stats">
                 <a href="{{ url_for('stats.tokens_page') }}" class="nav-item {{ 'active' if request.endpoint == 'stats.tokens_page' else '' }}">
                     <span>Token 用量</span>
                 </a>
@@ -178,12 +182,12 @@
             <div class="nav-label"><span>系统</span></div>
             {% set settings_active = request.endpoint and request.endpoint.startswith('settings') %}
             <a href="#settingsSubmenu" class="nav-item {{ 'active' if settings_active else '' }}"
-               data-bs-toggle="collapse" aria-expanded="{{ 'true' if settings_active else 'false' }}">
+               data-bs-toggle="collapse" aria-expanded="{{ submenu_expanded(settings_active, 'settings') }}">
                 <span class="nav-ico"><i class="fas fa-gear"></i></span>
                 <span>系统设置</span>
                 <i class="fas fa-chevron-down nav-chev"></i>
             </a>
-            <div class="collapse submenu {{ 'show' if settings_active else '' }}" id="settingsSubmenu" data-persist-key="settings">
+            <div class="collapse submenu {{ submenu_open(settings_active, 'settings') }}" id="settingsSubmenu" data-persist-key="settings">
                 <a href="{{ url_for('settings_general') }}" class="nav-item {{ 'active' if request.endpoint == 'settings_general' else '' }}">
                     <span>常规设置</span>
                 </a>
@@ -222,10 +226,20 @@
             <div class="side-version">CAOS {{ app_version or 'BIOGUARD' }}</div>
         </div>
         <button type="button" class="sidebar-toggle-rail" id="sidebarToggleRail" aria-label="展开导航"
-                onclick="document.body.classList.remove('rail-collapsed'); try { localStorage.setItem('caos-rail-collapsed','0'); } catch (e) {}">
+                onclick="if (window.CaosNav) { window.CaosNav.setRail(false); } else { document.body.classList.remove('rail-collapsed'); }">
             <i class="fas fa-chevron-right"></i>
         </button>
     </aside>
+    <script>
+        // 侧栏滚动位置：放在侧栏之后立即恢复，赶在首屏绘制之前，避免每次切页菜单跳回顶部
+        (function () {
+            try {
+                var el = document.getElementById('sidebarNav');
+                var y = sessionStorage.getItem('caos-nav-scroll');
+                if (el && y) el.scrollTop = parseInt(y, 10) || 0;
+            } catch (e) { /* ignore */ }
+        })();
+    </script>
 
     <div class="app-main">
         <header class="topbar">

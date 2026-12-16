@@ -1076,6 +1076,30 @@ def agent_reports():
     """巡检日报列表"""
     reports = db_manager.get_agent_reports(limit=100)
     try:
+        from agent_tools.agency.inspection_report import derive_report_meta, render_report_html
+    except Exception:
+        derive_report_meta = None
+        render_report_html = None
+    for item in reports or []:
+        content = item.get('content') or ''
+        item['summary'] = item.get('summary') or ''
+        item['categories'] = item.get('categories') or []
+        item['html'] = ''
+        if derive_report_meta is not None:
+            try:
+                meta = derive_report_meta(content, item.get('status') or 'normal',
+                                          item.get('summary'), item.get('categories'))
+                item['status'] = meta['status']
+                item['summary'] = meta['summary']
+                item['categories'] = meta['categories']
+            except Exception:
+                app.logger.exception('derive inspection report meta failed')
+        if render_report_html is not None:
+            try:
+                item['html'] = render_report_html(content)
+            except Exception:
+                app.logger.exception('render inspection report html failed')
+    try:
         agent_info = _agency_service.page_brief('inspection_agent')
     except Exception:
         agent_info = {}

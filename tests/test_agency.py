@@ -27,15 +27,31 @@ class FakeDB:
     def get_agent_reports(self, limit=100):
         return list(reversed(self.reports))[:limit]
 
-    def save_agent_report(self, report_date, title, content, status='normal'):
+    def save_agent_report(self, report_date, title, content, status='normal',
+                          summary='', categories=None):
         self.reports.append({
             'id': len(self.reports) + 1, 'report_date': report_date, 'title': title,
-            'content': content, 'status': status, 'created_at': 'now',
+            'content': content, 'status': status, 'summary': summary,
+            'categories': list(categories or []), 'created_at': 'now',
         })
         return True
 
-    def get_system_logs(self, limit=100, offset=0, device_id=''):
-        return self.logs[:limit]
+    def get_system_logs(self, limit=100, offset=0, device_id='', start_date=None,
+                        end_date=None, level=''):
+        rows = []
+        for row in self.logs:
+            _id, lvl, msg, ts, module, dev, sync, _ = row
+            if device_id and dev != device_id:
+                continue
+            if level and str(lvl).upper() != str(level).upper():
+                continue
+            if start_date and str(ts) < str(start_date):
+                continue
+            if end_date and str(ts) > str(end_date):
+                continue
+            rows.append({'id': _id, 'level': lvl, 'message': msg, 'timestamp': ts,
+                         'module': module, 'device_id': dev, 'sync_status': sync})
+        return rows[offset:offset + limit]
 
     def add_admin_log(self, *args, **kwargs):
         self.admin_logs.append((args, kwargs))
@@ -151,8 +167,15 @@ def test_inspection_report_duplicate_and_force(service):
     assert result['status'] == 'ok'
     assert result['data']['status'] == 'warning'
     assert '## 二、设备在线' in result['output']
+    assert result['data']['summary_text']
+    assert [c['code'] for c in result['data']['categories']] == [
+        'service', 'device', 'access', 'attendance', 'logs',
+    ]
     assert '巡检日报' in service.fake_db.reports[0]['title']
     assert service.fake_db.reports[0]['status'] == 'warning'
+    assert '设备：' in service.fake_db.reports[0]['summary']
+    assert '门禁：' in service.fake_db.reports[0]['summary']
+    assert len(service.fake_db.reports[0]['categories']) == 5
     assert service.store.list_runs('inspection_agent')[0]['status'] == 'ok'
 
     duplicate = service.run('inspection_agent', arguments={'use_llm': False}, trigger='test')
@@ -343,3 +366,208 @@ def test_agency_api_blueprint(service):
 
     deleted = client.delete(f'/api/agents/{agent_id}').get_json()
     assert deleted['status'] == 'ok'
+# ---------------------------------------------------------------------------
+# 巡检日报：分类分级、HTML 渲染与旧报告元信息反推
+# ---------------------------------------------------------------------------
+
+from agent_tools.agency.inspection_report import (
+    attendance_kind,
+    derive_report_meta,
+    evaluate_inspection,
+    is_unregistered_denied,
+    parse_report_metrics,
+    render_inspection_markdown,
+    render_report_html,
+)
+
+
+def _healthy_data():
+    return {
+        'report_date': '2026-12-16',
+        'health': {'service': 'ok'},
+        'devices': [{'device_id': 'dev1', 'is_online': True}],
+        'offline': [],
+        'denied_total': 0,
+        'denied_unregistered': 0,
+        'denied_users': [],
+        'attendance_total': 6,
+        'attendance_status': {'normal': 6},
+        'attendance_kinds': {},
+        'log_levels': {'ERROR': 0, 'WARNING': 12},
+        'error_modules': [],
+        'errors': [],
+        'metrics': {'devices_total': 1, 'devices_online': 1, 'devices_offline': 0,
+                    'denied_total': 0, 'attendance_total': 6, 'error_count': 0},
+    }
+
+
+def test_evaluate_inspection_all_healthy():
+    data = _healthy_data()
+    result = evaluate_inspection(data)
+    assert result['status'] == 'normal'
+    assert result['flagged'] == []
+    assert result['summary'].startswith('各项指标正常')
+    assert all(c['level'] == 'normal' for c in result['categories'])
+
+
+def test_evaluate_inspection_single_offline_is_warning_not_critical():
+    data = _healthy_data()
+    data['devices'] = [{'device_id': 'caos-terminal-01', 'is_online': False,
+                        'last_seen': '2026-12-15 18:01:01'}]
+    data['offline'] = data['devices']
+    data['metrics'].update({'devices_total': 1, 'devices_online': 0, 'devices_offline': 1})
+    result = evaluate_inspection(data)
+    device = next(c for c in result['categories'] if c['code'] == 'device')
+    assert result['status'] == 'warning'
+    assert device['level'] == 'warning'
+    assert '1/1 台设备离线' in device['text']
+    assert 'caos-terminal-01' in device['text']
+
+
+def test_evaluate_inspection_half_or_more_devices_offline_is_critical():
+    data = _healthy_data()
+    data['devices'] = [{'device_id': f'dev{i}', 'is_online': i < 2} for i in range(4)]
+    data['offline'] = data['devices'][2:]
+    data['metrics'].update({'devices_total': 4, 'devices_online': 2, 'devices_offline': 2})
+    result = evaluate_inspection(data)
+    device = next(c for c in result['categories'] if c['code'] == 'device')
+    assert result['status'] == 'critical'
+    assert device['level'] == 'critical'
+
+
+def test_evaluate_inspection_access_distinguishes_unregistered():
+    data = _healthy_data()
+    data['denied_total'] = 6
+    data['denied_unregistered'] = 6
+    data['denied_users'] = [('未注册人员', 6)]
+    data['metrics']['denied_total'] = 6
+    result = evaluate_inspection(data)
+    access = next(c for c in result['categories'] if c['code'] == 'access')
+    assert access['level'] == 'critical'
+    assert '未注册人员 6 次' in access['text']
+    assert result['status'] == 'critical'
+    assert '门禁：' in result['summary']
+
+    data['denied_total'] = 2
+    data['denied_unregistered'] = 0
+    data['denied_users'] = [('张三', 2)]
+    access = next(c for c in evaluate_inspection(data)['categories'] if c['code'] == 'access')
+    assert access['level'] == 'warning'
+    assert '张三 被拒 2 次' in access['text']
+
+    data['denied_total'] = 1
+    data['denied_users'] = [('张三', 1)]
+    access = next(c for c in evaluate_inspection(data)['categories'] if c['code'] == 'access')
+    assert access['level'] == 'normal'
+
+
+def test_evaluate_inspection_attendance_kinds():
+    assert attendance_kind('late', '') == 'late'
+    assert attendance_kind('迟到', '') == 'late'
+    assert attendance_kind('normal', '早退 10 分钟') == 'early'
+    assert attendance_kind('异常', '迟到且早退') == 'late_early'
+    assert attendance_kind('absent', '') == 'absent'
+    assert attendance_kind('旷工', '') == 'absent'
+    assert attendance_kind('leave', '请假') == ''
+    assert attendance_kind('正常', '') == ''
+    assert attendance_kind('abnormal', '未打卡') == 'other'
+
+    data = _healthy_data()
+    data['attendance_total'] = 20
+    data['attendance_kinds'] = {'late': 5, 'early': 1}
+    result = evaluate_inspection(data)
+    att = next(c for c in result['categories'] if c['code'] == 'attendance')
+    assert att['level'] == 'critical'
+    assert '迟到 5 次' in att['text'] and '早退 1 次' in att['text']
+
+    data['attendance_kinds'] = {'late': 2, 'absent': 1}
+    att = next(c for c in evaluate_inspection(data)['categories'] if c['code'] == 'attendance')
+    assert att['level'] == 'warning'
+    assert '旷工 1 次' in att['text']
+
+
+def test_evaluate_inspection_logs_only_count_today_errors():
+    data = _healthy_data()
+    data['log_levels'] = {'ERROR': 3, 'WARNING': 40}
+    data['error_modules'] = [('camera', 2), ('sync', 1)]
+    logs = next(c for c in evaluate_inspection(data)['categories'] if c['code'] == 'logs')
+    assert logs['level'] == 'warning'
+    assert '当日新增 ERROR 日志 3 条' in logs['text']
+    assert 'camera' in logs['text']
+
+    data['log_levels'] = {'ERROR': 0, 'WARNING': 40}
+    logs = next(c for c in evaluate_inspection(data)['categories'] if c['code'] == 'logs')
+    assert logs['level'] == 'normal'
+    assert 'WARNING 40 条' in logs['text']
+
+
+def test_is_unregistered_denied():
+    assert is_unregistered_denied({'user_name': '', 'remark': ''}) is True
+    assert is_unregistered_denied({'user_name': '未知', 'remark': ''}) is True
+    assert is_unregistered_denied({'user_name': '访客A', 'remark': '未注册人员'}) is True
+    assert is_unregistered_denied({'user_name': '张三', 'remark': '黑名单'}) is False
+
+
+def test_render_report_html_escapes_and_sections():
+    md = (
+        '# 巡检日报 2026-12-16\n\n'
+        '**总体结论：告警**　生成时间：2026-12-16 08:00:00\n'
+        '**结论摘要：** 设备：1/2 台设备离线\n'
+        '**说明：** 仅统计报告日期当日数据\n\n'
+        '## 一、系统健康\n- 服务状态：ok\n\n'
+        '## 二、设备在线\n- 离线清单：\n  - `dev2`（最近心跳：2026-12-14 18:00:00）\n\n'
+        '## 三、门禁异常\n- <script>alert(1)</script>\n\n'
+        '> 本报告由「巡检日报 Agent」自动生成'
+    )
+    out = render_report_html(md)
+    assert '<script>' not in out
+    assert '&lt;script&gt;' in out
+    assert out.count('class="rpt-sec"') == 3
+    assert 'rpt-lead' in out and '仅统计报告日期当日数据' in out
+    assert '结论摘要' not in out  # 卡片头已有总结，正文不重复
+    assert 'fa-heart-pulse' in out and 'fa-desktop' in out and 'fa-door-open' in out
+    assert '<blockquote>' in out
+    assert '<code>dev2</code>' in out
+    assert '总体结论：告警' not in out  # 卡片头已有，正文去重
+
+
+def test_derive_report_meta_from_legacy_report():
+    legacy = (
+        '# 巡检日报 2026-12-16\n\n**总体结论：严重**　生成时间：2026-12-16 08:00:00\n\n'
+        '## 一、系统健康\n- 服务状态：ok\n\n'
+        '## 二、设备在线\n- 设备总数：1，在线 0，离线 1\n- 离线清单：\n  - `caos-terminal-01`（最近心跳：2026-12-15 18:01:01）\n\n'
+        '## 三、门禁异常\n- 拒绝通行：0 次\n\n'
+        '## 四、考勤概览\n- 今日考勤记录：0 条\n\n'
+        '## 五、运行日志\n- ERROR：10 条，WARNING：61 条\n'
+    )
+    parsed = parse_report_metrics(legacy)
+    assert parsed is not None
+    assert parsed['metrics']['devices_total'] == 1
+    assert parsed['log_levels']['ERROR'] == 10
+    meta = derive_report_meta(legacy, 'critical', '', [])
+    # 旧报告：1 台离线（告警） + 当日 ERROR 10 条（严重）→ 总体严重，但摘要会说明原因
+    assert meta['status'] == 'critical'
+    assert '日志：当日新增 ERROR 日志 10 条' in meta['summary']
+    assert '设备：1/1 台设备离线' in meta['summary']
+    assert len(meta['categories']) == 5
+
+
+def test_derive_report_meta_prefers_stored_fields():
+    meta = derive_report_meta('# 任意内容', 'warning', '已有摘要', [
+        {'code': 'device', 'label': '设备', 'level': 'warning', 'level_label': '告警', 'text': 'dev 离线'},
+    ])
+    assert meta['status'] == 'warning'
+    assert meta['summary'] == '已有摘要'
+    assert len(meta['categories']) == 1
+    assert meta['categories'][0]['icon'] == 'fa-desktop'
+
+
+def test_render_inspection_markdown_contains_judgement():
+    data = _healthy_data()
+    data['agent_name'] = '巡检日报 Agent'
+    evaluation = evaluate_inspection(data)
+    md = render_inspection_markdown('2026-12-16', data, evaluation)
+    assert md.startswith('# 巡检日报 2026-12-16')
+    assert '**结论摘要：**' in md
+    assert '## 六、建议' in md
+    assert '当日新增 ERROR 日志 0 条' not in md  # 无 ERROR 时不误导

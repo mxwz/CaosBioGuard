@@ -7,8 +7,31 @@
 
     var body = document.body;
     var RAIL_KEY = 'caos-rail-collapsed';
+    var COOKIE_MAX_AGE = 31536000;
     var mqMobile = window.matchMedia('(max-width: 992px)');
     var reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    // 折叠状态与二级菜单开合写 Cookie：服务端下次渲染直接带上类名/aria，
+    // 整页切换时不会出现「先收起、再被 JS 展开」的闪动。
+    function readCookie(name) {
+        try {
+            var parts = document.cookie ? document.cookie.split('; ') : [];
+            for (var i = 0; i < parts.length; i++) {
+                var idx = parts[i].indexOf('=');
+                if (idx > 0 && parts[i].slice(0, idx) === name) {
+                    return decodeURIComponent(parts[i].slice(idx + 1));
+                }
+            }
+        } catch (e) { /* ignore */ }
+        return null;
+    }
+
+    function writeCookie(name, value) {
+        try {
+            document.cookie = name + '=' + encodeURIComponent(String(value)) +
+                '; path=/; max-age=' + COOKIE_MAX_AGE + '; SameSite=Lax';
+        } catch (e) { /* ignore */ }
+    }
 
     // ---------- 弹窗统一直挂到 body ----------
     // 页面入场动画、卡片 transform 等都会给祖先造出层叠上下文，
@@ -25,14 +48,22 @@
     }
 
     function setRail(collapsed) {
-        body.classList.toggle('rail-collapsed', collapsed && !isMobile());
-        try { localStorage.setItem(RAIL_KEY, collapsed ? '1' : '0'); } catch (e) { /* ignore */ }
+        var next = !!collapsed && !isMobile();
+        body.classList.toggle('rail-collapsed', next);
+        try { localStorage.setItem(RAIL_KEY, next ? '1' : '0'); } catch (e) { /* ignore */ }
+        writeCookie('caos_rail', next ? '1' : '0');
     }
 
+    // 供 layout 里的行内按钮调用
+    window.CaosNav = { setRail: setRail };
+
     // ---------- 恢复折叠状态 ----------
+    // 正常情况下服务端已按 Cookie 渲染好 body.rail-collapsed；
+    // 这里只负责把旧版只存在 localStorage 的状态迁移成 Cookie，避免首屏二次变形。
     try {
-        if (localStorage.getItem(RAIL_KEY) === '1') {
+        if (readCookie('caos_rail') === null && localStorage.getItem(RAIL_KEY) === '1' && !isMobile()) {
             body.classList.add('rail-collapsed');
+            writeCookie('caos_rail', '1');
         }
     } catch (e) { /* ignore */ }
 
@@ -82,12 +113,18 @@
 
     // ---------- 折叠菜单记忆 ----------
     document.querySelectorAll('.sidebar .collapse[data-persist-key]').forEach(function (pane) {
-        var key = 'caos-collapse-' + pane.getAttribute('data-persist-key');
+        var persist = pane.getAttribute('data-persist-key');
+        var key = 'caos-collapse-' + persist;
+        var cookie = 'caos_sub_' + persist;
         var trigger = document.querySelector('.sidebar [data-bs-target="#' + pane.id + '"], .sidebar [href="#' + pane.id + '"]');
         try {
-            if (localStorage.getItem(key) === '1' && !pane.classList.contains('show')) {
-                pane.classList.add('show');
-                if (trigger) trigger.setAttribute('aria-expanded', 'true');
+            // 服务端已按 Cookie 渲染 show / aria-expanded；Cookie 为空时才从旧版 localStorage 迁移一次
+            if (readCookie(cookie) === null && localStorage.getItem(key) === '1') {
+                writeCookie(cookie, '1');
+                if (!pane.classList.contains('show')) {
+                    pane.classList.add('show');
+                    if (trigger) trigger.setAttribute('aria-expanded', 'true');
+                }
             }
         } catch (e) { /* ignore */ }
 
@@ -95,11 +132,25 @@
 
         pane.addEventListener('shown.bs.collapse', function () {
             try { localStorage.setItem(key, '1'); } catch (e) { /* ignore */ }
+            writeCookie(cookie, '1');
         });
         pane.addEventListener('hidden.bs.collapse', function () {
             try { localStorage.setItem(key, '0'); } catch (e) { /* ignore */ }
+            writeCookie(cookie, '0');
         });
     });
+
+    // ---------- 侧栏滚动位置 ----------
+    // 菜单是整页跳转，浏览器会把侧栏滚动条重置到顶部；记进 sessionStorage，
+    // layout 中紧跟侧栏的内联脚本会在首屏绘制前恢复。
+    var navPane = document.getElementById('sidebarNav');
+    if (navPane) {
+        var saveNavScroll = function () {
+            try { sessionStorage.setItem('caos-nav-scroll', String(Math.round(navPane.scrollTop))); } catch (e) { /* ignore */ }
+        };
+        navPane.addEventListener('scroll', saveNavScroll, { passive: true });
+        window.addEventListener('pagehide', saveNavScroll);
+    }
 
     // ---------- 顶栏时钟 ----------
     var timeEl = document.getElementById('tbTime');

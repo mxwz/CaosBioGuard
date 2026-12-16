@@ -1465,9 +1465,14 @@ class DatabaseManagerBase:
             title TEXT,
             content TEXT,
             status TEXT DEFAULT 'normal',
+            summary TEXT,
+            categories TEXT,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )
         ''')
+        # 旧库补列：一句话结论 / 分类分级（JSON 数组）
+        add_column_if_not_exists('agent_reports', 'summary', 'TEXT')
+        add_column_if_not_exists('agent_reports', 'categories', 'TEXT')
 
         # Notify Rules Table (通知订阅规则)
         cursor.execute('''
@@ -1734,11 +1739,22 @@ class DatabaseManagerBase:
                 id INT AUTO_INCREMENT PRIMARY KEY,
                 report_date VARCHAR(20),
                 title VARCHAR(255),
-                content TEXT,
+                content LONGTEXT,
                 status VARCHAR(20) DEFAULT 'normal',
+                summary TEXT,
+                categories TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )
             ''')
+            try:
+                cursor.execute("SHOW COLUMNS FROM agent_reports LIKE 'summary'")
+                if not cursor.fetchone():
+                    cursor.execute("ALTER TABLE agent_reports ADD COLUMN summary TEXT")
+                cursor.execute("SHOW COLUMNS FROM agent_reports LIKE 'categories'")
+                if not cursor.fetchone():
+                    cursor.execute("ALTER TABLE agent_reports ADD COLUMN categories TEXT")
+            except Exception as e:
+                logger.warning(f"Failed to alter MySQL agent_reports table: {e}")
 
             # Notify Rules Table (通知订阅规则)
             cursor.execute('''
@@ -2990,15 +3006,40 @@ install_path: ""
             logger.error(f"Failed to add admin log: {e}")
             return False
 
-    def save_agent_report(self, report_date, title, content, status='normal'):
-        """保存巡检日报：写入 SQLite（本地缓存）+ MySQL（云端权威，若可用）。"""
+    @staticmethod
+    def _decode_report_categories(value):
+        """把 agent_reports.categories 里的 JSON 文本解成列表。"""
+        if isinstance(value, list):
+            return value
+        if not value:
+            return []
+        try:
+            data = json.loads(value)
+        except Exception:
+            return []
+        return data if isinstance(data, list) else []
+
+    def save_agent_report(self, report_date, title, content, status='normal',
+                          summary='', categories=None):
+        """保存巡检日报：写入 SQLite（本地缓存）+ MySQL（云端权威，若可用）。
+
+        summary：一句话结论（放在严重/告警标签旁边）；categories：五类指标分级列表。
+        """
         try:
             timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            summary = str(summary or '')
+            if isinstance(categories, str):
+                categories_json = categories
+            else:
+                categories_json = json.dumps(categories or [], ensure_ascii=False)
             # 1. SQLite 本地
             conn = sqlite3.connect(self.sqlite_path)
             cursor = conn.cursor()
-            cursor.execute("INSERT INTO agent_reports (report_date, title, content, status, created_at) VALUES (?, ?, ?, ?, ?)",
-                           (report_date, title, content, status, timestamp))
+            cursor.execute(
+                "INSERT INTO agent_reports (report_date, title, content, status, summary, categories, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (report_date, title, content, status, summary, categories_json, timestamp),
+            )
             conn.commit()
             conn.close()
             # 2. MySQL 云端（若可用）
@@ -3007,8 +3048,11 @@ install_path: ""
                 if mc:
                     try:
                         with mc.cursor() as cursor:
-                            cursor.execute("INSERT INTO agent_reports (report_date, title, content, status, created_at) VALUES (%s, %s, %s, %s, %s)",
-                                           (report_date, title, content, status, timestamp))
+                            cursor.execute(
+                                "INSERT INTO agent_reports (report_date, title, content, status, summary, categories, created_at) "
+                                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                                (report_date, title, content, status, summary, categories_json, timestamp),
+                            )
                         mc.commit()
                     except Exception as e:
                         logger.error(f"Failed to save agent report to MySQL: {e}")
@@ -3026,7 +3070,9 @@ install_path: ""
             if conn:
                 try:
                     with conn.cursor() as cursor:
-                        cursor.execute("SELECT id, report_date, title, content, status, created_at FROM agent_reports ORDER BY created_at DESC LIMIT %s", (limit,))
+                        cursor.execute(
+                            "SELECT id, report_date, title, content, status, summary, categories, created_at "
+                            "FROM agent_reports ORDER BY created_at DESC LIMIT %s", (limit,))
                         rows = cursor.fetchall()
                         result = []
                         for row in rows:
@@ -3036,6 +3082,8 @@ install_path: ""
                                 'title': row.get('title'),
                                 'content': row.get('content') or '',
                                 'status': row.get('status') or 'normal',
+                                'summary': row.get('summary') or '',
+                                'categories': self._decode_report_categories(row.get('categories')),
                                 'created_at': str(row.get('created_at')) if row.get('created_at') else None,
                             })
                         return result
@@ -3048,9 +3096,18 @@ install_path: ""
             conn = sqlite3.connect(self.sqlite_path)
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            cursor.execute("SELECT id, report_date, title, content, status, created_at FROM agent_reports ORDER BY created_at DESC LIMIT ?", (limit,))
+            cursor.execute(
+                "SELECT id, report_date, title, content, status, summary, categories, created_at "
+                "FROM agent_reports ORDER BY created_at DESC LIMIT ?", (limit,))
             rows = cursor.fetchall()
-            result = [dict(r) for r in rows]
+            result = []
+            for r in rows:
+                item = dict(r)
+                item['content'] = item.get('content') or ''
+                item['status'] = item.get('status') or 'normal'
+                item['summary'] = item.get('summary') or ''
+                item['categories'] = self._decode_report_categories(item.get('categories'))
+                result.append(item)
             conn.close()
             return result
         except Exception as e:
@@ -3064,7 +3121,9 @@ install_path: ""
             if conn:
                 try:
                     with conn.cursor() as cursor:
-                        cursor.execute("SELECT id, report_date, title, content, status, created_at FROM agent_reports WHERE id = %s", (report_id,))
+                        cursor.execute(
+                            "SELECT id, report_date, title, content, status, summary, categories, created_at "
+                            "FROM agent_reports WHERE id = %s", (report_id,))
                         row = cursor.fetchone()
                         if row:
                             return {
@@ -3073,6 +3132,8 @@ install_path: ""
                                 'title': row.get('title'),
                                 'content': row.get('content') or '',
                                 'status': row.get('status') or 'normal',
+                                'summary': row.get('summary') or '',
+                                'categories': self._decode_report_categories(row.get('categories')),
                                 'created_at': str(row.get('created_at')) if row.get('created_at') else None,
                             }
                 except Exception as e:
@@ -3084,10 +3145,19 @@ install_path: ""
             conn = sqlite3.connect(self.sqlite_path)
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            cursor.execute("SELECT id, report_date, title, content, status, created_at FROM agent_reports WHERE id = ?", (report_id,))
+            cursor.execute(
+                "SELECT id, report_date, title, content, status, summary, categories, created_at "
+                "FROM agent_reports WHERE id = ?", (report_id,))
             row = cursor.fetchone()
             conn.close()
-            return dict(row) if row else None
+            if not row:
+                return None
+            item = dict(row)
+            item['content'] = item.get('content') or ''
+            item['status'] = item.get('status') or 'normal'
+            item['summary'] = item.get('summary') or ''
+            item['categories'] = self._decode_report_categories(item.get('categories'))
+            return item
         except Exception as e:
             logger.error(f"Failed to fetch agent report from SQLite: {e}")
             return None
@@ -3378,7 +3448,8 @@ install_path: ""
             logger.error(f"Failed to get access records: {e}")
             return []
 
-    def get_system_logs(self, limit=100, offset=0, device_id=""):
+    def get_system_logs(self, limit=100, offset=0, device_id="", start_date=None, end_date=None, level=""):
+        """查询系统日志。start_date/end_date 为 'YYYY-MM-DD HH:MM:SS'，level 可精确过滤（如 ERROR）。"""
         # First try to fetch from MySQL if configured
         if pymysql:
             conn = self.get_mysql_connection()
@@ -3390,6 +3461,15 @@ install_path: ""
                         if device_id:
                             query += " AND device_id = %s"
                             params.append(device_id)
+                        if start_date:
+                            query += " AND timestamp >= %s"
+                            params.append(start_date)
+                        if end_date:
+                            query += " AND timestamp <= %s"
+                            params.append(end_date)
+                        if level:
+                            query += " AND UPPER(level) = %s"
+                            params.append(str(level).upper())
                         query += " ORDER BY timestamp DESC LIMIT %s OFFSET %s"
                         params.extend([limit, offset])
                         
@@ -3423,6 +3503,15 @@ install_path: ""
             if device_id:
                 query += " AND device_id = ?"
                 params.append(device_id)
+            if start_date:
+                query += " AND timestamp >= ?"
+                params.append(start_date)
+            if end_date:
+                query += " AND timestamp <= ?"
+                params.append(end_date)
+            if level:
+                query += " AND UPPER(level) = ?"
+                params.append(str(level).upper())
             query += " ORDER BY timestamp DESC LIMIT ? OFFSET ?"
             params.extend([limit, offset])
             
