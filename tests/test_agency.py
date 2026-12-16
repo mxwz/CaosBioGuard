@@ -247,6 +247,51 @@ def test_generic_agent_uses_loop_when_provider(service, monkeypatch):
     assert result['output'] == '设备正常'
 
 
+def test_agency_async_run_can_be_cancelled(service, monkeypatch):
+    import threading
+    import time
+
+    started = threading.Event()
+
+    def fake_execute(definition, goal, args, trigger, confirmed, intent):
+        started.set()
+        event = definition.get('_cancel_event')
+        event.wait(5)
+        if event.is_set():
+            return {'status': 'cancelled', 'summary': '已手动停止', 'output': ''}
+        return {'status': 'ok', 'summary': '完成', 'output': 'ok'}
+
+    monkeypatch.setattr(service, '_execute', fake_execute)
+    app = Flask(__name__)
+    app.register_blueprint(create_agency_blueprint(service))
+    client = app.test_client()
+
+    started_res = client.post('/api/agents/device_agent/run', json={
+        'goal': '检查设备', 'async_mode': True,
+    }).get_json()
+    assert started_res['status'] == 'running'
+    run_id = started_res['run_id']
+    assert started.wait(3)
+    assert service.is_run_active(run_id)
+
+    running = client.get(f'/api/agents/runs/{run_id}').get_json()['run']
+    assert running['status'] == 'running'
+
+    cancelled = client.post(f'/api/agents/runs/{run_id}/cancel', json={}).get_json()
+    assert cancelled['status'] == 'ok'
+    assert cancelled['cancelled'] is True
+
+    deadline = time.time() + 3
+    final = {}
+    while time.time() < deadline:
+        final = client.get(f'/api/agents/runs/{run_id}').get_json()['run']
+        if final.get('status') != 'running':
+            break
+        time.sleep(0.05)
+    assert final['status'] == 'cancelled'
+    assert not service.is_run_active(run_id)
+
+
 def test_loop_config_defaults_and_clamps(service):
     agent = service.store.get_agent('device_agent')
     config = service._loop_config(agent)

@@ -72,8 +72,12 @@ class AgentLoop:
                  tool_result_chars: int = TOOL_RESULT_LIMIT,
                  tool_compact_chars: int = TOOL_COMPACT_LIMIT,
                  trace_chars: int = TRACE_LIMIT,
-                 client: Any = None):
+                 client: Any = None,
+                 cancel_event: Any = None,
+                 on_open: Any = None):
         self.runner = runner
+        self.cancel_event = cancel_event
+        self.on_open = on_open
         self.provider = dict(provider or {})
         self.max_rounds = max(1, int(max_rounds or DEFAULT_MAX_ROUNDS))
         self.max_tool_calls = max(1, int(max_tool_calls or DEFAULT_MAX_TOOL_CALLS))
@@ -134,6 +138,8 @@ class AgentLoop:
         rounds_used = 0
 
         for round_no in range(1, self.max_rounds + 1):
+            if self._cancelled():
+                return self._cancelled_result(texts, trace, rounds_used, total_calls)
             if time.monotonic() >= deadline:
                 return self._finish(
                     texts, trace, rounds_used, total_calls,
@@ -145,8 +151,11 @@ class AgentLoop:
             round_usage: Dict[str, Any] = {}
             round_citations: List[Dict[str, str]] = []
             self._compact(messages)
+            stream = self._open_stream(system_prompt, messages, specs)
             try:
-                for event in self.client.stream_chat(system_prompt, messages, specs):
+                for event in stream:
+                    if self._cancelled():
+                        break
                     kind = event.get('type')
                     if kind == 'text':
                         round_text.append(event.get('text') or '')
@@ -159,9 +168,26 @@ class AgentLoop:
                     elif kind == 'usage':
                         round_usage = event.get('usage') or {}
             except ProviderError as exc:
+                if self._cancelled():
+                    return self._cancelled_result(
+                        texts, trace, rounds_used, total_calls, round_text,
+                    )
                 return self._error(str(exc), texts, trace, rounds_used, total_calls, exc.detail)
             except Exception as exc:  # 网络/解析异常兜底
+                if self._cancelled():
+                    return self._cancelled_result(
+                        texts, trace, rounds_used, total_calls, round_text,
+                    )
                 return self._error(f'调用模型时出错：{exc}', texts, trace, rounds_used, total_calls)
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            if self._cancelled():
+                return self._cancelled_result(
+                    texts, trace, rounds_used, total_calls, round_text,
+                )
 
             self._record_usage(round_usage, run_id, agent_id)
             if round_text:
@@ -181,6 +207,8 @@ class AgentLoop:
             })
 
             for call in calls:
+                if self._cancelled():
+                    return self._cancelled_result(texts, trace, rounds_used, total_calls)
                 if time.monotonic() >= deadline:
                     return self._finish(
                         texts, trace, rounds_used, total_calls,
@@ -224,6 +252,8 @@ class AgentLoop:
                     'content': _tool_content(result, self.tool_result_chars),
                 })
 
+        if self._cancelled():
+            return self._cancelled_result(texts, trace, rounds_used, total_calls)
         return self._finish(
             texts, trace, rounds_used, total_calls,
             note=f'已达到 {self.max_rounds} 轮思考上限，先给出当前结果；需要继续可以再追问。',
@@ -232,6 +262,39 @@ class AgentLoop:
     # ------------------------------------------------------------------
     # 结果拼装
     # ------------------------------------------------------------------
+    def _cancelled(self) -> bool:
+        return self.cancel_event is not None and self.cancel_event.is_set()
+
+    def _open_stream(self, system_prompt: str, messages: List[Dict[str, Any]],
+                     specs: List[Dict[str, Any]]) -> Any:
+        kwargs: Dict[str, Any] = {}
+        try:
+            params = inspect.signature(self.client.stream_chat).parameters
+            if 'cancel_event' in params:
+                kwargs['cancel_event'] = self.cancel_event
+            if 'on_open' in params:
+                kwargs['on_open'] = self.on_open
+        except (TypeError, ValueError):
+            kwargs = {}
+        return self.client.stream_chat(system_prompt, messages, specs, **kwargs)
+
+    def _cancelled_result(self, texts: List[str], trace: List[str], rounds: int, calls: int,
+                          round_text: Optional[List[str]] = None) -> Dict[str, Any]:
+        parts = list(texts)
+        if round_text:
+            piece = ''.join(round_text).strip()
+            if piece:
+                parts.append(piece)
+        content = '\n\n'.join([text for text in parts if text]).strip()
+        if not content:
+            content = '（任务已被手动停止，尚未生成内容。）'
+        content = self._with_trace(content, trace)
+        return {
+            'status': 'cancelled',
+            'summary': '已手动停止',
+            'output': content,
+            'data': {'rounds': rounds, 'tool_calls': calls, 'trace': trace, 'cancelled': True},
+        }
     def _call_runner(self, name: str, arguments: Dict[str, Any], confirmed: bool,
                      actor: str, run_id: str, agent_id: str) -> Dict[str, Any]:
         extras = {'source': 'agent', 'run_id': run_id, 'agent_id': agent_id}

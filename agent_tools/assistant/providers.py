@@ -434,8 +434,15 @@ class ProviderClient:
 
     # ------------------------------------------------------------------
     def stream_chat(self, system_prompt: str, messages: List[Dict[str, Any]],
-                    tools: Optional[List[Dict[str, Any]]] = None) -> Iterable[Dict[str, Any]]:
-        """流式调用，产出与厂商无关的事件。"""
+                    tools: Optional[List[Dict[str, Any]]] = None,
+                    cancel_event=None, on_open=None) -> Iterable[Dict[str, Any]]:
+        """流式调用，产出与厂商无关的事件。
+
+        ``cancel_event`` 为 ``threading.Event``，置位后立即停止消费流；
+        ``on_open(response)`` 在拿到响应对象时回调，方便调用方在取消时关闭底层连接。
+        """
+        if cancel_event is not None and cancel_event.is_set():
+            return
         url = resolve_endpoint(self.base_url, self.kind)
         payload = self._payload(system_prompt, messages, tools, stream=True)
         try:
@@ -445,28 +452,46 @@ class ProviderClient:
         except requests.RequestException as exc:
             raise ProviderError(f'无法连接模型服务：{exc}') from exc
 
-        if response.status_code >= 400:
-            body = ''
+        if on_open is not None:
             try:
-                body = response.text
+                on_open(response)
             except Exception:
                 pass
-            raise _friendly_http_error(response.status_code, body)
-
-        content_type = (response.headers.get('Content-Type') or '').lower()
-        if 'text/event-stream' not in content_type:
-            # 部分网关忽略 stream 参数，直接回整包 JSON
+        if cancel_event is not None and cancel_event.is_set():
             try:
-                data = response.json()
-            except ValueError as exc:
-                raise ProviderError('模型返回了无法解析的响应') from exc
-            yield from self._consume_full(data)
+                response.close()
+            except Exception:
+                pass
             return
 
-        if self.kind == 'anthropic':
-            yield from self._stream_anthropic(response)
-        else:
-            yield from self._stream_openai(response)
+        try:
+            if response.status_code >= 400:
+                body = ''
+                try:
+                    body = response.text
+                except Exception:
+                    pass
+                raise _friendly_http_error(response.status_code, body)
+
+            content_type = (response.headers.get('Content-Type') or '').lower()
+            if 'text/event-stream' not in content_type:
+                # 部分网关忽略 stream 参数，直接回整包 JSON
+                try:
+                    data = response.json()
+                except ValueError as exc:
+                    raise ProviderError('模型返回了无法解析的响应') from exc
+                yield from self._consume_full(data)
+                return
+
+            if self.kind == 'anthropic':
+                yield from self._stream_anthropic(response)
+            else:
+                yield from self._stream_openai(response)
+        finally:
+            try:
+                response.close()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     def _stream_openai(self, response) -> Iterable[Dict[str, Any]]:

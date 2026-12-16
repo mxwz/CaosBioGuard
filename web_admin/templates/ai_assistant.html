@@ -52,6 +52,10 @@
                 <button type="button" class="rail-new" id="newConversation">
                     <i class="fas fa-plus"></i>新建对话
                 </button>
+                <div class="rail-search">
+                    <i class="fas fa-magnifying-glass"></i>
+                    <input type="search" id="convSearch" placeholder="搜索会话…" autocomplete="off">
+                </div>
                 <div class="rail-list" id="conversationList">
                     <div class="rail-empty">正在加载会话…</div>
                 </div>
@@ -64,6 +68,19 @@
             </aside>
 
             <div class="chat-main">
+                <div class="chat-head">
+                    <div class="chat-head-title">
+                        <strong id="chatTitle">新对话</strong>
+                        <span id="chatSub">选择模型后开始对话</span>
+                    </div>
+                    <div class="chat-head-actions">
+                        <button type="button" class="chat-head-btn" id="contextBtn" title="查看与管理当前会话上下文">
+                            <i class="fas fa-layer-group"></i>
+                            <span>上下文</span>
+                            <em id="ctxBadge">—</em>
+                        </button>
+                    </div>
+                </div>
                 <div class="chat-stream" id="chatStream">
                     <div class="chat-empty" id="chatEmpty">
                         <div class="empty-orb"><i class="fas fa-robot"></i></div>
@@ -90,7 +107,7 @@
                                 <i class="fas fa-paperclip"></i>
                             </button>
                             <select class="model-select" id="modelSelect" title="选择模型"></select>
-                            <button type="submit" class="send-btn" id="sendBtn" title="发送" disabled>
+                            <button type="submit" class="send-btn is-idle" id="sendBtn" title="输入内容后发送">
                                 <i class="fas fa-paper-plane"></i>
                             </button>
                         </div>
@@ -104,6 +121,37 @@
             </div>
         </div>
     </section>
+
+    <!-- 上下文管理弹窗 -->
+    <div class="ctx-modal" id="contextModal" hidden>
+        <div class="ctx-backdrop" data-close="1"></div>
+        <div class="ctx-dialog" role="dialog" aria-modal="true" aria-labelledby="ctxTitle">
+            <div class="ctx-head">
+                <div>
+                    <strong id="ctxTitle">上下文管理</strong>
+                    <small>管理带进模型的历史窗口；被裁剪的消息仍保留在会话里</small>
+                </div>
+                <button type="button" class="ctx-close" id="ctxClose" aria-label="关闭">
+                    <i class="fas fa-xmark"></i>
+                </button>
+            </div>
+            <div class="ctx-stats" id="ctxStats"></div>
+            <div class="ctx-body" id="ctxList">
+                <div class="ctx-empty">正在加载…</div>
+            </div>
+            <div class="ctx-foot">
+                <span class="ctx-tip"><i class="fas fa-circle-info"></i>删除或清空后不可恢复</span>
+                <div class="ctx-foot-actions">
+                    <button type="button" class="btn btn-ghost btn-sm" id="ctxRefresh">
+                        <i class="fas fa-rotate"></i>刷新
+                    </button>
+                    <button type="button" class="btn btn-danger btn-sm" id="ctxClear">
+                        <i class="fas fa-broom"></i>清空上下文
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
 
     <!-- Dify 实例 -->
     <section class="agent-panel" id="panelDify" data-panel="dify" hidden>

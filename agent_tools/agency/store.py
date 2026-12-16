@@ -363,6 +363,16 @@ class AgencyStore:
         data['input'] = _loads(data.get('input'), {})
         return data
 
+    def update_run_input(self, run_id: str, patch: Dict[str, Any]) -> None:
+        """把运行中产生的补充信息（如待确认操作）写回 input 字段。"""
+        run = self.get_run(run_id)
+        if run is None:
+            return
+        data = dict(run.get('input') or {})
+        data.update(patch or {})
+        with self._connect() as conn:
+            conn.execute('UPDATE agent_runs SET input = ? WHERE id = ?', (_dumps(data), run_id))
+
     def last_run(self, agent_id: str) -> Optional[Dict[str, Any]]:
         runs = self.list_runs(agent_id, limit=1, include_output=False)
         return runs[0] if runs else None

@@ -508,6 +508,12 @@
     border-color: rgba(255, 200, 87, 0.22);
 }
 
+.run-status.cancelled {
+    color: var(--text-dim);
+    background: rgba(255, 255, 255, 0.06);
+    border-color: var(--border-strong);
+}
+
 /* 弹窗 ------------------------------------------------------------------ */
 .agent-center + .modal .modal-content,
 .modal .modal-content {

@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
+import threading
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set
 
 from agent_tools.runtime import effective_value, normalize_runtime
@@ -60,6 +62,75 @@ class ChatService:
         self.context_provider = context_provider or (lambda: {})
         # 由 Agent 中心注入，返回管理员保存的全局运行参数；单独使用助手时回退默认值。
         self.limits_provider = limits_provider or (lambda: {})
+        # 正在进行的回答：message_id -> {'event', 'conversation_id', 'closers'}
+        self._cancel_lock = threading.Lock()
+        self._active: Dict[str, Dict[str, Any]] = {}
+
+    # ------------------------------------------------------------------
+    # 运行中回答的取消控制
+    # ------------------------------------------------------------------
+    def _begin_active(self, message_id: str, conversation_id: str) -> threading.Event:
+        event = threading.Event()
+        with self._cancel_lock:
+            self._active[message_id] = {
+                'event': event, 'conversation_id': conversation_id, 'closers': [],
+            }
+        return event
+
+    def _end_active(self, message_id: str) -> None:
+        with self._cancel_lock:
+            self._active.pop(message_id, None)
+
+    def _register_closer(self, message_id: str, closer) -> None:
+        """登记底层响应关闭函数；若已请求取消则立刻关闭连接。"""
+        with self._cancel_lock:
+            entry = self._active.get(message_id)
+            if entry is None:
+                return
+            entry['closers'].append(closer)
+            already = entry['event'].is_set()
+        if already:
+            try:
+                closer()
+            except Exception:
+                pass
+
+    def cancel(self, message_id: str = '', conversation_id: str = '') -> bool:
+        """请求中断正在生成的回答；返回是否命中了一个活跃回答。"""
+        targets: List[Dict[str, Any]] = []
+        with self._cancel_lock:
+            if message_id:
+                entry = self._active.get(message_id)
+                if entry is not None:
+                    targets.append(entry)
+            elif conversation_id:
+                targets = [
+                    entry for entry in self._active.values()
+                    if entry.get('conversation_id') == conversation_id
+                ]
+        for entry in targets:
+            entry['event'].set()
+            for closer in list(entry.get('closers') or []):
+                try:
+                    closer()
+                except Exception:
+                    pass
+        if targets:
+            return True
+        # 进程重启或连接已断开时，活跃表里可能已经没有记录；把残留的 streaming 消息收尾
+        if message_id:
+            row = self.store.get_message(message_id)
+            if row is not None and (row.get('meta') or {}).get('status') in ('streaming', 'running'):
+                meta = dict(row.get('meta') or {})
+                meta['status'] = 'interrupted'
+                meta['interrupted_reason'] = 'cancelled'
+                self.store.update_message(message_id, meta=meta)
+                return True
+        return False
+
+    def active_message_ids(self) -> List[str]:
+        with self._cancel_lock:
+            return list(self._active.keys())
 
     def _runtime(self) -> Dict[str, Any]:
         try:
@@ -125,27 +196,32 @@ class ChatService:
         working = self._history(conversation_id, before_message_id=user_message['id'])
         working.append(self._user_message(content, attachments_meta, include_images=True))
 
-        yield {
-            'type': 'meta',
-            'conversation_id': conversation_id,
-            'message_id': assistant_message['id'],
-            'provider': {'id': provider['id'], 'name': provider['name']},
-            'model': model,
-        }
-        yield from self._rounds(
-            conversation=conversation,
-            provider=provider,
-            model=model,
-            working=working,
-            assistant_message=assistant_message,
-            actor=actor,
-            attachments=uploads,
-            preconfirmed=set(),
-            initial_texts=[],
-            all_calls=[],
-            all_results=[],
-            initial_usage={},
-        )
+        cancel_event = self._begin_active(assistant_message['id'], conversation_id)
+        try:
+            yield {
+                'type': 'meta',
+                'conversation_id': conversation_id,
+                'message_id': assistant_message['id'],
+                'provider': {'id': provider['id'], 'name': provider['name']},
+                'model': model,
+            }
+            yield from self._rounds(
+                conversation=conversation,
+                provider=provider,
+                model=model,
+                working=working,
+                assistant_message=assistant_message,
+                actor=actor,
+                attachments=uploads,
+                preconfirmed=set(),
+                initial_texts=[],
+                all_calls=[],
+                all_results=[],
+                initial_usage={},
+                cancel_event=cancel_event,
+            )
+        finally:
+            self._end_active(assistant_message['id'])
 
     def resume_turn(self, conversation_id: str, message_id: str, approve: bool,
                     actor: str = 'admin') -> Iterator[Dict[str, Any]]:
@@ -181,77 +257,145 @@ class ChatService:
                 'content': result.get('content') or '',
             })
 
-        yield {
-            'type': 'meta',
-            'conversation_id': conversation_id,
-            'message_id': message_id,
-            'provider': {'id': provider['id'], 'name': provider['name']},
-            'model': model,
-            'resume': True,
-        }
-
-        executed: List[Dict[str, Any]] = []
-        for call in pending:
-            entry = self.runner.entry(call.get('name') or '')
-            arguments = self._parse_args(call.get('arguments'))
-            if approve:
-                yield {'type': 'tool_start', 'name': call.get('name'),
-                       'label': (entry or {}).get('display_name') or call.get('name'),
-                       'arguments': arguments}
-                result = self.runner.call(
-                    call.get('name'), arguments, confirmed=True, actor=actor,
-                    source='assistant', conversation_id=conversation_id,
-                )
-                yield {
-                    'type': 'tool', 'name': call.get('name'),
-                    'label': (entry or {}).get('display_name') or call.get('name'),
-                    'status': result.get('status'),
-                    'preview': self._preview(result),
-                    'error': result.get('error') or '',
-                    'duration_ms': result.get('duration_ms') or 0,
-                }
-                content = self._tool_content(result)
-                status = result.get('status') or 'error'
-            else:
-                content = json.dumps({'ok': False, 'error': '用户拒绝了该操作，未执行'}, ensure_ascii=False)
-                status = 'rejected'
-                yield {'type': 'tool', 'name': call.get('name'),
-                       'label': (entry or {}).get('display_name') or call.get('name'),
-                       'status': 'rejected', 'preview': '用户拒绝，未执行', 'error': '', 'duration_ms': 0}
-            record = {
-                'id': call.get('id') or '',
-                'name': call.get('name') or '',
-                'content': content,
-                'status': status,
-                'preview': self._preview({'status': status, 'result': content}),
+        cancel_event = self._begin_active(message_id, conversation_id)
+        try:
+            yield {
+                'type': 'meta',
+                'conversation_id': conversation_id,
+                'message_id': message_id,
+                'provider': {'id': provider['id'], 'name': provider['name']},
+                'model': model,
+                'resume': True,
             }
-            executed.append(record)
-            working.append({
-                'role': 'tool',
-                'tool_call_id': record['id'],
-                'name': record['name'],
-                'content': content,
-            })
 
-        all_results.extend(executed)
-        updated_meta = dict(meta)
-        updated_meta.update({'pending': [], 'tool_results': all_results, 'status': 'running'})
-        self.store.update_message(message_id, meta=updated_meta)
+            executed: List[Dict[str, Any]] = []
+            for call in pending:
+                entry = self.runner.entry(call.get('name') or '')
+                arguments = self._parse_args(call.get('arguments'))
+                if approve:
+                    yield {'type': 'tool_start', 'name': call.get('name'),
+                           'label': (entry or {}).get('display_name') or call.get('name'),
+                           'arguments': arguments}
+                    result = self.runner.call(
+                        call.get('name'), arguments, confirmed=True, actor=actor,
+                        source='assistant', conversation_id=conversation_id,
+                    )
+                    yield {
+                        'type': 'tool', 'name': call.get('name'),
+                        'label': (entry or {}).get('display_name') or call.get('name'),
+                        'status': result.get('status'),
+                        'preview': self._preview(result),
+                        'error': result.get('error') or '',
+                        'duration_ms': result.get('duration_ms') or 0,
+                    }
+                    content = self._tool_content(result)
+                    status = result.get('status') or 'error'
+                else:
+                    content = json.dumps({'ok': False, 'error': '用户拒绝了该操作，未执行'}, ensure_ascii=False)
+                    status = 'rejected'
+                    yield {'type': 'tool', 'name': call.get('name'),
+                           'label': (entry or {}).get('display_name') or call.get('name'),
+                           'status': 'rejected', 'preview': '用户拒绝，未执行', 'error': '', 'duration_ms': 0}
+                record = {
+                    'id': call.get('id') or '',
+                    'name': call.get('name') or '',
+                    'content': content,
+                    'status': status,
+                    'preview': self._preview({'status': status, 'result': content}),
+                }
+                executed.append(record)
+                working.append({
+                    'role': 'tool',
+                    'tool_call_id': record['id'],
+                    'name': record['name'],
+                    'content': content,
+                })
 
-        yield from self._rounds(
-            conversation=conversation,
-            provider=provider,
-            model=model,
-            working=working,
-            assistant_message={**message, 'meta': updated_meta},
-            actor=actor,
-            attachments=[],
-            preconfirmed={call.get('id') for call in pending},
-            initial_texts=[message.get('content')] if message.get('content') else [],
-            all_calls=list(meta.get('tool_calls') or []),
-            all_results=all_results,
-            initial_usage=dict(meta.get('usage') or {}),
-        )
+            all_results.extend(executed)
+            updated_meta = dict(meta)
+            updated_meta.update({'pending': [], 'tool_results': all_results, 'status': 'running'})
+            self.store.update_message(message_id, meta=updated_meta)
+
+            yield from self._rounds(
+                conversation=conversation,
+                provider=provider,
+                model=model,
+                working=working,
+                assistant_message={**message, 'meta': updated_meta},
+                actor=actor,
+                attachments=[],
+                preconfirmed={call.get('id') for call in pending},
+                initial_texts=[message.get('content')] if message.get('content') else [],
+                all_calls=list(meta.get('tool_calls') or []),
+                all_results=all_results,
+                initial_usage=dict(meta.get('usage') or {}),
+                cancel_event=cancel_event,
+            )
+        finally:
+            self._end_active(message_id)
+
+    def continue_turn(self, conversation_id: str, message_id: str,
+                      actor: str = 'admin') -> Iterator[Dict[str, Any]]:
+        """在被中断或失败的回答之后续写剩余内容（沿用同一条 assistant 消息）。"""
+        message = self.store.get_message(message_id)
+        if message is None or message.get('conversation_id') != conversation_id or message.get('role') != 'assistant':
+            yield {'type': 'error', 'message': '找不到要续写的回答', 'code': 'not_found'}
+            return
+        meta = dict(message.get('meta') or {})
+        if meta.get('pending'):
+            yield {'type': 'error', 'message': '这条消息正在等待高风险操作确认，请先批准或拒绝', 'code': 'has_pending'}
+            return
+        if meta.get('status') not in ('interrupted', 'error'):
+            yield {'type': 'error', 'message': '只有被中断或生成失败的回复可以继续', 'code': 'not_interrupted'}
+            return
+
+        conversation = self.store.get_conversation(conversation_id) or {}
+        provider = self._resolve_provider(meta.get('provider_id') or conversation.get('provider_id'))
+        if provider is None:
+            yield {'type': 'error', 'message': '模型提供商已不可用，请到「模型设置」检查', 'code': 'no_provider'}
+            return
+        model = meta.get('model') or provider.get('model')
+
+        working = self._history(conversation_id, before_message_id=message_id, include_images=True)
+        partial = (message.get('content') or '').strip()
+        if partial:
+            working.append({'role': 'assistant', 'content': partial})
+        working.append({
+            'role': 'user',
+            'content': '（系统续写提示）上一次回答被中断了。请紧接着上文从断点继续输出剩余内容，'
+                       '不要重复已经输出过的部分，也不要解释你被中断这件事；直接给出续写内容。',
+        })
+
+        cancel_event = self._begin_active(message_id, conversation_id)
+        try:
+            updated_meta = dict(meta)
+            updated_meta.update({'status': 'streaming', 'error': '', 'interrupted_reason': ''})
+            self.store.update_message(message_id, meta=updated_meta)
+            yield {
+                'type': 'meta',
+                'conversation_id': conversation_id,
+                'message_id': message_id,
+                'provider': {'id': provider['id'], 'name': provider['name']},
+                'model': model,
+                'continued': True,
+            }
+            yield from self._rounds(
+                conversation=conversation,
+                provider=provider,
+                model=model,
+                working=working,
+                assistant_message={**message, 'meta': updated_meta},
+                actor=actor,
+                attachments=[],
+                preconfirmed={call.get('id') for call in (meta.get('tool_calls') or [])},
+                initial_texts=[message.get('content') or ''] if partial else [],
+                all_calls=list(meta.get('tool_calls') or []),
+                all_results=list(meta.get('tool_results') or []),
+                initial_usage=dict(meta.get('usage') or {}),
+                cancel_event=cancel_event,
+            )
+        finally:
+            self._end_active(message_id)
 
     # ------------------------------------------------------------------
     # 核心循环
@@ -260,7 +404,8 @@ class ChatService:
                 working: List[Dict[str, Any]], assistant_message: Dict[str, Any], actor: str,
                 attachments: List[Dict[str, Any]], preconfirmed: Set[str],
                 initial_texts: List[str], all_calls: List[Dict[str, Any]],
-                all_results: List[Dict[str, Any]], initial_usage: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+                all_results: List[Dict[str, Any]], initial_usage: Dict[str, Any],
+                cancel_event: Optional[threading.Event] = None) -> Iterator[Dict[str, Any]]:
         message_id = assistant_message['id']
         conversation_id = conversation['id']
         client = ProviderClient({**provider, 'model': model})
@@ -268,151 +413,268 @@ class ChatService:
         texts: List[str] = [t for t in initial_texts if t]
         usage: Dict[str, Any] = dict(initial_usage)
         meta = dict(assistant_message.get('meta') or {})
+        round_text: List[str] = []
+        finished = False
+
+        def cancelled() -> bool:
+            return cancel_event is not None and cancel_event.is_set()
 
         max_rounds = self._limit('chat_max_rounds')
-        for _round in range(max_rounds):
-            round_text: List[str] = []
-            calls: List[Dict[str, Any]] = []
-            round_usage: Dict[str, Any] = {}
-            round_citations: List[Dict[str, str]] = []
-            try:
-                for event in client.stream_chat(system_prompt, working, self.runner.specs()):
-                    kind = event.get('type')
-                    if kind == 'text':
-                        round_text.append(event.get('text') or '')
-                        yield {'type': 'delta', 'text': event.get('text') or ''}
-                    elif kind == 'tool_calls':
-                        calls = event.get('calls') or []
-                    elif kind == 'citations':
-                        round_citations = event.get('citations') or []
-                    elif kind == 'usage':
-                        round_usage = event.get('usage') or {}
-                        usage = round_usage or usage
-            except ProviderError as exc:
-                text = '\n\n'.join([t for t in texts + round_text if t]).strip()
-                meta.update({
-                    'status': 'error', 'error': str(exc), 'tool_calls': all_calls,
-                    'tool_results': all_results, 'usage': usage, 'pending': [],
-                })
-                self.store.update_message(message_id, content=text, meta=meta)
-                yield {'type': 'error', 'message': str(exc), 'detail': exc.detail,
-                       'message_id': message_id}
-                return
-            except Exception as exc:  # 网络/解析异常兜底
-                text = '\n\n'.join([t for t in texts + round_text if t]).strip()
-                meta.update({
-                    'status': 'error', 'error': str(exc), 'tool_calls': all_calls,
-                    'tool_results': all_results, 'usage': usage, 'pending': [],
-                })
-                self.store.update_message(message_id, content=text, meta=meta)
-                yield {'type': 'error', 'message': f'调用模型时出错：{exc}', 'message_id': message_id}
-                return
+        try:
+            for _round in range(max_rounds):
+                if cancelled():
+                    finished = True
+                    yield self._persist_interrupted(
+                        message_id, conversation_id, provider, model, meta,
+                        texts, [], all_calls, all_results, usage,
+                    )
+                    return
+                round_text = []
+                calls: List[Dict[str, Any]] = []
+                round_usage: Dict[str, Any] = {}
+                round_citations: List[Dict[str, str]] = []
+                try:
+                    params = inspect.signature(client.stream_chat).parameters
+                except (TypeError, ValueError):
+                    params = {}
+                stream_kwargs: Dict[str, Any] = {}
+                if 'cancel_event' in params:
+                    stream_kwargs['cancel_event'] = cancel_event
+                if 'on_open' in params:
+                    stream_kwargs['on_open'] = lambda response: self._register_closer(
+                        message_id, response.close)
+                stream = client.stream_chat(
+                    system_prompt, working, self.runner.specs(), **stream_kwargs)
+                try:
+                    for event in stream:
+                        if cancelled():
+                            break
+                        kind = event.get('type')
+                        if kind == 'text':
+                            round_text.append(event.get('text') or '')
+                            yield {'type': 'delta', 'text': event.get('text') or ''}
+                        elif kind == 'tool_calls':
+                            calls = event.get('calls') or []
+                        elif kind == 'citations':
+                            round_citations = event.get('citations') or []
+                        elif kind == 'usage':
+                            round_usage = event.get('usage') or {}
+                            usage = round_usage or usage
+                except ProviderError as exc:
+                    if cancelled():
+                        finished = True
+                        yield self._persist_interrupted(
+                            message_id, conversation_id, provider, model, meta,
+                            texts, round_text, all_calls, all_results, usage,
+                        )
+                        return
+                    finished = True
+                    text = '\n\n'.join([t for t in texts + round_text if t]).strip()
+                    meta.update({
+                        'status': 'error', 'error': str(exc), 'tool_calls': all_calls,
+                        'tool_results': all_results, 'usage': usage, 'pending': [],
+                    })
+                    self.store.update_message(message_id, content=text, meta=meta)
+                    yield {'type': 'error', 'message': str(exc), 'detail': exc.detail,
+                           'message_id': message_id}
+                    return
+                except Exception as exc:  # 网络/解析异常兜底
+                    if cancelled():
+                        finished = True
+                        yield self._persist_interrupted(
+                            message_id, conversation_id, provider, model, meta,
+                            texts, round_text, all_calls, all_results, usage,
+                        )
+                        return
+                    finished = True
+                    text = '\n\n'.join([t for t in texts + round_text if t]).strip()
+                    meta.update({
+                        'status': 'error', 'error': str(exc), 'tool_calls': all_calls,
+                        'tool_results': all_results, 'usage': usage, 'pending': [],
+                    })
+                    self.store.update_message(message_id, content=text, meta=meta)
+                    yield {'type': 'error', 'message': f'调用模型时出错：{exc}', 'message_id': message_id}
+                    return
+                finally:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
-            self._record_usage(round_usage, provider, model, conversation_id, message_id)
-            if round_text:
-                texts.append(''.join(round_text).strip())
-            if round_citations:
-                source_text = citations_markdown(round_citations)
-                if source_text:
-                    texts.append(source_text)
-                meta['citations'] = round_citations
+                if cancelled():
+                    finished = True
+                    yield self._persist_interrupted(
+                        message_id, conversation_id, provider, model, meta,
+                        texts, round_text, all_calls, all_results, usage,
+                    )
+                    return
 
-            if not calls:
-                content = self._final_text(texts, all_results)
-                meta.update({
-                    'status': 'done', 'error': '', 'tool_calls': all_calls,
-                    'tool_results': all_results, 'usage': usage, 'pending': [],
-                })
-                self.store.update_message(message_id, content=content, meta=meta)
-                self.store.touch_conversation(conversation_id, provider['id'], model)
-                title = self._maybe_title(conversation_id, content)
-                yield {
-                    'type': 'done', 'message_id': message_id, 'content': content,
-                    'html': render_markdown(content), 'usage': usage, 'title': title,
-                    'tool_calls': len(all_calls),
-                }
-                return
+                self._record_usage(round_usage, provider, model, conversation_id, message_id)
+                if round_text:
+                    texts.append(''.join(round_text).strip())
+                if round_citations:
+                    source_text = citations_markdown(round_citations)
+                    if source_text:
+                        texts.append(source_text)
+                    meta['citations'] = round_citations
 
-            executed: List[Dict[str, Any]] = []
-            pending: List[Dict[str, Any]] = []
-            for call in calls:
-                name = call.get('name') or ''
-                arguments = self._parse_args(call.get('arguments'))
-                entry = self.runner.entry(name)
-                display = (entry or {}).get('display_name') or name
-                if entry is None:
-                    result = {'status': 'error', 'error': f'未知工具：{name}'}
-                elif entry.get('requires_confirmation') and call.get('id') not in preconfirmed:
-                    pending.append({
+                if not calls:
+                    finished = True
+                    content = self._final_text(texts, all_results)
+                    meta.update({
+                        'status': 'done', 'error': '', 'tool_calls': all_calls,
+                        'tool_results': all_results, 'usage': usage, 'pending': [],
+                    })
+                    self.store.update_message(message_id, content=content, meta=meta)
+                    self.store.touch_conversation(conversation_id, provider['id'], model)
+                    title = self._maybe_title(conversation_id, content)
+                    yield {
+                        'type': 'done', 'message_id': message_id, 'content': content,
+                        'html': render_markdown(content), 'usage': usage, 'title': title,
+                        'tool_calls': len(all_calls),
+                    }
+                    return
+
+                executed: List[Dict[str, Any]] = []
+                pending: List[Dict[str, Any]] = []
+                cancelled_here = False
+                for index, call in enumerate(calls):
+                    name = call.get('name') or ''
+                    if cancelled():
+                        cancelled_here = True
+                        for rest in calls[index:]:
+                            executed.append({
+                                'id': rest.get('id') or '',
+                                'name': rest.get('name') or '',
+                                'content': json.dumps({'ok': False, 'error': '用户已中断，未执行'}, ensure_ascii=False),
+                                'status': 'cancelled',
+                                'preview': '用户已中断，未执行',
+                            })
+                        break
+                    arguments = self._parse_args(call.get('arguments'))
+                    entry = self.runner.entry(name)
+                    display = (entry or {}).get('display_name') or name
+                    if entry is None:
+                        result = {'status': 'error', 'error': f'未知工具：{name}'}
+                    elif entry.get('requires_confirmation') and call.get('id') not in preconfirmed:
+                        pending.append({
+                            'id': call.get('id') or '',
+                            'name': name,
+                            'display': display,
+                            'arguments': json.dumps(arguments, ensure_ascii=False),
+                            'hint': self._confirm_hint(name),
+                        })
+                        continue
+                    else:
+                        yield {'type': 'tool_start', 'name': name, 'label': display, 'arguments': arguments}
+                        result = self.runner.call(
+                            name, arguments, confirmed=call.get('id') in preconfirmed,
+                            actor=actor, attachments=attachments,
+                            source='assistant', conversation_id=conversation_id,
+                        )
+                        yield {
+                            'type': 'tool', 'name': name, 'label': display,
+                            'status': result.get('status'), 'preview': self._preview(result),
+                            'error': result.get('error') or '', 'duration_ms': result.get('duration_ms') or 0,
+                        }
+                    executed.append({
                         'id': call.get('id') or '',
                         'name': name,
-                        'display': display,
-                        'arguments': json.dumps(arguments, ensure_ascii=False),
-                        'hint': self._confirm_hint(name),
+                        'content': self._tool_content(result),
+                        'status': result.get('status') or 'error',
+                        'preview': self._preview(result),
                     })
-                    continue
-                else:
-                    yield {'type': 'tool_start', 'name': name, 'label': display, 'arguments': arguments}
-                    result = self.runner.call(
-                        name, arguments, confirmed=call.get('id') in preconfirmed,
-                        actor=actor, attachments=attachments,
-                        source='assistant', conversation_id=conversation_id,
+
+                all_calls.extend(calls)
+                all_results.extend(executed)
+
+                if cancelled_here or cancelled():
+                    finished = True
+                    yield self._persist_interrupted(
+                        message_id, conversation_id, provider, model, meta,
+                        texts, [], all_calls, all_results, usage,
                     )
+                    return
+
+                if pending:
+                    finished = True
+                    content = '\n\n'.join([t for t in texts if t]).strip()
+                    meta.update({
+                        'status': 'pending_confirmation', 'tool_calls': all_calls,
+                        'tool_results': all_results, 'usage': usage, 'pending': pending,
+                    })
+                    self.store.update_message(message_id, content=content, meta=meta)
+                    self.store.touch_conversation(conversation_id, provider['id'], model)
                     yield {
-                        'type': 'tool', 'name': name, 'label': display,
-                        'status': result.get('status'), 'preview': self._preview(result),
-                        'error': result.get('error') or '', 'duration_ms': result.get('duration_ms') or 0,
+                        'type': 'pending', 'message_id': message_id,
+                        'calls': pending, 'content': content,
+                        'html': render_markdown(content),
                     }
-                executed.append({
-                    'id': call.get('id') or '',
-                    'name': name,
-                    'content': self._tool_content(result),
-                    'status': result.get('status') or 'error',
-                    'preview': self._preview(result),
-                })
+                    return
 
-            all_calls.extend(calls)
-            all_results.extend(executed)
-
-            if pending:
-                content = '\n\n'.join([t for t in texts if t]).strip()
-                meta.update({
-                    'status': 'pending_confirmation', 'tool_calls': all_calls,
-                    'tool_results': all_results, 'usage': usage, 'pending': pending,
-                })
-                self.store.update_message(message_id, content=content, meta=meta)
-                self.store.touch_conversation(conversation_id, provider['id'], model)
-                yield {
-                    'type': 'pending', 'message_id': message_id,
-                    'calls': pending, 'content': content,
-                    'html': render_markdown(content),
-                }
-                return
-
-            working.append({
-                'role': 'assistant',
-                'content': ''.join(round_text).strip(),
-                'tool_calls': calls,
-            })
-            for record in executed:
                 working.append({
-                    'role': 'tool', 'tool_call_id': record['id'],
-                    'name': record['name'], 'content': record['content'],
+                    'role': 'assistant',
+                    'content': ''.join(round_text).strip(),
+                    'tool_calls': calls,
                 })
+                for record in executed:
+                    working.append({
+                        'role': 'tool', 'tool_call_id': record['id'],
+                        'name': record['name'], 'content': record['content'],
+                    })
 
-        # 超出单轮工具调用上限
-        content = self._final_text(texts, all_results)
-        note = f'（本轮思考已达 {max_rounds} 轮上限，先给出当前结果；需要继续可以再追问。）'
-        content = f'{content}\n\n{note}'.strip()
+            # 超出单轮工具调用上限
+            finished = True
+            content = self._final_text(texts, all_results)
+            note = f'（本轮思考已达 {max_rounds} 轮上限，先给出当前结果；需要继续可以再追问。）'
+            content = f'{content}\n\n{note}'.strip()
+            meta.update({
+                'status': 'done', 'tool_calls': all_calls, 'tool_results': all_results,
+                'usage': usage, 'pending': [],
+            })
+            self.store.update_message(message_id, content=content, meta=meta)
+            yield {
+                'type': 'done', 'message_id': message_id, 'content': content,
+                'html': render_markdown(content), 'usage': usage,
+                'title': self._maybe_title(conversation_id, content), 'tool_calls': len(all_calls),
+            }
+        except GeneratorExit:
+            # 浏览器断开或服务端被强制关闭：把已生成的部分落库，状态标为中断，稍后可续写
+            if not finished:
+                self._persist_interrupted(
+                    message_id, conversation_id, provider, model, meta,
+                    texts, round_text, all_calls, all_results, usage, reason='disconnected',
+                    touch=False,
+                )
+            raise
+        finally:
+            self._end_active(message_id)
+
+    def _persist_interrupted(self, message_id: str, conversation_id: str,
+                             provider: Dict[str, Any], model: str, meta: Dict[str, Any],
+                             texts: List[str], round_text: List[str],
+                             all_calls: List[Dict[str, Any]], all_results: List[Dict[str, Any]],
+                             usage: Dict[str, Any], reason: str = 'cancelled',
+                             touch: bool = True) -> Dict[str, Any]:
+        parts = list(texts)
+        if round_text:
+            piece = ''.join(round_text).strip()
+            if piece:
+                parts.append(piece)
+        content = '\n\n'.join([t for t in parts if t]).strip()
+        if not content:
+            content = '（回答已中断，尚未生成内容，可点击“继续”重新生成。）'
         meta.update({
-            'status': 'done', 'tool_calls': all_calls, 'tool_results': all_results,
+            'status': 'interrupted', 'error': '', 'interrupted_reason': reason,
+            'tool_calls': all_calls, 'tool_results': all_results,
             'usage': usage, 'pending': [],
         })
         self.store.update_message(message_id, content=content, meta=meta)
-        yield {
-            'type': 'done', 'message_id': message_id, 'content': content,
-            'html': render_markdown(content), 'usage': usage,
-            'title': self._maybe_title(conversation_id, content), 'tool_calls': len(all_calls),
+        if touch:
+            self.store.touch_conversation(conversation_id, provider['id'], model)
+        return {
+            'type': 'cancelled', 'message_id': message_id, 'content': content,
+            'html': render_markdown(content), 'reason': reason,
         }
 
     @staticmethod
@@ -427,7 +689,8 @@ class ChatService:
     # ------------------------------------------------------------------
     # 历史与附件
     # ------------------------------------------------------------------
-    def _history(self, conversation_id: str, before_message_id: str = '') -> List[Dict[str, Any]]:
+    def _history(self, conversation_id: str, before_message_id: str = '',
+                 include_images: bool = True) -> List[Dict[str, Any]]:
         rows = self.store.list_messages(conversation_id)
         messages: List[Dict[str, Any]] = []
         total_users = self._user_count(rows, before_message_id)
@@ -438,10 +701,12 @@ class ChatService:
             meta = row.get('meta') or {}
             if row['role'] == 'user':
                 user_seen += 1
-                include_images = user_seen > max(0, total_users - 2)
-                messages.append(self._user_message(
-                    row['content'], meta.get('attachments') or [], include_images=include_images,
-                ))
+                with_images = include_images and user_seen > max(0, total_users - 2)
+                item = self._user_message(
+                    row['content'], meta.get('attachments') or [], include_images=with_images,
+                )
+                item['_row_id'] = row['id']
+                messages.append(item)
             elif row['role'] == 'assistant':
                 if meta.get('pending'):
                     continue
@@ -453,7 +718,7 @@ class ChatService:
                     continue
                 messages.append({
                     'role': 'assistant', 'content': row['content'] or '',
-                    'tool_calls': calls,
+                    'tool_calls': calls, '_row_id': row['id'],
                 })
                 for result in results:
                     messages.append({
@@ -462,6 +727,51 @@ class ChatService:
                         'content': result.get('content') or '',
                     })
         return self._trim(messages)
+
+    def context_stats(self, conversation_id: str) -> Dict[str, Any]:
+        """会话上下文用量与消息清单，供前端「上下文管理」面板使用。"""
+        rows = self.store.list_messages(conversation_id)
+        history = self._history(conversation_id, include_images=False)
+        active_ids = {item.get('_row_id') for item in history if item.get('_row_id')}
+        limit_chars = max(1, self._limit('chat_history_chars'))
+        active_chars = sum(len(str(item.get('content') or '')) for item in history)
+        trimmed_count = 0
+        messages: List[Dict[str, Any]] = []
+        for row in rows:
+            meta = row.get('meta') or {}
+            content = row.get('content') or ''
+            if not content and row['role'] == 'assistant' and meta.get('status') == 'streaming':
+                preview = '正在生成…'
+            else:
+                preview = content.strip().replace('\r', '').replace('\n', ' ')
+            is_active = row['id'] in active_ids
+            messages.append({
+                'id': row['id'],
+                'role': row['role'],
+                'chars': len(content),
+                'preview': preview[:140],
+                'created_at': row.get('created_at'),
+                'status': meta.get('status') or '',
+                'error': meta.get('error') or '',
+                'pending': bool(meta.get('pending')),
+                'tool_calls': len(meta.get('tool_calls') or []),
+                'active': is_active,
+            })
+            if not is_active:
+                trimmed_count += 1
+        return {
+            'conversation_id': conversation_id,
+            'message_count': len(rows),
+            'user_count': len([r for r in rows if r['role'] == 'user']),
+            'assistant_count': len([r for r in rows if r['role'] == 'assistant']),
+            'total_chars': sum(item['chars'] for item in messages),
+            'active_messages': len([m for m in history if m.get('role') != 'tool']),
+            'active_chars': active_chars,
+            'limit_chars': limit_chars,
+            'percent': min(100.0, round(active_chars * 100.0 / limit_chars, 1)),
+            'trimmed_messages': trimmed_count,
+            'messages': messages,
+        }
 
     @staticmethod
     def _user_count(rows: List[Dict[str, Any]], before_message_id: str = '') -> int:

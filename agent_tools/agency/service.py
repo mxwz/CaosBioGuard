@@ -73,6 +73,9 @@ class AgencyService:
         self._scheduler_thread: Optional[threading.Thread] = None
         self._scheduled_running: set = set()
         self._lock = threading.Lock()
+        # 正在执行的 Agent 运行：run_id -> {'event': Event, 'closers': [callable]}
+        self._run_controls: Dict[str, Dict[str, Any]] = {}
+        self._run_threads: Dict[str, threading.Thread] = {}
 
     # ------------------------------------------------------------------
     # 生命周期 / 外部依赖
@@ -255,15 +258,70 @@ class AgencyService:
     # ------------------------------------------------------------------
     # 运行入口
     # ------------------------------------------------------------------
-    def run(self, agent_id: str, goal: str = '', arguments: Optional[Dict[str, Any]] = None,
-            trigger: str = 'manual', confirmed: bool = False, intent: str = '',
-            force: bool = False) -> Dict[str, Any]:
+    def _register_run(self, run_id: str) -> threading.Event:
+        event = threading.Event()
+        with self._lock:
+            self._run_controls[run_id] = {'event': event, 'closers': []}
+        return event
+
+    def _register_run_closer(self, run_id: str, closer) -> None:
+        with self._lock:
+            entry = self._run_controls.get(run_id)
+            if entry is None:
+                return
+            entry['closers'].append(closer)
+            already = entry['event'].is_set()
+        if already:
+            try:
+                closer()
+            except Exception:
+                pass
+
+    def _release_run(self, run_id: str) -> None:
+        with self._lock:
+            self._run_controls.pop(run_id, None)
+            self._run_threads.pop(run_id, None)
+
+    def is_run_active(self, run_id: str) -> bool:
+        with self._lock:
+            return run_id in self._run_controls
+
+    def cancel_run(self, run_id: str) -> bool:
+        """请求停止一次正在运行的 Agent；返回是否命中。"""
+        if not run_id:
+            return False
+        closers: List[Any] = []
+        hit = False
+        with self._lock:
+            entry = self._run_controls.get(run_id)
+            if entry is not None:
+                entry['event'].set()
+                closers = list(entry.get('closers') or [])
+                hit = True
+        for closer in closers:
+            try:
+                closer()
+            except Exception:
+                pass
+        if hit:
+            return True
+        # 进程重启后残留的 running 记录：没有实际线程可停，直接把状态收尾
+        run = self.store.get_run(run_id)
+        if run is not None and run.get('status') == 'running':
+            self.store.finish_run(
+                run_id, 'cancelled', output=run.get('output') or '',
+                summary='已手动停止', error='',
+            )
+            return True
+        return False
+
+    def _prepare_run(self, agent_id: str, goal: str, arguments: Optional[Dict[str, Any]],
+                     trigger: str, intent: str, force: bool) -> Dict[str, Any]:
         definition = self.store.get_agent(agent_id)
         if definition is None:
-            return {'status': 'error', 'error': f'Agent 不存在：{agent_id}'}
+            return {'error': {'status': 'error', 'error': f'Agent 不存在：{agent_id}'}}
         if not definition.get('enabled'):
-            return {'status': 'error', 'error': f"{definition['display_name']} 已禁用"}
-
+            return {'error': {'status': 'error', 'error': f"{definition['display_name']} 已禁用"}}
         args = dict(arguments or {})
         if force:
             args['force'] = True
@@ -273,11 +331,16 @@ class AgencyService:
         # 只改本次运行的内存副本，供多轮循环把工具调用和 token 归到同一条 run。
         definition = dict(definition)
         definition['_run_id'] = run_id
+        return {'run_id': run_id, 'definition': definition, 'args': args}
+
+    def _execute_and_finish(self, run_id: str, definition: Dict[str, Any], goal: str,
+                            args: Dict[str, Any], trigger: str, confirmed: bool,
+                            intent: str) -> Dict[str, Any]:
         started = time.time()
         try:
             result = self._execute(definition, goal, args, trigger, confirmed, intent)
         except Exception as exc:
-            logger.exception('Agent %s 执行失败', agent_id)
+            logger.exception('Agent %s 执行失败', definition.get('id'))
             duration = int((time.time() - started) * 1000)
             self.store.finish_run(run_id, 'error', error=str(exc), duration_ms=duration)
             self._audit(definition, 'error', str(exc), trigger)
@@ -294,8 +357,16 @@ class AgencyService:
         summary = result.get('summary') or self._default_summary(status, result)
         run_status = {
             'ok': 'ok', 'exists': 'ok', 'pending_confirmation': 'pending_confirmation',
-            'error': 'error',
+            'error': 'error', 'cancelled': 'cancelled',
         }.get(status, status)
+        if status == 'pending_confirmation' and result.get('pending'):
+            try:
+                self.store.update_run_input(run_id, {
+                    '_pending': result.get('pending'),
+                    '_confirm_hint': result.get('confirm_hint') or '',
+                })
+            except Exception:
+                pass
         self.store.finish_run(
             run_id, run_status, output=output[:120000], summary=summary[:2000],
             error=result.get('error', ''), duration_ms=duration,
@@ -305,6 +376,55 @@ class AgencyService:
         result['agent'] = self._agent_ref(definition)
         result['duration_ms'] = duration
         return result
+
+    def run(self, agent_id: str, goal: str = '', arguments: Optional[Dict[str, Any]] = None,
+            trigger: str = 'manual', confirmed: bool = False, intent: str = '',
+            force: bool = False) -> Dict[str, Any]:
+        prep = self._prepare_run(agent_id, goal, arguments, trigger, intent, force)
+        if prep.get('error'):
+            return prep['error']
+        run_id = prep['run_id']
+        definition = prep['definition']
+        cancel_event = self._register_run(run_id)
+        definition['_cancel_event'] = cancel_event
+        definition['_on_open'] = lambda response: self._register_run_closer(run_id, response.close)
+        try:
+            return self._execute_and_finish(
+                run_id, definition, goal, prep['args'], trigger, confirmed, intent,
+            )
+        finally:
+            self._release_run(run_id)
+
+    def start_run_async(self, agent_id: str, goal: str = '',
+                        arguments: Optional[Dict[str, Any]] = None,
+                        trigger: str = 'web', confirmed: bool = False,
+                        intent: str = '', force: bool = False) -> Dict[str, Any]:
+        """后台线程执行 Agent，立即返回 run_id；前端轮询 /api/agents/runs/<run_id>。"""
+        prep = self._prepare_run(agent_id, goal, arguments, trigger, intent, force)
+        if prep.get('error'):
+            return prep['error']
+        run_id = prep['run_id']
+        definition = prep['definition']
+        cancel_event = self._register_run(run_id)
+        definition['_cancel_event'] = cancel_event
+        definition['_on_open'] = lambda response: self._register_run_closer(run_id, response.close)
+
+        def worker() -> None:
+            try:
+                self._execute_and_finish(
+                    run_id, definition, goal, prep['args'], trigger, confirmed, intent,
+                )
+            finally:
+                self._release_run(run_id)
+
+        thread = threading.Thread(target=worker, name=f'agent-run-{run_id}', daemon=True)
+        with self._lock:
+            self._run_threads[run_id] = thread
+        thread.start()
+        return {
+            'status': 'running', 'run_id': run_id,
+            'agent': self._agent_ref(definition),
+        }
 
     def dispatch(self, goal: str, agent_id: str = '',
                  arguments: Optional[Dict[str, Any]] = None,
@@ -629,6 +749,9 @@ class AgencyService:
 
     def _execute(self, definition: Dict[str, Any], goal: str, args: Dict[str, Any],
                  trigger: str, confirmed: bool, intent: str) -> Dict[str, Any]:
+        cancel_event = definition.get('_cancel_event')
+        if cancel_event is not None and cancel_event.is_set():
+            return {'status': 'cancelled', 'summary': '已手动停止', 'output': '（任务已被手动停止）'}
         agent_id = definition['id']
         if agent_id == 'inspection_agent':
             return self._run_inspection(definition, args)
@@ -735,6 +858,8 @@ class AgencyService:
                 tool_result_chars=loop['tool_result_chars'],
                 tool_compact_chars=loop['tool_compact_chars'],
                 trace_chars=loop['trace_chars'],
+                cancel_event=definition.get('_cancel_event'),
+                on_open=definition.get('_on_open'),
             )
             run_kwargs = {'confirmed': confirmed, 'actor': 'agency'}
             try:
@@ -1315,6 +1440,8 @@ class AgencyService:
             return result.get('summary') or '已存在'
         if status == 'ok':
             return result.get('summary') or '执行完成'
+        if status == 'cancelled':
+            return result.get('summary') or '已手动停止'
         return result.get('error') or '执行失败'
 
     def _audit(self, definition: Dict[str, Any], status: str, summary: str, trigger: str) -> None:

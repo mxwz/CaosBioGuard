@@ -104,20 +104,39 @@ def create_agency_blueprint(service: AgencyService, version_text: str = '') -> B
     @bp.route('/api/agents/<agent_id>/run', methods=['POST'])
     def api_run(agent_id):
         data = request.get_json(silent=True) or {}
+        kwargs = {
+            'goal': str(data.get('goal') or ''),
+            'arguments': data.get('arguments') or {},
+            'trigger': str(data.get('trigger') or 'web'),
+            'confirmed': bool(data.get('confirmed')),
+            'intent': str(data.get('intent') or ''),
+            'force': bool(data.get('force')),
+        }
         try:
-            result = service.run(
-                agent_id,
-                goal=str(data.get('goal') or ''),
-                arguments=data.get('arguments') or {},
-                trigger=str(data.get('trigger') or 'web'),
-                confirmed=bool(data.get('confirmed')),
-                intent=str(data.get('intent') or ''),
-                force=bool(data.get('force')),
-            )
+            if data.get('async_mode'):
+                result = service.start_run_async(agent_id, **kwargs)
+            else:
+                result = service.run(agent_id, **kwargs)
         except Exception as exc:
             logger.exception('运行 Agent 失败')
             return jsonify({'status': 'error', 'error': str(exc)}), 500
         return jsonify(result)
+
+    @bp.route('/api/agents/runs/<run_id>/cancel', methods=['POST'])
+    def api_cancel_run(run_id):
+        try:
+            cancelled = service.cancel_run(run_id)
+        except Exception as exc:
+            logger.exception('取消 Agent 运行失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        run = service.store.get_run(run_id)
+        if not cancelled and run is None:
+            return jsonify({'status': 'error', 'error': '运行记录不存在'}), 404
+        return jsonify({
+            'status': 'ok', 'cancelled': bool(cancelled),
+            'active': service.is_run_active(run_id),
+            'run': run,
+        })
 
     @bp.route('/api/agents/dispatch', methods=['POST'])
     def api_dispatch():

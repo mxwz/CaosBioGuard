@@ -13,10 +13,14 @@
         model: '',
         conversations: [],
         conversationId: '',
+        searchQuery: '',
         attachments: [],
         pendingFiles: 0,
         streaming: false,
         abort: null,
+        activeMessageId: '',
+        cancelRequested: false,
+        cancelTimer: null,
         panel: 'native',
     };
 
@@ -141,11 +145,18 @@
     function renderConversations() {
         const list = qs('#conversationList');
         if (!list) return;
-        if (!state.conversations.length) {
-            list.innerHTML = '<div class="rail-empty">还没有会话。<br>直接在下方提问即可自动创建。</div>';
+        const keyword = (state.searchQuery || '').trim().toLowerCase();
+        const visible = keyword
+            ? state.conversations.filter((conv) => String(conv.title || '').toLowerCase().includes(keyword))
+            : state.conversations;
+        if (!visible.length) {
+            list.innerHTML = keyword
+                ? `<div class="rail-empty is-search">没有找到包含“${esc(state.searchQuery.trim())}”的会话</div>`
+                : '还没有会话。<br>直接在下方提问即可自动创建。';
+            updateChatHeader();
             return;
         }
-        list.innerHTML = state.conversations.map((conv) => {
+        list.innerHTML = visible.map((conv) => {
             const active = conv.id === state.conversationId ? ' is-active' : '';
             return `
                 <div class="conv-item${active}" data-id="${esc(conv.id)}">
@@ -174,6 +185,45 @@
                 openConversation(item.dataset.id);
             });
         });
+        updateChatHeader();
+    }
+
+    function updateChatHeader() {
+        const titleNode = qs('#chatTitle');
+        const subNode = qs('#chatSub');
+        if (!titleNode || !subNode) return;
+        const conv = state.conversations.find((item) => item.id === state.conversationId);
+        titleNode.textContent = conv ? (conv.title || '新对话') : '新对话';
+        const provider = providerById(state.providerId);
+        const modelText = provider ? `${provider.name} · ${state.model || provider.model}` : '未选择模型';
+        const count = conv ? (conv.message_count || 0) : 0;
+        subNode.textContent = conv
+            ? `${count} 条消息 · ${modelText}`
+            : modelText;
+    }
+
+    let ctxBadgeSeq = 0;
+
+    async function refreshContextBadge() {
+        const badge = qs('#ctxBadge');
+        if (!badge) return;
+        if (!state.conversationId) {
+            badge.textContent = '—';
+            badge.className = '';
+            badge.title = '尚未创建会话';
+            return;
+        }
+        const seq = ++ctxBadgeSeq;
+        const conversationId = state.conversationId;
+        try {
+            const data = await api(`/api/assistant/conversations/${conversationId}/context`);
+            if (seq !== ctxBadgeSeq || conversationId !== state.conversationId) return;
+            const ctx = data.context || {};
+            const pct = Math.round(ctx.percent || 0);
+            badge.textContent = `${pct}%`;
+            badge.className = pct >= 90 ? 'is-danger' : (pct >= 65 ? 'is-warn' : '');
+            badge.title = `送入模型的上下文：${ctx.active_chars || 0} / ${ctx.limit_chars || 0} 字（${ctx.active_messages || 0} 条消息）`;
+        } catch (err) { /* 静默 */ }
     }
 
     async function refreshConversations() {
@@ -198,6 +248,7 @@
         state.conversationId = conv.id;
         try { localStorage.setItem('caos-assistant-conv', conv.id); } catch (err) { /* ignore */ }
         renderConversations();
+        refreshContextBadge();
         return conv;
     }
 
@@ -225,6 +276,7 @@
     function resetChat() {
         state.conversationId = '';
         state.attachments = [];
+        state.activeMessageId = '';
         try { localStorage.removeItem('caos-assistant-conv'); } catch (err) { /* ignore */ }
         const stream = qs('#chatStream');
         if (stream) {
@@ -233,6 +285,8 @@
         }
         renderConversations();
         renderAttachments();
+        refreshContextBadge();
+        closeContextModal();
         updateSendState();
     }
 
@@ -383,6 +437,82 @@
         });
     }
 
+    function setMessageActions(messageId, node, kind, content) {
+        const body = qs('.msg-body', node);
+        if (!body) return;
+        const old = qs('.msg-actions', body);
+        if (old) old.remove();
+        if (!kind) return;
+        const bar = document.createElement('div');
+        bar.className = `msg-actions msg-actions-${kind}`;
+        const label = kind === 'interrupted' ? '已中断' : '生成失败';
+        const buttonLabel = kind === 'interrupted' ? '继续' : '重试';
+        const icon = kind === 'interrupted' ? 'fa-circle-pause' : 'fa-circle-exclamation';
+        bar.innerHTML = `
+            <span class="msg-state"><i class="fas ${icon}"></i>${label}</span>
+            <button type="button" class="msg-continue"><i class="fas fa-play"></i>${buttonLabel}</button>`;
+        body.appendChild(bar);
+        qs('.msg-continue', bar).addEventListener('click', () => {
+            continueMessage(messageId, node, content);
+        });
+    }
+
+    function clearMessageError(node) {
+        const bubble = qs('.msg-bubble', node);
+        if (!bubble) return;
+        bubble.classList.remove('is-error');
+        bubble.querySelectorAll('.msg-error-detail').forEach((item) => item.remove());
+        bubble.querySelectorAll('.pending-stack').forEach((item) => { item.innerHTML = ''; });
+    }
+
+    async function continueMessage(messageId, node, currentText) {
+        if (!messageId || !state.conversationId) return;
+        if (state.streaming) {
+            toast('当前有回答正在生成，请先等待或停止');
+            return;
+        }
+        clearMessageError(node);
+        setMessageActions(messageId, node, '', '');
+        const textNode = qs('.msg-text', node);
+        if (textNode) {
+            if (!currentText) {
+                textNode.textContent = '';
+            }
+            textNode.classList.add('typing-caret');
+            // 续写时先回到纯文本模式，增量到达后再逐步显示
+            if (currentText) textNode.textContent = currentText;
+            textNode.classList.remove('is-rendered');
+        }
+        state.activeMessageId = messageId;
+        state.cancelRequested = false;
+        setStreaming(true);
+        const ctx = {
+            node, text: currentText || '', messageId,
+            conversationId: state.conversationId, lastCard: null, title: '', continued: true,
+        };
+        try {
+            await streamRequest('/api/assistant/chat/continue', {
+                conversation_id: state.conversationId,
+                message_id: messageId,
+            }, (event, data) => handleStreamEvent(event, data, ctx));
+        } catch (err) {
+            if (err.name === 'AbortError') {
+                finishAborted(ctx);
+                return;
+            }
+            toast(err.message, 'error');
+            const textEl = qs('.msg-text', node);
+            if (textEl) textEl.classList.remove('typing-caret');
+            setMessageActions(messageId, node, 'error', ctx.text || currentText || '');
+            setStreaming(false);
+        } finally {
+            setStreaming(false);
+            await refreshConversations();
+            refreshContextBadge();
+            if (!qs('#contextModal').hidden) loadContext();
+        }
+    }
+
     function renderHistoryMessage(message) {
         if (message.role === 'user') {
             return buildUserMessage(message.content, message.meta.attachments || []);
@@ -414,12 +544,16 @@
             const bubble = qs('.msg-bubble', node);
             bubble.classList.add('is-error');
             const error = document.createElement('div');
-            error.className = 'tool-detail';
+            error.className = 'tool-detail msg-error-detail';
             error.textContent = message.meta.error;
             bubble.appendChild(error);
         }
         if ((message.meta.pending || []).length) {
             renderPendingCard(node, message.id, message.meta.pending, message.content || '');
+        } else if (message.meta.status === 'interrupted') {
+            setMessageActions(message.id, node, 'interrupted', message.content || '');
+        } else if (message.meta.status === 'error') {
+            setMessageActions(message.id, node, 'error', message.content || '');
         }
         return node;
     }
@@ -444,10 +578,176 @@
             const conv = data.conversation || {};
             if (conv.provider_id) applyProvider(conv.provider_id, conv.model || '');
             renderConversations();
+            refreshContextBadge();
             scrollToBottom(true);
         } catch (err) {
             toast(err.message, 'error');
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 上下文管理弹窗
+    // ------------------------------------------------------------------
+    async function openContextModal() {
+        if (!state.conversationId) {
+            toast('还没有会话，先发一条消息吧');
+            return;
+        }
+        const modal = qs('#contextModal');
+        if (!modal) return;
+        modal.hidden = false;
+        document.body.classList.add('ctx-open');
+        await loadContext();
+    }
+
+    function closeContextModal() {
+        const modal = qs('#contextModal');
+        if (!modal || modal.hidden) return;
+        modal.hidden = true;
+        document.body.classList.remove('ctx-open');
+    }
+
+    async function loadContext() {
+        const container = qs('#ctxList');
+        if (!container) return;
+        if (!state.conversationId) {
+            container.innerHTML = '<div class="ctx-empty">当前没有会话</div>';
+            const stats = qs('#ctxStats');
+            if (stats) stats.innerHTML = '';
+            return;
+        }
+        try {
+            const data = await api(`/api/assistant/conversations/${state.conversationId}/context`);
+            renderContext(data.context || {});
+        } catch (err) {
+            container.innerHTML = `<div class="ctx-empty">加载上下文失败：${esc(err.message)}</div>`;
+        }
+    }
+
+    function formatChars(value) {
+        const number = Number(value) || 0;
+        if (number >= 10000) return `${(number / 10000).toFixed(1)} 万`;
+        if (number >= 1000) return `${(number / 1000).toFixed(1)}k`;
+        return `${number}`;
+    }
+
+    function renderContext(ctx) {
+        const stats = qs('#ctxStats');
+        const container = qs('#ctxList');
+        if (!stats || !container) return;
+        const percent = Math.min(100, Number(ctx.percent) || 0);
+        const tone = percent >= 90 ? 'is-danger' : (percent >= 65 ? 'is-warn' : '');
+        stats.innerHTML = `
+            <div class="ctx-meter"><div class="ctx-meter-fill ${tone}" style="width:${percent}%"></div></div>
+            <div class="ctx-meter-line">
+                <span>当前送入模型的上下文 <b>${formatChars(ctx.active_chars)}</b> / ${formatChars(ctx.limit_chars)} 字（${percent.toFixed(percent % 1 ? 1 : 0)}%）</span>
+                <span>可用消息 ${ctx.active_messages || 0} 条${ctx.trimmed_messages ? ` · 已裁剪 ${ctx.trimmed_messages} 条` : ''}</span>
+            </div>
+            <div class="ctx-stat-grid">
+                <div class="ctx-stat"><span>会话消息</span><b>${ctx.message_count || 0}<small>条</small></b></div>
+                <div class="ctx-stat"><span>我的提问</span><b>${ctx.user_count || 0}<small>条</small></b></div>
+                <div class="ctx-stat"><span>Agent 回复</span><b>${ctx.assistant_count || 0}<small>条</small></b></div>
+                <div class="ctx-stat"><span>消息总字数</span><b>${formatChars(ctx.total_chars)}<small>字</small></b></div>
+            </div>`;
+        const messages = ctx.messages || [];
+        if (!messages.length) {
+            container.innerHTML = '<div class="ctx-empty">这个会话还没有消息。<br>发送第一条消息后，这里会显示哪些内容被带进了模型上下文。</div>';
+            return;
+        }
+        container.innerHTML = messages.map((message) => {
+            const isUser = message.role === 'user';
+            const tags = [];
+            if (message.active) {
+                tags.push('<span class="ctx-tag is-active"><i class="fas fa-check"></i>送入上下文</span>');
+            } else {
+                tags.push('<span class="ctx-tag">已裁剪 · 不送入模型</span>');
+            }
+            if (message.status === 'interrupted') tags.push('<span class="ctx-tag is-warn">已中断 · 可继续</span>');
+            if (message.status === 'error') tags.push('<span class="ctx-tag is-danger">生成失败</span>');
+            if (message.status === 'streaming') tags.push('<span class="ctx-tag is-warn">生成中</span>');
+            if (message.pending) tags.push('<span class="ctx-tag is-warn">待确认</span>');
+            if (message.tool_calls) tags.push(`<span class="ctx-tag">工具 ×${message.tool_calls}</span>`);
+            return `
+                <div class="ctx-item ${message.active ? '' : 'is-trimmed'}" data-id="${esc(message.id)}">
+                    <span class="ctx-role ${isUser ? 'is-user' : 'is-assistant'}">
+                        <i class="fas ${isUser ? 'fa-user' : 'fa-robot'}"></i>
+                    </span>
+                    <div class="ctx-main">
+                        <div class="ctx-text">${esc(message.preview || '（空）') || '（空）'}</div>
+                        <div class="ctx-sub">
+                            <span>${isUser ? '我' : 'Agent'} · ${formatTime(message.created_at)} · ${message.chars || 0} 字</span>
+                            ${tags.join('')}
+                        </div>
+                    </div>
+                    <button type="button" class="ctx-del" data-del="${esc(message.id)}" title="删除这条消息">
+                        <i class="fas fa-trash-can"></i>
+                    </button>
+                </div>`;
+        }).join('');
+        container.querySelectorAll('[data-del]').forEach((button) => {
+            button.addEventListener('click', () => deleteContextMessage(button.dataset.del));
+        });
+    }
+
+    async function waitStreamingStopped(maxMs) {
+        const started = Date.now();
+        while (state.streaming && Date.now() - started < maxMs) {
+            await new Promise((resolve) => setTimeout(resolve, 80));
+        }
+        if (state.streaming && state.abort) {
+            try { state.abort.abort(); } catch (err) { /* ignore */ }
+            await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+    }
+
+    async function deleteContextMessage(messageId) {
+        if (!state.conversationId) return;
+        try {
+            if (state.streaming) {
+                await stopStreaming();
+                await waitStreamingStopped(2600);
+            }
+            await api(`/api/assistant/messages/${messageId}`, { method: 'DELETE' });
+            toast('已删除该条消息');
+            await refreshConversations();
+            await openConversation(state.conversationId);
+            await refreshContextBadge();
+            if (!qs('#contextModal').hidden) await loadContext();
+        } catch (err) {
+            toast(err.message, 'error');
+        }
+    }
+
+    async function clearContext() {
+        if (!state.conversationId) return;
+        if (!window.confirm('清空当前会话的全部消息？清空后模型不再记得本次对话，且不可恢复。')) return;
+        try {
+            if (state.streaming) {
+                await stopStreaming();
+                await waitStreamingStopped(2600);
+            }
+            await api(`/api/assistant/conversations/${state.conversationId}/messages`, { method: 'DELETE' });
+            toast('上下文已清空');
+            closeContextModal();
+            await refreshConversations();
+            await openConversation(state.conversationId);
+            refreshContextBadge();
+        } catch (err) {
+            toast(err.message, 'error');
+        }
+    }
+
+    function bindContextModal() {
+        const modal = qs('#contextModal');
+        if (!modal) return;
+        qs('#contextBtn').addEventListener('click', openContextModal);
+        qs('#ctxClose').addEventListener('click', closeContextModal);
+        modal.querySelectorAll('[data-close]').forEach((node) => node.addEventListener('click', closeContextModal));
+        qs('#ctxRefresh').addEventListener('click', loadContext);
+        qs('#ctxClear').addEventListener('click', clearContext);
+        document.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape' && !modal.hidden) closeContextModal();
+        });
     }
 
     // ------------------------------------------------------------------
@@ -628,6 +928,7 @@
         if (!select) return;
         select.addEventListener('change', () => {
             applySelectValue(select.value);
+            updateChatHeader();
             if (state.conversationId) {
                 try { localStorage.setItem('caos-assistant-conv', state.conversationId); } catch (err) { /* ignore */ }
             }
@@ -651,57 +952,68 @@
     async function streamRequest(url, body, onEvent) {
         const controller = new AbortController();
         state.abort = controller;
-        let response;
         try {
-            response = await fetch(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body),
-                signal: controller.signal,
-            });
-        } catch (err) {
-            throw new Error('无法连接服务，请确认后台仍在运行');
-        }
-        if (!response.ok) {
-            let message = `请求失败（HTTP ${response.status}）`;
+            let response;
             try {
-                const data = await response.json();
-                if (data && data.error) message = data.error;
-            } catch (err) { /* ignore */ }
-            throw new Error(message);
-        }
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder('utf-8');
-        let buffer = '';
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            let index;
-            while ((index = buffer.indexOf('\n\n')) >= 0) {
-                const chunk = buffer.slice(0, index);
-                buffer = buffer.slice(index + 2);
-                const parsed = parseSSEChunk(chunk);
+                response = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                    signal: controller.signal,
+                });
+            } catch (err) {
+                if (err && err.name === 'AbortError') throw err;
+                throw new Error('无法连接服务，请确认后台仍在运行');
+            }
+            if (!response.ok) {
+                let message = `请求失败（HTTP ${response.status}）`;
+                try {
+                    const data = await response.json();
+                    if (data && data.error) message = data.error;
+                } catch (err) { /* ignore */ }
+                throw new Error(message);
+            }
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder('utf-8');
+            let buffer = '';
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                let index;
+                while ((index = buffer.indexOf('\n\n')) >= 0) {
+                    const chunk = buffer.slice(0, index);
+                    buffer = buffer.slice(index + 2);
+                    const parsed = parseSSEChunk(chunk);
+                    if (parsed) onEvent(parsed.event, parsed.data);
+                }
+            }
+            buffer += decoder.decode();
+            if (buffer.trim()) {
+                const parsed = parseSSEChunk(buffer);
                 if (parsed) onEvent(parsed.event, parsed.data);
             }
+        } finally {
+            if (state.abort === controller) state.abort = null;
         }
-        buffer += decoder.decode();
-        if (buffer.trim()) {
-            const parsed = parseSSEChunk(buffer);
-            if (parsed) onEvent(parsed.event, parsed.data);
-        }
-        state.abort = null;
     }
 
     function setStreaming(flag) {
         state.streaming = flag;
+        if (!flag) {
+            state.activeMessageId = '';
+            if (state.cancelTimer) {
+                clearTimeout(state.cancelTimer);
+                state.cancelTimer = null;
+            }
+        }
         const button = qs('#sendBtn');
         if (!button) return;
         button.classList.toggle('is-stop', flag);
+        button.classList.remove('is-stopping');
         button.innerHTML = flag
             ? '<i class="fas fa-stop"></i>'
             : '<i class="fas fa-paper-plane"></i>';
-        button.title = flag ? '停止生成' : '发送';
         updateSendState();
     }
 
@@ -709,13 +1021,18 @@
         const button = qs('#sendBtn');
         const textarea = qs('#chatInput');
         if (!button || !textarea) return;
+        // 发送按钮始终保持可点击（不再用 disabled 让鼠标变成禁止符号）
+        button.disabled = false;
         if (state.streaming) {
-            button.disabled = false;
+            button.classList.remove('is-idle');
+            button.title = '停止生成';
             return;
         }
         const hasText = textarea.value.trim().length > 0;
         const uploading = state.attachments.some((item) => item.uploading);
-        button.disabled = (!hasText && !state.attachments.length) || uploading;
+        const idle = (!hasText && !state.attachments.length) || uploading;
+        button.classList.toggle('is-idle', idle);
+        button.title = idle ? (uploading ? '附件上传中…' : '输入内容后发送') : '发送';
     }
 
     function showBanner(message, link) {
@@ -736,7 +1053,12 @@
         if (event === 'meta') {
             ctx.messageId = data.message_id;
             ctx.conversationId = data.conversation_id;
-            if (ctx.node) ctx.node.dataset.id = data.message_id;
+            state.activeMessageId = data.message_id || '';
+            if (ctx.node) ctx.node.dataset.id = data.message_id || '';
+            if (data.continued) {
+                clearMessageError(ctx.node);
+                setMessageActions(data.message_id, ctx.node, '', '');
+            }
             if (data.provider && data.provider.name) {
                 const meta = qs('.msg-meta', ctx.node);
                 if (meta) {
@@ -783,7 +1105,9 @@
             scrollToBottom(true);
             return;
         }
-        if (event === 'done') {
+        if (event === 'cancelled') {
+            const text = data.content != null ? data.content : ctx.text;
+            ctx.text = text;
             const node = qs('.msg-text', ctx.node);
             if (node) {
                 node.classList.remove('typing-caret');
@@ -791,10 +1115,33 @@
                     node.classList.add('is-rendered');
                     node.innerHTML = data.html;
                 } else {
-                    node.textContent = data.content || ctx.text;
+                    node.textContent = text;
                 }
             }
+            const messageId = data.message_id || ctx.messageId;
+            if (messageId) setMessageActions(messageId, ctx.node, 'interrupted', text);
+            ctx.finished = true;
+            setStreaming(false);
+            toast(data.reason === 'disconnected' ? '连接已断开，可点击“继续”接着写' : '已停止生成，可点击“继续”接着写');
+            scrollToBottom();
+            return;
+        }
+        if (event === 'done') {
+            ctx.text = data.content != null ? data.content : ctx.text;
+            const node = qs('.msg-text', ctx.node);
+            if (node) {
+                node.classList.remove('typing-caret');
+                if (data.html) {
+                    node.classList.add('is-rendered');
+                    node.innerHTML = data.html;
+                } else {
+                    node.textContent = ctx.text;
+                }
+            }
+            clearMessageError(ctx.node);
+            setMessageActions(data.message_id || ctx.messageId, ctx.node, '', '');
             if (data.title) ctx.title = data.title;
+            ctx.finished = true;
             setStreaming(false);
             scrollToBottom();
             return;
@@ -804,15 +1151,49 @@
             if (bubble) {
                 bubble.classList.add('is-error');
                 const error = document.createElement('div');
-                error.className = 'tool-detail';
+                error.className = 'tool-detail msg-error-detail';
                 error.textContent = data.message || '生成失败';
                 bubble.appendChild(error);
             }
             const node = qs('.msg-text', ctx.node);
             if (node) node.classList.remove('typing-caret');
+            const messageId = data.message_id || ctx.messageId;
+            if (messageId) setMessageActions(messageId, ctx.node, 'error', ctx.text || '');
             setStreaming(false);
             toast(data.message || '生成失败', 'error');
         }
+    }
+
+    function finishAborted(ctx) {
+        const textNode = qs('.msg-text', ctx.node);
+        if (textNode) textNode.classList.remove('typing-caret');
+        const messageId = ctx.messageId || state.activeMessageId;
+        if (messageId) setMessageActions(messageId, ctx.node, 'interrupted', ctx.text || '');
+        setStreaming(false);
+        toast('已停止生成，可点击“继续”接着写');
+    }
+
+    async function stopStreaming() {
+        if (!state.streaming || state.cancelRequested) return;
+        state.cancelRequested = true;
+        const messageId = state.activeMessageId || '';
+        const conversationId = state.conversationId || '';
+        const button = qs('#sendBtn');
+        if (button) button.classList.add('is-stopping');
+        try {
+            await fetch('/api/assistant/chat/cancel', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ message_id: messageId, conversation_id: conversationId }),
+            });
+        } catch (err) { /* ignore */ }
+        // 服务端落库后会推送 cancelled 事件并结束；超时仍未结束再强制断开连接
+        if (state.cancelTimer) clearTimeout(state.cancelTimer);
+        state.cancelTimer = setTimeout(() => {
+            if (state.streaming && state.abort) {
+                try { state.abort.abort(); } catch (err) { /* ignore */ }
+            }
+        }, 2500);
     }
 
     async function sendMessage() {
@@ -824,9 +1205,14 @@
             toast('附件还在上传，稍等一下');
             return;
         }
-        if (!text && !state.attachments.length) return;
+        if (!text && !state.attachments.length) {
+            toast('先输入内容或添加附件');
+            textarea.focus();
+            return;
+        }
         if (!state.providers.length) {
             showBanner('还没有可用的模型提供商，请先添加一个。', (state.boot && state.boot.settings_url) || '/settings/assistant');
+            toast('还没有可用的模型提供商', 'error');
             return;
         }
 
@@ -851,11 +1237,15 @@
         textarea.value = '';
         autoGrow(textarea);
         state.attachments = [];
+        state.activeMessageId = '';
+        state.cancelRequested = false;
         renderAttachments();
-        updateSendState();
         setStreaming(true);
 
-        const ctx = { node, text: '', messageId: '', conversationId: state.conversationId, lastCard: null, title: '' };
+        const ctx = {
+            node, text: '', messageId: '', conversationId: state.conversationId,
+            lastCard: null, title: '', finished: false,
+        };
         try {
             await streamRequest('/api/assistant/chat', {
                 conversation_id: state.conversationId,
@@ -866,28 +1256,42 @@
             }, (event, data) => handleStreamEvent(event, data, ctx));
         } catch (err) {
             if (err.name === 'AbortError') {
-                const textNode = qs('.msg-text', node);
-                if (textNode) textNode.classList.remove('typing-caret');
-                setStreaming(false);
-                toast('已停止生成');
+                finishAborted(ctx);
                 return;
             }
+            const textNode = qs('.msg-text', node);
+            if (textNode) textNode.classList.remove('typing-caret');
+            const bubble = qs('.msg-bubble', node);
+            if (bubble) {
+                bubble.classList.add('is-error');
+                const detail = document.createElement('div');
+                detail.className = 'tool-detail msg-error-detail';
+                detail.textContent = err.message || '请求失败';
+                bubble.appendChild(detail);
+            }
+            if (ctx.messageId) setMessageActions(ctx.messageId, node, 'error', ctx.text || '');
             toast(err.message, 'error');
             setStreaming(false);
         } finally {
             setStreaming(false);
-            if (ctx.title) {
-                await refreshConversations();
-            } else if (ctx.messageId) {
-                await refreshConversations();
-            }
+            await refreshConversations();
+            refreshContextBadge();
+            const modal = qs('#contextModal');
+            if (modal && !modal.hidden) loadContext();
         }
     }
 
     async function resume(messageId, approve, messageNode, content) {
         if (state.streaming) return;
+        clearMessageError(messageNode);
+        setMessageActions(messageId, messageNode, '', '');
+        state.activeMessageId = messageId;
+        state.cancelRequested = false;
         setStreaming(true);
-        const ctx = { node: messageNode, text: content || '', messageId, conversationId: state.conversationId, lastCard: null, title: '' };
+        const ctx = {
+            node: messageNode, text: content || '', messageId,
+            conversationId: state.conversationId, lastCard: null, title: '', finished: false,
+        };
         try {
             await streamRequest('/api/assistant/chat/resume', {
                 conversation_id: state.conversationId,
@@ -895,10 +1299,18 @@
                 approve,
             }, (event, data) => handleStreamEvent(event, data, ctx));
         } catch (err) {
+            if (err.name === 'AbortError') {
+                finishAborted(ctx);
+                return;
+            }
             toast(err.message, 'error');
+            const textNode = qs('.msg-text', messageNode);
+            if (textNode) textNode.classList.remove('typing-caret');
+            setMessageActions(messageId, messageNode, 'error', ctx.text || content || '');
         } finally {
             setStreaming(false);
             await refreshConversations();
+            refreshContextBadge();
         }
     }
 
@@ -926,7 +1338,7 @@
         form.addEventListener('submit', (event) => {
             event.preventDefault();
             if (state.streaming) {
-                if (state.abort) state.abort.abort();
+                stopStreaming();
                 return;
             }
             sendMessage();
@@ -940,6 +1352,15 @@
         });
     }
 
+    function bindConversationSearch() {
+        const input = qs('#convSearch');
+        if (!input) return;
+        input.addEventListener('input', () => {
+            state.searchQuery = input.value || '';
+            renderConversations();
+        });
+    }
+
     // ------------------------------------------------------------------
     // 启动
     // ------------------------------------------------------------------
@@ -950,6 +1371,8 @@
         bindComposer();
         bindAttachments();
         bindModelSelect();
+        bindContextModal();
+        bindConversationSearch();
 
         let savedPanel = 'native';
         try { savedPanel = localStorage.getItem('caos-assistant-panel') || 'native'; } catch (err) { /* ignore */ }
@@ -1004,6 +1427,8 @@
             showBanner(`加载助手配置失败：${err.message}`);
         }
         updateSendState();
+        updateChatHeader();
+        refreshContextBadge();
     }
 
     document.addEventListener('DOMContentLoaded', init);

@@ -110,7 +110,8 @@ def create_assistant_blueprint(store, service, runner, config_manager, db_manage
     # ------------------------------------------------------------------
     @bp.route('/api/assistant/conversations', methods=['GET'])
     def list_conversations():
-        return jsonify({'conversations': store.list_conversations()})
+        query = request.args.get('q') or ''
+        return jsonify({'conversations': store.list_conversations(query=query)})
 
     @bp.route('/api/assistant/conversations', methods=['POST'])
     def create_conversation():
@@ -143,6 +144,31 @@ def create_assistant_blueprint(store, service, runner, config_manager, db_manage
         messages = [_serialize_message(row, runner) for row in store.list_messages(conversation_id)]
         return jsonify({'conversation': conversation, 'messages': messages})
 
+    @bp.route('/api/assistant/conversations/<conversation_id>/messages', methods=['DELETE'])
+    def clear_conversation_messages(conversation_id):
+        if store.get_conversation(conversation_id) is None:
+            return jsonify({'error': '会话不存在'}), 404
+        service.cancel(conversation_id=conversation_id)
+        removed = store.clear_messages(conversation_id)
+        return jsonify({'ok': True, 'removed': removed})
+
+    @bp.route('/api/assistant/conversations/<conversation_id>/context', methods=['GET'])
+    def conversation_context(conversation_id):
+        conversation = store.get_conversation(conversation_id)
+        if conversation is None:
+            return jsonify({'error': '会话不存在'}), 404
+        stats = service.context_stats(conversation_id)
+        return jsonify({'conversation': conversation, 'context': stats})
+
+    @bp.route('/api/assistant/messages/<message_id>', methods=['DELETE'])
+    def delete_message(message_id):
+        message = store.get_message(message_id)
+        if message is None:
+            return jsonify({'error': '消息不存在'}), 404
+        service.cancel(message_id=message_id)
+        ok = store.delete_message(message_id)
+        return jsonify({'ok': bool(ok), 'conversation_id': message.get('conversation_id') or ''})
+
     # ------------------------------------------------------------------
     # 对话流
     # ------------------------------------------------------------------
@@ -169,6 +195,25 @@ def create_assistant_blueprint(store, service, runner, config_manager, db_manage
             conversation_id=data.get('conversation_id') or '',
             message_id=data.get('message_id') or '',
             approve=bool(data.get('approve')),
+            actor=session.get('user') or 'admin',
+        )
+        return _sse_response(events)
+
+    @bp.route('/api/assistant/chat/cancel', methods=['POST'])
+    def chat_cancel():
+        data = request.get_json(silent=True) or {}
+        message_id = data.get('message_id') or ''
+        conversation_id = data.get('conversation_id') or ''
+        cancelled = service.cancel(message_id=message_id, conversation_id=conversation_id)
+        return jsonify({'ok': True, 'cancelled': bool(cancelled)})
+
+    @bp.route('/api/assistant/chat/continue', methods=['POST'])
+    def chat_continue():
+        data = request.get_json(silent=True) or {}
+        runner.refresh()
+        events = service.continue_turn(
+            conversation_id=data.get('conversation_id') or '',
+            message_id=data.get('message_id') or '',
             actor=session.get('user') or 'admin',
         )
         return _sse_response(events)
@@ -284,30 +329,37 @@ def create_assistant_blueprint(store, service, runner, config_manager, db_manage
             return _handle_settings_post(store, runner)
         return redirect(url_for('model_center.providers_page'))
 
-    # ------------------------------------------------------------------
-    # SSE 工具
-    # ------------------------------------------------------------------
-    def _sse_response(events: Iterator[Dict[str, Any]]) -> Response:
-        def generate() -> Iterator[str]:
-            try:
-                for event in events:
-                    payload = json.dumps(event, ensure_ascii=False, default=str)
-                    yield f"event: {event.get('type', 'message')}\ndata: {payload}\n\n"
-            except GeneratorExit:
-                return
-            except Exception as exc:  # 流已开始后再出错只能以事件形式告知
-                current_app.logger.exception('assistant stream failed')
-                payload = json.dumps({'type': 'error', 'message': f'对话中断：{exc}'}, ensure_ascii=False)
-                yield f"event: error\ndata: {payload}\n\n"
-            yield 'event: end\ndata: {}\n\n'
-
-        response = Response(stream_with_context(generate()), mimetype='text/event-stream')
-        response.headers['Cache-Control'] = 'no-cache, no-transform'
-        response.headers['X-Accel-Buffering'] = 'no'
-        response.headers['Connection'] = 'keep-alive'
-        return response
-
     return bp
+
+
+def _sse_response(events: Iterator[Dict[str, Any]]) -> Response:
+    def generate() -> Iterator[str]:
+        try:
+            yield ': open\n\n'
+            for event in events:
+                payload = json.dumps(event, ensure_ascii=False, default=str)
+                yield f"event: {event.get('type', 'message')}\ndata: {payload}\n\n"
+        except GeneratorExit:
+            # 浏览器断开连接：关闭事件源，让服务端逻辑把中断状态落库
+            raise
+        except Exception as exc:  # 流已开始后再出错只能以事件形式告知
+            current_app.logger.exception('assistant stream failed')
+            payload = json.dumps({'type': 'error', 'message': f'对话中断：{exc}'}, ensure_ascii=False)
+            yield f"event: error\ndata: {payload}\n\n"
+        finally:
+            close = getattr(events, 'close', None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:
+                    pass
+        yield 'event: end\ndata: {}\n\n'
+
+    # 注意：不要设置 Connection 等 hop-by-hop 头，waitress 会按 PEP 3333 直接抛 AssertionError。
+    response = Response(stream_with_context(generate()), mimetype='text/event-stream')
+    response.headers['Cache-Control'] = 'no-cache, no-transform'
+    response.headers['X-Accel-Buffering'] = 'no'
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -445,6 +497,7 @@ def _serialize_message(row: Dict[str, Any], runner) -> Dict[str, Any]:
             'pending': meta.get('pending') or [],
             'usage': meta.get('usage') or {},
             'status': meta.get('status') or '',
+            'interrupted_reason': meta.get('interrupted_reason') or '',
             'provider_name': meta.get('provider_name') or '',
             'model': meta.get('model') or '',
             'error': meta.get('error') or '',

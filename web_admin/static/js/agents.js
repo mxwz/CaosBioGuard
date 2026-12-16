@@ -10,10 +10,13 @@
     let runtime = snapshot.runtime || {};
     let editingId = '';
     let pendingRun = null;
+    let activeRun = null;
+    let resultModalShown = false;
 
     const STATUS_LABEL = {
         ok: '成功', error: '失败', running: '运行中',
         pending_confirmation: '待确认', exists: '已存在',
+        cancelled: '已中断',
     };
     const ICONS = {
         orchestrator: 'fa-sitemap',
@@ -66,6 +69,7 @@
         if (status === 'ok' || status === 'exists') return 'ok';
         if (status === 'pending_confirmation') return 'pending_confirmation';
         if (status === 'running') return 'running';
+        if (status === 'cancelled') return 'cancelled';
         return 'error';
     }
 
@@ -213,7 +217,12 @@
             + '<td class="summary" title="' + esc(run.summary || run.error || '') + '">'
             + esc(run.summary || run.error || '—') + '</td>'
             + '<td class="text-nowrap">' + esc(durationText(run.duration_ms)) + '</td>'
-            + '<td class="text-end"><button type="button" class="btn btn-ghost btn-sm" data-run="'
+            + '<td class="text-end text-nowrap">'
+            + (run.status === 'running'
+                ? '<button type="button" class="btn btn-danger btn-sm me-1" data-cancel-run="'
+                    + esc(run.id) + '"><i class="fas fa-stop"></i> 停止</button>'
+                : '')
+            + '<button type="button" class="btn btn-ghost btn-sm" data-run="'
             + esc(run.id) + '">查看</button></td>'
             + '</tr>'
         )).join('');
@@ -309,7 +318,7 @@
         return bootstrap.Modal.getOrCreateInstance($('#agentResultModal'));
     }
 
-    function showResult({title, meta, output, link, approve, isError}) {
+    function showResult({title, meta, output, link, approve, isError, stop}) {
         $('#agentResultTitle').textContent = title || '运行结果';
         $('#agentResultMeta').innerHTML = meta || '';
         const pre = $('#agentResultOutput');
@@ -331,12 +340,122 @@
             approveBtn.classList.add('d-none');
             approveBtn.onclick = null;
         }
+        const stopBtn = $('#agentStopRun');
+        if (stopBtn) {
+            if (stop) {
+                stopBtn.classList.remove('d-none');
+                stopBtn.disabled = false;
+                stopBtn.innerHTML = '<i class="fas fa-stop"></i> 停止运行';
+                stopBtn.onclick = stop;
+            } else {
+                stopBtn.classList.add('d-none');
+                stopBtn.disabled = false;
+                stopBtn.innerHTML = '<i class="fas fa-stop"></i> 停止运行';
+                stopBtn.onclick = null;
+            }
+        }
         resultModal().show();
+        resultModalShown = true;
     }
 
     function showLoading(title) {
         showResult({title: title || '正在运行', meta: '<span class="run-status running">运行中…</span>',
             output: '请稍候，Agent 正在读取数据并生成结果。'});
+    }
+
+    function isResultModalOpen() {
+        return resultModalShown;
+    }
+
+    function setLoadingStop(runId) {
+        const stopBtn = $('#agentStopRun');
+        if (!stopBtn) return;
+        stopBtn.classList.remove('d-none');
+        stopBtn.disabled = false;
+        stopBtn.innerHTML = '<i class="fas fa-stop"></i> 停止运行';
+        stopBtn.onclick = function () { cancelRun(runId, stopBtn); };
+    }
+
+    async function cancelRun(runId, button) {
+        if (!runId) return;
+        if (activeRun && activeRun.runId === runId) activeRun.cancelRequested = true;
+        if (button) {
+            button.disabled = true;
+            button.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 正在停止…';
+        }
+        try {
+            const data = await api('/api/agents/runs/' + encodeURIComponent(runId) + '/cancel',
+                {method: 'POST', body: {}});
+            if (!data.cancelled && data.run && data.run.status !== 'running') {
+                await load();
+                if (button) {
+                    button.disabled = false;
+                    button.innerHTML = '<i class="fas fa-stop"></i> 停止运行';
+                }
+            }
+        } catch (error) {
+            if (button) {
+                button.disabled = false;
+                button.innerHTML = '<i class="fas fa-stop"></i> 停止运行';
+            }
+            window.alert('停止失败：' + (error.message || String(error)));
+        }
+    }
+
+    function wait(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    function runResultFromRecord(run) {
+        const agent = agentById(run.agent_id) || {id: run.agent_id, display_name: run.agent_name || 'Agent'};
+        const input = run.input || {};
+        let output = run.output || '';
+        if (!output && run.error) output = run.error;
+        if (!output && run.summary) output = run.summary;
+        return {
+            status: run.status || 'error',
+            run_id: run.id,
+            agent: agent,
+            output: output,
+            error: run.error || '',
+            summary: run.summary || '',
+            confirm_hint: input._confirm_hint || '',
+            pending: input._pending || null,
+            duration_ms: run.duration_ms || 0,
+        };
+    }
+
+    async function pollRun(runId, agentId) {
+        const startedAt = Date.now();
+        while (true) {
+            await wait(650);
+            let data;
+            try {
+                data = await api('/api/agents/runs/' + encodeURIComponent(runId));
+            } catch (error) {
+                return {
+                    status: 'error', error: error.message || String(error),
+                    run_id: runId, agent: agentById(agentId) || {},
+                };
+            }
+            const run = data.run || {};
+            if (run.status !== 'running') return runResultFromRecord(run);
+            if (isResultModalOpen() && activeRun && activeRun.runId === runId && !activeRun.cancelRequested) {
+                const meta = $('#agentResultMeta');
+                if (meta) {
+                    meta.innerHTML = '<span class="run-status running">运行中…</span>'
+                        + '<span>run ' + esc(runId) + '</span>'
+                        + '<span>已运行 ' + esc(durationText(Date.now() - startedAt)) + '</span>';
+                }
+            }
+            if (Date.now() - startedAt > 30 * 60 * 1000) {
+                return {
+                    status: 'error',
+                    error: '等待超时：Agent 仍在后台运行，可到运行记录中查看或停止',
+                    run_id: runId, agent: agentById(agentId) || {},
+                };
+            }
+        }
     }
 
     function resultMeta(result) {
@@ -351,68 +470,95 @@
         return parts.filter(Boolean).join('');
     }
 
+    async function handleRunResult(agentId, result, opts, payload) {
+        if (result.status === 'exists' && !opts.force) {
+            const ok = window.confirm((result.summary || '今天已有结果') + '\n\n仍要重新生成一份吗？');
+            if (!ok) {
+                resultModal().hide();
+                return result;
+            }
+            return runAgent(agentId, payload, Object.assign({}, opts, {force: true}));
+        }
+        const agent = agentById(agentId) || result.agent || {};
+        let output = result.output || '';
+        if (!output && result.data) output = JSON.stringify(result.data, null, 2);
+        if (!output && result.report) output = JSON.stringify(result.report, null, 2);
+        if (!output && result.error) output = result.error;
+        let link = null;
+        if (agentId === 'inspection_agent' || (result.agent && result.agent.id === 'inspection_agent')) {
+            link = {href: '/agent_reports', text: '查看巡检日报'};
+        } else if (agentId === 'log_agent') {
+            link = {href: '/run_logs', text: '打开运行日志'};
+        } else if (agentId === 'device_agent') {
+            link = {href: '/device_management', text: '打开设备管理'};
+        }
+        let approve = null;
+        if (result.status === 'pending_confirmation') {
+            const pending = result.pending || {};
+            pendingRun = {
+                id: agentId,
+                body: Object.assign({}, payload, {
+                    confirmed: true,
+                    intent: pending.intent || (payload && payload.intent) || '',
+                    arguments: pending.arguments || (payload && payload.arguments) || {},
+                }),
+            };
+            approve = async function () {
+                const current = pendingRun;
+                if (!current) return;
+                resultModal().hide();
+                await runAgent(current.id, current.body, {force: true});
+            };
+        } else {
+            pendingRun = null;
+        }
+        showResult({
+            title: (result.agent && result.agent.display_name) || agent.display_name || '运行结果',
+            meta: resultMeta(result),
+            output: output || '（没有返回内容）',
+            link, approve,
+            isError: result.status === 'error',
+        });
+        await load();
+        return result;
+    }
+
     async function runAgent(agentId, payload, options) {
         const opts = options || {};
+        const body = Object.assign({}, payload || {});
+        if (opts.force) body.force = true;
         if (!opts.silent) showLoading('正在运行 ' + ((agentById(agentId) || {}).display_name || 'Agent'));
+        let start;
         try {
-            let result = await api('/api/agents/' + encodeURIComponent(agentId) + '/run',
-                {method: 'POST', body: payload || {}});
-            if (result.status === 'exists' && !opts.force) {
-                const ok = window.confirm((result.summary || '今天已有结果') + '\n\n仍要重新生成一份吗？');
-                if (!ok) {
-                    resultModal().hide();
-                    return result;
-                }
-                result = await api('/api/agents/' + encodeURIComponent(agentId) + '/run',
-                    {method: 'POST', body: Object.assign({}, payload, {force: true})});
-            }
-            const agent = agentById(agentId) || {};
-            let output = result.output || '';
-            if (!output && result.data) output = JSON.stringify(result.data, null, 2);
-            if (!output && result.report) output = JSON.stringify(result.report, null, 2);
-            if (!output && result.error) output = result.error;
-            let link = null;
-            if (agentId === 'inspection_agent' || (result.agent && result.agent.id === 'inspection_agent')) {
-                link = {href: '/agent_reports', text: '查看巡检日报'};
-            } else if (agentId === 'log_agent') {
-                link = {href: '/run_logs', text: '打开运行日志'};
-            } else if (agentId === 'device_agent') {
-                link = {href: '/device_management', text: '打开设备管理'};
-            }
-            let approve = null;
-            if (result.status === 'pending_confirmation') {
-                const pending = result.pending || {};
-                pendingRun = {
-                    id: agentId,
-                    body: Object.assign({}, payload, {
-                        confirmed: true,
-                        intent: pending.intent || payload.intent || '',
-                        arguments: pending.arguments || payload.arguments || {},
-                    }),
-                };
-                approve = async function () {
-                    const current = pendingRun;
-                    if (!current) return;
-                    resultModal().hide();
-                    await runAgent(current.id, current.body, {force: true});
-                };
-            } else {
-                pendingRun = null;
-            }
-            showResult({
-                title: (result.agent && result.agent.display_name) || '运行结果',
-                meta: resultMeta(result),
-                output: output || '（没有返回内容）',
-                link, approve,
-                isError: result.status === 'error',
-            });
-            await load();
-            return result;
+            start = await api('/api/agents/' + encodeURIComponent(agentId) + '/run',
+                {method: 'POST', body: Object.assign({}, body, {async_mode: true})});
         } catch (error) {
             showResult({title: '运行失败', meta: '<span class="run-status error">失败</span>',
                 output: error.message || String(error), isError: true});
             return null;
         }
+        if (start.status !== 'running' || !start.run_id) {
+            return handleRunResult(agentId, start, opts, body);
+        }
+        const runId = start.run_id;
+        activeRun = {runId: runId, agentId: agentId, cancelRequested: false};
+        if (resultModalShown) {
+            setLoadingStop(runId);
+            const meta = $('#agentResultMeta');
+            if (meta) {
+                meta.innerHTML = '<span class="run-status running">运行中…</span>'
+                    + '<span>run ' + esc(runId) + '</span>';
+            }
+            const pre = $('#agentResultOutput');
+            if (pre) pre.textContent = '请稍候，Agent 正在读取数据并生成结果。可点击左下角“停止运行”中断。';
+        }
+        const result = await pollRun(runId, agentId);
+        activeRun = null;
+        if (isResultModalOpen() || result.status === 'error') {
+            return handleRunResult(agentId, result, opts, body);
+        }
+        await load();
+        return result;
     }
 
     // ------------------------------------------------------------------
@@ -670,6 +816,10 @@
     // 事件
     // ------------------------------------------------------------------
     function bind() {
+        const resultEl = $('#agentResultModal');
+        if (resultEl) {
+            resultEl.addEventListener('hidden.bs.modal', () => { resultModalShown = false; });
+        }
         $('#agentRefresh').addEventListener('click', load);
         $('#runtimeSettings').addEventListener('click', () => {
             $('#runtimeError').classList.add('d-none');
@@ -724,7 +874,13 @@
             }
         });
 
-        $('#runRows').addEventListener('click', (event) => {
+        $('#runRows').addEventListener('click', async (event) => {
+            const cancelBtn = event.target.closest('[data-cancel-run]');
+            if (cancelBtn) {
+                await cancelRun(cancelBtn.dataset.cancelRun, cancelBtn);
+                setTimeout(() => reloadRuns($('#runFilter').value), 700);
+                return;
+            }
             const button = event.target.closest('[data-run]');
             if (button) viewRun(button.dataset.run);
         });

@@ -590,3 +590,65 @@ def test_history_skips_unfinished_pending(chat):
     })
     history = holder['service']._history(conv['id'])
     assert history == []
+
+
+def test_chat_interrupted_message_can_continue(chat):
+    holder = chat
+    store = holder['service'].store
+    conv = store.create_conversation('续写', holder['provider']['id'], 'fake-model')
+    store.add_message(conv['id'], 'user', '介绍一下系统')
+    partial = store.add_message(conv['id'], 'assistant', '前半段内容。', {
+        'provider_id': holder['provider']['id'], 'provider_name': 'fake',
+        'model': 'fake-model', 'status': 'interrupted', 'pending': [],
+    })
+
+    def second(messages):
+        assert any(m['role'] == 'assistant' and '前半段内容' in m.get('content', '') for m in messages)
+        assert '系统续写提示' in (messages[-1].get('content') or '')
+        yield {'type': 'text', 'text': '后半段内容。'}
+
+    _install(holder, [second])
+    events = list(holder['service'].continue_turn(conv['id'], partial['id']))
+    assert events[0]['type'] == 'meta' and events[0].get('continued') is True
+    assert events[-1]['type'] == 'done'
+    done = events[-1]
+    assert '前半段内容' in done['content'] and '后半段内容' in done['content']
+    stored = store.get_message(partial['id'])
+    assert stored['meta']['status'] == 'done'
+    assert '后半段内容' in stored['content']
+
+
+def test_chat_context_stats_and_clear(chat):
+    holder = chat
+    store = holder['service'].store
+    conv = store.create_conversation('上下文', holder['provider']['id'], 'fake-model')
+    first = store.add_message(conv['id'], 'user', '你好')
+    second = store.add_message(conv['id'], 'assistant', '你好呀，有什么可以帮你？', {'status': 'done'})
+    stats = holder['service'].context_stats(conv['id'])
+    assert stats['message_count'] == 2
+    assert stats['user_count'] == 1 and stats['assistant_count'] == 1
+    assert stats['total_chars'] == len('你好') + len('你好呀，有什么可以帮你？')
+    assert stats['active_messages'] == 2
+    assert len(stats['messages']) == 2
+    assert stats['messages'][0]['id'] == first['id']
+
+    store.delete_message(second['id'])
+    assert store.get_message(second['id']) is None
+    removed = store.clear_messages(conv['id'])
+    assert removed == 1
+    assert store.get_message(first['id']) is None
+    assert holder['service'].context_stats(conv['id'])['message_count'] == 0
+
+
+def test_sse_response_has_no_connection_header():
+    from flask import Flask
+    from agent_tools.assistant.api import _sse_response
+
+    app = Flask(__name__)
+    with app.test_request_context('/'):
+        response = _sse_response(iter([{'type': 'done', 'message_id': 'm'}]))
+        assert 'Connection' not in response.headers
+        body = ''.join(chunk.decode('utf-8') if isinstance(chunk, bytes) else chunk
+                       for chunk in response.response)
+    assert ': open' in body
+    assert 'event: done' in body

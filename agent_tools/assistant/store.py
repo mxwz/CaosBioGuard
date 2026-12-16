@@ -531,13 +531,24 @@ class AssistantStore:
     # ------------------------------------------------------------------
     # 会话
     # ------------------------------------------------------------------
-    def list_conversations(self, limit: int = 80) -> List[Dict[str, Any]]:
+    def list_conversations(self, limit: int = 80, query: str = '') -> List[Dict[str, Any]]:
+        keyword = (query or '').strip()
         with self._connect() as conn:
-            rows = conn.execute(
-                """SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
-                   FROM conversations c ORDER BY c.updated_at DESC LIMIT ?""",
-                (int(limit),),
-            ).fetchall()
+            if keyword:
+                escaped = keyword.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+                rows = conn.execute(
+                    """SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
+                       FROM conversations c
+                       WHERE c.title LIKE ? ESCAPE '\\'
+                       ORDER BY c.updated_at DESC LIMIT ?""",
+                    (f'%{escaped}%', int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
+                       FROM conversations c ORDER BY c.updated_at DESC LIMIT ?""",
+                    (int(limit),),
+                ).fetchall()
         return [dict(r) for r in rows]
 
     def get_conversation(self, conversation_id: str) -> Optional[Dict[str, Any]]:
@@ -637,6 +648,18 @@ class AssistantStore:
                 'SELECT COUNT(*) AS c FROM messages WHERE conversation_id = ?', (conversation_id,)
             ).fetchone()
         return int(row['c']) if row else 0
+
+    def delete_message(self, message_id: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute('DELETE FROM messages WHERE id = ?', (message_id,))
+            return cursor.rowcount > 0
+
+    def clear_messages(self, conversation_id: str) -> int:
+        """清空会话内的全部消息（保留会话本身）。"""
+        with self._connect() as conn:
+            cursor = conn.execute('DELETE FROM messages WHERE conversation_id = ?', (conversation_id,))
+            conn.execute('UPDATE conversations SET updated_at = ? WHERE id = ?', (_now(), conversation_id))
+            return cursor.rowcount
 
     # ------------------------------------------------------------------
     # MCP 服务
