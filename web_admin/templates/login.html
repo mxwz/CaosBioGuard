@@ -282,7 +282,13 @@
 
             <div class="login-foot">
                 <span class="foot-secure"><i class="fas fa-circle"></i>Secure Admin Access</span>
-                <span>{{ app_version or '© 2026' }}</span>
+                <span class="login-foot-links">
+                    <a class="login-github" href="https://github.com/mxwz/CaosBioGuard" target="_blank" rel="noopener noreferrer"
+                       title="GitHub 仓库：github.com/mxwz/CaosBioGuard" aria-label="GitHub 仓库 mxwz/CaosBioGuard">
+                        <i class="fab fa-github"></i><span>GitHub</span>
+                    </a>
+                    <span>{{ app_version or '© 2026' }}</span>
+                </span>
             </div>
         </div>
     </section>
