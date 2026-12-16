@@ -35,8 +35,9 @@ Caos BioGuard 是一套面向园区、工地、机房、实验室等现场的门
 - **九种模态，一套模板**：人脸是当前生产主链路，其余模态共享质量门控、特征存储、融合策略和同步通道，可按点位逐步启用。
 - **云边一致**：云端负责全局视图和跨设备协调，边缘保留本地决策；同字段冲突进入审计表，不直接覆盖现场数据。
 - **多端管理**：Web 后台、PWA、微信小程序、Android APK 和 MCP Agent 共用同一套服务端接口。
+- **现代化 Web 控制台**：深色 / 浅色四套主题、可折叠分组侧栏（总览 / 生物识别 / 运营 / 智能 / 系统）、统一页头与状态栏；登录页采用双栏视觉，底部保留 GitHub 与 Gitee 国内镜像入口。
 - **多模态登录**：Web 管理端支持密码、人脸、声纹、签名登录；生物识别入口按当前浏览器与本机硬件自动检测，未注册、未启用或硬件不支持的模态会置灰并标注原因。
-- **内置 AI 助手**：后台自带对话界面，直连系统工具、技能、MCP 与联网搜索；可查询、可在确认后修改配置/人脸/同步，模型提供商、搜索源与 Dify 实例均由部署者自配，仓库不含任何密钥；支持会话搜索与上下文管理、停止 / 中断以及从断点继续生成。
+- **内置 AI 助手**：后台自带对话界面，直连系统工具、技能、MCP 与联网搜索；可查询、可在确认后修改配置/人脸/同步。模型提供商、外部服务、联网搜索与 Dify 实例集中在「模型服务」菜单由部署者自配，仓库不含任何密钥；支持会话搜索与上下文管理、停止 / 中断以及从断点继续生成，长对话使用右侧轮播缩略导航快速定位。
 - **Agent 中心（多 Agent）**：主 Agent 可把任务拆成多个子任务并汇总，通用子 Agent 支持多轮思考与连续工具调用；轮数、次数、超时、上下文预算、拆单数、并发数以及对话轮数等限制都在「运行参数」里由管理员定义并持久保存，不再写死；工具执行期间持续写心跳，Agent 可用 `wait_for` 等待、用 `tool_logs` 查看进度，长任务不会被误判成卡死；任务异步运行，可随时停止 / 中断；巡检日报、运行日志、设备、人脸库、配置、系统运维等子 Agent 各司其职；日报可定时生成并推送，日志可一键分析，全部运行留痕。
 - **巡检日报**：每日汇总设备在线、门禁异常、考勤和运行日志，按严重度与异常类别（如门禁未注册人员、考勤迟到、设备离线）给出结论、原因和处置建议，支持定时推送与历史日报结构化查看。
 - **运行统计**：一级菜单「统计」提供 Token 用量与工具调用两个只读页面，按天 / 提供商 / 模型 / 工具汇总，并保留每次调用的耗时、状态、心跳与事件，数据独立落 `telemetry.db`。
@@ -63,15 +64,25 @@ Caos BioGuard 是一套面向园区、工地、机房、实验室等现场的门
 
 ## 界面预览
 
-管理后台覆盖特征库、考勤、门禁、设备、名单、权限和系统状态；端侧终端覆盖待机、识别、通行结果、考勤和管理页。下面的截图使用演示数据，人员、设备和记录均为示例，设备标识已做脱敏处理。
+Web 管理端采用深色控制台风格，侧栏按「总览 / 生物识别 / 运营 / 智能 / 系统」分组：总览为仪表盘；生物识别为多模态管理（特征管理 / 特征比对 / 模型可用性）；运营包含记录查询、设备管理、数据统计；智能包含运行日志、AI 助手、模型服务、Agent 中心、巡检日报、统计；系统包含常规设置、枚举管理、业务模板、数据库配置、对象存储 R2、安全设置、通知设置和关于系统。登录页支持密码与多模态认证，底部保留 GitHub 与 Gitee 镜像入口。
 
-| 管理后台 | 设备管理 |
-| :---: | :---: |
-| <img src="docs/screenshots/readme/web-dashboard.png" alt="管理后台仪表盘" width="100%" /> | <img src="docs/screenshots/readme/web-devices.png" alt="设备管理" width="100%" /> |
+以下截图使用演示数据，人员、设备、记录和对话均为示例，机器码、UID 与密钥指纹已脱敏。
 
-| 多模态引擎 | 记录查询 |
+| 登录页 | 仪表盘 |
 | :---: | :---: |
-| <img src="docs/screenshots/readme/web-modality.png" alt="多模态模型可用性" width="100%" /> | <img src="docs/screenshots/readme/web-records.png" alt="记录查询" width="100%" /> |
+| <img src="docs/screenshots/readme/web-login.png" alt="多模态登录页" width="100%" /> | <img src="docs/screenshots/readme/web-dashboard.png" alt="管理后台仪表盘" width="100%" /> |
+
+| 记录查询 | 设备管理 |
+| :---: | :---: |
+| <img src="docs/screenshots/readme/web-records.png" alt="记录查询" width="100%" /> | <img src="docs/screenshots/readme/web-devices.png" alt="设备管理" width="100%" /> |
+
+| 多模态管理 · 模型可用性 | AI 助手 |
+| :---: | :---: |
+| <img src="docs/screenshots/readme/web-modality.png" alt="多模态模型可用性" width="100%" /> | <img src="docs/screenshots/readme/web-ai-assistant.png" alt="AI 助手" width="100%" /> |
+
+| Agent 中心 | 巡检日报 |
+| :---: | :---: |
+| <img src="docs/screenshots/readme/web-agents.png" alt="Agent 中心" width="100%" /> | <img src="docs/screenshots/readme/web-agent-reports.png" alt="巡检日报" width="100%" /> |
 
 | 端侧待机（横屏） | 端侧考勤签到（横屏） |
 | :---: | :---: |
@@ -92,7 +103,10 @@ Caos BioGuard 是一套面向园区、工地、机房、实验室等现场的门
 | 考勤管理 | 签到、签退、迟到、早退、工时和班次；端侧按本地规则判定，后台断线不影响打卡，恢复后补传 |
 | 设备与边缘 | 设备接入审批、白名单/黑名单/静默名单、设备别名、逐台模态配置、远程参数下发和在线状态监测 |
 | 云边同步 | 本地事务写 outbox，HMAC-SHA256 签名，幂等键去重，指数退避与死信重放；模板走独立加密通道 |
-| 管理与审计 | Web 后台管人员、模板、记录、设备、名单、角色和系统设置；考勤/门禁/操作/系统日志统一检索 |
+| 智能助手与模型服务 | 内置 AI 助手直连系统工具、技能、MCP 与联网搜索；支持会话与上下文管理、停止 / 续写；「模型服务」统一配置模型提供商、外部服务、联网搜索、Dify 与能力清单 |
+| Agent 中心与巡检日报 | 主 Agent 派单与子 Agent 多轮工具循环，运行参数持久化、异步执行并可停止 / 中断；巡检日报按严重度和类别（门禁、考勤、设备、日志）结构化渲染与定时推送 |
+| 运行统计 | 「统计」菜单下 Token 用量与工具调用只读页面，按天 / 提供商 / 模型 / 工具汇总，并保留每次调用耗时、状态、心跳与事件 |
+| 管理与审计 | Web 后台管人员、特征、记录、设备、名单、角色和系统设置；考勤/门禁/操作/系统日志统一检索 |
 | 多端接入 | 手机 PWA、微信小程序、Capacitor Android APK，以及通过 MCP 接入的 AI Agent |
 | 扩展能力 | 通知渠道、人脸存储后端、Agent 工具均通过插件注册；厂商 SDK 通过 adapters 统一为内部接口 |
 
@@ -334,7 +348,12 @@ CaosBioGuard/
 ├─ sideUI/
 │  ├─ terminal/          # 生产端侧 UI（PySide6）
 │  └─ kiosk/             # 演示 / 联调 UI
-├─ web_admin/            # Flask 管理后台、Biometrics / Mobile / Agent API
+├─ web_admin/            # Flask 管理后台、Biometrics / Mobile / Agent API、AI 助手与模型服务页面
+├─ agent_tools/
+│  ├─ assistant/         # AI 助手：会话与上下文、模型提供商、Dify、停止/续写
+│  ├─ agency/            # Agent 中心：主 Agent 编排、子 Agent 执行、巡检日报
+│  ├─ stats/             # Token 用量与工具调用统计
+│  └─ mcp.py             # MCP 适配与 Agent 工具层
 ├─ biometrics/
 │  ├─ engines/           # 9 种模态的识别引擎
 │  ├─ adapters/          # 厂商 SDK 适配层
@@ -346,7 +365,6 @@ CaosBioGuard/
 │  └─ sync.py            # Outbox、HMAC、重试与死信
 ├─ hardware/             # 继电器、Wiegand26、门磁、出门按钮、报警器
 ├─ x2000/                # X2000 人脸 / 掌静脉模组串口协议
-├─ agent_tools/          # MCP 与 Agent 工具层
 ├─ mobile/               # PWA、小程序、Capacitor Android
 ├─ deploy/               # install / start / launch、Dockerfile、systemd
 ├─ models/               # InsightFace / YuNet ONNX 模型
@@ -381,6 +399,9 @@ CaosBioGuard/
 | 云边同步 | `POST /api/sync/events` | HMAC 验签、幂等入库；`GET /api/sync/stats` 查看统计 |
 | 移动端 | `/api/mobile/*` | PWA、小程序和 APK 的人员、记录、采集接口 |
 | Agent MCP | `POST /api/agent/mcp` | Stateless JSON，支持 Claude Desktop、Cursor、Dify 等 MCP 客户端 |
+| AI 助手 | `/api/assistant/*` | 会话与上下文管理、模型配置、对话、停止 / 续写与文件上传 |
+| Agent 中心 | `/api/agents/*` | Agent 名册、运行参数、派单、异步运行记录与停止 |
+| 运行统计 | `/api/stats/*` | Token 用量、工具调用汇总与单次调用事件明细 |
 | 设备与摄像头 | `/api/device_*`、`/api/edge/*` | 设备详情、远程设置、边缘摄像头预览与参数下发 |
 
 多生物特征 API 使用管理员 session，或请求头 `Authorization: Bearer <[WebAdmin] token>`；也接受 `X-Auth-Token`。人脸模态继续使用 `/faces` 与 `/api/face_compare`，避免和通用 `/api/biometrics/enroll|verify` 双写。完整请求格式见[多模态 API](docs/biometrics-api.md)。

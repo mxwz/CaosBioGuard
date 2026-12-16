@@ -35,8 +35,9 @@ The project uses a **single codebase with role-based runtime configuration**. Th
 - **Nine modalities, one template store**: face is the current production path; the other modalities share the quality gate, feature storage, fusion policies, and sync channel, so they can be enabled site by site.
 - **Cloud-edge consistency**: the cloud owns the global view and cross-device coordination while the edge keeps local decisions. Same-field conflicts go to an audit table instead of overwriting live data.
 - **Multi-client management**: web console, PWA, WeChat mini program, Android APK, and MCP agents share the same service APIs.
+- **Modern web console**: four light / dark themes, a collapsible grouped sidebar (Overview / Biometrics / Operations / Intelligence / System), and a unified header and status bar; the login page uses a split layout with low-key GitHub and Gitee mirror links in the footer.
 - **Multimodal login**: the web console supports password, face, voiceprint, and signature login. Biometric entries are probed against the current browser and local hardware; unavailable or unenrolled modalities are disabled with a reason.
-- **Built-in AI assistant**: the console includes a chat interface wired to system tools, skills, MCP, and web search; it can inspect data and, after confirmation, change configuration, faces, or sync settings. Model providers, search sources, and Dify instances are configured by the deployer; no keys ship with the repository. It supports session search and context management, stop / interrupt, and resuming from an interrupted message.
+- **Built-in AI assistant**: the console includes a chat interface wired to system tools, skills, MCP, and web search; it can inspect data and, after confirmation, change configuration, faces, or sync settings. Model providers, external services, web search, and Dify instances are configured by the deployer under the dedicated Model Services menu; no keys ship with the repository. It supports session search and context management, stop / interrupt, and resuming from an interrupted message, with a carousel thumb navigation rail for long conversations.
 - **Agent Hub (multi-agent)**: the main agent can split a task into subtasks and aggregate results, while general sub-agents support multi-turn reasoning and consecutive tool calls. Turn counts, call limits, timeouts, context budgets, split limits, concurrency, and conversation length are defined and persisted by administrators under runtime settings. Heartbeats are written during tool execution, and agents can wait with `wait_for` and inspect progress with `tool_logs`. Runs are asynchronous and can be stopped / interrupted at any time. Inspection, log analysis, device, face library, configuration, and operations sub-agents have dedicated roles; inspection reports can be scheduled and pushed, logs can be analyzed in one click, and every run is recorded.
 - **Inspection reports**: daily summaries across device online status, access anomalies, attendance, and runtime logs, grouped by severity and category (such as unregistered visitors at access points, late attendance, or offline devices) with conclusions, reasons, and suggested actions. Supports scheduled push and a structured historical report view.
 - **Run statistics**: the top-level Statistics section provides read-only Token usage and tool-call pages grouped by day / provider / model / tool, retaining latency, status, heartbeat, and events per call in a separate `telemetry.db`.
@@ -63,15 +64,25 @@ The project uses a **single codebase with role-based runtime configuration**. Th
 
 ## Screens
 
-The admin console covers the template gallery, attendance, access events, devices, lists, permissions, and system status. The edge terminal covers standby, recognition, access result, attendance, and admin pages. The screenshots below use demo data; people, devices, and records are examples, and device identifiers are redacted.
+The web console uses a dark console layout with a grouped sidebar: Overview (dashboard), Biometrics (multimodal management: feature management / feature comparison / model availability), Operations (record search, device management, data statistics), Intelligence (run logs, AI assistant, model services, Agent Hub, inspection reports, statistics), and System (general settings, enums, business templates, database, R2 object storage, security, notifications, and about). The login page offers password and multimodal authentication with GitHub and Gitee mirror links in the footer.
 
-| Admin dashboard | Device management |
-| :---: | :---: |
-| <img src="docs/screenshots/readme/web-dashboard.png" alt="Admin dashboard" width="100%" /> | <img src="docs/screenshots/readme/web-devices.png" alt="Device management" width="100%" /> |
+The screenshots below use demo data; people, devices, records, and chat messages are examples, and machine codes, UIDs, and key fingerprints are redacted.
 
-| Modality availability | Record search |
+| Login | Dashboard |
 | :---: | :---: |
-| <img src="docs/screenshots/readme/web-modality.png" alt="Modality availability" width="100%" /> | <img src="docs/screenshots/readme/web-records.png" alt="Record search" width="100%" /> |
+| <img src="docs/screenshots/readme/web-login.png" alt="Multimodal login page" width="100%" /> | <img src="docs/screenshots/readme/web-dashboard.png" alt="Admin dashboard" width="100%" /> |
+
+| Record search | Device management |
+| :---: | :---: |
+| <img src="docs/screenshots/readme/web-records.png" alt="Record search" width="100%" /> | <img src="docs/screenshots/readme/web-devices.png" alt="Device management" width="100%" /> |
+
+| Biometrics · Model availability | AI assistant |
+| :---: | :---: |
+| <img src="docs/screenshots/readme/web-modality.png" alt="Modality availability" width="100%" /> | <img src="docs/screenshots/readme/web-ai-assistant.png" alt="AI assistant" width="100%" /> |
+
+| Agent Hub | Inspection reports |
+| :---: | :---: |
+| <img src="docs/screenshots/readme/web-agents.png" alt="Agent Hub" width="100%" /> | <img src="docs/screenshots/readme/web-agent-reports.png" alt="Inspection reports" width="100%" /> |
 
 | Terminal standby (landscape) | Attendance check-in (landscape) |
 | :---: | :---: |
@@ -92,7 +103,10 @@ The terminal UI is built with PySide6 and adapts to both landscape displays and 
 | Attendance | Check-in, check-out, late/early rules, worked hours, and shifts; decided on the edge, so a backend outage does not block clock-in |
 | Devices and edge | Enrollment approval, white / black / silent lists, device aliases, per-device modality configuration, remote settings, and online status |
 | Cloud-edge sync | Transactional outbox, HMAC-SHA256 signatures, idempotency keys, exponential backoff, dead-letter replay, and a separate encrypted template channel |
-| Management and audit | Web console for people, templates, records, devices, lists, roles, and settings; unified search across attendance, access, operation, and system logs |
+| AI assistant and model services | Built-in chat wired to system tools, skills, MCP, and web search; session and context management, stop / resume; Model Services centralizes providers, external services, web search, Dify, and the capability list |
+| Agent Hub and inspection reports | Main-agent dispatch and multi-turn tool loops for sub-agents with persisted runtime settings and asynchronous stop / interrupt; inspection reports rendered by severity and category (access, attendance, devices, logs) with scheduled push |
+| Run statistics | Read-only Token usage and tool-call pages grouped by day / provider / model / tool, retaining latency, status, heartbeat, and events per call |
+| Management and audit | Web console for people, features, records, devices, lists, roles, and settings; unified search across attendance, access, operation, and system logs |
 | Clients | Mobile PWA, WeChat mini program, Capacitor Android APK, and AI agents over MCP |
 | Extensibility | Plugin registry for notification channels, face storage backends, and agent tools; vendor SDKs normalized through adapters |
 
@@ -283,7 +297,12 @@ CaosBioGuard/
 ├─ sideUI/
 │  ├─ terminal/          # Production edge UI (PySide6)
 │  └─ kiosk/             # Demo / integration UI
-├─ web_admin/            # Flask console, Biometrics / Mobile / Agent APIs
+├─ web_admin/            # Flask console, Biometrics / Mobile / Agent APIs, AI assistant and model service pages
+├─ agent_tools/
+│  ├─ assistant/         # AI assistant: sessions and context, providers, Dify, stop / resume
+│  ├─ agency/            # Agent Hub: main-agent orchestration, sub-agent runs, inspection reports
+│  ├─ stats/             # Token usage and tool-call statistics
+│  └─ mcp.py             # MCP adapter and agent tool layer
 ├─ biometrics/
 │  ├─ engines/           # Recognition engines for nine modalities
 │  ├─ adapters/          # Vendor SDK adapters
@@ -295,7 +314,6 @@ CaosBioGuard/
 │  └─ sync.py            # Outbox, HMAC, retry, dead letters
 ├─ hardware/             # Relay, Wiegand26, door sensor, exit button, alarm
 ├─ x2000/                # X2000 face / palm-vein serial protocol
-├─ agent_tools/          # MCP and agent tool layer
 ├─ mobile/               # PWA, mini program, Capacitor Android
 ├─ deploy/               # install / start / launch, Dockerfiles, systemd
 ├─ models/               # InsightFace / YuNet ONNX models
@@ -330,6 +348,9 @@ Wiring, serial parameters, Wiegand26 timing, and installation requirements are c
 | Cloud-edge sync | `POST /api/sync/events` | HMAC verification and idempotent ingestion; `GET /api/sync/stats` for metrics |
 | Mobile | `/api/mobile/*` | People, records, and capture endpoints for PWA, mini program, and APK |
 | Agent MCP | `POST /api/agent/mcp` | Stateless JSON; works with Claude Desktop, Cursor, Dify, and other MCP clients |
+| AI assistant | `/api/assistant/*` | Conversations, context management, model settings, chat, stop / resume, and file upload |
+| Agent Hub | `/api/agents/*` | Agent registry, runtime settings, dispatch, async run history, and stop |
+| Run statistics | `/api/stats/*` | Token usage, tool-call summaries, and per-call event details |
 | Devices and cameras | `/api/device_*`, `/api/edge/*` | Device details, remote settings, edge camera preview and configuration |
 
 The biometrics API accepts an administrator session or `Authorization: Bearer <[WebAdmin] token>`; `X-Auth-Token` is also accepted. Face continues to use `/faces` and `/api/face_compare` to avoid double-writing through the generic `/api/biometrics/enroll|verify` endpoints. See the [biometrics API](docs/biometrics-api_en.md) for request formats.
@@ -342,7 +363,7 @@ Biometric data is sensitive personal information. The system follows a default o
 
 - **Template encryption**: `biometrics/store.py` requires encrypted writes and refuses plaintext when no Fernet key is configured. Capture samples are encrypted too, with current and previous versions retained.
 - **Transport integrity**: cloud-edge sync uses HMAC-SHA256, a timestamp window, and idempotency keys. Use HTTPS end to end in production; do not disable signatures just because traffic is on a LAN.
-- **Identity and permissions**: the console supports password / face login and administrator roles; the terminal has an admin PIN; the initial administrator password is random and only its hash is stored.
+- **Identity and permissions**: the console supports password login and multimodal biometric login (face / voiceprint / signature; the modality must be enrolled and enabled for the role), with per-modality role grants. The terminal has an admin PIN; the initial administrator password is random and only its hash is stored. Biometric entries are automatically disabled with a reason when local hardware or enrollment is unavailable (not enrolled / unsupported hardware / HTTPS required).
 - **Device boundary**: edge enrollment requires approval, with white / black / silent lists. The cloud does not edit edge files directly; cross-device actions use `sync_commands` and wait for an ack.
 - **Consent and audit**: `biometrics/consent.py` records separate consent and withdrawal for biometric processing; operation logs, access records, and dead letters are traceable.
 - **Secret management**: `cloud.ini`, `edge.ini`, and `.env` must not be committed. Prefer environment variables, OS key stores, or container secrets in production.
