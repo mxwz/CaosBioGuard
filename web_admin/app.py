@@ -12,6 +12,7 @@ import atexit
 from typing import List, Optional
 from functools import wraps
 from datetime import timedelta
+from urllib.parse import urlparse
 from flask import Flask, render_template, request, jsonify, redirect, url_for, flash, send_from_directory, session, Response
 from werkzeug.utils import secure_filename
 import cv2
@@ -3224,7 +3225,29 @@ def inject_onboarding_flag():
         version_text = str(CURRENT_VERSION)
     except Exception:
         version_text = ''
-    return {'onboarding_seen': seen, 'theme_v': theme_v, 'app_version': version_text}
+    github_repo_url = 'https://github.com/mxwz/CaosBioGuard'
+    default_mirror_url = 'https://gitee.com/hundunait/CaosBioGuard'
+    mirror_url = os.environ.get('CAOS_GITHUB_MIRROR_URL')
+    if mirror_url is None:
+        mirror_url = default_mirror_url
+    mirror_url = mirror_url.strip()
+    if mirror_url.lower() in ('', 'off', 'none', '0'):
+        mirror_url = ''
+    mirror_label = ''
+    if mirror_url:
+        try:
+            parsed = urlparse(mirror_url)
+            mirror_label = (parsed.netloc + parsed.path).rstrip('/')
+        except Exception:
+            mirror_label = mirror_url
+    return {
+        'onboarding_seen': seen,
+        'theme_v': theme_v,
+        'app_version': version_text,
+        'github_repo_url': github_repo_url,
+        'github_mirror_url': mirror_url,
+        'github_mirror_label': mirror_label,
+    }
 
 
 def _run_waitress(port: int) -> None:

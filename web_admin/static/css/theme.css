@@ -695,12 +695,20 @@ hr {
     color: rgba(255, 255, 255, 0.22);
 }
 
+.side-repo-links {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    margin-top: 4px;
+}
+
 .side-github {
     display: flex;
     align-items: center;
     justify-content: center;
     gap: 5px;
-    margin-top: 4px;
+    max-width: 100%;
     font-size: 9.5px;
     letter-spacing: 0.02em;
     color: rgba(255, 255, 255, 0.22);
@@ -714,6 +722,31 @@ hr {
 
 .side-github:hover {
     color: var(--accent);
+}
+
+.side-github-icon,
+.login-github-icon {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.repo-cn {
+    position: absolute;
+    right: -7px;
+    bottom: -4px;
+    padding: 0 2px;
+    border: 1px solid currentColor;
+    border-radius: 3px;
+    font-style: normal;
+    font-family: var(--font-mono);
+    font-size: 6px;
+    line-height: 1.3;
+    letter-spacing: 0;
+    text-transform: none;
+    opacity: 0.85;
+    pointer-events: none;
 }
 
 .sidebar-toggle-rail,
@@ -4320,19 +4353,28 @@ html[data-theme="daybreak"] .btn-login {
     gap: 10px;
 }
 
-.login-github {
+.login-repo-links {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 8px;
+    padding-right: 10px;
+    border-right: 1px solid var(--border);
+}
+
+.login-github {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
     color: inherit;
     text-decoration: none;
-    text-transform: none;
-    letter-spacing: 0.04em;
     transition: color var(--dur) var(--ease);
 }
 
 .login-github i {
-    font-size: 11px;
+    font-size: 12px;
 }
 
 .login-github:hover {

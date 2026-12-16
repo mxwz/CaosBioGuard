@@ -224,10 +224,18 @@
                 </span>
             </div>
             <div class="side-version">CAOS {{ app_version or 'BIOGUARD' }}</div>
-            <a class="side-github" href="https://github.com/mxwz/CaosBioGuard" target="_blank" rel="noopener noreferrer"
-               title="GitHub 仓库：mxwz/CaosBioGuard">
-                <i class="fab fa-github"></i><span>github.com/mxwz/CaosBioGuard</span>
-            </a>
+            <div class="side-repo-links">
+                <a class="side-github" href="{{ github_repo_url }}" target="_blank" rel="noopener noreferrer"
+                   title="GitHub 官方仓库：github.com/mxwz/CaosBioGuard">
+                    <i class="fab fa-github"></i><span>github.com/mxwz/CaosBioGuard</span>
+                </a>
+                {% if github_mirror_url %}
+                <a class="side-github side-github-mirror" href="{{ github_mirror_url }}" target="_blank" rel="noopener noreferrer"
+                   title="国内镜像：{{ github_mirror_label }}">
+                    <span class="side-github-icon"><i class="fab fa-github"></i><em class="repo-cn">CN</em></span><span>{{ github_mirror_label }}</span>
+                </a>
+                {% endif %}
+            </div>
         </div>
         <button type="button" class="sidebar-toggle-rail" id="sidebarToggleRail" aria-label="展开导航"
                 onclick="if (window.CaosNav) { window.CaosNav.setRail(false); } else { document.body.classList.remove('rail-collapsed'); }">

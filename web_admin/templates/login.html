@@ -283,10 +283,18 @@
             <div class="login-foot">
                 <span class="foot-secure"><i class="fas fa-circle"></i>Secure Admin Access</span>
                 <span class="login-foot-links">
-                    <a class="login-github" href="https://github.com/mxwz/CaosBioGuard" target="_blank" rel="noopener noreferrer"
-                       title="GitHub 仓库：github.com/mxwz/CaosBioGuard" aria-label="GitHub 仓库 mxwz/CaosBioGuard">
-                        <i class="fab fa-github"></i><span>GitHub</span>
-                    </a>
+                    <span class="login-repo-links">
+                        <a class="login-github" href="{{ github_repo_url }}" target="_blank" rel="noopener noreferrer"
+                           title="GitHub 官方仓库：github.com/mxwz/CaosBioGuard" aria-label="GitHub 官方仓库 mxwz/CaosBioGuard">
+                            <i class="fab fa-github"></i>
+                        </a>
+                        {% if github_mirror_url %}
+                        <a class="login-github login-github-mirror" href="{{ github_mirror_url }}" target="_blank" rel="noopener noreferrer"
+                           title="国内镜像：{{ github_mirror_label }}" aria-label="国内镜像：{{ github_mirror_label }}">
+                            <span class="login-github-icon"><i class="fab fa-github"></i><em class="repo-cn">CN</em></span>
+                        </a>
+                        {% endif %}
+                    </span>
                     <span>{{ app_version or '© 2026' }}</span>
                 </span>
             </div>
