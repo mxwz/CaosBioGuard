@@ -355,8 +355,6 @@ def render_inspection_markdown(report_date: str, data: Dict[str, Any], evaluatio
         lines.append('- 考勤状态分布：')
         for name, count in sorted(attendance_status.items(), key=lambda item: -item[1])[:8]:
             lines.append(f'  - {name}：{count}')
-    elif not attendance_kinds:
-        lines.append('- 暂无记录')
 
     lines += [
         '',
@@ -372,8 +370,11 @@ def render_inspection_markdown(report_date: str, data: Dict[str, Any], evaluatio
     if errors:
         lines.append('- 最近错误：')
         for item in errors[:6]:
+            raw_message = str(item.get('message') or '').strip()
+            # 只取首行：waitress 等异常带多行 traceback，整段塞进列表会刷屏
+            first_line = raw_message.splitlines()[0] if raw_message else ''
             lines.append(f"  - `{item.get('timestamp') or ''}` [{item.get('module') or '-'}] "
-                         f"{str(item.get('message') or '')[:160]}")
+                         f"{first_line[:160]}")
     else:
         lines.append('- 最近错误：无')
 
