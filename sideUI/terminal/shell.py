@@ -17,7 +17,7 @@ from typing import Dict, Optional
 import numpy as np
 from PySide6.QtCore import QPoint, QRect, QThreadPool, QTimer, Qt, Signal
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (QApplication, QDialog, QMainWindow, QStackedWidget,
+from PySide6.QtWidgets import (QApplication, QDialog, QMainWindow, QSizePolicy, QStackedWidget,
                                QVBoxLayout, QWidget)
 
 from hardware import HardwareManager
@@ -237,6 +237,9 @@ class TerminalWindow(QMainWindow):
             self.console.cloudStatus.connect(self._on_cloud_status)
             self.console.pool = self._pool
             self.console.model_provider = lambda: getattr(self._inference, '_model', None)
+            # 管理台各页有自己的最小高度（约 664px），若不忽略会被 QStackedWidget
+            # 当成本页的最小尺寸，把整个窗口撑到 664 高，1024×600 小屏下底部会被裁掉。
+            self.console.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
             self.stack.addWidget(self.console)
 
             # 隐藏入口不再用状态栏那颗“看不见的点”，统一走底部的「管理员」按钮
@@ -326,10 +329,16 @@ class TerminalWindow(QMainWindow):
             if bar_on:
                 # 直接落在状态灯那一行里：与三颗灯同一水平带，右对齐
                 row_h = bar.height()
-                bottom_pad = max(3, (row_h - max(w.height() for w in pills)) // 2) if pills else 4
+                pill_h = max(w.height() for w in pills) if pills else 0
+                bottom_pad = max(3, (row_h - pill_h) // 2) if pills else 4
                 right = view.width() - 12
                 for w in reversed(pills):
-                    w.move(right - w.width(), view.height() - row_h + bottom_pad)
+                    y = view.height() - row_h + bottom_pad
+                    # 紧凑布局状态栏只有 34px，按钮高 44px：底边会被屏幕下沿裁掉，
+                    # 超过窗口底部时向上收进 2px。
+                    if y + w.height() > view.height() - 2:
+                        y = view.height() - w.height() - 2
+                    w.move(right - w.width(), y)
                     w.raise_()
                     right = w.x() - 10
             else:
