@@ -106,7 +106,6 @@ class HoldToExit(QPushButton):
         self._timer.timeout.connect(self._tick)
         self.setCursor(Qt.PointingHandCursor)
         self.setProperty('class', 'ghost')
-        self.setToolTip(f'按住 {self.hold_ms / 1000:.0f} 秒强制退出应用（无需管理员口令）')
         self.setMinimumHeight(36)
 
     # ------------------------------------------------------------------
@@ -174,7 +173,6 @@ class HoldToExitOverlay(QWidget):
         self._holding = False
         self.setFixedSize(size, size)
         self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip(f'按住 {self.hold_ms / 1000:.0f} 秒强制退出')
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self._timer = QTimer(self)
         self._timer.setInterval(50)

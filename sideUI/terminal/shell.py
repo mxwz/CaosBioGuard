@@ -364,9 +364,9 @@ class TerminalWindow(QMainWindow):
         self.sheet.raise_()
 
     def _request_exit(self) -> None:
-        """短按「退出」：必须口令；没设口令时只提示长按强制退出。"""
+        """短按「退出」：必须管理员口令。"""
         if not self.auth.has_pin():
-            self.toast_message('未设置管理员口令；长按「退出」10 秒可强制退出', 'warn')
+            self.toast_message('未设置管理员口令，请先进入管理台设置口令', 'warn')
             return
         locked = self.auth.locked_for()
         if locked > 0:

@@ -1903,7 +1903,7 @@ class PinDialog(QDialog):
         title.setStyleSheet(f'color:{theme.text};font-size:20px;font-weight:700;')
         layout.addWidget(title)
 
-        hint = QLabel('输入管理员口令确认退出；长按「退出」10 秒可强制退出。')
+        hint = QLabel('输入管理员口令确认退出。')
         hint.setWordWrap(True)
         hint.setStyleSheet(f'color:{theme.text_muted};font-size:12px;')
         layout.addWidget(hint)

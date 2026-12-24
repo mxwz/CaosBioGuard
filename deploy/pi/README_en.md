@@ -50,9 +50,7 @@ The mechanism is chosen automatically: a `.cmd` in the Windows "Startup" folder;
 
 ## Exiting
 
-- **Ctrl+Q** (either case) exits immediately without an admin PIN, a fallback for a forgotten PIN;
-- The round "exit" hot zone in the bottom-right corner also force-quits on a **3-second long press** (with a progress ring to prevent accidental taps);
-- Exiting from inside the console still requires the admin PIN/face check.
+Exiting the terminal requires the admin PIN or admin face verification.
 
 ## Cameras
 
