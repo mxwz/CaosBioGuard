@@ -42,14 +42,25 @@ class CameraOption:
 
 
 def probe_camera_options(max_index: int = 4, width: int = 1280,
-                         height: int = 720, skip: tuple = ()) -> List[CameraOption]:
-    """枚举可用摄像头；任何异常都收敛成空列表，不打断管理台。"""
+                         height: int = 720, skip: tuple = (),
+                         skip_backends: tuple = ()) -> List[CameraOption]:
+    """枚举可用摄像头；任何异常都收敛成空列表，不打断管理台。
+
+    ``skip_backends``（如 ``('csi',)``）用于跳过正在识别占用的后端类型，避免二次打开 CSI。
+    """
     try:
         from sideUI.kiosk.camera import probe_cameras
     except Exception:
         return []
     try:
-        found = probe_cameras(max_index=max_index, skip=tuple(skip))
+        found = probe_cameras(max_index=max_index, skip=tuple(skip),
+                              skip_backends=tuple(skip_backends or ()))
+    except TypeError:
+        # 兼容只接受旧参数 (max_index, skip) 的测试替换/扩展实现
+        try:
+            found = probe_cameras(max_index=max_index, skip=tuple(skip))
+        except Exception:
+            return []
     except Exception:
         return []
     options: List[CameraOption] = []
@@ -66,17 +77,24 @@ def probe_camera_options(max_index: int = 4, width: int = 1280,
 
 
 class CameraProbeWorker(QThread):
-    """后台枚举：探测要逐个打开设备，必须离开 UI 线程。"""
+    """后台枚举：探测要逐个打开设备，必须离开 UI 线程。
+
+    ``skip`` / ``skip_backends`` 用于跳过主识别正在独占的机位，避免探测抢设备。
+    """
 
     probed = Signal(object)
 
-    def __init__(self, max_index: int = 4, parent=None) -> None:
+    def __init__(self, max_index: int = 4, parent=None, skip: tuple = (),
+                 skip_backends: tuple = ()) -> None:
         super().__init__(parent)
         self._max_index = int(max_index)
+        self._skip = tuple(skip or ())
+        self._skip_backends = tuple(skip_backends or ())
 
     def run(self) -> None:
         try:
-            options = probe_camera_options(self._max_index)
+            options = probe_camera_options(self._max_index, skip=self._skip,
+                                           skip_backends=self._skip_backends)
         except Exception:
             options = []
         self.probed.emit(options)

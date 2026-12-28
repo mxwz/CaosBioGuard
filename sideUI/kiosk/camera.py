@@ -487,33 +487,38 @@ def open_camera(backend: str = 'auto', index: int = 0, width: int = 1280, height
     return source
 
 
-def probe_cameras(max_index: int = 4, skip: tuple = ()) -> list:
+def probe_cameras(max_index: int = 4, skip: tuple = (), skip_backends: tuple = ()) -> list:
     """快速探测可用设备，供部署脚本/诊断页使用；不抛异常。
 
     Linux 只遍历真实节点（树莓派 ISP/解码器虚拟节点会被排除），
     一个都没有时再单独试 CSI，返回 ``('csi', ...)``。
 
-    ``skip`` 用于跳过正在被别的采集线程占用的序号：远程预览/后台探测
-    不能去抢识别正在用的那台设备。
+    ``skip`` 用于跳过正在被别的采集线程占用的 USB 序号：远程预览/后台探测
+    不能去抢识别正在用的那台设备。``skip`` 只对 USB 整数序号生效，因此占用中的
+    CSI 必须额外通过 ``skip_backends=('csi',)`` 声明跳过，否则无空闲 USB 时
+    下方 CSI 兜底分支会去二次打开识别正在独占的 CSI 传感器。
     """
+    backends_to_skip = {str(b or '').strip().lower() for b in (skip_backends or ())}
     found = []
-    if IS_LINUX:
-        candidates = _linux_candidates(-1)[:max(1, max_index * 4)]
-    else:
-        candidates = list(range(max_index))
-    for index in candidates:
-        if index in skip:
-            continue
-        try:
-            src = CVSource(index, 1280, 720, color='auto')
-        except Exception:
-            continue
-        info = src.info.describe()
-        src.release()
-        found.append((index, info))
-        if len(found) >= max_index:
-            break
-    if not found and IS_LINUX and _picamera2_available():
+    if 'usb' not in backends_to_skip:
+        if IS_LINUX:
+            candidates = _linux_candidates(-1)[:max(1, max_index * 4)]
+        else:
+            candidates = list(range(max_index))
+        for index in candidates:
+            if index in skip:
+                continue
+            try:
+                src = CVSource(index, 1280, 720, color='auto')
+            except Exception:
+                continue
+            info = src.info.describe()
+            src.release()
+            found.append((index, info))
+            if len(found) >= max_index:
+                break
+    if (not found and IS_LINUX and 'csi' not in backends_to_skip
+            and _picamera2_available()):
         try:
             src = CSISource(1280, 720, color='auto')
         except Exception:

@@ -118,9 +118,13 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         try:
             from sideUI.terminal.camera import probe_camera_options
             backend, index = _active_key()
-            # 别去抢识别正在用的那台：探测时跳过它，列表里另外补"使用中"条目
+            # 别去抢识别正在用的那台：探测时跳过它，列表里另外补"使用中"条目。
+            # USB 按序号跳过；CSI 在 probe_cameras 中不走整数序号，必须按后端整体跳过，
+            # 否则树莓派无空闲 USB 时探测兜底会二次打开识别正在独占的 CSI 摄像头。
             skip = (index,) if backend == 'usb' else ()
-            options = probe_camera_options(max_index=4, skip=skip)
+            skip_backends = ('csi',) if backend == 'csi' else ()
+            options = probe_camera_options(max_index=4, skip=skip,
+                                           skip_backends=skip_backends)
             payload = [{'backend': o.backend, 'index': int(o.index),
                         'label': o.label, 'detail': o.detail} for o in options]
         except Exception as exc:

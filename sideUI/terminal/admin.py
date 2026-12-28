@@ -886,7 +886,25 @@ class AdminConsole(QWidget):
         combo.blockSignals(False)
 
     def _active_camera_key(self) -> Optional[tuple]:
-        """配置里当前机位的等价键；backend=auto 时按 USB 序号理解。"""
+        """当前主视频流实际占用的机位等价键。
+
+        优先读实时快照元数据 ``active.json``：配置为 ``backend=auto`` 时底层可能自动
+        选中了 CSI，按 USB 理解会误判当前机位并去二次打开抢占。
+        """
+        try:
+            import json as _json
+            import time as _time
+            from .livefeed import META_PATH
+            meta = _json.loads(META_PATH.read_text(encoding='utf-8'))
+            if isinstance(meta, dict) and str(meta.get('mode', 'live')) != 'demo':
+                if _time.time() - float(meta.get('ts', 0)) <= 12.0 and meta.get('backend'):
+                    m_backend = str(meta['backend']).strip().lower()
+                    m_index = int(meta.get('index', 0) or 0)
+                    if m_backend == 'csi':
+                        return ('csi', 0)
+                    return (m_backend or 'usb', m_index)
+        except Exception:
+            pass
         backend = (self.config.get('Camera', 'backend', 'auto') or 'auto').strip().lower()
         index = self.config.get_int('Camera', 'index',
                                     self.config.get_int('Kiosk', 'camera_index', 0))
@@ -922,8 +940,12 @@ class AdminConsole(QWidget):
         self.camera_combo.addItem('检测中…（逐台试帧，约数秒）', None)
         self.camera_combo.blockSignals(False)
         self.camera_preview_pill.set_state('idle', '检测中')
-        self.camera_hint.setText('正在逐台打开摄像头确认可用性，识别画面不受影响。')
-        self._probe = CameraProbeWorker(max_index=4, parent=self)
+        self.camera_hint.setText('正在探测其余空闲机位（当前识别机位保持独占、不重复打开）…')
+        active = self._active_camera_key()
+        skip = (active[1],) if active and active[0] == 'usb' else ()
+        skip_backends = ('csi',) if active and active[0] == 'csi' else ()
+        self._probe = CameraProbeWorker(max_index=4, parent=self, skip=skip,
+                                       skip_backends=skip_backends)
         self._probe.probed.connect(self._on_cameras_probed)
         self._probe.start()
 
@@ -932,6 +954,15 @@ class AdminConsole(QWidget):
         self._camera_scanned = True
         self.camera_scan_btn.setEnabled(True)
         self._camera_options = list(options or [])
+        # 当前识别机位被主动跳过探测，仍需补进下拉列表并标记「使用中」，
+        # 避免现场误以为摄像头丢失或报错排线故障；选中它时直接借用主视频流帧预览。
+        if self._hardware_live:
+            active = self._active_camera_key()
+            if active and not any(o.key == active for o in self._camera_options):
+                label = 'CSI 摄像头' if active[0] == 'csi' else f'USB #{active[1]}'
+                self._camera_options.insert(
+                    0, CameraOption(active[0], active[1], label,
+                                    '主视频流占用中（未重复打开）'))
         self._populate_camera_combo()
         count = len(self._camera_options)
         if count:

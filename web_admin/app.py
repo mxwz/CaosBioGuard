@@ -137,7 +137,9 @@ def _project_sync_event(device_id: str, event_type: str, payload: dict,
         try:
             from flask import has_request_context, request
             if has_request_context():
-                client_ip = (request.headers.get('X-Forwarded-For') or request.remote_addr or '').split(',')[0].strip()
+                # 使用 TrustedProxyMiddleware 已按代理共享令牌与可信链清洗后的 remote_addr；
+                # 直接取原始 X-Forwarded-For 最左段会把客户端伪造的前缀当成真实设备 IP。
+                client_ip = (request.remote_addr or '').strip()
         except Exception:
             client_ip = ''
         # 端侧常把云端地址写成 127.0.0.1（同一台机器），回环地址对详情/摄像头没用，换成本机局域网 IP
