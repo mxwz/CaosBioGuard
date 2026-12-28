@@ -291,8 +291,6 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
-window.__AGENT_SNAPSHOT__ = {{ snapshot|tojson }};
-</script>
+<script src="{{ url_for('static', filename='js/pages/agents.js', v=app_version) }}" data-p0='{{ snapshot|tojson }}'></script>
 <script src="{{ url_for('static', filename='js/agents.js', v=app_version) }}"></script>
 {% endblock %}

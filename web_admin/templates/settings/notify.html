@@ -28,7 +28,7 @@
                             </h6>
                             <button type="submit" name="action" value="remove_channel:{{ ch.name }}" formnovalidate
                                     class="btn btn-sm btn-outline-danger"
-                                    onclick="return confirm('移除后该渠道的配置项将不再校验，确定？');">移除</button>
+                                    data-ca-click="confirmMsg" data-p0='移除后该渠道的配置项将不再校验，确定？'>移除</button>
                         </div>
                         {% for f in ch.config_fields %}
                         <div class="mb-3">
@@ -134,7 +134,7 @@
                             </span>
                             <div class="text-muted small mt-1">渠道：{{ r.channels_list|join(', ') or '（无）' }}</div>
                         </div>
-                        <form method="post" action="{{ url_for('settings_notify') }}" onsubmit="return confirm('确认删除该规则？');">
+                        <form method="post" action="{{ url_for('settings_notify') }}" data-ca-submit="confirmMsg" data-p0='确认删除该规则？'>
                             <input type="hidden" name="action" value="delete_rule">
                             <input type="hidden" name="rule_id" value="{{ r.id }}">
                             <button type="submit" class="btn btn-sm btn-outline-danger"><i class="fas fa-trash"></i></button>

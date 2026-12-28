@@ -25,7 +25,7 @@
         <i class="fas fa-plug-circle-plus"></i>
         <strong>还没有模型提供商</strong>
         <span>选一个预设，填上部署者自己的 API Key；也可以接 Ollama 或任意 OpenAI 兼容网关。</span>
-        <button class="mc-btn primary" type="button" onclick="document.getElementById('newProvider').click()">添加第一个</button>
+        <button class="mc-btn primary" type="button" data-ca-click="click_newProvider" data-ca-target="newProvider">添加第一个</button>
     </div>
 
     <div class="mc-note">
@@ -131,11 +131,6 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
-window.MC_PAGE = {
-    providers: {{ providers|tojson }},
-    presets: {{ presets|tojson }}
-};
-</script>
+<script src="{{ url_for('static', filename='js/pages/models_providers.js', v=app_version) }}" data-p0='{{ providers|tojson }}' data-p1='{{ presets|tojson }}'></script>
 <script src="{{ url_for('static', filename='js/models.js') }}"></script>
 {% endblock %}

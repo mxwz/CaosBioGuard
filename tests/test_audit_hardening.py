@@ -922,8 +922,20 @@ def test_logo_png_shrunk_for_112px_display():
     assert size_kb < 200, f'logo.png 体积过大: {size_kb:.1f} KB'
 
 
+def _template_with_page_scripts(template_name: str) -> str:
+    """模板 HTML 拼接其引用的 pages/*.js 外置脚本（严格 CSP 外置后，页面有效代码 = HTML + 外置页脚本）。"""
+    import re as _re
+    tdir = REPO_ROOT / 'web_admin' / 'templates'
+    html = (tdir / template_name).read_text(encoding='utf-8')
+    parts = [html]
+    for m in _re.finditer(r"filename=['\"](js/pages/[^'\"]+)['\"]", html):
+        js_path = REPO_ROOT / 'web_admin' / 'static' / m.group(1)
+        parts.append(js_path.read_text(encoding='utf-8'))
+    return '\n'.join(parts)
+
+
 def test_features_detail_modal_escapes_user_controlled_fields():
-    html = (REPO_ROOT / 'web_admin' / 'templates' / 'features.html').read_text(encoding='utf-8')
+    html = _template_with_page_scripts('features.html')
     assert 'escHtml(SPEC_MAP[m.modality]' in html or 'escHtml(String(SPEC_MAP' in html
     assert 'escHtml(deviceText)' in html
     assert 'escHtml((row.devices' in html
@@ -932,7 +944,7 @@ def test_features_detail_modal_escapes_user_controlled_fields():
 
 
 def test_devices_camera_polling_is_serial_not_setinterval():
-    html = (REPO_ROOT / 'web_admin' / 'templates' / 'devices.html').read_text(encoding='utf-8')
+    html = _template_with_page_scripts('devices.html')
     poll_section = html[html.index('function onCameraPick'):html.index('function applyCamera')]
     assert 'setInterval' not in poll_section, '摄像头预览仍用 setInterval 无并发控制叠加请求'
     assert 'document.hidden' in poll_section, '后台标签页未暂停/降频摄像头轮询'

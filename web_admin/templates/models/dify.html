@@ -64,8 +64,6 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
-window.MC_PAGE = { dify: {{ dify|tojson }} };
-</script>
+<script src="{{ url_for('static', filename='js/pages/models_dify.js', v=app_version) }}" data-p0='{{ dify|tojson }}'></script>
 <script src="{{ url_for('static', filename='js/models.js') }}"></script>
 {% endblock %}

@@ -3,7 +3,7 @@
 {% block content %}
 <div class="d-flex justify-content-between align-items-center mb-4">
         <h3>记录查询</h3>
-        <button class="btn btn-outline-primary btn-sm" onclick="location.reload()">
+        <button class="btn btn-outline-primary btn-sm" data-ca-click="reloadPage">
             <i class="fas fa-sync-alt"></i> 刷新
         </button>
     </div>
@@ -16,7 +16,7 @@
                 
                 <div class="col-md-2">
                     <label class="form-label">时间范围</label>
-                    <select class="form-select" name="time_range" id="time_range" onchange="toggleCustomDate()">
+                    <select class="form-select" name="time_range" id="time_range" data-ca-change="toggleCustomDate">
                         <option value="today" {% if time_range == 'today' %}selected{% endif %}>今日</option>
                         <option value="yesterday" {% if time_range == 'yesterday' %}selected{% endif %}>昨日</option>
                         <option value="this_week" {% if time_range == 'this_week' %}selected{% endif %}>本周</option>
@@ -29,9 +29,9 @@
                 <div class="col-md-4 custom-date" id="customDateContainer" style="display: none;">
                     <label class="form-label">自定义时间 (开始 - 结束)</label>
                     <div class="input-group">
-                        <input type="datetime-local" class="form-control" name="start_time" value="{{ start_time }}" step="1">
+                        <input type="datetime-local" class="form-control" name="start_time" value="{{ start_time or '' }}" step="1">
                         <span class="input-group-text">至</span>
-                        <input type="datetime-local" class="form-control" name="end_time" value="{{ end_time }}" step="1">
+                        <input type="datetime-local" class="form-control" name="end_time" value="{{ end_time or '' }}" step="1">
                     </div>
                 </div>
                 
@@ -62,7 +62,7 @@
                 
                 <div class="col-md-2 text-end">
                      {% if record_type == 'system' or record_type == 'admin' %}
-                        <form action="{{ url_for('clear_logs') }}" method="post" class="d-inline" onsubmit="return confirmClear();">
+                        <form action="{{ url_for('clear_logs') }}" method="post" class="d-inline" data-ca-submit="confirmClear">
                             <input type="hidden" name="type" value="{{ record_type }}">
                             <button type="submit" class="btn btn-outline-danger">
                                 <i class="fas fa-trash"></i> 清空
@@ -78,7 +78,7 @@
                 <div class="card-header d-flex justify-content-between align-items-center">
                     <span>记录列表</span>
                     <div>
-                        <button class="btn btn-outline-primary btn-sm me-2" onclick="manualSync()">
+                        <button class="btn btn-outline-primary btn-sm me-2" data-ca-click="manualSync">
                             <i class="fas fa-sync"></i> 手动同步
                         </button>
                         <div class="btn-group" role="group">
@@ -213,47 +213,5 @@
     </div>
 </div>
 
-<script>
-    function toggleCustomDate() {
-        var range = document.getElementById('time_range').value;
-        var customDiv = document.getElementById('customDateContainer');
-        if (range === 'custom') {
-            customDiv.style.display = 'block';
-        } else {
-            customDiv.style.display = 'none';
-        }
-    }
-    
-    // Init state
-    document.addEventListener('DOMContentLoaded', function() {
-        toggleCustomDate();
-    });
-
-    function manualSync() {
-        if (!confirm('确定要手动触发同步吗？')) return;
-        
-        fetch('/api/sync_now', {
-            method: 'POST'
-        })
-        .then(response => response.json())
-        .then(data => {
-            if (data.success) {
-                alert('同步成功');
-                location.reload();
-            } else {
-                alert('同步失败: ' + data.message);
-            }
-        })
-        .catch(error => {
-            alert('请求错误: ' + error);
-        });
-    }
-
-    function confirmClear() {
-        if (confirm('确定要清空所有日志吗？')) {
-            return confirm('此操作不可撤销，且将删除所有历史记录。请再次确认是否继续？');
-        }
-        return false;
-    }
-</script>
+<script src="{{ url_for('static', filename='js/pages/records.js', v=app_version) }}"></script>
 {% endblock %}

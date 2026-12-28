@@ -443,7 +443,10 @@ class TestSignatureApis:
         assert 'js/signature_pad.js' in login_html
         assert 'name="strokes"' in login_html and 'name="input_type"' in login_html
         assert '需要触摸屏或数位板' not in login_html
-        assert 'signature: true' in login_html
+        # 严格 CSP 外置后，签名模式启用开关在登录页主脚本 login_main.js 中
+        assert "filename='js/pages/login_main.js'" in login_html
+        login_main_js = (root / 'web_admin/static/js/pages/login_main.js').read_text(encoding='utf-8')
+        assert 'signature: true' in login_main_js
         assert 'verify_signature_login(' in app_py
 
         assert 'js/signature_pad.js' in features_html

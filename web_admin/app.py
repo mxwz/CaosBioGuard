@@ -675,11 +675,61 @@ def _origin_allowed_for_csrf(origin: str) -> bool:
     return False
 
 
+STRICT_CSP_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob: https:; "
+    "font-src 'self' data:; "
+    "connect-src 'self' ws: wss:; "
+    "media-src 'self' blob: data: https:; "
+    "worker-src 'self' blob:; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'self'; "
+    "form-action 'self'"
+)
+LEGACY_CSP_POLICY = "frame-ancestors 'self'"
+_STRICT_CSP_CACHE = {'at': 0.0, 'value': True}
+
+
+def _strict_csp_enabled() -> bool:
+    """严格 script-src CSP 开关（默认开启）。
+
+    优先级：环境变量 ``CAOS_STRICT_CSP`` > ``cloud.ini`` ``[Security] strict_csp`` > 默认 True。
+    配置读取带 5 秒缓存，避免每个响应都做磁盘读取；改配置最多 5 秒内生效，无需重启。
+    """
+    import time as _time
+
+    env_val = os.environ.get('CAOS_STRICT_CSP')
+    if env_val is not None and str(env_val).strip() != '':
+        return str(env_val).strip().lower() not in ('0', 'false', 'no', 'off')
+
+    now = _time.monotonic()
+    if now - _STRICT_CSP_CACHE['at'] < 5.0:
+        return _STRICT_CSP_CACHE['value']
+    enabled = True
+    try:
+        raw = (config_manager.get_section('Security') or {}).get('strict_csp', True)
+        if isinstance(raw, str):
+            enabled = raw.strip().lower() not in ('0', 'false', 'no', 'off', '')
+        else:
+            enabled = bool(raw)
+    except Exception:
+        enabled = True
+    _STRICT_CSP_CACHE['at'] = now
+    _STRICT_CSP_CACHE['value'] = enabled
+    return enabled
+
+
 def _apply_cors_policy(response):
     """统一 CORS 与安全响应头：'*' 不带凭据；白名单回显凭据并保留全部自定义头。"""
     response.headers.setdefault('X-Content-Type-Options', 'nosniff')
     response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
-    response.headers.setdefault('Content-Security-Policy', "frame-ancestors 'self'")
+    response.headers.setdefault(
+        'Content-Security-Policy',
+        STRICT_CSP_POLICY if _strict_csp_enabled() else LEGACY_CSP_POLICY,
+    )
     response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
 
     origin = request.headers.get('Origin', '').strip()

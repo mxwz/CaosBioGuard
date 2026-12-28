@@ -24,7 +24,7 @@
         <i class="fas fa-magnifying-glass-chart"></i>
         <strong>还没有联网搜索源</strong>
         <span>推荐先接 Tavily 或博查；也可以填自建搜索网关。配置后助手会自动多出 web_search 工具。</span>
-        <button class="mc-btn primary" type="button" onclick="document.getElementById('newSearch').click()">添加第一个</button>
+        <button class="mc-btn primary" type="button" data-ca-click="click_newSearch" data-ca-target="newSearch">添加第一个</button>
     </div>
 
     <div class="mc-note">
@@ -100,8 +100,6 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
-window.MC_PAGE = { search: {{ search_providers|tojson }} };
-</script>
+<script src="{{ url_for('static', filename='js/pages/models_search.js', v=app_version) }}" data-p0='{{ search_providers|tojson }}'></script>
 <script src="{{ url_for('static', filename='js/models.js') }}"></script>
 {% endblock %}

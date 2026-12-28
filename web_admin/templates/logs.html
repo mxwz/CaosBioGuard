@@ -10,13 +10,13 @@
                     data-agent-goal="分析最近 24 小时运行日志，指出异常与排查建议">
                 <i class="fas fa-wand-magic-sparkles"></i> Agent 分析
             </button>
-            <form action="{{ url_for('clear_logs') }}" method="post" class="d-inline" onsubmit="return confirmClear();">
+            <form action="{{ url_for('clear_logs') }}" method="post" class="d-inline" data-ca-submit="confirmClear">
                 <input type="hidden" name="type" value="system">
                 <button type="submit" class="btn btn-outline-danger btn-sm me-2">
                     <i class="fas fa-trash"></i> 清空日志
                 </button>
             </form>
-            <button class="btn btn-outline-primary btn-sm" onclick="location.reload()">
+            <button class="btn btn-outline-primary btn-sm" data-ca-click="reloadPage">
                 <i class="fas fa-sync-alt"></i> 刷新
             </button>
         </div>
@@ -68,29 +68,7 @@
     </div>
 </div>
 
-<script>
-    // 低频自动刷新，并保留滚动位置，避免阅读日志时被频繁打断
-    var consoleEl = document.querySelector('.log-console');
-    if (consoleEl) {
-        var saved = sessionStorage.getItem('caos-log-scroll');
-        if (saved !== null) consoleEl.scrollTop = parseInt(saved, 10) || 0;
-        consoleEl.addEventListener('scroll', function () {
-            try { sessionStorage.setItem('caos-log-scroll', String(consoleEl.scrollTop)); } catch (e) {}
-        });
-    }
-    setTimeout(function () {
-        if (!document.querySelector('.modal.show')) {
-            location.reload();
-        }
-    }, 30000);
-
-    function confirmClear() {
-        if (confirm('确定要清空所有系统日志吗？')) {
-            return confirm('此操作不可撤销，请再次确认是否继续？');
-        }
-        return false;
-    }
-</script>
+<script src="{{ url_for('static', filename='js/pages/logs.js', v=app_version) }}"></script>
 {% endblock %}
 
 {% block scripts %}

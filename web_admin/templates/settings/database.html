@@ -81,15 +81,5 @@
     </div>
 </div>
 
-<script>
-function toggleMysqlFields() {
-    const mysql = document.getElementById('backendMysql').checked;
-    document.getElementById('mysqlFields').style.display = mysql ? '' : 'none';
-    document.getElementById('testBtn').style.display = mysql ? '' : 'none';
-}
-document.querySelectorAll('input[name="db_backend"]').forEach(function (el) {
-    el.addEventListener('change', toggleMysqlFields);
-});
-toggleMysqlFields();
-</script>
+<script src="{{ url_for('static', filename='js/pages/settings_database.js', v=app_version) }}"></script>
 {% endblock %}

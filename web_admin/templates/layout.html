@@ -5,39 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#060e0c">
     <title>Caos BioGuard · 门禁考勤管理后台</title>
-    <script>
-        (function () {
-            try {
-                var valid = { deepbio: 1, bridge: 1, titanium: 1, amber: 1, midnight: 1 };
-                var alias = { paper: 'amber', carbon: 'midnight', obsidian: 'amber', aurora: 'midnight', ember: 'amber', daybreak: 'amber' };
-                var q = new URLSearchParams(location.search).get('theme');
-                var t = q || localStorage.getItem('caos-theme');
-                if (!valid[t]) { t = alias[t]; }
-                if (!valid[t]) { t = null; }
-                if (!q) {
-                    try {
-                        var migrated = localStorage.getItem('caos-theme-deck-v1');
-                        if (!migrated && (!t || t === 'amber')) {
-                            t = 'deepbio';
-                            localStorage.setItem('caos-theme-deck-v1', 'auto');
-                            localStorage.setItem('caos-theme', t);
-                        } else if (!migrated) {
-                            localStorage.setItem('caos-theme-deck-v1', 'auto');
-                        }
-                    } catch (e2) {}
-                }
-                if (!t) { t = 'deepbio'; }
-                if (q) { try { localStorage.setItem('caos-theme', t); } catch (e3) {} }
-                document.documentElement.setAttribute('data-theme', t);
-                if (t === 'deepbio' || t === 'bridge' || t === 'titanium') {
-                    document.documentElement.setAttribute('data-deck', '1');
-                }
-            } catch (e) {
-                document.documentElement.setAttribute('data-theme', 'deepbio');
-                document.documentElement.setAttribute('data-deck', '1');
-            }
-        })();
-    </script>
+    <script src="{{ url_for('static', filename='js/pages/layout_head_theme.js', v=app_version) }}"></script>
     <link href="{{ url_for('static', filename='vendor/bootstrap/bootstrap.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='vendor/fontawesome/css/all.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/theme.css', v=theme_v) }}" rel="stylesheet">
@@ -45,7 +13,7 @@
     <link href="{{ url_for('static', filename='css/field.css', v=theme_v) }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/deck.css', v=theme_v) }}" rel="stylesheet">
     <style id="deckVtOverride">@view-transition { navigation: none; }</style>
-    <script>document.getElementById('deckVtOverride').disabled = !document.documentElement.hasAttribute('data-deck');</script>
+    <script src="{{ url_for('static', filename='js/pages/layout_deck_vt.js', v=app_version) }}"></script>
     <link rel="icon" href="{{ url_for('static', filename='favicon.ico', v=theme_v) }}" sizes="any">
     <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg', v=theme_v) }}">
     <link rel="apple-touch-icon" href="{{ url_for('static', filename='apple-touch-icon.png', v=theme_v) }}">
@@ -284,20 +252,11 @@
             </div>
         </div>
         <button type="button" class="sidebar-toggle-rail" id="sidebarToggleRail" aria-label="展开导航"
-                onclick="if (window.CaosNav) { window.CaosNav.setRail(false); } else { document.body.classList.remove('rail-collapsed'); }">
+                data-ca-click="navSetRailOpen">
             <i class="fas fa-chevron-right"></i>
         </button>
     </aside>
-    <script>
-        // 侧栏滚动位置：放在侧栏之后立即恢复，赶在首屏绘制之前，避免每次切页菜单跳回顶部
-        (function () {
-            try {
-                var el = document.getElementById('sidebarNav');
-                var y = sessionStorage.getItem('caos-nav-scroll');
-                if (el && y) el.scrollTop = parseInt(y, 10) || 0;
-            } catch (e) { /* ignore */ }
-        })();
-    </script>
+    <script src="{{ url_for('static', filename='js/pages/layout_nav_scroll.js', v=app_version) }}"></script>
 
     <div class="app-main">
         <header class="topbar">
@@ -338,7 +297,7 @@
                    data-bs-toggle="dropdown" aria-expanded="false">
                     {% if session.get('user') and session.get('user') != 'admin' %}
                         <img src="{{ url_for('face_image', name=session.get('user'), device_id=session.get('user_avatar_device')) }}"
-                             alt="" onerror="this.src='{{ url_for('static', filename='img/avatar-default.svg') }}'">
+                             alt="" data-ca-img-fallback="{{ url_for('static', filename='img/avatar-default.svg') }}">
                     {% else %}
                         <img src="{{ url_for('static', filename='img/avatar-default.svg') }}" alt="">
                     {% endif %}
@@ -420,41 +379,14 @@
     </div>
   </div>
 </div>
-<script>
-  (function () {
-    // 引导只出现一次：本地 localStorage + 服务端 [General] OnboardingSeen 双写，
-    // 换浏览器/换访问地址（127.0.0.1 与局域网 IP）都不会重复弹出。
-    var KEY = 'caos_onboarding_v1';
-    var DISMISS_URL = '{{ url_for("api_onboarding_dismiss") }}';
-    function markSeen() {
-      try { localStorage.setItem(KEY, '1'); } catch (e) {}
-      try {
-        fetch(DISMISS_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: '{}',
-          keepalive: true
-        });
-      } catch (e) {}
-    }
-    window.addEventListener('load', function () {
-      if (localStorage.getItem(KEY)) return;
-      var el = document.getElementById('caosOnboarding');
-      if (!el || typeof bootstrap === 'undefined') return;
-      new bootstrap.Modal(el).show();
-      el.addEventListener('hidden.bs.modal', markSeen);
-      // 「去配置」是跳转链接，不会触发 hidden 事件，必须点击时立刻记标记
-      var go = document.getElementById('onboardingGoConfig');
-      if (go) go.addEventListener('click', markSeen);
-    });
-  })();
-</script>
+<script src="{{ url_for('static', filename='js/pages/layout_onboarding.js', v=app_version) }}" data-p0='{{ url_for("api_onboarding_dismiss") }}'></script>
 {% endif %}
 
 <script src="{{ url_for('static', filename='vendor/bootstrap/bootstrap.bundle.min.js') }}"></script>
 <script src="{{ url_for('static', filename='vendor/jquery/jquery-3.6.0.min.js') }}"></script>
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 <script src="{{ url_for('static', filename='js/ui.js') }}"></script>
+<script src="{{ url_for('static', filename='js/csp_actions.js', v=app_version) }}"></script>
 <script src="{{ url_for('static', filename='js/deck.js', v=app_version) }}"></script>
 {% block scripts %}{% endblock %}
 </body>
