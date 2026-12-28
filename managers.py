@@ -12,7 +12,7 @@ import sqlite3
 import sys
 from contextlib import contextmanager
 from safe_serialization import safe_pickle_load
-from datetime import datetime
+from datetime import datetime, timedelta
 import threading
 import uuid
 import json
@@ -85,6 +85,16 @@ def detect_lan_ip() -> str:
 _LOG_NOISY_LOGGER_PREFIXES = ('werkzeug', 'urllib3', 'http.client', 'asyncio', 'PIL')
 
 
+def _noise_system_log_where():
+    """构造低频 HTTP/库噪声 SQL 条件：精确前缀边界匹配（PIL 不误伤 pilot 等模块），只清 <WARNING。"""
+    clauses, params = [], []
+    for prefix in _LOG_NOISY_LOGGER_PREFIXES:
+        low = prefix.lower()
+        clauses.append("(lower(COALESCE(module, '')) = ? OR lower(COALESCE(module, '')) LIKE ?)")
+        params.extend([low, low + '.%'])
+    return '(' + ' OR '.join(clauses) + ") AND upper(COALESCE(level, '')) IN ('INFO', 'DEBUG', 'NOTSET')", tuple(params)
+
+
 class DatabaseLogHandler(logging.Handler):
     """写日志到 system_logs；过滤访问/连接池 INFO 噪声并用线程本地状态防重入。"""
     def __init__(self, db_manager):
@@ -93,6 +103,8 @@ class DatabaseLogHandler(logging.Handler):
         self._tls = threading.local()
 
     def emit(self, record):
+        if getattr(record, 'skip_db_log', False):
+            return
         if record.levelno < logging.WARNING and any(
                 record.name.startswith(p) for p in _LOG_NOISY_LOGGER_PREFIXES):
             return
@@ -1262,6 +1274,10 @@ class DatabaseManagerBase:
         # 云端存储未启用时完全跳过 MySQL；配置切回云端后由 get_mysql_connection 懒初始化
         self._mysql_schema_ready = False
         self._mysql_initializing = False
+        self._mysql_log_uid_caps = {}
+        self._log_maintenance_stop = None
+        self._log_maintenance_thread = None
+        self._last_log_maintenance_ts = 0.0
 
         # Initialize SQLite database
         os.makedirs(os.path.dirname(os.path.abspath(self.sqlite_path)), exist_ok=True)
@@ -1777,7 +1793,9 @@ class DatabaseManagerBase:
                 timestamp DATETIME,
                 module VARCHAR(50),
                 device_id VARCHAR(36),
-                sync_timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+                sync_timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                sync_uid VARCHAR(64) NULL,
+                UNIQUE KEY uk_system_logs_sync_uid (sync_uid)
             )
             ''')
 
@@ -1792,9 +1810,20 @@ class DatabaseManagerBase:
                 sensitivity VARCHAR(20),
                 timestamp DATETIME,
                 device_id VARCHAR(36),
-                sync_timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+                sync_timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                sync_uid VARCHAR(64) NULL,
+                UNIQUE KEY uk_admin_logs_sync_uid (sync_uid)
             )
             ''')
+
+            # 日志幂等键迁移：可空列 + 唯一索引（存量历史行为 NULL，MySQL 唯一索引允许多个 NULL，绝不与旧行冲突）
+            for _lt, _lidx in (('system_logs', 'uk_system_logs_sync_uid'), ('admin_logs', 'uk_admin_logs_sync_uid')):
+                _uid_ok = self._ensure_mysql_log_uid(conn, _lt, index_name=_lidx)
+                self._mysql_log_uid_caps[_lt] = (_uid_ok, time.time())
+                try:
+                    conn.commit()
+                except Exception:
+                    pass
 
             # Agent Reports Table (巡检日报)
             cursor.execute('''
@@ -2691,6 +2720,9 @@ install_path: ""
         """Background sync loop"""
         while self.sync_running:
             try:
+                # 离线/单机模式同样按周期清理本地日志，不依赖 MySQL 可用性
+                if time.time() - getattr(self, '_last_log_maintenance_ts', 0.0) >= self._log_maintenance_settings()['cleanup_interval_hours'] * 3600:
+                    self.run_log_maintenance(force=True)
                 # Check interval
                 interval = self.config_manager.get_sync_interval()
                 
@@ -2715,6 +2747,74 @@ install_path: ""
             return True
         except Exception as e:
             logger.error(f"Manual sync failed: {e}")
+            return False
+
+    def _compute_log_sync_uid(self, table, row_id, device_id, content_fields):
+        """确定性幂等键：同一节点同一本地行 ID 重试哈希恒定，不同本地行（即使内容相同）哈希必不同。"""
+        dev = str(device_id or getattr(self, 'device_id', '') or 'unknown')
+        raw = json.dumps(list(content_fields), ensure_ascii=False, default=str, separators=(',', ':'))
+        digest = hashlib.sha256(raw.encode('utf-8')).hexdigest()[:24]
+        material = f'caos-log-uid-v1|{table}|{dev}|{int(row_id)}|{digest}'.encode('utf-8')
+        return hashlib.sha256(material).hexdigest()
+
+    def _ensure_mysql_log_uid(self, mysql_conn, table, index_name=None, ttl_fail=600.0):
+        """确保 MySQL 日志表具备 sync_uid 列和唯一索引；权限不足/失败返回 False 并缓存退避，由调用方降级。
+
+        唯一索引是幂等成立的必要条件（仅有列而没有 UNIQUE 索引时 INSERT IGNORE 不会去重），
+        因此列存在但唯一索引创建失败时同样返回 False，绝不走假幂等。
+        """
+        if table not in ('system_logs', 'admin_logs'):
+            return False
+        index_name = index_name or f'uk_{table}_sync_uid'
+        if not isinstance(index_name, str) or not index_name.replace('_', '').isalnum():
+            return False
+        now_ts = time.time()
+        caps = getattr(self, '_mysql_log_uid_caps', None)
+        if caps is None:
+            caps = self._mysql_log_uid_caps = {}
+        cached = caps.get(table)
+        if cached:
+            ok_prev, ts_prev = cached
+            if ok_prev or (now_ts - ts_prev) < ttl_fail:
+                return bool(ok_prev)
+
+        try:
+            with mysql_conn.cursor(pymysql.cursors.DictCursor) as cur:
+                cur.execute(f"SHOW COLUMNS FROM {table} LIKE 'sync_uid'")
+                has_col = bool(cur.fetchone())
+                if not has_col:
+                    cur.execute(f"ALTER TABLE {table} ADD COLUMN sync_uid VARCHAR(64) NULL")
+
+                cur.execute(f"SHOW INDEX FROM {table} WHERE Column_name = 'sync_uid'")
+                idx_rows = cur.fetchall() or []
+                has_unique = False
+                for r in idx_rows:
+                    if isinstance(r, dict):
+                        if int(r.get('Non_unique', 1) or 0) == 0:
+                            has_unique = True
+                            break
+                    elif r:
+                        has_unique = True
+                        break
+                if not has_unique:
+                    cur.execute(f"ALTER TABLE {table} ADD UNIQUE INDEX {index_name} (sync_uid)")
+
+            try:
+                mysql_conn.commit()
+            except Exception:
+                pass
+            caps[table] = (True, now_ts)
+            return True
+        except Exception as exc:
+            try:
+                mysql_conn.rollback()
+            except Exception:
+                pass
+            caps[table] = (False, now_ts)
+            logger.warning(
+                f"MySQL {table} sync_uid 幂等索引不可用（降级为普通插入，不影响同步）: {exc}",
+                extra={'skip_db_log': True},
+            )
             return False
 
     def sync_data(self):
@@ -2760,9 +2860,9 @@ install_path: ""
                     # Update status in SQLite
                     ids = [row[0] for row in rows]
                     sqlite_cursor.execute(f"UPDATE attendance_records SET sync_status='synced', sync_timestamp=? WHERE id IN ({','.join(['?']*len(ids))})",
-                                          (datetime.now(), *ids))
+                                          (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), *ids))
                     sqlite_conn.commit()
-                    logger.info(f"Synced {len(rows)} attendance records")
+                    logger.info(f"Synced {len(rows)} attendance records", extra={'skip_db_log': True})
 
             for _batch in range(max_batches):
                 # Sync Access
@@ -2779,10 +2879,11 @@ install_path: ""
                 
                     ids = [row[0] for row in rows]
                     sqlite_cursor.execute(f"UPDATE access_records SET sync_status='synced', sync_timestamp=? WHERE id IN ({','.join(['?']*len(ids))})",
-                                          (datetime.now(), *ids))
+                                          (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), *ids))
                     sqlite_conn.commit()
-                    logger.info(f"Synced {len(rows)} access records")
+                    logger.info(f"Synced {len(rows)} access records", extra={'skip_db_log': True})
 
+            _sys_uid_ok = self._ensure_mysql_log_uid(mysql_conn, 'system_logs')
             for _batch in range(max_batches):
                 # Sync Logs
                 sqlite_cursor.execute(f"SELECT id, level, message, timestamp, module, device_id FROM system_logs WHERE sync_status='pending' ORDER BY id ASC LIMIT {batch_size}")
@@ -2792,16 +2893,22 @@ install_path: ""
                 if rows:
                     with mysql_conn.cursor() as cursor:
                         for row in rows:
-                            sql = "INSERT INTO system_logs (level, message, timestamp, module, device_id) VALUES (%s, %s, %s, %s, %s)"
-                            cursor.execute(sql, (row[1], row[2], row[3], row[4], row[5]))
+                            if _sys_uid_ok:
+                                sql = "INSERT IGNORE INTO system_logs (level, message, timestamp, module, device_id, sync_uid) VALUES (%s, %s, %s, %s, %s, %s)"
+                                uid = self._compute_log_sync_uid('system_logs', row[0], row[5], row[1:5])
+                                cursor.execute(sql, (row[1], row[2], row[3], row[4], row[5], uid))
+                            else:
+                                sql = "INSERT INTO system_logs (level, message, timestamp, module, device_id) VALUES (%s, %s, %s, %s, %s)"
+                                cursor.execute(sql, (row[1], row[2], row[3], row[4], row[5]))
                         mysql_conn.commit()
                 
                     ids = [row[0] for row in rows]
                     sqlite_cursor.execute(f"UPDATE system_logs SET sync_status='synced', sync_timestamp=? WHERE id IN ({','.join(['?']*len(ids))})",
-                                          (datetime.now(), *ids))
+                                          (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), *ids))
                     sqlite_conn.commit()
-                    logger.info(f"Synced {len(rows)} system logs")
+                    logger.info(f"Synced {len(rows)} system logs", extra={'skip_db_log': True})
 
+            _adm_uid_ok = self._ensure_mysql_log_uid(mysql_conn, 'admin_logs')
             for _batch in range(max_batches):
                 # Sync Admin Logs
                 sqlite_cursor.execute(f"SELECT id, admin_name, action, target, details, sensitivity, timestamp, device_id FROM admin_logs WHERE sync_status='pending' ORDER BY id ASC LIMIT {batch_size}")
@@ -2811,15 +2918,20 @@ install_path: ""
                 if rows:
                     with mysql_conn.cursor() as cursor:
                         for row in rows:
-                            sql = "INSERT INTO admin_logs (admin_name, action, target, details, sensitivity, timestamp, device_id) VALUES (%s, %s, %s, %s, %s, %s, %s)"
-                            cursor.execute(sql, (row[1], row[2], row[3], row[4], row[5], row[6], row[7]))
+                            if _adm_uid_ok:
+                                sql = "INSERT IGNORE INTO admin_logs (admin_name, action, target, details, sensitivity, timestamp, device_id, sync_uid) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
+                                uid = self._compute_log_sync_uid('admin_logs', row[0], row[7], row[1:7])
+                                cursor.execute(sql, (row[1], row[2], row[3], row[4], row[5], row[6], row[7], uid))
+                            else:
+                                sql = "INSERT INTO admin_logs (admin_name, action, target, details, sensitivity, timestamp, device_id) VALUES (%s, %s, %s, %s, %s, %s, %s)"
+                                cursor.execute(sql, (row[1], row[2], row[3], row[4], row[5], row[6], row[7]))
                         mysql_conn.commit()
 
                     ids = [row[0] for row in rows]
                     sqlite_cursor.execute(f"UPDATE admin_logs SET sync_status='synced', sync_timestamp=? WHERE id IN ({','.join(['?']*len(ids))})",
-                                          (datetime.now(), *ids))
+                                          (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), *ids))
                     sqlite_conn.commit()
-                    logger.info(f"Synced {len(rows)} admin logs")
+                    logger.info(f"Synced {len(rows)} admin logs", extra={'skip_db_log': True})
 
             # Sync Device Config
             client_mode = self.config_manager.get_mode()
@@ -2932,7 +3044,7 @@ install_path: ""
                         for s_name, s_device_id in synced_faces:
                             sqlite_cursor.execute("UPDATE faces SET sync_status='synced' WHERE user_name=? AND device_id=?", (s_name, s_device_id))
                         sqlite_conn.commit()
-                        logger.info(f"Synced {len(synced_faces)} new faces to server")
+                        logger.info(f"Synced {len(synced_faces)} new faces to server", extra={'skip_db_log': True})
                     # For now, we only sync 'pending' faces.
                     # If user updates face (re-registers), add_face_to_db sets status to 'pending', so it will be re-synced.
                     # Good.
@@ -3042,6 +3154,177 @@ install_path: ""
             logger.error(f"Failed to add access record: {e}")
             return False
             
+    @staticmethod
+    def _parse_bool_cfg(raw, default=True):
+        if raw is None or str(raw).strip() == '':
+            return default
+        return str(raw).strip().lower() in ('1', 'true', 'yes', 'on')
+
+    def _log_maintenance_settings(self):
+        defaults = {
+            'auto_log_cleanup': True,
+            'noise_log_cleanup': True,
+            'log_retention_days': 30,
+            'admin_log_retention_days': 90,
+            'cleanup_interval_hours': 24,
+        }
+        try:
+            sec = self.config_manager.get_section('Maintenance') or {}
+        except Exception:
+            sec = {}
+
+        def _int(key, lo, hi):
+            try:
+                val = int(str(sec.get(key, defaults[key])).strip())
+            except (TypeError, ValueError):
+                val = defaults[key]
+            return max(lo, min(hi, val))
+
+        return {
+            'auto_log_cleanup': self._parse_bool_cfg(sec.get('auto_log_cleanup'), True),
+            'noise_log_cleanup': self._parse_bool_cfg(sec.get('noise_log_cleanup'), True),
+            'log_retention_days': _int('log_retention_days', 0, 3650),
+            'admin_log_retention_days': _int('admin_log_retention_days', 0, 3650),
+            'cleanup_interval_hours': _int('cleanup_interval_hours', 1, 168),
+        }
+
+    @staticmethod
+    def _delete_bounded(conn, table, where_sql, params=(), batch=500, max_batches=200):
+        """有界分批删除（子查询 LIMIT 兼容所有 SQLite 构建，不依赖 DELETE LIMIT 编译开关）。"""
+        if table not in ('system_logs', 'admin_logs'):
+            return 0
+        batch = max(10, min(5000, int(batch)))
+        max_batches = max(1, min(1000, int(max_batches)))
+        total = 0
+        cur = conn.cursor()
+        for _ in range(max_batches):
+            cur.execute(
+                f"DELETE FROM {table} WHERE id IN (SELECT id FROM {table} WHERE {where_sql} ORDER BY id ASC LIMIT ?)",
+                (*tuple(params), batch),
+            )
+            deleted = cur.rowcount if (cur.rowcount is not None and cur.rowcount > 0) else 0
+            total += deleted
+            conn.commit()
+            if deleted < batch:
+                break
+        return total
+
+    def run_log_maintenance(self, *, force=True):
+        """清理本地 SQLite 噪声与过期日志；严格保留未同步业务/审计记录与 WARNING 及以上日志。
+
+        在 standalone / 断网模式同样工作，不依赖 MySQL。返回各分类删除条数供测试与运维核对。
+        """
+        self._last_log_maintenance_ts = time.time()
+        cfg = self._log_maintenance_settings()
+        empty = {'noise_system_logs': 0, 'retention_system_logs': 0, 'retention_admin_logs': 0, 'deleted_total': 0}
+        if not cfg['auto_log_cleanup']:
+            return empty
+
+        conn = None
+        try:
+            conn = sqlite3.connect(self.sqlite_path, timeout=10.0)
+            try:
+                conn.execute('PRAGMA busy_timeout=5000')
+            except Exception:
+                pass
+            noise_cnt = 0
+            if cfg['noise_log_cleanup']:
+                noise_where, noise_params = _noise_system_log_where()
+                noise_cnt = self._delete_bounded(conn, 'system_logs', noise_where, noise_params)
+
+            ret_sys = 0
+            if cfg['log_retention_days'] > 0:
+                cutoff_sys = (datetime.now() - timedelta(days=cfg['log_retention_days'])).strftime('%Y-%m-%d %H:%M:%S')
+                ret_sys = self._delete_bounded(
+                    conn, 'system_logs',
+                    "sync_status='synced' AND upper(COALESCE(level, '')) NOT IN ('WARNING', 'ERROR', 'CRITICAL') "
+                    "AND COALESCE(sync_timestamp, timestamp) IS NOT NULL "
+                    "AND COALESCE(sync_timestamp, timestamp) != '' "
+                    "AND substr(replace(COALESCE(sync_timestamp, timestamp), 'T', ' '), 1, 19) < ?",
+                    (cutoff_sys,),
+                )
+
+            ret_adm = 0
+            if cfg['admin_log_retention_days'] > 0:
+                cutoff_adm = (datetime.now() - timedelta(days=cfg['admin_log_retention_days'])).strftime('%Y-%m-%d %H:%M:%S')
+                ret_adm = self._delete_bounded(
+                    conn, 'admin_logs',
+                    "sync_status='synced' AND COALESCE(sync_timestamp, timestamp) IS NOT NULL "
+                    "AND COALESCE(sync_timestamp, timestamp) != '' "
+                    "AND substr(replace(COALESCE(sync_timestamp, timestamp), 'T', ' '), 1, 19) < ?",
+                    (cutoff_adm,),
+                )
+
+            deleted_total = noise_cnt + ret_sys + ret_adm
+            if deleted_total > 0:
+                try:
+                    conn.execute('PRAGMA wal_checkpoint(PASSIVE)')
+                except Exception:
+                    pass
+                logger.info(
+                    f"日志定期清理完成: 噪声 {noise_cnt} 条, 过期系统日志 {ret_sys} 条, 过期管理日志 {ret_adm} 条",
+                    extra={'skip_db_log': True},
+                )
+            return {
+                'noise_system_logs': noise_cnt,
+                'retention_system_logs': ret_sys,
+                'retention_admin_logs': ret_adm,
+                'deleted_total': deleted_total,
+            }
+        except Exception as exc:
+            logger.warning(f"日志定期清理执行失败（不影响业务）: {exc}", extra={'skip_db_log': True})
+            return dict(empty)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def start_log_maintenance_service(self, *, run_immediately=True, initial_delay=10.0):
+        """启动独立后台守护线程定期清理本地日志；默认不在 __init__ 自动拉起以保证测试/脚本确定性。"""
+        existing = getattr(self, '_log_maintenance_thread', None)
+        if existing is not None and existing.is_alive():
+            return False
+        stop_event = threading.Event()
+        self._log_maintenance_stop = stop_event
+
+        def _loop():
+            if run_immediately and not stop_event.is_set():
+                try:
+                    self.run_log_maintenance(force=True)
+                except Exception as exc:
+                    logger.warning(f"启动日志清理失败: {exc}", extra={'skip_db_log': True})
+            if stop_event.wait(max(0.0, float(initial_delay))):
+                return
+            while not stop_event.is_set():
+                cfg = self._log_maintenance_settings()
+                interval_sec = max(60.0, float(cfg['cleanup_interval_hours']) * 3600.0)
+                if stop_event.wait(interval_sec):
+                    return
+                if not self._log_maintenance_settings()['auto_log_cleanup']:
+                    continue
+                try:
+                    self.run_log_maintenance(force=True)
+                except Exception as exc:
+                    logger.warning(f"后台定期日志清理异常: {exc}", extra={'skip_db_log': True})
+
+        th = threading.Thread(target=_loop, name='caos-log-maintenance', daemon=True)
+        self._log_maintenance_thread = th
+        th.start()
+        return True
+
+    def stop_log_maintenance_service(self):
+        """停止定期日志清理线程并等待退出，幂等可重复调用。"""
+        stop_event = getattr(self, '_log_maintenance_stop', None)
+        th = getattr(self, '_log_maintenance_thread', None)
+        if stop_event is not None:
+            stop_event.set()
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=3.0)
+        self._log_maintenance_thread = None
+        self._log_maintenance_stop = None
+
     def clear_logs(self, log_type='system'):
         """Clear logs from SQLite"""
         try:

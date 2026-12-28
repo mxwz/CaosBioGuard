@@ -550,11 +550,26 @@ class KioskWindow(QMainWindow):
         old, self._camera = getattr(self, '_camera', None), None
         if old is None:
             return
-        try:
-            old.frameReady.disconnect()
-            old.statusChanged.disconnect()
-        except Exception:
-            pass
+        # 按具体已连接槽函数断开，避免无参 disconnect() 触发 libpyside: Failed to disconnect (None)
+        for sig_name, slots in (
+            ('frameReady', (self._on_frame, self._on_demo_frame)),
+            ('statusChanged', (self._on_camera_status,)),
+        ):
+            try:
+                sig = getattr(old, sig_name, None)
+            except Exception:
+                sig = None
+            if sig is None:
+                continue
+            for slot in slots:
+                try:
+                    import warnings
+                    with warnings.catch_warnings():
+                        # 槽未连接时 PySide6 发 RuntimeWarning 而不抛异常，属预期无操作，局部静默即可
+                        warnings.simplefilter('ignore', RuntimeWarning)
+                        sig.disconnect(slot)
+                except Exception:
+                    continue
         try:
             old.stop()
             if not old.wait(3000):
@@ -562,7 +577,10 @@ class KioskWindow(QMainWindow):
                 old.wait(1000)
         except Exception:
             pass
-        old.deleteLater()
+        try:
+            old.deleteLater()
+        except Exception:
+            pass
 
     def _switch_camera_runtime(self, backend: str, index: int,
                                persist: bool = False) -> None:

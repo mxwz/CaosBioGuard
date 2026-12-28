@@ -5,6 +5,7 @@ import logging
 import hmac
 import secrets
 import hashlib
+import ipaddress
 import base64
 import configparser
 import time
@@ -516,6 +517,134 @@ def _cors_config():
     else:
         allowed = [item.strip() for item in raw_text.split(',') if item.strip()]
     return raw_text, allowed
+
+
+# --- Trusted HTTPS reverse proxy headers (X-Forwarded-For / X-Forwarded-Proto) ---
+_PROXY_TOKEN_CACHE = {'ts': 0.0, 'value': '', 'lock': None}
+
+
+def _default_proxy_token():
+    """读取共享代理令牌：优先环境变量 CAOS_PROXY_TOKEN，其次 dd/tls/proxy_token 文件（2 秒缓存）。"""
+    env_tok = str(os.environ.get('CAOS_PROXY_TOKEN') or '').strip()
+    if env_tok:
+        return env_tok
+    now = time.time()
+    if now - _PROXY_TOKEN_CACHE['ts'] < 2.0:
+        return _PROXY_TOKEN_CACHE['value']
+    val = ''
+    try:
+        tok_file = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            'dd', 'tls', 'proxy_token',
+        )
+        if os.path.exists(tok_file):
+            with open(tok_file, 'r', encoding='utf-8') as fh:
+                val = fh.read().strip()
+    except Exception:
+        val = ''
+    _PROXY_TOKEN_CACHE['ts'] = now
+    _PROXY_TOKEN_CACHE['value'] = val
+    return val
+
+
+def _ip_in_trusted_spec(ip_str, spec):
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(spec, str):
+        parts = [p.strip() for p in spec.split(',') if p.strip()]
+    elif isinstance(spec, (list, tuple, set)):
+        parts = [str(p).strip() for p in spec if str(p).strip()]
+    else:
+        parts = []
+    for item in parts:
+        low = item.lower()
+        if low == 'loopback':
+            if ip_obj.is_loopback:
+                return True
+            continue
+        try:
+            if '/' in item:
+                if ip_obj in ipaddress.ip_network(item, strict=False):
+                    return True
+            elif ip_obj == ipaddress.ip_address(item):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+class TrustedProxyMiddleware:
+    """仅当直连来源是可信代理（默认仅回环）且共享令牌匹配时，才采纳 X-Forwarded-For / X-Forwarded-Proto。
+
+    从右往左遍历 XFF 链并跳过可信代理，因此客户端自带的伪造前缀（如 6.6.6.6）不会生效。
+    """
+
+    def __init__(self, app=None, trusted_proxies='127.0.0.1,::1', expected_token=None, _app=None):
+        self.app = _app if _app is not None else app
+        self.trusted_proxies = trusted_proxies
+        self.expected_token = expected_token
+
+    def _spec(self):
+        if self.trusted_proxies is not None:
+            return self.trusted_proxies
+        try:
+            val = (config_manager.get_section('WebAdmin') or {}).get('trusted_proxies')
+            if val:
+                return val
+        except Exception:
+            pass
+        return '127.0.0.1,::1'
+
+    def _token(self):
+        if self.expected_token is None:
+            return _default_proxy_token()
+        if callable(self.expected_token):
+            try:
+                return str(self.expected_token() or '').strip()
+            except Exception:
+                return ''
+        return str(self.expected_token or '').strip()
+
+    def __call__(self, environ, start_response):
+        try:
+            spec = self._spec()
+            remote = str(environ.get('REMOTE_ADDR') or '').strip()
+            if _ip_in_trusted_spec(remote, spec):
+                expected = self._token()
+                given = str(environ.get('HTTP_X_CAOS_PROXY_TOKEN') or '').strip()
+                token_ok = True
+                if expected:
+                    token_ok = bool(given) and hmac.compare_digest(given, expected)
+                if token_ok:
+                    xff = str(environ.get('HTTP_X_FORWARDED_FOR') or '')
+                    if xff:
+                        for cand in reversed([c.strip() for c in xff.split(',')]):
+                            if not cand:
+                                continue
+                            try:
+                                cand_ip = str(ipaddress.ip_address(cand))
+                            except ValueError:
+                                continue
+                            if _ip_in_trusted_spec(cand_ip, spec):
+                                continue
+                            environ['REMOTE_ADDR'] = cand_ip
+                            break
+                    proto = str(environ.get('HTTP_X_FORWARDED_PROTO') or '').split(',')[0].strip().lower()
+                    if proto == 'https':
+                        environ['wsgi.url_scheme'] = 'https'
+                        environ['HTTPS'] = 'on'
+                    elif proto == 'http':
+                        environ['wsgi.url_scheme'] = 'http'
+                        environ.pop('HTTPS', None)
+        except Exception:
+            pass
+        return self.app(environ, start_response)
+
+
+if not isinstance(app.wsgi_app, TrustedProxyMiddleware):
+    app.wsgi_app = TrustedProxyMiddleware(app.wsgi_app, trusted_proxies=None, expected_token=_default_proxy_token)
 
 
 def _origin_allowed_for_csrf(origin: str) -> bool:
@@ -3455,7 +3584,9 @@ def _serve_with_retry(runner, port: int, attempts: int = 5, wait: float = 2.0) -
 #
 # [B] HTTPS —— 局域网人脸 / 声纹登录必需，不写在这个文件里
 #     deploy/https_proxy.py 在前面终止 TLS（8443 用户态 / 443 系统服务），
-#     回源到 127.0.0.1:6100；本文件继续跑明文，Flask 的 ssl_context 不要开
+#     回源到 127.0.0.1:6100（HTTP 桥接：文本资源 gzip 压缩 + X-Forwarded-For/Proto
+#     与共享令牌透传，由 TrustedProxyMiddleware 校验采信，SSE/MJPEG 原样直通）；
+#     本文件继续跑明文，Flask 的 ssl_context 不要开
 #     （开了会和代理抢同一个端口）。安装方式见 README「局域网 HTTPS」。
 #
 # 想只留 HTTPS：把 _run_waitress 的绑定地址从 0.0.0.0 改成 127.0.0.1，
@@ -3467,6 +3598,10 @@ if __name__ == '__main__':
         _agency_service.start_scheduler()
     except Exception:
         app.logger.exception('Agent 定时调度启动失败')
+    try:
+        db_manager.start_log_maintenance_service(run_immediately=True, initial_delay=5.0)
+    except Exception:
+        app.logger.exception('定期日志清理服务启动失败')
     # context = (r'C:\Users\yang\localhost.pem', r'C:\Users\yang\localhost-key.pem')
     flask_port = int(os.environ.get('FLASK_PORT', 6100))
     
