@@ -45,8 +45,10 @@ class FaceTracker:
     SMOOTH = 0.65           # 新框权重，兼顾跟手与抗抖
     REACQUIRE_EVERY = 15    # 隔多少帧用 Haar 校准一次，防缓慢漂移
 
-    def __init__(self, scale: float = 0.5) -> None:
+    def __init__(self, scale: float = 0.5, idle_detect_interval: float = 1.0) -> None:
         self.scale = max(0.2, min(1.0, float(scale)))
+        self.idle_detect_interval = max(0.2, float(idle_detect_interval))
+        self._last_idle_detect_ts = 0.0
         self._template: Optional[np.ndarray] = None
         self._box: Optional[list] = None      # 小图坐标 x1,y1,x2,y2
         self._vel = (0.0, 0.0)                # 小图坐标下每帧位移
@@ -204,10 +206,14 @@ class FaceTracker:
     def track(self, gray: np.ndarray, frame: np.ndarray) -> Optional[list]:
         """核心一步：返回原始像素坐标框（可能带外推），失败返回 None。"""
         if not self.active:
-            # 没有模板时周期性用轻量检测器抓框；没人脸时每 2 帧跑一次，省 CPU
+            # 没有模板时的兜底轻量检测：按时间间隔节流（默认 1s 最多 1 次）。
+            # 原先“每 2 帧一次”在 15fps 下每秒跑 7.5 次 YuNet，与主推理 reseed 完全重复。
+            # 注意冷却时间戳在 stop()/clear() 时不重置，防止主推理 faces=0 触发 clear 后绕过节流。
             self._tick += 1
-            if self._tick % 2:
+            now = time.monotonic()
+            if now - self._last_idle_detect_ts < self.idle_detect_interval:
                 return None
+            self._last_idle_detect_ts = now
             faces = self._detect(gray)
             if faces:
                 best = max(faces, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
@@ -293,8 +299,10 @@ class TrackingWorker:
     单独跑 ``FaceTracker``；``TrackingWorker`` 需要 Qt，``start`` 时才导入。
     """
 
-    def __init__(self, scale: float = 0.5) -> None:
+    def __init__(self, scale: float = 0.5, idle_loop_interval: float = 0.4) -> None:
         self._tracker = FaceTracker(scale)
+        self._idle_loop_interval = max(0.2, float(idle_loop_interval))
+        self._last_idle_loop_mono = 0.0
         self._lock = threading.Lock()
         self._slot: Optional[Tuple[np.ndarray, int, float]] = None
         self._seed: Optional[Sequence[float]] = None
@@ -355,6 +363,13 @@ class TrackingWorker:
                 break
             if slot is None:
                 continue
+            # 非跟踪态且无新种子时不逐帧做灰度缩放：空房间最多每 idle_loop_interval 秒唤醒一次。
+            # 有种子（reseed）或已在跟踪（active）时立即放行，不牺牲跟手性。
+            if seed is None and not self._tracker.active:
+                now_m = time.monotonic()
+                if now_m - self._last_idle_loop_mono < self._idle_loop_interval:
+                    continue
+                self._last_idle_loop_mono = now_m
             frame, seq, ts = slot
             gray = self._tracker._prep(frame)
             if gray is None:

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import math
+import os
 import queue
 import threading
 import time
@@ -25,6 +26,33 @@ from biometrics import FaceLivenessDetector, FacePadGate, LivenessPolicy, framin
 from biometrics.base import cosine_similarity
 
 from .data import KioskConfig, SubjectRepository
+
+
+def apply_cv_thread_limit(config: Any = None) -> int:
+    """限制 OpenCV 内部并行线程数（默认 1），避免 TBB 工作线程在帧处理后自旋空转。
+
+    树莓派 gdb 实测：未限制时 `libtbb.so.12` 的 work-stealing 线程在每次 resize/cvtColor/
+    YuNet DNN 后自旋等待，空闲合计白吃约 20% CPU。边缘视频预处理尺寸固定且小，单线程
+    反而延迟更低。`[Kiosk] cv_threads` 或 `CAOS_CV_THREADS` 可配，0 表示保持 OpenCV 默认。
+    """
+    raw = os.environ.get('CAOS_CV_THREADS')
+    if raw is None or str(raw).strip() == '':
+        raw = config.get('Kiosk', 'cv_threads', '1') if config is not None else '1'
+    try:
+        n = int(float(raw))
+    except Exception:
+        n = 1
+    if n < 0:
+        n = 0
+    if n > 0:
+        try:
+            cv2.setNumThreads(n)
+        except Exception:
+            pass
+    try:
+        return int(cv2.getNumThreads())
+    except Exception:
+        return n
 
 
 @dataclass
@@ -90,6 +118,7 @@ class CameraWorker(QThread):
         from .camera import open_camera
 
         self._running = True
+        apply_cv_thread_limit(self.config)
         try:
             from .camera import IS_LINUX, real_video_devices
             self.detected = bool(real_video_devices()) if IS_LINUX else None
@@ -370,6 +399,7 @@ class InferenceWorker(QThread):
     def run(self) -> None:
         self._running = True
         self._wake_event.clear()
+        apply_cv_thread_limit(self.config)
         self._load_model()
         while self._running:
             try:

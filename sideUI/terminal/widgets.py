@@ -111,14 +111,30 @@ class CameraStage(QWidget):
     def set_frame(self, frame: Optional[np.ndarray]) -> None:
         if frame is None or getattr(frame, 'size', 0) == 0:
             return
+        # 预览降帧上限：避免 30/60fps USB 摄像头把主线程拖进高频重绘（CSI ~15fps 不受影响）
+        import time as _time
+        now_m = _time.monotonic()
+        last_m = getattr(self, '_last_frame_mono', 0.0)
+        if (self._bbox is None and self._flash <= 0
+                and self._pixmap is not None and now_m - last_m < (1.0 / 24.0)):
+            return
+        self._last_frame_mono = now_m
         if frame.ndim == 3 and frame.shape[2] == 3:
-            rgb = np.ascontiguousarray(frame[:, :, ::-1])
+            try:
+                import cv2
+                # SIMD 加速 BGR->RGB（比负步长切片 [..., ::-1] 快数倍），输出天然连续
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            except Exception:
+                rgb = np.ascontiguousarray(frame[:, :, ::-1])
         elif frame.ndim == 2:
             rgb = np.ascontiguousarray(np.repeat(frame[:, :, None], 3, axis=2))
         else:
             rgb = np.ascontiguousarray(frame)
         height, width = rgb.shape[:2]
-        image = QImage(rgb.data, width, height, width * 3, QImage.Format_RGB888).copy()
+        # 缓冲挂到 self 上保活，QImage 直接引用该缓冲，省掉一次整帧 2.7MB 的 .copy()；
+        # QPixmap.fromImage 会立即生成平台自有的位图，不依赖外部 numpy 生命周期。
+        self._rgb_buffer = rgb
+        image = QImage(rgb.data, width, height, width * 3, QImage.Format_RGB888)
         self._pixmap = QPixmap.fromImage(image)
         self._frame_shape = (height, width)
         self.update()
