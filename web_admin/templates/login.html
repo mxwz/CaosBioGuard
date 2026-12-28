@@ -24,6 +24,7 @@
     <link href="{{ url_for('static', filename='vendor/bootstrap/bootstrap.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='vendor/fontawesome/css/all.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/theme.css', v=theme_v) }}" rel="stylesheet">
+    <link href="{{ url_for('static', filename='css/signature-pad.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/field.css', v=theme_v) }}" rel="stylesheet">
     <link rel="icon" href="{{ url_for('static', filename='favicon.ico', v=theme_v) }}" sizes="any">
     <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg', v=theme_v) }}">
@@ -120,7 +121,7 @@
             {% set bio_meta = {
                 'face': {'label': '人脸', 'icon': 'fa-face-smile', 'hint': '需要摄像头'},
                 'voiceprint': {'label': '声纹', 'icon': 'fa-wave-square', 'hint': '需要麦克风'},
-                'signature': {'label': '签名', 'icon': 'fa-signature', 'hint': '需要触摸屏或数位板'}
+                'signature': {'label': '签名', 'icon': 'fa-signature', 'hint': '鼠标、触摸屏、触控笔均可直接书写'}
             } %}
             {% set ns = namespace(ready=0) %}
             {% for m in bio_modalities or [] %}{% if m.allowed and m.enrolled %}{% set ns.ready = ns.ready + 1 %}{% endif %}{% endfor %}
@@ -252,9 +253,13 @@
                     </div>
 
                     <div class="bio-capture" data-capture="signature" hidden>
-                    <p class="login-sub mb-2">请在下方区域手写完整签名（与注册时保持一致）。</p>
-                    <canvas id="signaturePad" class="signature-pad" width="400" height="180"></canvas>
-                    <div class="d-flex gap-2 mt-3">
+                    <p class="login-sub mb-2">在下方米字框内按平时习惯签名，鼠标、触摸屏、触控板或触控笔均可直接书写。</p>
+                    <div id="loginSignaturePadHost"></div>
+                    <div class="d-flex flex-wrap gap-2 mt-2 align-items-center">
+                        <button type="button" id="signatureGuideToggle" class="btn btn-outline-secondary btn-sm"
+                                aria-pressed="true">辅助线：开</button>
+                    </div>
+                    <div class="d-flex gap-2 mt-2">
                         <button type="button" id="signatureClear" class="btn btn-outline-secondary flex-fill">清除</button>
                         <button type="button" id="signatureSubmit" class="btn btn-primary flex-fill">提交签名</button>
                     </div>
@@ -262,6 +267,9 @@
                     <form id="signatureForm" action="{{ url_for('login') }}" method="post" style="display:none;">
                         <input type="hidden" name="login_type" value="signature">
                         <input type="hidden" name="sample_data" id="signatureData">
+                        <input type="hidden" name="strokes" id="signatureStrokes">
+                        <input type="hidden" name="input_type" id="signatureInputType">
+                        <input type="hidden" name="t_unit" id="signatureTUnit" value="s">
                     </form>
 
                     <div class="bio-busy" id="signatureBusy" hidden role="status" aria-live="polite">
@@ -303,6 +311,7 @@
 
 <script src="{{ url_for('static', filename='vendor/bootstrap/bootstrap.bundle.min.js') }}"></script>
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
+<script src="{{ url_for('static', filename='js/signature_pad.js') }}"></script>
 <script>
     document.addEventListener('DOMContentLoaded', function () {
         function setStatus(el, text, type) {
@@ -560,67 +569,75 @@
             });
         }
 
-        // ---------- 签名登录 ----------
-        var pad = document.getElementById('signaturePad');
+        // ---------- 签名登录：米字框鼠标/触摸屏/触控笔直接手写 ----------
+        var sigHost = document.getElementById('loginSignaturePadHost');
         var clearBtn = document.getElementById('signatureClear');
+        var guideToggle = document.getElementById('signatureGuideToggle');
         var submitBtn = document.getElementById('signatureSubmit');
         var signatureStatus = document.getElementById('signatureStatus');
         var signatureData = document.getElementById('signatureData');
+        var signatureStrokes = document.getElementById('signatureStrokes');
+        var signatureInputType = document.getElementById('signatureInputType');
+        var signatureTUnit = document.getElementById('signatureTUnit');
         var signatureForm = document.getElementById('signatureForm');
         var signatureBusy = document.getElementById('signatureBusy');
-        if (pad && clearBtn && submitBtn && signatureStatus && signatureData && signatureForm) {
-            var ctx2d = pad.getContext('2d');
-            var ink = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#22d3ee';
-            var drawing = false, hasInk = false;
-            ctx2d.lineWidth = 2.2;
-            ctx2d.lineCap = 'round';
-            ctx2d.strokeStyle = ink;
-            ctx2d.shadowColor = 'rgba(34, 211, 238, 0.45)';
-            ctx2d.shadowBlur = 6;
-            var pos = function (ev) {
-                var rect = pad.getBoundingClientRect();
-                var p = ev.touches ? ev.touches[0] : ev;
-                return {
-                    x: (p.clientX - rect.left) * pad.width / rect.width,
-                    y: (p.clientY - rect.top) * pad.height / rect.height
-                };
-            };
-            var start = function (ev) {
-                ev.preventDefault(); drawing = true; hasInk = true;
-                var p = pos(ev); ctx2d.beginPath(); ctx2d.moveTo(p.x, p.y);
-            };
-            var move = function (ev) {
-                if (!drawing) return;
-                ev.preventDefault();
-                var p = pos(ev); ctx2d.lineTo(p.x, p.y); ctx2d.stroke();
-            };
-            var end = function (ev) { if (ev) ev.preventDefault(); drawing = false; };
-            pad.addEventListener('mousedown', start);
-            pad.addEventListener('mousemove', move);
-            pad.addEventListener('mouseup', end);
-            pad.addEventListener('mouseleave', end);
-            pad.addEventListener('touchstart', start, { passive: false });
-            pad.addEventListener('touchmove', move, { passive: false });
-            pad.addEventListener('touchend', end, { passive: false });
-            clearBtn.addEventListener('click', function () {
-                ctx2d.clearRect(0, 0, pad.width, pad.height);
-                hasInk = false;
-                setStatus(signatureStatus, '先手写签名，再提交');
+        var loginSigPad = null;
+        if (sigHost && window.CaosSignaturePad) {
+            loginSigPad = new window.CaosSignaturePad(sigHost, {
+                allowed_channel: null,
+                toolbar: false,
+                on_event: function (type, detail) {
+                    if (type === 'reject') {
+                        setStatus(signatureStatus, detail.message, 'error');
+                    } else if (type === 'change' && signatureStatus) {
+                        if (detail.point_count === 0) setStatus(signatureStatus, '先手写签名，再提交');
+                        else setStatus(signatureStatus, '已书写 ' + detail.stroke_count + ' 笔，可提交签名');
+                    }
+                }
             });
+            window.loginSignaturePad = loginSigPad;
+        }
+        if (clearBtn && loginSigPad) {
+            clearBtn.addEventListener('click', function () {
+                loginSigPad.clear();
+                setStatus(signatureStatus, '已清除，请重新手写签名');
+            });
+        }
+        if (guideToggle && loginSigPad) {
+            guideToggle.addEventListener('click', function () {
+                var next = !loginSigPad.guide_visible;
+                loginSigPad.set_guide_visible(next);
+                guideToggle.textContent = next ? '辅助线：开' : '辅助线：关';
+                guideToggle.setAttribute('aria-pressed', next ? 'true' : 'false');
+            });
+        }
+        if (submitBtn && loginSigPad && signatureForm && signatureData) {
             submitBtn.addEventListener('click', function () {
-                if (!hasInk) {
-                    setStatus(signatureStatus, '请先在框内手写签名', 'error');
+                if (signatureForm.dataset.busy === '1') return;
+                var chk = loginSigPad.local_check();
+                if (!chk.ok) {
+                    setStatus(signatureStatus, chk.message, 'error');
                     return;
                 }
-                signatureData.value = pad.toDataURL('image/png');
+                var payload = loginSigPad.get_payload();
+                signatureData.value = loginSigPad.toCleanImageDataURL();
+                if (signatureStrokes) signatureStrokes.value = JSON.stringify(payload.strokes);
+                if (signatureInputType) signatureInputType.value = payload.input_type;
+                if (signatureTUnit) signatureTUnit.value = payload.t_unit || 's';
+                signatureForm.dataset.busy = '1';
                 setStatus(signatureStatus, '正在验证签名…', 'ok');
-                showBusy(signatureBusy, '正在比对签名', '正在与注册样本比对，请稍候',
+                showBusy(signatureBusy, '正在比对签名', '正在比对字形、笔序与书写节奏，请稍候',
                          '仍在比对，请不要关闭或刷新页面');
                 submitBtn.disabled = true;
-                clearBtn.disabled = true;
+                if (clearBtn) clearBtn.disabled = true;
                 signatureForm.submit();
             });
         }
+        window.addEventListener('pageshow', function () {
+            if (signatureForm) delete signatureForm.dataset.busy;
+            if (submitBtn) submitBtn.disabled = false;
+            if (clearBtn) clearBtn.disabled = false;
+        });
 
         // ---------- 多模态：可用性（已注册 + 本机硬件）与子模态切换 ----------
         var loginShell = document.getElementById('loginShell');
@@ -654,8 +671,8 @@
                 icon: 'fa-signature',
                 eyebrow: '签名核验',
                 title: '签下名字<br><em>笔迹即凭证</em>',
-                sub: '签名会与注册样本比对笔顺与力度特征，尽量保持字迹一致。',
-                steps: ['手写签名', '保持字迹一致', '提交比对']
+                sub: '签名会比对字形、笔序与书写节奏；鼠标、触摸屏、触控板或触控笔均可直接手写。',
+                steps: ['框内手写签名', '保持笔顺节奏', '提交比对']
             }
         };
 
@@ -698,7 +715,7 @@
             var found = {
                 face: false,
                 voiceprint: false,
-                signature: (navigator.maxTouchPoints || 0) > 0
+                signature: true
             };
             if (!navigator.mediaDevices) return Promise.resolve(found);
             if (!navigator.mediaDevices.enumerateDevices) {
@@ -757,7 +774,7 @@
                     } else if (!anyEnrolled) {
                         setStatus(bioHint, '尚未录入生物特征，可先在「生物特征」页注册后启用。');
                     } else if (anyEnrolled) {
-                        setStatus(bioHint, '本机缺少所需硬件（摄像头 / 麦克风 / 触摸屏），生物识别暂不可用。');
+                        setStatus(bioHint, '本机缺少所需硬件（摄像头 / 麦克风），可改用密码或签名登录。');
                     }
                 }
             }

@@ -28,6 +28,15 @@ from biometrics import (BioSample, BioTemplateStore, BiometricService,
 from biometrics.plugins import safe_extract_zip
 from biometrics.plugins.template_import import import_template_package
 from biometrics.engines.audio_utils import read_wav
+from biometrics.signature_workflow import (
+    CHANNEL_LABELS,
+    evaluate_signature_candidate,
+    reference_traces_for_match,
+    sample_from_signature_dict,
+    signature_calibration_settings,
+    validate_and_build_signature_bundle,
+)
+from biometrics.engines.signature import canonical_input_type
 
 FACE_MODALITIES = {'face'}
 
@@ -143,23 +152,35 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
                     pass
         return BioSample.frames(frames) if frames else None
 
-    def _decode_strokes(payload: Dict[str, Any]) -> Optional[BioSample]:
+    def _decode_signature_image_b64(b64: str) -> Optional[np.ndarray]:
         import cv2
-        strokes = payload.get('strokes')
-        if isinstance(strokes, str):
-            try:
-                strokes = json.loads(strokes)
-            except Exception:
-                return None
-        if not strokes:
+        if not b64 or not isinstance(b64, str):
             return None
-        image = None
-        b64 = payload.get('image_base64')
-        if b64:
-            if ',' in b64 and b64.strip().startswith('data:'):
-                b64 = b64.split(',', 1)[1]
-            image = cv2.imdecode(np.frombuffer(base64.b64decode(b64), np.uint8), cv2.IMREAD_GRAYSCALE)
-        return BioSample.strokes(strokes, image=image)
+        if ',' in b64 and b64.strip().startswith('data:'):
+            b64 = b64.split(',', 1)[1]
+        try:
+            raw = base64.b64decode(b64)
+        except Exception:
+            return None
+        return cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_UNCHANGED)
+
+    def _decode_strokes(payload: Dict[str, Any]) -> Optional[BioSample]:
+        inner = payload.get('payload') if isinstance(payload.get('payload'), dict) else payload
+        sp = dict(payload)
+        sp.update(inner)
+        try:
+            if sp.get('strokes') or sp.get('image_base64') or sp.get('image'):
+                return sample_from_signature_dict(sp)
+        except ValueError:
+            return None
+        f = request.files.get('file')
+        if f is not None and f.filename:
+            import cv2
+            f.seek(0)
+            img = cv2.imdecode(np.frombuffer(f.read(), np.uint8), cv2.IMREAD_UNCHANGED)
+            if img is not None:
+                return BioSample.image(img, input_type='default')
+        return None
 
     def _build_sample(modality: str, payload: Dict[str, Any]) -> Optional[BioSample]:
         if modality == 'voiceprint':
@@ -190,6 +211,11 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
                 return base64.b64decode(value)
         if payload.get('strokes'):
             return json.dumps(payload['strokes'], ensure_ascii=False).encode('utf-8')
+        if payload.get('channels'):
+            return json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        inner = payload.get('payload')
+        if isinstance(inner, dict) and (inner.get('channels') or inner.get('strokes')):
+            return json.dumps(inner, ensure_ascii=False).encode('utf-8')
         return None
 
     def _source_mime(payload: Dict[str, Any], modality: str) -> str:
@@ -201,6 +227,13 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         if modality == 'gait':
             return 'video/mp4'
         if modality == 'signature':
+            b64_img = payload.get('image_base64') or payload.get('image')
+            if isinstance(b64_img, str):
+                try:
+                    head = base64.b64decode((b64_img.split(',', 1)[-1])[:64])
+                    return 'image/png' if head.startswith(b'\x89PNG') else 'image/jpeg'
+                except Exception:
+                    pass
             return 'application/json'
         return 'image/jpeg'
 
@@ -553,23 +586,35 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             return _err('人脸请在 Web「人脸管理」或边缘端注册', 409)
         if modality not in {s['name'] for s in registry.specs(with_availability=False)}:
             return _err(f'未知模态: {modality}')
-        sample = _build_sample(modality, payload)
-        if sample is None:
-            return _err('缺少可解析的样本')
         device_id = str(payload.get('device_id') or 'WEB')
+        inner_payload = payload.get('payload') if isinstance(payload.get('payload'), dict) else payload
+        samples_list = None
+        if modality == 'signature' and isinstance(inner_payload.get('channels'), dict):
+            # 先完整校验分通道校准 bundle，全部通过后再原子写入；失败绝不改动已有模板
+            try:
+                samples_list, _ = validate_and_build_signature_bundle(inner_payload, config_manager)
+            except ValueError as exc:
+                return _err(str(exc), 400)
+            sample = samples_list[0]
+        else:
+            sample = _build_sample(modality, payload)
+            if sample is None:
+                return _err('缺少可解析的样本')
+            samples_list = [sample]
+        raw_source = _raw_source_bytes(inner_payload if isinstance(inner_payload, dict) else payload)
+        if raw_source is None:
+            return _err('原始采集样本缺失，拒绝完成注册', 400)
         try:
-            result = service.enroll(subject, modality, [sample], device_id=device_id,
+            result = service.enroll(subject, modality, samples_list, device_id=device_id,
                                     min_samples=1, min_quality=float(payload.get('min_quality') or 0.45),
-                                    use_liveness=False)
+                                    use_liveness=False,
+                                    replace_lower_quality=bool(payload.get('replace_lower_quality', True)))
         except Exception as exc:
             return _err(f'注册失败: {exc}', 500)
         if result.ok:
             entry = store.get_entry(subject, modality, device_id)
             if entry is None:
                 return _err('模板已处理但读取入库模板失败', 500)
-            raw_source = _raw_source_bytes(payload)
-            if raw_source is None:
-                return _err('原始采集样本缺失，拒绝完成注册', 400)
             try:
                 capture = capture_repo.save_capture(
                     subject, modality, raw_source, entry.template,
@@ -601,9 +646,111 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             out = service.verify_1n(modality, sample, device_id=device_id,
                                     threshold=float(payload['threshold']) if payload.get('threshold') else None,
                                     require_liveness=False)
+            if modality == 'signature':
+                out['results'] = [out['match']] if isinstance(out.get('match'), dict) else []
         except Exception as exc:
             return _err(f'验证失败: {exc}', 500)
-        return jsonify({'status': 'ok', 'data': out})
+        resp = {'status': 'ok', 'data': out}
+        if modality == 'signature':
+            resp['passed'] = out.get('passed')
+            resp['match'] = out.get('match')
+        return jsonify(resp)
+
+    @bp.post('/signature/calibrate')
+    def signature_calibrate():
+        guard = _guard()
+        if guard:
+            return guard
+        payload = _payload()
+        channel = canonical_input_type(payload.get('channel'))
+        settings = signature_calibration_settings(config_manager)
+        try:
+            raw_existing = payload.get('existing') or []
+            if not isinstance(raw_existing, list) or len(raw_existing) > 3:
+                raise ValueError('existing 为已有基准样本列表（最多 3 个）')
+            existing = [sample_from_signature_dict(x) for x in raw_existing]
+            cand_raw = payload.get('candidate')
+            if cand_raw is None:
+                raise ValueError('缺少待校准的 candidate 样本')
+            candidate = sample_from_signature_dict(cand_raw)
+        except ValueError as exc:
+            return _err(str(exc), 400)
+        policy = payload.get('policy') or settings['policy']
+        out = evaluate_signature_candidate(
+            service.registry.resolve('signature'), channel, existing, candidate,
+            policy=policy, config_manager=config_manager)
+        out['status'] = 'ok' if out.get('ok') else 'error'
+        out['limits'] = {
+            'max_per_channel': 3,
+            'stable_score': settings['stable_score'],
+            'single_quality': settings['single_quality'],
+        }
+        return jsonify(out), (200 if out.get('ok') else 400)
+
+    @bp.post('/signature/style-check')
+    def signature_style_check():
+        guard = _guard()
+        if guard:
+            return guard
+        payload = _payload()
+        session_user = str(session.get('user') or '') if session.get('logged_in') else ''
+        has_session = bool(session.get('logged_in'))
+        is_admin_caller = (session_user == 'admin') if has_session else True
+        target_subject = str(payload.get('subject') or session_user).strip()
+        if not target_subject:
+            return _err('缺少 subject', 400)
+        if has_session and not is_admin_caller and target_subject != session_user:
+            return _err('普通会话只能校对本人的签名风格', 403)
+
+        device_id = str(payload.get('device_id') or '').strip()
+        entries = []
+        try:
+            rows = store.gallery('signature', device_id or None, backend='model')
+            entries = [t for subj, t in rows if subj == target_subject]
+            if not entries:
+                rows_all = store.gallery('signature', None, backend='model')
+                entries = [t for subj, t in rows_all if subj == target_subject]
+        except Exception:
+            entries = []
+        if not entries:
+            return _err(f'{target_subject} 尚未录入签名基准模板', 404)
+
+        sample_payload = payload.get('sample') if isinstance(payload.get('sample'), dict) else payload
+        try:
+            sample = sample_from_signature_dict(sample_payload)
+        except ValueError as exc:
+            return _err(str(exc), 400)
+
+        base_engine = service.registry.resolve('signature')
+        seen_e = set()
+        while hasattr(base_engine, 'model') and id(base_engine) not in seen_e:
+            seen_e.add(id(base_engine))
+            base_engine = base_engine.model
+        qr = base_engine.quality(sample)
+        settings = signature_calibration_settings(config_manager)
+        threshold = float(payload['threshold']) if payload.get('threshold') else settings['threshold']
+        ref_t = entries[0]
+        try:
+            comparison = base_engine.compare_detail(base_engine.extract(sample), ref_t)
+        except Exception as exc:
+            return _err(f'签名特征提取失败: {exc}', 400)
+        score = float(comparison['score'])
+        passed = bool(qr.passed and score >= threshold)
+        feedback = list(comparison.get('feedback') or [])
+        if not qr.passed:
+            feedback = list(qr.issues or []) + feedback
+        reference = reference_traces_for_match(base_engine, ref_t, sample, comparison)
+        return jsonify({
+            'status': 'ok', 'ok': True, 'passed': passed,
+            'subject': target_subject,
+            'score': round(score, 4), 'threshold': round(threshold, 4),
+            'quality': qr.to_dict(),
+            'comparison': comparison,
+            'feedback': feedback,
+            'reference': reference,
+            'channel_label': CHANNEL_LABELS.get(comparison.get('matched_channel'), '跨通道 / 通用'),
+            'disclaimer': '风格校对衡量与本人已录基准的字形、笔序与节奏一致性，不等同于司法笔迹鉴定；参考叠影来自已录入加密模板。',
+        })
 
     @bp.after_request
     def cors(response):

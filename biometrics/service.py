@@ -69,7 +69,8 @@ class BiometricService:
     # ------------------------------------------------------------------
     def enroll(self, subject: str, modality: str, samples: Sequence[BioSample],
                device_id: str = 'admin', min_samples: int = 1,
-               min_quality: float = 0.45, use_liveness: bool = False) -> EnrollResult:
+               min_quality: float = 0.45, use_liveness: bool = False,
+               replace_lower_quality: bool = True) -> EnrollResult:
         engine = self.registry.resolve(modality)
         if not samples:
             return EnrollResult(False, subject, modality, issues=['没有采集样本'])
@@ -103,7 +104,8 @@ class BiometricService:
                 total_bytes = 0
                 for backend_template in backend_templates:
                     backend_name = backend_template.meta.get('backend', 'model')
-                    if self.store.save(subject, backend_template, device_id, backend=backend_name):
+                    if self.store.save(subject, backend_template, device_id, backend=backend_name,
+                                       replace_lower_quality=replace_lower_quality):
                         saved_backends.append(backend_name)
                     total_bytes += backend_template.size_bytes()
                 return EnrollResult(
@@ -113,14 +115,25 @@ class BiometricService:
                     detail={'backends': saved_backends, 'fusion': True},
                 )
         if self.store is not None:
-            saved = self.store.save(subject, final, device_id=device_id)
+            saved = self.store.save(subject, final, device_id=device_id,
+                                    replace_lower_quality=replace_lower_quality)
             if not saved:
                 issues.append('已有更高质量模板，本次未覆盖')
+                return EnrollResult(
+                    ok=False, subject=subject, modality=modality,
+                    quality=final.quality, samples=len(templates),
+                    template_bytes=final.size_bytes(), issues=issues,
+                    detail={'samples_used': len(templates), 'accepted': len(templates), 'saved': False},
+                )
+        detail: Dict[str, Any] = {'samples_used': len(templates), 'accepted': len(templates), 'saved': True}
+        if modality == 'signature' and final.meta.get('channels'):
+            detail['channels'] = final.meta.get('channels')
+            detail['dynamic'] = bool(final.meta.get('dynamic'))
         return EnrollResult(
             ok=True, subject=subject, modality=modality,
             quality=final.quality, samples=len(templates),
             template_bytes=final.size_bytes(), issues=issues,
-            detail={'samples_used': len(templates), 'accepted': len(templates)},
+            detail=detail,
         )
 
     # ------------------------------------------------------------------
@@ -166,6 +179,29 @@ class BiometricService:
                                                        threshold or engine.threshold, margin_threshold=0.04)
         result.quality = probe.quality
         result.details = dict(result.details or {}, quality=report.to_dict(), liveness=live_detail)
+        if modality == 'signature' and result.subject:
+            try:
+                base_engine = engine
+                seen_e = set()
+                while hasattr(base_engine, 'model') and id(base_engine) not in seen_e:
+                    seen_e.add(id(base_engine))
+                    base_engine = base_engine.model
+                if hasattr(base_engine, 'compare_detail'):
+                    pool: List[tuple[str, BioTemplate]] = []
+                    if candidates is not None:
+                        pool = list(candidates)
+                    elif self.store is not None:
+                        pool = self.store.gallery(modality, device_id,
+                                                  backend=probe.meta.get('backend') or None)
+                    matched_tmpl = next((t for subj, t in pool if subj == result.subject), None)
+                    if matched_tmpl is not None:
+                        comparison = base_engine.compare_detail(probe, matched_tmpl)
+                        result.details['comparison'] = comparison
+                        result.details['style_feedback'] = list(comparison.get('feedback') or [])
+                        result.details['matched_channel'] = comparison.get('matched_channel', '')
+                        result.details['cross_channel'] = bool(comparison.get('cross_channel', False))
+            except Exception as exc:
+                result.details['style_feedback_error'] = str(exc)
         return result
 
     # ------------------------------------------------------------------

@@ -7,7 +7,7 @@ import time
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
-from PySide6.QtCore import (QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, QRectF,
+from PySide6.QtCore import (QEasingCurve, QEvent, QPoint, QPointF, QPropertyAnimation, QRect, QRectF,
                             QSize, Qt, QTimer, Signal)
 from PySide6.QtGui import (QColor, QBrush, QFont, QLinearGradient, QPainter, QPainterPath,
                           QPen, QPixmap, QRadialGradient)
@@ -574,67 +574,259 @@ class Avatar(QWidget):
 
 
 class SignaturePad(QWidget):
-    """签名采集：同时保留轨迹点（动态特征）与渲染图（静态特征）。"""
+    """电子资料式米字格手写签名板：鼠标、触摸屏、数位笔均可直接书写。
+
+    - 轨迹内部统一映射到 1000×400 逻辑坐标，秒级时间戳（相对首笔落笔）与笔序号；
+    - 单次签名锁定一种输入通道（mouse/touch/pen），防止触屏掌触或合成鼠标污染；
+    - ``dynamic_strokes()`` 返回扁平 ``list[dict]``，可直接交给 ``BioSample.strokes``。
+    """
 
     changed = Signal()
+    LOGICAL_W = 1000.0
+    LOGICAL_H = 400.0
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setMinimumHeight(170)
-        self._strokes: List[List[Tuple[float, float, float]]] = []
-        self._current: Optional[List[Tuple[float, float, float]]] = None
+        self.setMinimumHeight(190)
+        # 每点: (lx, ly, perf_seconds, pressure, channel)
+        self._strokes: List[List[Tuple[float, float, float, float, str]]] = []
+        self._current: Optional[List[Tuple[float, float, float, float, str]]] = None
+        self._active_kind: Optional[str] = None   # 当前正在落笔的输入方式
+        self._touch_point_id: Optional[int] = None
+        self._channel_lock: Optional[str] = None
+        self._t0: Optional[float] = None
+        self._input_type = 'mouse'
+        self.guide_visible = True
         self.setCursor(Qt.CrossCursor)
+        self.setAttribute(Qt.WA_AcceptTouchEvents, True)
+
+    @property
+    def guide_visible(self) -> bool:
+        return self._guide_visible
+
+    @guide_visible.setter
+    def guide_visible(self, value: bool) -> None:
+        self._guide_visible = bool(value)
+
+    def set_guide_visible(self, visible: bool) -> None:
+        self._guide_visible = bool(visible)
+        self.update()
+
+    @property
+    def has_ink(self) -> bool:
+        return any(len(s) >= 2 for s in self._strokes)
+
+    @property
+    def point_count(self) -> int:
+        return sum(len(s) for s in self._strokes)
+
+    @property
+    def input_type(self) -> str:
+        return self._channel_lock or self._input_type
 
     def clear(self) -> None:
         self._strokes.clear()
         self._current = None
+        self._active_kind = None
+        self._touch_point_id = None
+        self._channel_lock = None
+        self._t0 = None
         self.update()
         self.changed.emit()
 
-    def has_ink(self) -> bool:
-        return any(len(s) > 1 for s in self._strokes)
+    def undo(self) -> bool:
+        if not self._strokes:
+            return False
+        self._strokes.pop()
+        self._current = None
+        self._active_kind = None
+        if not self._strokes:
+            self._channel_lock = None
+            self._t0 = None
+        self.update()
+        self.changed.emit()
+        return True
 
-    def dynamic_strokes(self) -> List[List[Tuple[float, float, float]]]:
-        return [[(x, y, t) for (x, y, t) in s] for s in self._strokes if len(s) > 1]
-
-    def image(self) -> Optional[np.ndarray]:
-        if not self.has_ink():
-            return None
-        # 离屏渲染成白底黑字，交给签名引擎
-        pm = QPixmap(self.size())
-        pm.fill(QColor('#ffffff'))
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor('#111111'), 2.2))
+    def dynamic_strokes(self) -> List[dict]:
+        out: List[dict] = []
+        t0 = self._t0 if self._t0 is not None else 0.0
+        stroke_idx = 0
         for stroke in self._strokes:
             if len(stroke) < 2:
                 continue
+            has_real_pressure = stroke[0][4] == 'pen' and (
+                max(p[3] for p in stroke) - min(p[3] for p in stroke) >= 0.05)
+            for lx, ly, t_perf, pressure, _ch in stroke:
+                item = {
+                    'x': round(float(lx), 2),
+                    'y': round(float(ly), 2),
+                    't': round(max(0.0, float(t_perf) - t0), 4),
+                    'stroke': stroke_idx,
+                }
+                if has_real_pressure:
+                    item['pressure'] = round(float(pressure), 4)
+                out.append(item)
+            stroke_idx += 1
+        return out
+
+    def image(self) -> Optional[np.ndarray]:
+        if not self.has_ink:
+            return None
+        w, h = max(self.width(), 400), max(self.height(), 200)
+        pm = QPixmap(w, h)
+        pm.fill(QColor('#ffffff'))
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor('#18181b'), 3.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        sx, sy = w / float(self.width()), h / float(self.height())
+        for stroke in self._strokes:
             for i in range(1, len(stroke)):
-                p.drawLine(QPointF(stroke[i - 1][0], stroke[i - 1][1]),
-                           QPointF(stroke[i][0], stroke[i][1]))
+                p.drawLine(QPointF(stroke[i - 1][0] * sx, stroke[i - 1][1] * sy),
+                           QPointF(stroke[i][0] * sx, stroke[i][1] * sy))
         p.end()
         img = pm.toImage().convertToFormat(4)  # Format_RGB32
         ptr = img.bits()
         arr = np.frombuffer(ptr, np.uint8).reshape(img.height(), img.width(), 4)
         return arr[:, :, :3].copy()
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self._current = [(event.position().x(), event.position().y(), time.perf_counter())]
-            self._strokes.append(self._current)
-            self.update()
+    def _to_logical(self, pos) -> Tuple[float, float]:
+        w = max(self.width(), 1)
+        h = max(self.height(), 1)
+        lx = min(max(float(pos.x()) / w * self.LOGICAL_W, 0.0), self.LOGICAL_W)
+        ly = min(max(float(pos.y()) / h * self.LOGICAL_H, 0.0), self.LOGICAL_H)
+        return lx, ly
 
-    def mouseMoveEvent(self, event):
-        if self._current is not None and event.buttons() & Qt.LeftButton:
-            self._current.append((event.position().x(), event.position().y(), time.perf_counter()))
-            self.update()
+    def _begin_point(self, pos, pressure: float, channel: str) -> bool:
+        if self._active_kind is not None:
+            return False
+        if self._channel_lock is None:
+            self._channel_lock = channel
+        elif self._channel_lock != channel:
+            return False
+        now = time.perf_counter()
+        if self._t0 is None:
+            self._t0 = now
+        self._input_type = channel
+        lx, ly = self._to_logical(pos)
+        self._current = [(lx, ly, now, float(pressure or 0.0), channel)]
+        self._strokes.append(self._current)
+        self._active_kind = channel
+        self.update()
+        return True
 
-    def mouseReleaseEvent(self, event):
+    def _append_point(self, pos, pressure: float) -> None:
+        if self._current is None or self._active_kind is None:
+            return
+        lx, ly = self._to_logical(pos)
+        now = time.perf_counter()
+        if len(self._current) >= 2 and now <= self._current[-1][2]:
+            now = self._current[-1][2] + 0.001
+        self._current.append((lx, ly, now, float(pressure or 0.0), self._active_kind))
+        self.update()
+
+    def _end_stroke(self) -> None:
         if self._current is not None and len(self._current) < 2:
-            self._strokes.remove(self._current)
+            if self._current in self._strokes:
+                self._strokes.remove(self._current)
         self._current = None
+        self._active_kind = None
         self.changed.emit()
         self.update()
+
+    @staticmethod
+    def _is_synthesized_mouse(event) -> bool:
+        try:
+            return event.source() != Qt.MouseEventSource.MouseEventNotSynthesized
+        except Exception:
+            return False
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and not self._is_synthesized_mouse(event):
+            if self._begin_point(event.position(), 0.0, 'mouse'):
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._current is not None and self._active_kind == 'mouse' and (event.buttons() & Qt.LeftButton):
+            self._append_point(event.position(), 0.0)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._active_kind == 'mouse' and (event.button() == Qt.LeftButton):
+            self._end_stroke()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def tabletEvent(self, event):
+        try:
+            etype = event.type()
+            pos = event.position()
+            pressure = float(event.pressure() or 0.0)
+        except Exception:
+            event.ignore()
+            return
+        if etype == QEvent.Type.TabletPress:
+            if self._begin_point(pos, pressure, 'pen'):
+                event.accept()
+                return
+        elif etype == QEvent.Type.TabletMove and self._active_kind == 'pen':
+            self._append_point(pos, pressure)
+            event.accept()
+            return
+        elif etype == QEvent.Type.TabletRelease and self._active_kind == 'pen':
+            self._end_stroke()
+            event.accept()
+            return
+        event.ignore()
+
+    def _handle_touch(self, event) -> bool:
+        try:
+            etype = event.type()
+            points = list(event.points())
+        except Exception:
+            return False
+        if etype == QEvent.Type.TouchBegin:
+            if self._touch_point_id is not None or not points:
+                return True
+            p0 = points[0]
+            if self._begin_point(p0.position(), 0.0, 'touch'):
+                self._touch_point_id = int(p0.id())
+            return True
+        if self._touch_point_id is None:
+            return True
+        for p in points:
+            if int(p.id()) != self._touch_point_id:
+                continue
+            if etype == QEvent.Type.TouchUpdate and self._active_kind == 'touch':
+                self._append_point(p.position(), 0.0)
+            elif etype in (QEvent.Type.TouchEnd, QEvent.Type.TouchCancel):
+                self._touch_point_id = None
+                if self._active_kind == 'touch':
+                    self._end_stroke()
+            break
+        return True
+
+    def event(self, event):
+        if event.type() in (QEvent.Type.TouchBegin, QEvent.Type.TouchUpdate,
+                            QEvent.Type.TouchEnd, QEvent.Type.TouchCancel):
+            return self._handle_touch(event)
+        return super().event(event)
+
+    def _draw_grid(self, p: QPainter, box: QRectF) -> None:
+        p.setBrush(QColor('#fbf8f1'))
+        p.setPen(QPen(QColor(198, 102, 78, 140), 1.4))
+        p.drawRect(box)
+        dash_pen = QPen(QColor(198, 102, 78, 95), 1.1, Qt.DashLine)
+        p.setPen(dash_pen)
+        cx, cy = box.center().x(), box.center().y()
+        p.drawLine(QPointF(box.left(), cy), QPointF(box.right(), cy))
+        p.drawLine(QPointF(cx, box.top()), QPointF(cx, box.bottom()))
+        p.drawLine(box.topLeft(), box.bottomRight())
+        p.drawLine(box.topRight(), box.bottomLeft())
 
     def paintEvent(self, event):
         theme = THEME_MANAGER.current
@@ -643,16 +835,31 @@ class SignaturePad(QWidget):
         p.setPen(QPen(_c(theme.border), 1))
         p.setBrush(_c(theme.bg_alt))
         p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
-        p.setPen(QPen(_c(theme.border), 1, Qt.DashLine))
-        p.drawLine(24, int(self.height() * 0.72), self.width() - 24, int(self.height() * 0.72))
-        p.setPen(_c(theme.accent))
+        box = QRectF(self.rect()).adjusted(14, 14, -14, -14)
+        if self._guide_visible:
+            self._draw_grid(p, box)
+        else:
+            p.setPen(QPen(QColor(198, 102, 78, 120), 1))
+            p.setBrush(QColor('#fbf8f1'))
+            p.drawRoundedRect(box, 6, 6)
+
+        p.setPen(QPen(QColor('#1e293b'), 2.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        sx, sy = self.width() / self.LOGICAL_W, self.height() / self.LOGICAL_H
         for stroke in self._strokes:
+            if len(stroke) == 1:
+                lx, ly = stroke[0][0], stroke[0][1]
+                p.drawPoint(QPointF(lx * sx, ly * sy))
             for i in range(1, len(stroke)):
-                p.drawLine(QPointF(stroke[i - 1][0], stroke[i - 1][1]),
-                           QPointF(stroke[i][0], stroke[i][1]))
-        if not self.has_ink():
-            p.setPen(_c(theme.text_faint))
-            p.drawText(self.rect(), Qt.AlignCenter, '在此处签名')
+                p.drawLine(QPointF(stroke[i - 1][0] * sx, stroke[i - 1][1] * sy),
+                           QPointF(stroke[i][0] * sx, stroke[i][1] * sy))
+        if not self.has_ink:
+            font = QFont(p.font())
+            font.setPointSize(10)
+            p.setFont(font)
+            p.setPen(QColor(90, 100, 115, 165))
+            label = {'mouse': '鼠标书写', 'touch': '手指书写', 'pen': '触控笔书写'}.get(self.input_type, '')
+            p.drawText(box.adjusted(10, 0, -10, -8), Qt.AlignBottom | Qt.AlignRight,
+                       f'在此手写签名（当前：{label}，可点击撤销单笔）')
 
 
 class KioskBackground(QWidget):

@@ -240,7 +240,8 @@ app.register_blueprint(mcp_bp)
 from web_admin.biometric_api import create_biometric_blueprint
 app.register_blueprint(create_biometric_blueprint(config_manager, BASE_DIR))
 
-from web_admin.features_api import create_features_blueprint, match_login_modality, _read_wav
+from web_admin.features_api import (create_features_blueprint, match_login_modality,
+                                    verify_signature_login, _read_wav)
 from web_admin.admin_roles import (DEFAULT_ADMIN_MODALITIES, get_role, load_roles)
 app.register_blueprint(create_features_blueprint(config_manager, BASE_DIR))
 from web_admin.mobile_api import create_mobile_blueprint
@@ -895,37 +896,46 @@ def login():
 
         elif login_type in ('voiceprint', 'signature'):
             sample_data = request.form.get('sample_data') or request.form.get('image_data') or ''
-            if not sample_data:
+            strokes_raw = request.form.get('strokes') or ''
+            if login_type == 'signature' and not strokes_raw and not sample_data:
+                flash('请先在签名框内手写签名再提交', 'error')
+            elif login_type == 'voiceprint' and not sample_data:
                 flash('未接收到验证样本', 'error')
             else:
                 try:
-                    if ',' in sample_data:
-                        sample_data = sample_data.split(',')[1]
-                    raw = base64.b64decode(sample_data)
                     if login_type == 'voiceprint':
+                        raw_b64 = sample_data.split(',', 1)[1] if ',' in sample_data else sample_data
+                        raw = base64.b64decode(raw_b64)
                         wav = _read_wav(raw)
                         if wav is None:
                             flash('无法解析录音，请重新录制 WAV', 'error')
                             return redirect(url_for('login'))
                         sample = BioSample.audio(*wav)
+                        result = match_login_modality(config_manager, BASE_DIR, login_type,
+                                                      sample, threshold=0.55)
                     else:
-                        image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
-                        if image is None:
-                            flash('无法解析签名图片', 'error')
-                            return redirect(url_for('login'))
-                        sample = BioSample.image(image)
-                    result = match_login_modality(config_manager, BASE_DIR, login_type,
-                                                  sample, threshold=0.55)
+                        result = verify_signature_login(
+                            config_manager, BASE_DIR,
+                            strokes_raw=strokes_raw or None,
+                            image_data=sample_data or None,
+                            input_type=request.form.get('input_type'),
+                            t_unit=request.form.get('t_unit') or 's',
+                        )
                     role = _admin_role_for_login(result.subject) if result.passed else None
                     if result.passed and role and login_type in (role.get('login_modalities') or []):
                         _clear_login_attempts(ip)
                         return _complete_feature_login(result.subject, login_type)
                     db_manager.add_admin_log(result.subject or 'unknown', 'login_failed', 'web_admin',
                                              f'{login_type} login failed: score={result.score:.3f}', 'medium')
-                    flash(f'{login_type} 验证失败' if not result.passed else
-                          f'用户 {result.subject} 未启用该登录方式', 'error')
+                    # 公开登录页不泄露参考用户身份或参考笔迹
+                    if login_type == 'signature':
+                        flash('签名验证未通过，请按平时习惯完整书写后再试' if not result.passed
+                              else '该签名未启用后台登录权限', 'error')
+                    else:
+                        flash('声纹验证未通过，请重新录制后再试' if not result.passed
+                              else f'用户 {result.subject} 未启用该登录方式', 'error')
                 except Exception as e:
-                    flash(f'登录失败: {e}', 'error')
+                    flash('登录验证出现异常，请重试', 'error')
                     logger.error(f"{login_type} login error: {e}")
 
         # If POST failed, redirect back to login (flashed messages will show)

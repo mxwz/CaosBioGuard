@@ -165,7 +165,7 @@
                     <tr><td>虹膜</td><td><code>iris.png</code></td><td>虹膜特写，眼睛睁开、无眼镜反光；需要 IR 摄像头。</td></tr>
                     <tr><td>视网膜</td><td><code>retina.png</code></td><td>眼底相机图，血管弓清晰；普通摄像头拍不了。</td></tr>
                     <tr><td>步态</td><td><code>gait.mp4</code></td><td>人物正面朝镜头自然走 3–5 秒，全身入镜，不要多人同框。</td></tr>
-                    <tr><td>签名</td><td><code>signature.png</code></td><td>白纸黑字手写签名后拍照/扫描，或签字板导出的图；不要打印体，不要只写一个字。</td></tr>
+                    <tr><td>签名</td><td><code>signature.png</code> / <code>signature_bundle.json</code></td><td>推荐「在线录入」：米字框内直接用鼠标、触屏或触控笔分通道校准；也可导入白纸黑字扫描图或校准 bundle JSON。</td></tr>
                     </tbody>
                 </table>
                 <div class="small text-muted">声纹示例文本：<b>“1、2、3、4、5，今天天气很好。”</b> 签名示例：完整签写本人常用签名 1 次。</div>
@@ -313,7 +313,12 @@
 </div>
 {% endblock %}
 
+{% block styles %}
+<link href="{{ url_for('static', filename='css/signature-pad.css') }}" rel="stylesheet">
+{% endblock %}
+
 {% block scripts %}
+<script src="{{ url_for('static', filename='js/signature_pad.js') }}"></script>
 <script>
 const SPECS = {{ specs|tojson }};
 const SUBJECTS = {{ subjects|tojson }};
@@ -323,10 +328,10 @@ const SPEC_MAP = Object.fromEntries(SPECS.map(s => [s.name, s]));
 const SAMPLE_HINT = {
     face: '人脸图片（jpg/png）', palmprint: '掌纹图片', fingerprint: '指纹图片',
     vein: '静脉图片', iris: '虹膜图片', retina: '眼底图片',
-    voiceprint: 'WAV 音频', gait: '短视频（mp4）', signature: '签名图片'
+    voiceprint: 'WAV 音频', gait: '短视频（mp4）', signature: '签名图片（PNG/JPG）或分通道校准 JSON；推荐在线录入'
 };
 const SAMPLE_ACCEPT = {
-    voiceprint: 'audio/wav,audio/x-wav', gait: 'video/mp4,video/*', signature: 'image/*'
+    voiceprint: 'audio/wav,audio/x-wav', gait: 'video/mp4,video/*', signature: 'image/*,.json'
 };
 const ADMIN_KEY_LABELS = {face: '人脸', voiceprint: '声纹', signature: '签名'};
 const IS_SUPER = {{ 'true' if is_super_admin else 'false' }};
@@ -478,6 +483,7 @@ document.querySelectorAll('.device-checkbox').forEach(cb =>
 const ONLINE_KIND = {face: 'camera', voiceprint: 'audio', signature: 'draw'};
 const ONLINE_FILES = {};
 const ONLINE_MEDIA = {};
+let ONLINE_SIGNATURE_WIZARD = null;
 let ONLINE_DEV = null;   // {video: bool, audio: bool}，null 表示未知（不据此禁用）
 
 async function detectOnlineDevices() {
@@ -514,6 +520,10 @@ function onlineCapability(m) {
     const kind = ONLINE_KIND[m];
     if (!kind) {
         return {ok: false, label: '不支持', reason: '该模态需要专用采集硬件，浏览器无法直接录入，请使用导入文件'};
+    }
+    if (kind === 'draw') {
+        // 手写签名只用鼠标/指针事件，不调用摄像头或麦克风，无需 HTTPS 安全上下文
+        return {ok: true, kind};
     }
     if (!window.isSecureContext) {
         return {ok: false, label: '需 HTTPS', reason: '在线录入需要 HTTPS 才能调用摄像头或麦克风'};
@@ -625,15 +635,7 @@ function onlinePaneHtml(m, cap) {
         </div>`;
     }
     return `<div class="sample-pane d-none" data-pane="online">
-        <div class="online-device">
-            <span class="online-input-state"><i class="fas fa-pen-nib me-1"></i>输入：等待落笔</span>
-        </div>
-        <canvas class="online-pad" width="1200" height="440"></canvas>
-        <div class="online-actions">
-            <button type="button" class="btn btn-sm btn-outline-secondary online-clear"><i class="fas fa-eraser me-1"></i>清除</button>
-            <button type="button" class="btn btn-sm btn-primary online-sign" disabled><i class="fas fa-check me-1"></i>确认签名</button>
-        </div>
-        <div class="online-hint">鼠标、触摸屏、数位板、笔记本触摸板都能直接写；浏览器不暴露具体设备型号，落笔后这里会显示识别到的输入类型。</div>
+        <div class="signature-wizard-host"></div>
     </div>`;
 }
 
@@ -1059,82 +1061,19 @@ function encodeWav(samples, sampleRate) {
     return new Uint8Array(buffer);
 }
 
+function destroySignatureWizard() {
+    if (ONLINE_SIGNATURE_WIZARD) {
+        try { ONLINE_SIGNATURE_WIZARD.destroy(); } catch (e) { /* ignore */ }
+        ONLINE_SIGNATURE_WIZARD = null;
+    }
+}
+
 function initSignatureCapture(block) {
-    const m = 'signature';
-    const pad = block.querySelector('.online-pad');
-    const clearBtn = block.querySelector('.online-clear');
-    const confirmBtn = block.querySelector('.online-sign');
-    const inputState = block.querySelector('.online-input-state');
-    if (!pad || !clearBtn || !confirmBtn) return;
-    const ctx = pad.getContext('2d');
-    const ink = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#22d3ee';
-    const baseWidth = 4.8;
-    ctx.lineWidth = baseWidth;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.strokeStyle = ink;
-    let drawing = false;
-    let hasInk = false;
-
-    const paintInput = ev => {
-        if (!inputState) return;
-        const type = ev.pointerType || 'mouse';
-        const name = {pen: '触控笔', touch: '手指 / 触摸屏', mouse: '鼠标 / 触摸板'}[type] || type;
-        let text = '输入：' + name;
-        if (type === 'pen' && ev.pressure > 0) text += ' · 压感 ' + Math.round(ev.pressure * 100) + '%';
-        inputState.innerHTML = '<i class="fas fa-pen-nib me-1"></i>' + escHtml(text);
-    };
-
-    const strokeWidth = ev => (ev.pointerType === 'pen' && ev.pressure > 0)
-        ? 2.2 + ev.pressure * 7 : baseWidth;
-
-    const pos = ev => {
-        const rect = pad.getBoundingClientRect();
-        return {
-            x: (ev.clientX - rect.left) * pad.width / rect.width,
-            y: (ev.clientY - rect.top) * pad.height / rect.height
-        };
-    };
-    pad.addEventListener('pointerdown', ev => {
-        ev.preventDefault();
-        drawing = true;
-        hasInk = true;
-        confirmBtn.disabled = false;
-        confirmBtn.innerHTML = '<i class="fas fa-check me-1"></i>确认签名';
-        paintInput(ev);
-        pad.setPointerCapture(ev.pointerId);
-        const p = pos(ev);
-        ctx.lineWidth = strokeWidth(ev);
-        ctx.beginPath();
-        ctx.moveTo(p.x, p.y);
-    });
-    pad.addEventListener('pointermove', ev => {
-        if (!drawing) return;
-        paintInput(ev);
-        const p = pos(ev);
-        ctx.lineWidth = strokeWidth(ev);
-        ctx.lineTo(p.x, p.y);
-        ctx.stroke();
-    });
-    const end = () => { drawing = false; };
-    pad.addEventListener('pointerup', end);
-    pad.addEventListener('pointercancel', end);
-
-    clearBtn.addEventListener('click', () => {
-        ctx.clearRect(0, 0, pad.width, pad.height);
-        hasInk = false;
-        confirmBtn.disabled = true;
-        confirmBtn.innerHTML = '<i class="fas fa-check me-1"></i>确认签名';
-        if (inputState) inputState.innerHTML = '<i class="fas fa-pen-nib me-1"></i>输入：等待落笔';
-        delete ONLINE_FILES[m];
-    });
-    confirmBtn.addEventListener('click', () => {
-        if (!hasInk) return;
-        pad.toBlob(blob => {
-            if (!blob) return;
-            ONLINE_FILES[m] = new File([blob], 'signature_online.png', {type: 'image/png'});
-            confirmBtn.innerHTML = '<i class="fas fa-check-double me-1"></i>已采集，可重新签名';
-        }, 'image/png');
+    destroySignatureWizard();
+    const host = block.querySelector('.signature-wizard-host');
+    if (!host || !window.CaosSignatureWizard) return;
+    ONLINE_SIGNATURE_WIZARD = new window.CaosSignatureWizard(host, {
+        default_policy: 'smart'
     });
 }
 
@@ -1151,13 +1090,17 @@ function initSampleBlock(block) {
     else if (m === 'signature') initSignatureCapture(block);
 }
 
-document.getElementById('enrollModal').addEventListener('hidden.bs.modal', stopAllOnline);
+document.getElementById('enrollModal').addEventListener('hidden.bs.modal', () => {
+    stopAllOnline();
+    destroySignatureWizard();
+});
 document.getElementById('enrollModal').addEventListener('shown.bs.modal', () => {
     detectOnlineDevices().then(dev => { ONLINE_DEV = dev; paintOnlineDevices(); });
 });
 
 function renderSampleFields() {
     stopAllOnline();
+    destroySignatureWizard();
     const box = document.getElementById('sampleFields');
     const checked = [...document.querySelectorAll('.modality-check:checked')].map(c => c.value);
     if (!checked.length) {
@@ -1498,6 +1441,18 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
     for (const m of checked) {
         const block = document.querySelector(`.sample-block[data-sample="${m}"]`);
         const mode = block && block.dataset.mode === 'online' ? 'online' : 'file';
+        if (m === 'signature' && mode === 'online') {
+            if (!ONLINE_SIGNATURE_WIZARD) {
+                return show('alert-warning', '请先切换到「在线录入」加载米字签名校准框');
+            }
+            const check = ONLINE_SIGNATURE_WIZARD.canSubmit();
+            if (!check.ok) return show('alert-warning', check.message);
+            const bundleText = JSON.stringify(ONLINE_SIGNATURE_WIZARD.build_bundle());
+            form.append('signature_bundle', bundleText);
+            form.append('file_signature', new File([bundleText], 'signature_bundle.json', {type: 'application/json'}),
+                        'signature_bundle.json');
+            continue;
+        }
         if (mode === 'online') {
             const file = ONLINE_FILES[m];
             if (!file) {

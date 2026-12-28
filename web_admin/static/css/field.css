@@ -1914,8 +1914,11 @@ html[data-theme="midnight"] .msg.user .msg-avatar { color: var(--btn-primary-ink
     border-right: 0 !important;
     border-left: 1px solid var(--login-stage-border) !important;
 }
-.login-brandbar .stage-brand .brand-text strong { color: #fbf2e2; }
-.login-brandbar .stage-brand .brand-text small { color: rgba(241, 222, 191, 0.62); }
+.login-brandbar .stage-brand .brand-text strong { color: #fbf2e2; transition: color .3s ease; }
+.login-brandbar .stage-brand .brand-text small { color: rgba(241, 222, 191, 0.62); transition: color .3s ease; }
+/* 切到多模态时深色舞台移到右侧、左上变为浅色卡片底，品牌条文字改用主题前景色保持对比度 */
+.login-shell.is-bio .login-brandbar .stage-brand .brand-text strong { color: var(--text); }
+.login-shell.is-bio .login-brandbar .stage-brand .brand-text small { color: var(--muted); }
 .login-brandbar .brand-mark img {
     box-shadow: 0 0 0 1px rgba(255, 235, 200, 0.28), 0 6px 16px rgba(0, 0, 0, 0.26);
 }

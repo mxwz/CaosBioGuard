@@ -22,6 +22,12 @@ from biometrics import BioSample, BioTemplateStore, CaptureRepository
 from biometrics.hardware import grab_camera_frame, probe_all, record_microphone
 from biometrics.registry import BiometricRegistry
 from biometrics.service import BiometricService
+from biometrics.engines.signature import canonical_input_type
+from biometrics.signature_workflow import (
+    sample_from_signature_dict,
+    signature_calibration_settings,
+    validate_and_build_signature_bundle,
+)
 from web_admin.admin_roles import (DEFAULT_ADMIN_MODALITIES, get_role,
                                    remove_role, set_role)
 
@@ -44,7 +50,7 @@ CANONICAL_MODALITIES = [
     ('iris', '虹膜', '虹膜特写，需 IR 摄像头'),
     ('retina', '视网膜', '眼底相机图'),
     ('gait', '步态', '正面行走 3-5 秒视频'),
-    ('signature', '签名', '白纸黑字手写签名'),
+    ('signature', '签名', '米字格直接手写（鼠标/触摸屏/触控板），数位笔可选'),
 ]
 
 # 云端配置缺失时的兜底模板，字段与现场 cloud.ini 保持一致。
@@ -474,8 +480,52 @@ def match_login_modality(config_manager, base_dir: str, modality: str, sample: B
     store = BioTemplateStore(str(base / 'dd' / 'biometrics.db'), config_manager=config_manager)
     registry = BiometricRegistry(config_manager=config_manager)
     service = BiometricService(registry, store, config_manager=config_manager)
+    need_live = bool(modality == 'signature' and sample.kind == 'strokes')
     return service.match_one(modality, sample, device_id=None, threshold=threshold,
-                             require_liveness=False)
+                             require_liveness=need_live)
+
+
+def verify_signature_login(config_manager, base_dir: str, strokes_raw=None, image_data=None,
+                           input_type=None, t_unit: str = 's',
+                           threshold: Optional[float] = None,
+                           canvas_w: float = 1000, canvas_h: float = 400):
+    """后台登录签名核验入口：优先用动态笔迹 + 干净轨迹重绘图，兼容旧版纯 PNG 提交。"""
+    from biometrics.types import MatchResult
+
+    settings = signature_calibration_settings(config_manager)
+    th = float(threshold) if threshold is not None else float(settings['threshold'])
+    strokes_list = None
+    if strokes_raw not in (None, ''):
+        try:
+            strokes_list = json.loads(strokes_raw) if isinstance(strokes_raw, str) else strokes_raw
+        except Exception:
+            return MatchResult('signature', 0.0, th, False, details={'reason': '签名轨迹数据格式错误'})
+        if not isinstance(strokes_list, list):
+            return MatchResult('signature', 0.0, th, False, details={'reason': '签名轨迹格式错误'})
+    if not strokes_list and not image_data:
+        return MatchResult('signature', 0.0, th, False, details={'reason': '未采集到签名'})
+
+    detected_input = canonical_input_type(input_type)
+    if not detected_input and isinstance(strokes_list, list) and strokes_list:
+        first = strokes_list[0]
+        if isinstance(first, dict):
+            detected_input = canonical_input_type(first.get('input_type') or first.get('pointerType'))
+    if not detected_input:
+        detected_input = 'default' if not strokes_list else 'mouse'
+
+    payload = {
+        'strokes': strokes_list or [],
+        'image_base64': image_data if image_data else None,
+        'input_type': detected_input,
+        't_unit': t_unit or 's',
+        'canvas_w': canvas_w,
+        'canvas_h': canvas_h,
+    }
+    try:
+        sample = sample_from_signature_dict(payload)
+    except ValueError as exc:
+        return MatchResult('signature', 0.0, th, False, details={'reason': str(exc)})
+    return match_login_modality(config_manager, base_dir, 'signature', sample, threshold=th)
 
 
 def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
@@ -1024,9 +1074,28 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             if not admin_modalities:
                 return jsonify({'ok': False, 'message': '至少选择一种可用于后台登录的特征'}), 400
 
-        # 覆盖只替换本次选中的模态，不会把此人的其他模态一起删掉
+        # 签名分通道校准 bundle 先在任何覆盖/删库动作前完整校验，失败直接 400，旧模板原样保留
+        signature_bundle_samples = None
+        if 'signature' in modalities:
+            raw_bundle = request.form.get('signature_bundle')
+            f_sig = request.files.get('file_signature')
+            if not raw_bundle and f_sig is not None and (f_sig.filename or '').lower().endswith('.json'):
+                f_sig.seek(0)
+                raw_bundle = f_sig.read().decode('utf-8', 'ignore')
+                f_sig.seek(0)
+            if raw_bundle:
+                try:
+                    signature_bundle_samples, _ = validate_and_build_signature_bundle(
+                        raw_bundle, config_manager)
+                except ValueError as exc:
+                    return jsonify({'ok': False, 'message': f'签名校准数据未通过：{exc}'}), 400
+
+        # 覆盖只替换本次选中的模态，不会把此人的其他模态一起删掉。
+        # 签名不预先删除：service.enroll 成功后原子覆盖，失败时保留旧签名基准。
         if exists and overwrite:
             for modality in modalities:
+                if modality == 'signature':
+                    continue
                 _delete_subject_modalities(name, modality)
 
         saved: List[dict] = []
@@ -1047,6 +1116,7 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 raw = upload.read()
                 sample = None
                 image_for_face = None
+                signature_samples = None
                 try:
                     if modality == 'voiceprint':
                         wav = _read_wav(raw)
@@ -1068,9 +1138,22 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                             raise ValueError('视频解析失败')
                         sample = BioSample.frames(frames)
                     elif modality == 'signature':
-                        strokes = request.form.get('strokes') or ''
-                        sample = BioSample.strokes(json.loads(strokes) if strokes else [],
-                                                   image=_decode_image(raw))
+                        if signature_bundle_samples is not None:
+                            signature_samples = signature_bundle_samples
+                            sample = signature_samples[0]
+                        else:
+                            strokes = request.form.get('strokes') or ''
+                            st_list = json.loads(strokes) if strokes else []
+                            sig_img = _decode_image(raw)
+                            if not st_list and sig_img is None:
+                                raise ValueError('签名图片或轨迹为空')
+                            inp = canonical_input_type(request.form.get('input_type')) or 'default'
+                            t_unit = request.form.get('t_unit') or 's'
+                            if st_list:
+                                sample = BioSample.strokes(st_list, image=sig_img, input_type=inp, t_unit=t_unit)
+                            else:
+                                sample = BioSample.image(sig_img, input_type='default')
+                            signature_samples = [sample]
                     else:
                         image = _decode_image(raw)
                         if image is None:
@@ -1083,9 +1166,13 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                     continue
 
                 try:
-                    result = service.enroll(name, modality, [sample], device_id=device_id,
-                                            min_samples=1, min_quality=0.35 if modality != 'face' else 0.3,
-                                            use_liveness=False)
+                    enroll_list = signature_samples if modality == 'signature' else [sample]
+                    min_q = 0.35 if modality != 'face' else 0.3
+                    if modality == 'signature':
+                        min_q = 0.45
+                    result = service.enroll(name, modality, enroll_list, device_id=device_id,
+                                            min_samples=1, min_quality=min_q,
+                                            use_liveness=False, replace_lower_quality=True)
                     # 证件照/自拍常见“脸占满整幅”，检测器会漏；补一圈边再试一次
                     if not result.ok and modality == 'face' and image_for_face is not None:
                         import cv2
@@ -1119,11 +1206,13 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                         failed.append({'modality': 'face(镜像)', 'device_id': device_id,
                                        'reason': str(exc)})
                 try:
-                    captures.save_capture(name, modality, raw,
-                                          store.get_entry(name, modality, device_id).template,
-                                          device_id=device_id,
-                                          meta={'source': 'web_features', 'groups': groups_str,
-                                                'list_type': list_type})
+                    entry_saved = store.get_entry(name, modality, device_id)
+                    if entry_saved is not None:
+                        captures.save_capture(name, modality, raw,
+                                              entry_saved.template,
+                                              device_id=device_id,
+                                              meta={'source': 'web_features', 'groups': groups_str,
+                                                    'list_type': list_type})
                 except Exception:
                     pass
 

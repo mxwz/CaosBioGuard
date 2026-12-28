@@ -129,9 +129,17 @@ class MultimodalPage(QWidget):
         self.capture_btn = QPushButton('采集当前画面')
         self.capture_btn.setProperty('class', 'primary')
         self.import_btn = QPushButton('导入文件')
+        self.undo_btn = QPushButton('撤销一笔')
+        self.undo_btn.setProperty('class', 'ghost')
+        self.undo_btn.setVisible(False)
+        self.guide_btn = QPushButton('隐藏米字格')
+        self.guide_btn.setProperty('class', 'ghost')
+        self.guide_btn.setVisible(False)
         self.clear_btn = QPushButton('清空')
         self.clear_btn.setProperty('class', 'ghost')
         btns.addWidget(self.capture_btn)
+        btns.addWidget(self.undo_btn)
+        btns.addWidget(self.guide_btn)
         btns.addWidget(self.import_btn)
         btns.addWidget(self.clear_btn)
         mv.addLayout(btns)
@@ -175,6 +183,9 @@ class MultimodalPage(QWidget):
         self.capture_btn.clicked.connect(self._capture)
         self.import_btn.clicked.connect(self._import_file)
         self.clear_btn.clicked.connect(self._clear)
+        self.undo_btn.clicked.connect(self.sign_pad.undo)
+        self.guide_btn.clicked.connect(self._toggle_signature_guide)
+        self.sign_pad.changed.connect(self._on_signature_changed)
         self.add_btn.clicked.connect(self._add_sample)
         self.enroll_btn.clicked.connect(self._enroll)
         self.verify_btn.clicked.connect(self._verify)
@@ -208,8 +219,25 @@ class MultimodalPage(QWidget):
         self.import_btn.setText('导入 WAV' if name == 'voiceprint'
                                 else ('导入视频' if name == 'gait' else '导入图片'))
         self.capture_btn.setText('采集签名' if name == 'signature' else '采集当前画面')
+        self.undo_btn.setVisible(name == 'signature')
+        self.guide_btn.setVisible(name == 'signature')
         self._update_buttons()
         self._clear()
+
+    def _toggle_signature_guide(self) -> None:
+        self.sign_pad.set_guide_visible(not self.sign_pad.guide_visible)
+        self.guide_btn.setText('隐藏米字格' if self.sign_pad.guide_visible else '显示米字格')
+
+    def _on_signature_changed(self) -> None:
+        if self._current != 'signature':
+            return
+        self._sample = None
+        channels = {'mouse': '鼠标/触控板', 'touch': '触摸屏', 'pen': '触控笔'}
+        self.sample_meta.setText(
+            f'书写中 · {self.sign_pad.point_count} 点 · '
+            f'通道 {channels.get(self.sign_pad.input_type, self.sign_pad.input_type)}'
+            ' · 点「采集签名」确认当前样本')
+        self._update_buttons()
 
     def _update_buttons(self) -> None:
         has = self._sample is not None
@@ -226,6 +254,7 @@ class MultimodalPage(QWidget):
         self._sample = None
         self._queue = []
         self._n_samples = 0
+        self.sign_pad.clear()
         self.preview.setPixmap(QPixmap())
         self.preview.setText('请采集或导入样本')
         self.sample_meta.setText('')
@@ -248,10 +277,13 @@ class MultimodalPage(QWidget):
         if self._current == 'signature':
             img = self.sign_pad.image()
             strokes = self.sign_pad.dynamic_strokes()
-            if img is None or len(strokes) < 2:
-                self.message.emit('请先在签名板完成签名', 'warn')
+            if img is None or self.sign_pad.point_count < 20:
+                self.message.emit('请先在签名框内写下完整签名（点数过少）', 'warn')
                 return
-            self._set_sample(BioSample.strokes(strokes, image=img), '签名板 · 动态轨迹')
+            self._set_sample(
+                BioSample.strokes(strokes, image=img, input_type=self.sign_pad.input_type,
+                                  t_unit='s', canvas_w=1000, canvas_h=400),
+                f'签名板 · {self.sign_pad.input_type} 通道 · {len(strokes)} 点')
             self.preview.setPixmap(_to_pixmap(img).scaled(self.preview.size(), Qt.KeepAspectRatio,
                                                           Qt.SmoothTransformation))
             return
