@@ -302,3 +302,50 @@ def test_project_sync_event_uses_verified_remote_addr(environ_extra, expected_ip
     assert body == b'{}'
     assert captured.get('device_id') == 'dev-probe-001'
     assert captured.get('ip') == expected_ip
+
+
+# ---------------------------------------------------------------------------
+# 5. 关于页 README 预览不请求外网徽章（修复外网图片挂起 window.onload）
+# ---------------------------------------------------------------------------
+
+
+def test_about_page_rewrites_all_images_to_local_sources():
+    import re
+    web_app = _get_web_app_module()
+    with web_app.app.test_request_context('/settings/about'):
+        html_out = web_app.settings_about()
+    srcs = re.findall(r'<img[^>]+src="([^"]+)"', html_out)
+    assert len(srcs) >= 15, f'关于页图片数量异常少: {len(srcs)}'
+    external = [s for s in srcs if s.startswith(('http://', 'https://'))]
+    assert external == [], f'关于页仍存在外网图片请求: {external}'
+    assert '/about-badges/ci.svg' in srcs
+    assert '/about-badges/python.svg' in srcs
+    assert any(s.startswith('/about-assets/docs/screenshots/') for s in srcs)
+    assert '/static/logo.png' in srcs
+
+
+def test_about_badge_svg_endpoint_serves_safe_local_svg():
+    web_app = _get_web_app_module()
+    client = web_app.app.test_client()
+    # 与 /static/logo.png 一致的公开静态图形资源：常量内容、nosniff + default-src 'none'
+    r = client.get('/about-badges/ci.svg')
+    assert r.status_code == 200
+    assert 'image/svg+xml' in (r.headers.get('Content-Type') or '')
+    assert r.headers.get('X-Content-Type-Options') == 'nosniff'
+    assert r.headers.get('Content-Security-Policy') == "default-src 'none'"
+    text = r.get_data(as_text=True)
+    assert '<svg' in text and 'GitHub Actions' in text
+    assert 'passing' not in text.lower(), '离线设备不应伪造实时 CI passing 状态'
+    assert client.get('/about-badges/BAD!.svg').status_code == 404
+
+
+def test_rewrite_about_content_urls_handles_markdown_images_and_external_links():
+    web_app = _get_web_app_module()
+    out = web_app._rewrite_about_content_urls(
+        '<img alt="m" src="docs/screenshots/readme/a.png"> '
+        '<img src="https://example.com/x.png"> '
+        '<a href="https://example.com/page">site</a>'
+    )
+    assert 'src="/about-assets/docs/screenshots/readme/a.png"' in out
+    assert 'src="https://example.com/x.png"' not in out
+    assert 'target="_blank"' in out and 'rel="noopener noreferrer"' in out

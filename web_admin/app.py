@@ -955,7 +955,7 @@ def check_auth():
         return None
 
     # Allow API endpoints to bypass session auth (they should use tokens if needed, but for now we open them for client sync)
-    allowed_endpoints = ['login', 'static', 'favicon_ico', 'sync_config', 'api_face_sync_push', 'api_face_sync_meta', 'api_face_sync_one', 'api_face_sync_all', 'api_face_delete', 'mobile_app', 'health', 'api_sync_events', 'api_sync_conflicts', 'api_sync_commands', 'api_sync_command_ack']
+    allowed_endpoints = ['login', 'static', 'favicon_ico', 'about_badge_svg', 'sync_config', 'api_face_sync_push', 'api_face_sync_meta', 'api_face_sync_one', 'api_face_sync_all', 'api_face_delete', 'mobile_app', 'health', 'api_sync_events', 'api_sync_conflicts', 'api_sync_commands', 'api_sync_command_ack']
     
     # We must explicitly allow the delete method, since the endpoint name might be generated differently
     if request.path.startswith('/api/face/') and request.method == 'DELETE':
@@ -3185,6 +3185,111 @@ def about_asset(filename):
     return send_from_directory(BASE_DIR, normalized)
 
 
+_ABOUT_LOCAL_BADGES = {
+    # 键: (左标, 右文, 右底色, 右字色)；CI 不伪造实时 passing 状态，统一用中性标识
+    'ci': ('CI', 'GitHub Actions', '#2563eb', '#ffffff'),
+    'python': ('Python', '3.10+', '#3776ab', '#ffffff'),
+    'flask': ('Flask', '3.x', '#111827', '#ffffff'),
+    'pyside6': ('PySide6', '6.6+', '#41cd52', '#0f172a'),
+    'docker': ('Docker', 'Compose', '#2496ed', '#ffffff'),
+    'license': ('License', 'Apache 2.0', '#2563eb', '#ffffff'),
+}
+
+_BADGE_URL_RULES = (
+    ('badge.svg', 'ci'),
+    ('actions/workflows', 'ci'),
+    ('python-', 'python'),
+    ('flask-', 'flask'),
+    ('pyside6-', 'pyside6'),
+    ('docker-', 'docker'),
+    ('license-', 'license'),
+)
+
+
+def _local_about_badge_svg(badge_key: str) -> str:
+    """生成扁平风格本地 SVG 徽章；只使用内置常量文本，无外部请求。"""
+    import html as _html
+    label, value, color, fg = _ABOUT_LOCAL_BADGES.get(
+        badge_key, ('Docs', 'local', '#475569', '#ffffff')
+    )
+    label_w = max(34, int(len(label) * 7.2 + 14))
+    value_w = max(40, int(len(value) * 6.8 + 16))
+    total_w = label_w + value_w
+    x1 = label_w + value_w / 2
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w}" height="22" '
+        f'viewBox="0 0 {total_w} 22" role="img" aria-label="{_html.escape(label)}: {_html.escape(value)}">'
+        f'<title>{_html.escape(label)}: {_html.escape(value)}</title>'
+        f'<rect width="{total_w}" height="22" rx="3" fill="#334155"/>'
+        f'<path d="M{label_w} 0h{value_w - 3}a3 3 0 0 1 3 3v16a3 3 0 0 1-3 3H{label_w}z" fill="{color}"/>'
+        f'<g font-family="Verdana,DejaVu Sans,sans-serif" font-size="11" fill="#ffffff">'
+        f'<text x="{label_w / 2:.1f}" y="15" text-anchor="middle" textLength="{label_w - 12}">{_html.escape(label)}</text>'
+        f'<text x="{x1:.1f}" y="15" text-anchor="middle" textLength="{value_w - 12}" fill="{fg}">{_html.escape(value)}</text>'
+        f'</g></svg>'
+    )
+
+
+@app.route('/about-badges/<badge_key>.svg')
+def about_badge_svg(badge_key: str):
+    """关于页徽章的本地静态 SVG（替代外网 shields.io / GitHub badge，离线秒开不外泄）。"""
+    import re as _re
+    if not _re.fullmatch(r'[a-z0-9_-]{1,24}', badge_key or ''):
+        return '', 404
+    resp = Response(_local_about_badge_svg(badge_key), mimetype='image/svg+xml')
+    resp.headers['Cache-Control'] = 'public, max-age=86400'
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['Content-Security-Policy'] = "default-src 'none'"
+    return resp
+
+
+def _rewrite_about_content_urls(content: str) -> str:
+    """把 README 预览中的所有图片统一收敛到本地资源，外链改为新标签页打开。
+
+    设计意图与页面原有的 logo/about-assets 本地化一致：内网/离线设备打开关于页时
+    不去请求 github.com 或 img.shields.io（外网不可达会让 window.onload 永久挂起），
+    同时避免向外部站点暴露内网访问者来源 IP。
+    """
+    import re as _re
+
+    def _img_sub(m):
+        pre, src, post = m.group(1), m.group(2), m.group(3)
+        new_src = src
+        low = (src or '').strip().lower()
+        if low.startswith(('http://', 'https://')):
+            s_low = src.lower()
+            is_badge = ('badge.svg' in s_low) or ('img.shields.io' in s_low)
+            mapped = None
+            if is_badge:
+                for marker, key in _BADGE_URL_RULES:
+                    if marker in s_low:
+                        mapped = key
+                        break
+            if mapped:
+                new_src = f'/about-badges/{mapped}.svg'
+            elif is_badge:
+                new_src = '/about-badges/generic.svg'
+            else:
+                # 非徽章外部图片同样不访问外网，退化为透明像素避免挂起页面 onload
+                new_src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs='
+        elif low in ('logo.png', './logo.png'):
+            new_src = '/static/logo.png'
+        else:
+            m_doc = _re.match(r"^(?:\.\./)?(docs/(?:screenshots|architecture-diagram)[^\"'<>]*)$", src or '')
+            if m_doc:
+                new_src = '/about-assets/' + m_doc.group(1)
+        return f'<img{pre}src="{new_src}"{post}>'
+
+    content = _re.sub(r'<img\b([^>]*?)src="([^"]+)"([^>]*?)>', _img_sub, content)
+
+    def _a_sub(m):
+        tag = m.group(0)
+        if 'target=' in tag:
+            return tag
+        return tag[:-1] + ' target="_blank" rel="noopener noreferrer">'
+
+    return _re.sub(r'<a\b[^>]*href="https?://[^"]+"[^>]*>', _a_sub, content)
+
+
 @app.route('/settings/about')
 def settings_about():
     """About Page - Renders README.md"""
@@ -3216,6 +3321,7 @@ def settings_about():
             AttrListExtension()
         ])
         content = md.convert(text)
+        content = _rewrite_about_content_urls(content)
     else:
         content = "<p class='text-danger'>README.md not found.</p>"
 
