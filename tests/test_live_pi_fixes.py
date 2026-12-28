@@ -349,3 +349,130 @@ def test_rewrite_about_content_urls_handles_markdown_images_and_external_links()
     assert 'src="/about-assets/docs/screenshots/readme/a.png"' in out
     assert 'src="https://example.com/x.png"' not in out
     assert 'target="_blank"' in out and 'rel="noopener noreferrer"' in out
+
+
+# ---------------------------------------------------------------------------
+# 6. Waitress 生产服务器不得吞掉 X-Forwarded-*（实机发现：REMOTE_ADDR 恒回环、scheme 恒 http）
+# ---------------------------------------------------------------------------
+
+
+def test_create_waitress_server_disables_pre_stripping_and_keeps_trusted_proxy_none(monkeypatch):
+    web_app = _get_web_app_module()
+    captured = {}
+
+    def fake_create_server(wsgi_app, **kw):
+        captured['app'] = wsgi_app
+        captured.update(kw)
+        return SimpleNamespace(kw=kw)
+
+    monkeypatch.setattr('waitress.create_server', fake_create_server)
+    sentinel_sock = object()
+    sentinel_app = object()
+    out = web_app._create_waitress_server(sentinel_sock, 8, sentinel_app, start=False)
+    assert out.kw['threads'] == 8
+    assert captured['app'] is sentinel_app
+    assert captured['sockets'] == [sentinel_sock]
+    # 关键：Waitress 不得自行改写 REMOTE_ADDR（trusted_proxy=None），也不得提前删头
+    # （clear_untrusted_proxy_headers=False），交由带令牌校验的 TrustedProxyMiddleware 裁决。
+    assert captured['trusted_proxy'] is None
+    assert captured['clear_untrusted_proxy_headers'] is False
+    assert captured['_start'] is False
+    assert captured['max_request_body_size'] >= 1024
+
+
+def test_real_waitress_socket_preserves_proxy_headers_only_with_valid_token():
+    """用真实 Waitress TCP 服务验证中间件链（此前只测 wsgiref/单测，漏掉了 Waitress 删头层）。"""
+    import contextlib
+    import http.client
+    import socket
+    import threading
+
+    web_app = _get_web_app_module()
+
+    def _echo(environ, start_response):
+        body = json.dumps({
+            'remote_addr': environ.get('REMOTE_ADDR'),
+            'scheme': environ.get('wsgi.url_scheme'),
+            'https': environ.get('HTTPS', ''),
+        }).encode('utf-8')
+        start_response('200 OK', [('Content-Type', 'application/json'), ('Content-Length', str(len(body)))])
+        return [body]
+
+    mw = web_app.TrustedProxyMiddleware(
+        _app=_echo, trusted_proxies='127.0.0.1,::1', expected_token=lambda: 'pi-waitress-tok',
+    )
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(('127.0.0.1', 0))
+    sock.listen(16)
+    port = sock.getsockname()[1]
+    server = web_app._create_waitress_server(sock, 4, mw)
+    th = threading.Thread(target=server.run, daemon=True)
+
+    def _get(headers):
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        try:
+            conn.request('GET', '/probe', headers=headers)
+            resp = conn.getresponse()
+            assert resp.status == 200
+            return json.loads(resp.read().decode('utf-8'))
+        finally:
+            conn.close()
+
+    try:
+        th.start()
+        # 1) 可信回环代理 + 正确令牌：真实客户端 IP 与 https scheme 均生效
+        r1 = _get({
+            'X-Caos-Proxy-Token': 'pi-waitress-tok',
+            'X-Forwarded-For': '6.6.6.6, 203.0.113.50',
+            'X-Forwarded-Proto': 'https',
+        })
+        assert r1 == {'remote_addr': '203.0.113.50', 'scheme': 'https', 'https': 'on'}, r1
+
+        # 2) 多值 X-Forwarded-Proto：取最右侧最近可信代理声明的一跳
+        r2 = _get({
+            'X-Caos-Proxy-Token': 'pi-waitress-tok',
+            'X-Forwarded-For': '203.0.113.51',
+            'X-Forwarded-Proto': 'http, https',
+        })
+        assert r2['remote_addr'] == '203.0.113.51' and r2['scheme'] == 'https', r2
+
+        # 3) 错误令牌 / 缺失令牌：XFF 与 X-Forwarded-Proto 一律拒绝
+        for bad_headers in (
+            {'X-Caos-Proxy-Token': 'forged', 'X-Forwarded-For': '1.2.3.4', 'X-Forwarded-Proto': 'https'},
+            {'X-Forwarded-For': '1.2.3.4', 'X-Forwarded-Proto': 'https'},
+        ):
+            rb = _get(bad_headers)
+            assert rb['remote_addr'] == '127.0.0.1' and rb['scheme'] == 'http', rb
+    finally:
+        with contextlib.suppress(Exception):
+            server.close()
+        with contextlib.suppress(Exception):
+            for s in list(getattr(server, 'sockets', []) or []):
+                s.close()
+        with contextlib.suppress(Exception):
+            sock.close()
+        if getattr(server, 'task_dispatcher', None) is not None:
+            with contextlib.suppress(Exception):
+                server.task_dispatcher.shutdown()
+        if th.ident is not None:
+            th.join(timeout=5)
+    assert not th.is_alive(), 'Waitress 测试线程未在关闭后退出'
+
+
+def test_trusted_proxy_rejects_when_tcp_peer_not_in_trusted_spec():
+    web_app = _get_web_app_module()
+    mw = web_app.TrustedProxyMiddleware(
+        _app=lambda e, sr: [b'ok'],
+        trusted_proxies='127.0.0.2',
+        expected_token=lambda: 'tok-x',
+    )
+    env = {
+        'REMOTE_ADDR': '127.0.0.1',
+        'HTTP_X_FORWARDED_FOR': '203.0.113.99',
+        'HTTP_X_FORWARDED_PROTO': 'https',
+        'HTTP_X_CAOS_PROXY_TOKEN': 'tok-x',
+        'wsgi.url_scheme': 'http',
+    }
+    mw(env, lambda s, h: None)
+    assert env['REMOTE_ADDR'] == '127.0.0.1' and env['wsgi.url_scheme'] == 'http'

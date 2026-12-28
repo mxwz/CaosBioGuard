@@ -645,7 +645,8 @@ class TrustedProxyMiddleware:
                                 continue
                             environ['REMOTE_ADDR'] = cand_ip
                             break
-                    proto = str(environ.get('HTTP_X_FORWARDED_PROTO') or '').split(',')[0].strip().lower()
+                    # 与 XFF 从右往左的信任模型一致：取最右侧（离可信代理最近的一跳）
+                    proto = str(environ.get('HTTP_X_FORWARDED_PROTO') or '').split(',')[-1].strip().lower()
                     if proto == 'https':
                         environ['wsgi.url_scheme'] = 'https'
                         environ['HTTPS'] = 'on'
@@ -3742,10 +3743,34 @@ def inject_onboarding_flag():
     }
 
 
+def _create_waitress_server(sock, threads: int, wsgi_app, *, start: bool = True):
+    """创建生产用 Waitress 服务器实例（供 _run_waitress 与真实 socket 回归测试共用）。
+
+    安全要点：保持 ``trusted_proxy=None`` 并设 ``clear_untrusted_proxy_headers=False``。
+    Waitress 3.x 默认 ``clear_untrusted_proxy_headers=True``，在 ``trusted_proxy=None`` 时会在调用
+    我们的 WSGI 中间件（``app.wsgi_app`` 上的 ``TrustedProxyMiddleware``）**之前**把
+    ``X-Forwarded-For`` / ``X-Forwarded-Proto`` 删除，导致所有经 443/8443 的请求 ``REMOTE_ADDR``
+    恒为回环 ``127.0.0.1``、``wsgi.url_scheme`` 恒为 ``http``（实机树莓派已复现）。
+    这里只关闭 Waitress 的预清理、**不设置 ``trusted_proxy``**：Waitress 自身既不改写 ``REMOTE_ADDR``
+    也不信任任何代理头，而是把原始请求头完整交给 ``TrustedProxyMiddleware``，由后者按
+    「TCP 对端属于可信回环代理 + 共享令牌 hmac.compare_digest 匹配」双重校验后再采纳 XFF / Proto。
+    """
+    from waitress import create_server
+
+    return create_server(
+        wsgi_app,
+        sockets=[sock],
+        threads=threads,
+        max_request_body_size=_max_upload_bytes(),
+        _start=start,
+        trusted_proxy=None,
+        clear_untrusted_proxy_headers=False,
+    )
+
+
 def _run_waitress(port: int) -> None:
     """生产模式：自建监听 socket（带 SO_REUSEADDR），避免模式切换后端口释放延迟导致绑定失败。"""
     import socket
-    from waitress import create_server
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -3756,7 +3781,7 @@ def _run_waitress(port: int) -> None:
     except Exception:
         threads = 16
     threads = max(4, min(64, threads))
-    server = create_server(app, sockets=[sock], threads=threads, max_request_body_size=_max_upload_bytes())
+    server = _create_waitress_server(sock, threads, app)
     server.run()
 
 
