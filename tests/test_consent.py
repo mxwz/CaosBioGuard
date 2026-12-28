@@ -10,6 +10,10 @@ class ConsentRepositoryTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix='caos_consent_')
         self.repo = ConsentRepository(os.path.join(self.tmp, 'consent.db'))
 
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
     def test_grant_latest_and_withdraw(self):
         granted = self.repo.grant(
             '张三', 'fingerprint', 'v1.0', 'a' * 64,

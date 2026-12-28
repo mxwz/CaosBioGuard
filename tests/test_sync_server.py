@@ -34,6 +34,10 @@ class SyncReceiverTest(unittest.TestCase):
         self.inbox = init_sync_receiver(self.app, self.cfg, os.path.join(self.tmp, 'inbox.db'))
         self.client = self.app.test_client()
 
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
     def _post(self, events, secret='s3cret', ts=None):
         envelope = {'device_id': 'edge-1', 'events': events, 'sent_at': time.time()}
         body = canonical_json(envelope)
