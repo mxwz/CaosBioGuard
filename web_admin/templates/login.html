@@ -3,29 +3,49 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="theme-color" content="#efe6d4">
+    <meta name="theme-color" content="#060e0c">
     <title>Caos BioGuard · 安全登录</title>
     <script>
-        try {
-            var q = new URLSearchParams(location.search).get('theme');
-            var saved = localStorage.getItem('caos-theme');
-            var t = q || saved || 'amber';
-            if (t === 'paper') { t = 'amber'; }
-            if (t === 'carbon') { t = 'midnight'; }
-            if (t !== 'amber' && t !== 'midnight') { t = 'amber'; }
-            if (q && (q === 'amber' || q === 'midnight' || q === 'paper' || q === 'carbon')) {
-                localStorage.setItem('caos-theme', t);
+        (function () {
+            try {
+                var valid = { deepbio: 1, bridge: 1, titanium: 1, amber: 1, midnight: 1 };
+                var alias = { paper: 'amber', carbon: 'midnight', obsidian: 'amber', aurora: 'midnight', ember: 'amber', daybreak: 'amber' };
+                var q = new URLSearchParams(location.search).get('theme');
+                var t = q || localStorage.getItem('caos-theme');
+                if (!valid[t]) { t = alias[t]; }
+                if (!valid[t]) { t = null; }
+                if (!q) {
+                    try {
+                        var migrated = localStorage.getItem('caos-theme-deck-v1');
+                        if (!migrated && (!t || t === 'amber')) {
+                            t = 'deepbio';
+                            localStorage.setItem('caos-theme-deck-v1', 'auto');
+                            localStorage.setItem('caos-theme', t);
+                        } else if (!migrated) {
+                            localStorage.setItem('caos-theme-deck-v1', 'auto');
+                        }
+                    } catch (e2) {}
+                }
+                if (!t) { t = 'deepbio'; }
+                if (q) { try { localStorage.setItem('caos-theme', t); } catch (e3) {} }
+                document.documentElement.setAttribute('data-theme', t);
+                if (t === 'deepbio' || t === 'bridge' || t === 'titanium') {
+                    document.documentElement.setAttribute('data-deck', '1');
+                }
+            } catch (e) {
+                document.documentElement.setAttribute('data-theme', 'deepbio');
+                document.documentElement.setAttribute('data-deck', '1');
             }
-            document.documentElement.setAttribute('data-theme', t);
-        } catch (e) {
-            document.documentElement.setAttribute('data-theme', 'amber');
-        }
+        })();
     </script>
     <link href="{{ url_for('static', filename='vendor/bootstrap/bootstrap.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='vendor/fontawesome/css/all.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/theme.css', v=theme_v) }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/signature-pad.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/field.css', v=theme_v) }}" rel="stylesheet">
+    <link href="{{ url_for('static', filename='css/deck.css', v=theme_v) }}" rel="stylesheet">
+    <style id="deckVtOverride">@view-transition { navigation: none; }</style>
+    <script>document.getElementById('deckVtOverride').disabled = !document.documentElement.hasAttribute('data-deck');</script>
     <link rel="icon" href="{{ url_for('static', filename='favicon.ico', v=theme_v) }}" sizes="any">
     <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg', v=theme_v) }}">
     <link rel="apple-touch-icon" href="{{ url_for('static', filename='apple-touch-icon.png', v=theme_v) }}">
@@ -56,6 +76,18 @@
 
     <!-- 舞台：密码模式在左，切到人脸 / 声纹 / 签名时整体滑到右侧 -->
     <section class="login-stage">
+        <!-- Deck 科幻主题专属：左侧生物信号视场（仅 html[data-deck] 显示） -->
+        <div class="deck-signal-field" aria-hidden="true">
+            <canvas class="deck-signal-canvas" id="loginSignalCanvas"></canvas>
+            <div class="deck-hud-frame">
+                <span class="deck-hud-corner tl"></span><span class="deck-hud-corner tr"></span>
+                <span class="deck-hud-corner bl"></span><span class="deck-hud-corner br"></span>
+                <div class="deck-hud-topline mono">
+                    <span>FIELD.01 // BIO-SIGNAL MATRIX</span>
+                    <span id="deckSignalMode">AUTH.KEY</span>
+                </div>
+            </div>
+        </div>
         <div class="stage-core">
             <div class="stage-hero">
                 <p class="stage-kicker">门禁 · 考勤 · 生物特征</p>
@@ -255,13 +287,11 @@
                     <div class="bio-capture" data-capture="signature" hidden>
                     <p class="login-sub mb-2">在下方米字框内按平时习惯签名，鼠标、触摸屏、触控板或触控笔均可直接书写。</p>
                     <div id="loginSignaturePadHost"></div>
-                    <div class="d-flex flex-wrap gap-2 mt-2 align-items-center">
-                        <button type="button" id="signatureGuideToggle" class="btn btn-outline-secondary btn-sm"
+                    <div class="d-flex flex-wrap gap-2 mt-2 align-items-stretch signature-actions-row">
+                        <button type="button" id="signatureGuideToggle" class="btn btn-outline-secondary btn-sm sig-tool-btn"
                                 aria-pressed="true">辅助线：开</button>
-                    </div>
-                    <div class="d-flex gap-2 mt-2">
-                        <button type="button" id="signatureClear" class="btn btn-outline-secondary flex-fill">清除</button>
-                        <button type="button" id="signatureSubmit" class="btn btn-primary flex-fill">提交签名</button>
+                        <button type="button" id="signatureClear" class="btn btn-outline-secondary sig-clear-btn">清除</button>
+                        <button type="button" id="signatureSubmit" class="btn btn-primary flex-fill sig-submit-btn">提交签名</button>
                     </div>
                     <div id="signatureStatus" class="bio-status">先手写签名，再提交</div>
                     <form id="signatureForm" action="{{ url_for('login') }}" method="post" style="display:none;">
@@ -304,14 +334,27 @@
 
     <!-- 主题切换：固定在视口右下，不跟随面板滑动 -->
     <div class="login-theme" role="group" aria-label="切换主题">
-        <button type="button" class="theme-dot" data-theme-key="amber" aria-pressed="true" title="琥珀 · 日间"></button>
-        <button type="button" class="theme-dot" data-theme-key="midnight" aria-pressed="false" title="墨夜 · 夜间"></button>
+        <div class="deck-theme-picker" data-theme-picker>
+            <button type="button" class="deck-tp-toggle" data-tp-toggle aria-haspopup="listbox" aria-expanded="false" aria-label="切换界面主题">
+                <span class="deck-tp-swatch" aria-hidden="true"></span>
+                <span class="deck-tp-labels">
+                    <span class="deck-tp-current-label" data-tp-current-label>墨绿深空</span>
+                    <span class="deck-tp-current-code" data-tp-current-code>BIO-SPHERE</span>
+                </span>
+                <i class="fas fa-chevron-down deck-tp-chev" aria-hidden="true"></i>
+            </button>
+            <div class="deck-tp-menu" role="listbox" aria-label="界面主题列表" aria-hidden="true">
+                <div class="deck-tp-menu-head"><span>OPTICAL SKIN</span><span>05 MODES</span></div>
+                <div class="deck-tp-list" data-tp-list></div>
+            </div>
+        </div>
     </div>
 </main>
 
 <script src="{{ url_for('static', filename='vendor/bootstrap/bootstrap.bundle.min.js') }}"></script>
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 <script src="{{ url_for('static', filename='js/signature_pad.js') }}"></script>
+<script src="{{ url_for('static', filename='js/deck.js', v=app_version) }}"></script>
 <script>
     document.addEventListener('DOMContentLoaded', function () {
         function setStatus(el, text, type) {

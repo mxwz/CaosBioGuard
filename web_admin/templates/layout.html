@@ -3,36 +3,54 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="theme-color" content="#efe6d4">
+    <meta name="theme-color" content="#060e0c">
     <title>Caos BioGuard · 门禁考勤管理后台</title>
     <script>
-        try {
-            var q = new URLSearchParams(location.search).get('theme');
-            var saved = localStorage.getItem('caos-theme');
-            var t = q || saved || 'amber';
-            if (t === 'paper') { t = 'amber'; }
-            if (t === 'carbon') { t = 'midnight'; }
-            if (t !== 'amber' && t !== 'midnight') { t = 'amber'; }
-            if (q && (q === 'amber' || q === 'midnight' || q === 'paper' || q === 'carbon')) {
-                localStorage.setItem('caos-theme', t);
+        (function () {
+            try {
+                var valid = { deepbio: 1, bridge: 1, titanium: 1, amber: 1, midnight: 1 };
+                var alias = { paper: 'amber', carbon: 'midnight', obsidian: 'amber', aurora: 'midnight', ember: 'amber', daybreak: 'amber' };
+                var q = new URLSearchParams(location.search).get('theme');
+                var t = q || localStorage.getItem('caos-theme');
+                if (!valid[t]) { t = alias[t]; }
+                if (!valid[t]) { t = null; }
+                if (!q) {
+                    try {
+                        var migrated = localStorage.getItem('caos-theme-deck-v1');
+                        if (!migrated && (!t || t === 'amber')) {
+                            t = 'deepbio';
+                            localStorage.setItem('caos-theme-deck-v1', 'auto');
+                            localStorage.setItem('caos-theme', t);
+                        } else if (!migrated) {
+                            localStorage.setItem('caos-theme-deck-v1', 'auto');
+                        }
+                    } catch (e2) {}
+                }
+                if (!t) { t = 'deepbio'; }
+                if (q) { try { localStorage.setItem('caos-theme', t); } catch (e3) {} }
+                document.documentElement.setAttribute('data-theme', t);
+                if (t === 'deepbio' || t === 'bridge' || t === 'titanium') {
+                    document.documentElement.setAttribute('data-deck', '1');
+                }
+            } catch (e) {
+                document.documentElement.setAttribute('data-theme', 'deepbio');
+                document.documentElement.setAttribute('data-deck', '1');
             }
-            document.documentElement.setAttribute('data-theme', t);
-        } catch (e) {
-            document.documentElement.setAttribute('data-theme', 'amber');
-        }
+        })();
     </script>
     <link href="{{ url_for('static', filename='vendor/bootstrap/bootstrap.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='vendor/fontawesome/css/all.min.css') }}" rel="stylesheet">
     <link href="{{ url_for('static', filename='css/theme.css', v=theme_v) }}" rel="stylesheet">
     {% block styles %}{% endblock %}
     <link href="{{ url_for('static', filename='css/field.css', v=theme_v) }}" rel="stylesheet">
+    <link href="{{ url_for('static', filename='css/deck.css', v=theme_v) }}" rel="stylesheet">
+    <style id="deckVtOverride">@view-transition { navigation: none; }</style>
+    <script>document.getElementById('deckVtOverride').disabled = !document.documentElement.hasAttribute('data-deck');</script>
     <link rel="icon" href="{{ url_for('static', filename='favicon.ico', v=theme_v) }}" sizes="any">
     <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg', v=theme_v) }}">
     <link rel="apple-touch-icon" href="{{ url_for('static', filename='apple-touch-icon.png', v=theme_v) }}">
     <link rel="manifest" href="{{ url_for('static', filename='site.webmanifest') }}">
 </head>
-<body{% if nav_rail_collapsed %} class="rail-collapsed"{% endif %}>
-
 {% set PAGE_TITLES = {
     'index': '仪表盘',
     'features.features_page': '特征管理',
@@ -69,6 +87,15 @@
 {% macro submenu_open(active, key) -%}{{ 'show' if (active or request.cookies.get('caos_sub_' ~ key) == '1') else '' }}{%- endmacro %}
 {% macro submenu_expanded(active, key) -%}{{ 'true' if (active or request.cookies.get('caos_sub_' ~ key) == '1') else 'false' }}{%- endmacro %}
 
+<body{% if nav_rail_collapsed %} class="rail-collapsed"{% endif %}>
+
+<div class="deck-bg" aria-hidden="true">
+    <canvas class="deck-canvas" id="deckBgCanvas"></canvas>
+    <div class="deck-grid"></div>
+    <div class="deck-spot"></div>
+</div>
+<div class="deck-boot-scan" aria-hidden="true"></div>
+
 <div class="sidebar-scrim" id="sidebarScrim"></div>
 
 <div class="app-shell">
@@ -90,16 +117,18 @@
 
         <nav class="sidebar-nav" id="sidebarNav">
             <div class="nav-label"><span>总览</span></div>
-            <a href="{{ url_for('index') }}" class="nav-item {{ 'active' if request.endpoint == 'index' else '' }}">
+            <a href="{{ url_for('index') }}" class="nav-item {{ 'active' if request.endpoint == 'index' else '' }}" aria-label="仪表盘" data-deck-label="仪表盘">
                 <span class="nav-ico"><i class="fas fa-gauge-high"></i></span>
+                <i class="deck-idx" aria-hidden="true">01</i>
                 <span>仪表盘</span>
             </a>
 
             <div class="nav-label"><span>生物识别</span></div>
             {% set multimodal_active = request.endpoint in ('features.features_page', 'features.compare_page', 'features.availability_page') %}
             <a href="#multimodalSubmenu" class="nav-item {{ 'active' if multimodal_active else '' }}"
-               data-bs-toggle="collapse" aria-expanded="{{ submenu_expanded(multimodal_active, 'multimodal') }}">
+               data-bs-toggle="collapse" aria-expanded="{{ submenu_expanded(multimodal_active, 'multimodal') }}" aria-label="多模态管理" data-deck-label="多模态管理">
                 <span class="nav-ico"><i class="fas fa-fingerprint"></i></span>
+                <i class="deck-idx" aria-hidden="true">02</i>
                 <span>多模态管理</span>
                 <i class="fas fa-chevron-down nav-chev"></i>
             </a>
@@ -116,32 +145,38 @@
             </div>
 
             <div class="nav-label"><span>运营</span></div>
-            <a href="{{ url_for('records') }}" class="nav-item {{ 'active' if request.endpoint == 'records' else '' }}">
+            <a href="{{ url_for('records') }}" class="nav-item {{ 'active' if request.endpoint == 'records' else '' }}" aria-label="记录查询" data-deck-label="记录查询">
                 <span class="nav-ico"><i class="fas fa-clock-rotate-left"></i></span>
+                <i class="deck-idx" aria-hidden="true">03</i>
                 <span>记录查询</span>
             </a>
-            <a href="{{ url_for('device_management') }}" class="nav-item {{ 'active' if request.endpoint == 'device_management' else '' }}">
+            <a href="{{ url_for('device_management') }}" class="nav-item {{ 'active' if request.endpoint == 'device_management' else '' }}" aria-label="设备管理" data-deck-label="设备管理">
                 <span class="nav-ico"><i class="fas fa-desktop"></i></span>
+                <i class="deck-idx" aria-hidden="true">04</i>
                 <span>设备管理</span>
             </a>
-            <a href="{{ url_for('statistics') }}" class="nav-item {{ 'active' if request.endpoint == 'statistics' else '' }}">
+            <a href="{{ url_for('statistics') }}" class="nav-item {{ 'active' if request.endpoint == 'statistics' else '' }}" aria-label="数据统计" data-deck-label="数据统计">
                 <span class="nav-ico"><i class="fas fa-chart-column"></i></span>
+                <i class="deck-idx" aria-hidden="true">05</i>
                 <span>数据统计</span>
             </a>
 
             <div class="nav-label"><span>智能</span></div>
-            <a href="{{ url_for('run_logs') }}" class="nav-item {{ 'active' if request.endpoint == 'run_logs' else '' }}">
+            <a href="{{ url_for('run_logs') }}" class="nav-item {{ 'active' if request.endpoint == 'run_logs' else '' }}" aria-label="运行日志" data-deck-label="运行日志">
                 <span class="nav-ico"><i class="fas fa-terminal"></i></span>
+                <i class="deck-idx" aria-hidden="true">06</i>
                 <span>运行日志</span>
             </a>
-            <a href="{{ url_for('ai_assistant') }}" class="nav-item {{ 'active' if request.endpoint == 'ai_assistant' else '' }}">
+            <a href="{{ url_for('ai_assistant') }}" class="nav-item {{ 'active' if request.endpoint == 'ai_assistant' else '' }}" aria-label="AI 助手" data-deck-label="AI 助手">
                 <span class="nav-ico"><i class="fas fa-robot"></i></span>
+                <i class="deck-idx" aria-hidden="true">07</i>
                 <span>AI 助手</span>
             </a>
             {% set models_active = request.endpoint and request.endpoint.startswith('model_center.') %}
             <a href="#modelsSubmenu" class="nav-item {{ 'active' if models_active else '' }}"
-               data-bs-toggle="collapse" aria-expanded="{{ submenu_expanded(models_active, 'models') }}">
+               data-bs-toggle="collapse" aria-expanded="{{ submenu_expanded(models_active, 'models') }}" aria-label="模型服务" data-deck-label="模型服务">
                 <span class="nav-ico"><i class="fas fa-brain"></i></span>
+                <i class="deck-idx" aria-hidden="true">08</i>
                 <span>模型服务</span>
                 <i class="fas fa-chevron-down nav-chev"></i>
             </a>
@@ -162,18 +197,21 @@
                     <span>能力清单</span>
                 </a>
             </div>
-            <a href="{{ url_for('agency.agents_page') }}" class="nav-item {{ 'active' if request.endpoint == 'agency.agents_page' else '' }}">
+            <a href="{{ url_for('agency.agents_page') }}" class="nav-item {{ 'active' if request.endpoint == 'agency.agents_page' else '' }}" aria-label="Agent 中心" data-deck-label="Agent 中心">
                 <span class="nav-ico"><i class="fas fa-sitemap"></i></span>
+                <i class="deck-idx" aria-hidden="true">09</i>
                 <span>Agent 中心</span>
             </a>
-            <a href="{{ url_for('agent_reports') }}" class="nav-item {{ 'active' if request.endpoint == 'agent_reports' else '' }}">
+            <a href="{{ url_for('agent_reports') }}" class="nav-item {{ 'active' if request.endpoint == 'agent_reports' else '' }}" aria-label="巡检日报" data-deck-label="巡检日报">
                 <span class="nav-ico"><i class="fas fa-clipboard-check"></i></span>
+                <i class="deck-idx" aria-hidden="true">0A</i>
                 <span>巡检日报</span>
             </a>
             {% set stats_active = request.endpoint and request.endpoint.startswith('stats.') %}
             <a href="#statsSubmenu" class="nav-item {{ 'active' if stats_active else '' }}"
-               data-bs-toggle="collapse" aria-expanded="{{ submenu_expanded(stats_active, 'stats') }}">
+               data-bs-toggle="collapse" aria-expanded="{{ submenu_expanded(stats_active, 'stats') }}" aria-label="统计" data-deck-label="统计">
                 <span class="nav-ico"><i class="fas fa-chart-line"></i></span>
+                <i class="deck-idx" aria-hidden="true">0B</i>
                 <span>统计</span>
                 <i class="fas fa-chevron-down nav-chev"></i>
             </a>
@@ -189,8 +227,9 @@
             <div class="nav-label"><span>系统</span></div>
             {% set settings_active = request.endpoint and request.endpoint.startswith('settings') %}
             <a href="#settingsSubmenu" class="nav-item {{ 'active' if settings_active else '' }}"
-               data-bs-toggle="collapse" aria-expanded="{{ submenu_expanded(settings_active, 'settings') }}">
+               data-bs-toggle="collapse" aria-expanded="{{ submenu_expanded(settings_active, 'settings') }}" aria-label="系统设置" data-deck-label="系统设置">
                 <span class="nav-ico"><i class="fas fa-gear"></i></span>
+                <i class="deck-idx" aria-hidden="true">0C</i>
                 <span>系统设置</span>
                 <i class="fas fa-chevron-down nav-chev"></i>
             </a>
@@ -270,14 +309,28 @@
                 <i class="fas fa-chevron-right"></i>
                 <span class="current">{{ crumb_title }}</span>
             </div>
+            <div class="deck-telemetry" aria-hidden="true">
+                <span class="deck-tele-chip"><i class="deck-led"></i>CORE ONLINE</span>
+                <span class="deck-tele-chip mono">BUILD {{ app_version or 'DEV' }}</span>
+            </div>
             <div class="tb-spacer"></div>
             <div class="tb-clock">
                 <span class="time" id="tbTime">--:--:--</span>
                 <span class="date" id="tbDate">载入中</span>
             </div>
-            <div class="theme-dots" role="group" aria-label="切换主题">
-                <button type="button" class="theme-dot" data-theme-key="amber" aria-pressed="true" title="琥珀 · 日间"></button>
-                <button type="button" class="theme-dot" data-theme-key="midnight" aria-pressed="false" title="墨夜 · 夜间"></button>
+            <div class="deck-theme-picker" data-theme-picker>
+                <button type="button" class="deck-tp-toggle" data-tp-toggle aria-haspopup="listbox" aria-expanded="false" aria-label="切换界面主题">
+                    <span class="deck-tp-swatch" aria-hidden="true"></span>
+                    <span class="deck-tp-labels">
+                        <span class="deck-tp-current-label" data-tp-current-label>墨绿深空</span>
+                        <span class="deck-tp-current-code" data-tp-current-code>BIO-SPHERE</span>
+                    </span>
+                    <i class="fas fa-chevron-down deck-tp-chev" aria-hidden="true"></i>
+                </button>
+                <div class="deck-tp-menu" role="listbox" aria-label="界面主题列表" aria-hidden="true">
+                    <div class="deck-tp-menu-head"><span>OPTICAL SKIN</span><span>05 MODES</span></div>
+                    <div class="deck-tp-list" data-tp-list></div>
+                </div>
             </div>
             <div class="tb-divider"></div>
             <div class="dropdown">
@@ -402,6 +455,7 @@
 <script src="{{ url_for('static', filename='vendor/jquery/jquery-3.6.0.min.js') }}"></script>
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 <script src="{{ url_for('static', filename='js/ui.js') }}"></script>
+<script src="{{ url_for('static', filename='js/deck.js', v=app_version) }}"></script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

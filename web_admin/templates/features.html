@@ -48,6 +48,10 @@
             </div>
             <button class="btn btn-link btn-sm text-secondary px-1" id="clearFilters" type="button">清空</button>
             <span class="small text-secondary ms-1" id="filterSummary"></span>
+            <button class="btn btn-outline-success btn-sm" id="openStyleCheckBtn" type="button"
+                    data-bs-toggle="modal" data-bs-target="#sigStyleModal">
+                <i class="fas fa-pen-fancy"></i> 签名风格校对
+            </button>
             <button class="btn btn-outline-info btn-sm" data-bs-toggle="modal" data-bs-target="#sampleGuideModal">
                 <i class="fas fa-circle-question"></i> 样本规范
             </button>
@@ -311,10 +315,69 @@
         </div>
     </div>
 </div>
+
+<div class="modal fade" id="sigStyleModal" tabindex="-1" aria-labelledby="sigStyleModalLabel" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <div>
+                    <h5 class="modal-title mb-0" id="sigStyleModalLabel"><i class="fas fa-pen-fancy me-2"></i>签名风格校对</h5>
+                    <div class="small text-muted mt-1">试签叠影 · 与本人加密基准的字形、笔序与节奏一致性比对</div>
+                </div>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+            </div>
+            <div class="modal-body">
+                <div class="row g-3 align-items-end mb-3">
+                    <div class="col-md-5">
+                        <label class="form-label mb-1" for="fsStyleSubject">选择已录入签名的主体</label>
+                        <select class="form-select" id="fsStyleSubject"></select>
+                    </div>
+                    <div class="col-md-7">
+                        <div class="small text-muted">
+                            衡量的是<strong>与本人已录基准的一致性</strong>，不做 OCR 认字或书法美观打分；画布中淡色虚线是从加密基准重建的参考笔迹，普通会话只能查看本人的叠影。
+                        </div>
+                    </div>
+                </div>
+                <div class="row g-3">
+                    <div class="col-lg-6">
+                        <div id="fsStylePadHost" class="fs-style-pad-host"></div>
+                        <div class="d-flex flex-wrap gap-2 mt-2">
+                            <button type="button" class="btn btn-primary btn-sm" id="fsStyleRunBtn">
+                                <i class="fas fa-check-double me-1"></i>开始风格校对
+                            </button>
+                            <button type="button" class="btn btn-outline-info btn-sm" id="fsStyleTraceBtn"
+                                    title="保留参考虚线叠影，清空当前笔迹以便照着基准调整">
+                                <i class="fas fa-layer-group me-1"></i>保留叠影重写
+                            </button>
+                            <button type="button" class="btn btn-outline-secondary btn-sm" id="fsStyleClearAllBtn">清除全部</button>
+                        </div>
+                    </div>
+                    <div class="col-lg-6">
+                        <div id="fsStyleResult" class="border rounded p-3 h-100 fs-style-result">
+                            <div class="text-muted small">选择主体并在左侧试签一次，点击「开始风格校对」后展示总分、分项一致性、改进建议与参考笔迹叠影。</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
 {% endblock %}
 
 {% block styles %}
 <link href="{{ url_for('static', filename='css/signature-pad.css') }}" rel="stylesheet">
+<style>
+.fs-style-result { min-height: 230px; }
+.fs-style-result .caos-sig-score-bars {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 16px;
+    margin: 10px 0 12px;
+}
+@media (max-width: 576px) {
+    .fs-style-result .caos-sig-score-bars { grid-template-columns: 1fr; }
+}
+</style>
 {% endblock %}
 
 {% block scripts %}
@@ -1589,5 +1652,129 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
         body.innerHTML = `<div class="text-danger">读取失败：${escHtml(e.message)}</div>`;
     }
 });
+
+/* ---------------- 签名风格校对弹窗（移植自旧 biometrics 页，统一入口在特征管理） ---------------- */
+(function () {
+    const modalEl = document.getElementById('sigStyleModal');
+    if (!modalEl) return;
+    let stylePad = null;
+    let styleSeq = 0;
+    const CHANNEL_LABELS = {mouse: '鼠标/触控板', touch: '触摸屏', pen: '触控笔/手写笔', default: '通用静态'};
+
+    function scoreBar(label, val) {
+        if (val == null) return '';
+        const pct = Math.max(0, Math.min(100, Math.round(Number(val) * 100)));
+        return '<div class="caos-sig-score-bar"><div>' + escHtml(label) + ' <strong>' + pct + '%</strong></div>' +
+            '<div class="bar-track"><div class="bar-fill" style="width:' + pct + '%"></div></div></div>';
+    }
+
+    async function loadSubjects() {
+        const sel = document.getElementById('fsStyleSubject');
+        const prev = sel.value;
+        let names = [];
+        try {
+            const res = await fetch('/api/biometrics/subjects', {credentials: 'same-origin'});
+            const body = await res.json();
+            const rows = (body && body.data) || [];
+            rows.forEach(s => {
+                if ((s.modalities || []).indexOf('signature') !== -1 && names.indexOf(s.subject) === -1) {
+                    names.push(s.subject);
+                }
+            });
+        } catch (e) { /* 回退使用页面内已加载主体 */ }
+        if (!names.length && Array.isArray(SUBJECTS)) {
+            SUBJECTS.forEach(s => {
+                const keys = s.modality_keys || [];
+                if (keys.indexOf('signature') !== -1 && names.indexOf(s.subject) === -1) names.push(s.subject);
+            });
+        }
+        sel.innerHTML = names.length
+            ? names.map(n => '<option value="' + escHtml(n) + '">' + escHtml(n) + '</option>').join('')
+            : '<option value="">（尚无签名模板，请先录入签名基准）</option>';
+        if (prev && names.indexOf(prev) !== -1) sel.value = prev;
+    }
+
+    async function runStyleCheck() {
+        const subject = document.getElementById('fsStyleSubject').value;
+        const box = document.getElementById('fsStyleResult');
+        if (!subject) {
+            box.innerHTML = '<div class="alert alert-warning mb-0">请先选择已录入签名的主体。</div>';
+            return;
+        }
+        if (!stylePad) return;
+        const chk = stylePad.local_check();
+        if (!chk.ok) {
+            box.innerHTML = '<div class="alert alert-warning mb-0">' + escHtml(chk.message) + '</div>';
+            return;
+        }
+        const seq = ++styleSeq;
+        const payload = stylePad.get_payload();
+        box.innerHTML = '<div class="text-muted">正在比对签名风格与重建参考叠影…</div>';
+        try {
+            const res = await fetch('/api/biometrics/signature/style-check', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({subject: subject, sample: payload})
+            });
+            const data = await res.json().catch(() => ({}));
+            if (seq !== styleSeq || subject !== document.getElementById('fsStyleSubject').value) return;
+            if (!res.ok || data.status === 'error') throw new Error(data.error || ('HTTP ' + res.status));
+            const comp = data.comparison || {};
+            if (data.reference && Array.isArray(data.reference.traces)) {
+                stylePad.set_reference_traces(data.reference.traces);
+            }
+            const fb = data.feedback || [];
+            const qIssues = (data.quality && data.quality.issues) || [];
+            box.innerHTML =
+                '<div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">' +
+                    '<div><span class="fs-4 fw-bold">' + Number(data.score || 0).toFixed(3) + '</span>' +
+                    '<span class="text-muted small ms-1">/ 阈值 ' + Number(data.threshold || 0).toFixed(2) + '</span></div>' +
+                    '<span class="badge ' + (data.passed ? 'text-bg-success' : 'text-bg-warning') + '">' +
+                        (data.passed ? '与基准风格一致' : '低于一致性阈值') + '</span>' +
+                '</div>' +
+                '<div class="small text-muted">匹配基准通道：' + escHtml(CHANNEL_LABELS[comp.matched_channel] || '通用') +
+                    (comp.cross_channel ? '（跨输入方式比对）' : '（同通道基准）') + '</div>' +
+                '<div class="caos-sig-score-bars">' +
+                    scoreBar('字形静态', comp.static_score) +
+                    scoreBar('笔序轨迹', comp.traj_score) +
+                    scoreBar('书写节奏', comp.rhythm_score) +
+                    (comp.pressure_score != null ? scoreBar('压感节奏', comp.pressure_score) : '') +
+                '</div>' +
+                (qIssues.length ? '<div class="alert alert-warning py-1 px-2 small">' + qIssues.map(escHtml).join('；') + '</div>' : '') +
+                '<ul class="small ps-3 mb-2">' + (fb.length ? fb.map(t => '<li>' + escHtml(t) + '</li>').join('') : '<li>无额外建议</li>') + '</ul>' +
+                '<div class="small text-muted">' + escHtml(data.disclaimer || '') + '</div>' +
+                '<div class="small text-muted mt-1"><i class="fas fa-circle-info me-1"></i>画布中的淡色虚线是参考基准叠影；点「保留叠影重写」可只清空笔迹、保留参考线再写一次。</div>';
+        } catch (e) {
+            if (seq !== styleSeq) return;
+            box.innerHTML = '<div class="alert alert-danger mb-0">风格校对失败：' + escHtml(e.message) + '</div>';
+        }
+    }
+
+    modalEl.addEventListener('shown.bs.modal', function () {
+        if (!stylePad && window.CaosSignaturePad) {
+            stylePad = new window.CaosSignaturePad(document.getElementById('fsStylePadHost'), {
+                allowed_channel: null, toolbar: true
+            });
+            window.fsStylePad = stylePad;
+        } else if (stylePad) {
+            window.dispatchEvent(new Event('resize'));
+        }
+        loadSubjects();
+    });
+
+    document.getElementById('fsStyleRunBtn').addEventListener('click', runStyleCheck);
+    document.getElementById('fsStyleTraceBtn').addEventListener('click', function () {
+        if (stylePad) stylePad.clear_ink(true);
+    });
+    document.getElementById('fsStyleClearAllBtn').addEventListener('click', function () {
+        if (stylePad) stylePad.clear();
+    });
+    document.getElementById('fsStyleSubject').addEventListener('change', function () {
+        styleSeq += 1;
+        if (stylePad) stylePad.clear();
+        document.getElementById('fsStyleResult').innerHTML = '<div class="text-muted small">已切换主体，请试签后重新点击「开始风格校对」。</div>';
+    });
+})();
 </script>
 {% endblock %}
