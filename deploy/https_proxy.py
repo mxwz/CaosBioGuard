@@ -315,6 +315,11 @@ async def _read_chunked_request_body(
         hex_part = size_line.split(b';', 1)[0].strip()
         if not hex_part:
             raise ValueError('empty_chunk_size')
+        # RFC 9112 chunk-size = 1*HEXDIG：不接受 0x 前缀、+/- 号，且限制 <=16 位防超大整数运算
+        if not (1 <= len(hex_part) <= 16) or not all(
+            48 <= c <= 57 or 65 <= c <= 70 or 97 <= c <= 102 for c in hex_part
+        ):
+            raise ValueError('invalid_chunk_size')
         try:
             n = int(hex_part, 16)
         except ValueError as exc:
@@ -333,6 +338,37 @@ async def _read_chunked_request_body(
         if await _readn(2) != b'\r\n':
             raise ValueError('missing_chunk_crlf')
     return bytes(out)
+
+
+def _validate_request_framing(
+    headers: list[tuple[str, str]],
+    max_body_bytes: int,
+) -> tuple[int, str, bytes] | None:
+    """前置严格校验 HTTP 请求分帧（RFC 9112 §3.3 / §6.3），不依赖后端兜底解析。
+
+    在任何转发或回复 100 Continue 之前执行，命中任一异常即直接返回 (状态码, 状态文本, 正文)：
+    - Content-Length 与 Transfer-Encoding 同时存在 → 400（请求走私特征）
+    - 多个 Content-Length 头（哪怕数值相同）或非 ASCII 数字/超长数字串 → 400
+    - Transfer-Encoding 不是且仅是单一的 chunked（如 gzip, chunked / identity）→ 400
+    - Content-Length 超过 max_body_bytes → 413
+    """
+    cl_vals = [v.strip() for k, v in headers if k.lower() == 'content-length']
+    te_vals = [v.strip().lower() for k, v in headers if k.lower() == 'transfer-encoding']
+    if cl_vals and te_vals:
+        return (400, 'Bad Request', b'Bad Request: ambiguous Content-Length and Transfer-Encoding')
+    if len(cl_vals) > 1:
+        return (400, 'Bad Request', b'Bad Request: multiple Content-Length headers')
+    if cl_vals:
+        cl = cl_vals[0]
+        if not (cl.isascii() and cl.isdigit() and len(cl) <= 12):
+            return (400, 'Bad Request', b'Bad Request: invalid Content-Length')
+        if int(cl) > max_body_bytes:
+            return (413, 'Payload Too Large', b'Payload Too Large')
+    if te_vals:
+        te_tokens = [t.strip() for t in ','.join(te_vals).split(',') if t.strip()]
+        if te_tokens != ['chunked']:
+            return (400, 'Bad Request', b'Bad Request: unsupported Transfer-Encoding')
+    return None
 
 
 async def _drain_client(reader: asyncio.StreamReader) -> None:
@@ -427,6 +463,19 @@ async def _handle(
         method = req_parts[0].upper()
         headers = _parse_headers(req_lines[1:])
         hmap = _header_map(headers)
+
+        # 前置分帧安全校验：畸形分帧绝不转发上游，也绝不先回 100 Continue 诱使客户端发送超大 body
+        framing_err = _validate_request_framing(headers, max_body_bytes)
+        if framing_err is not None:
+            code, status_txt, eb = framing_err
+            with contextlib.suppress(Exception):
+                client_writer.write(
+                    f'HTTP/1.1 {code} {status_txt}\r\nContent-Type: text/plain\r\nContent-Length: {len(eb)}\r\nConnection: close\r\n\r\n'.encode('iso-8859-1')
+                    + eb
+                )
+                await client_writer.drain()
+            await _close_and_wait(client_writer)
+            return
 
         # WebSocket / HTTP Upgrade：保持长连接双向原始转发
         if 'upgrade' in hmap:

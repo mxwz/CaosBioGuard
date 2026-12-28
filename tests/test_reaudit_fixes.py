@@ -582,7 +582,8 @@ def test_https_proxy_chunked_and_clte_normalized_with_forwarded_headers(tmp_path
                 assert j['xfp'] == 'https'
                 assert j['xff'], 'chunked 透传丢失 X-Forwarded-For'
 
-                # CL + TE 同时存在（请求走私特征）：转发上游绝不能出现双长度头
+                # CL + TE 同时存在（请求走私特征）：v0.10.22 起前置直接 400 拒绝，绝不转发给上游
+                before_seen = len(up.seen)
                 r2, w2 = await connect()
                 w2.write(
                     b'POST /clte HTTP/1.1\r\nHost: h:8443\r\nConnection: close\r\n'
@@ -594,11 +595,8 @@ def test_https_proxy_chunked_and_clte_normalized_with_forwarded_headers(tmp_path
                 w2.close()
                 with contextlib.suppress(Exception):
                     await w2.wait_closed()
-                assert st2 == 200
-                j2 = json.loads(body2.decode('utf-8'))
-                assert j2['te'] == '' and not j2['has_clte'], f'CL+TE 走私头被原样转发: {j2}'
-                cl_count = sum(1 for h in up.seen[-1]['raw_headers'] if h.lower().startswith('content-length:'))
-                assert cl_count == 1, f'上游收到多个 Content-Length 头: {up.seen[-1]["raw_headers"]}'
+                assert st2 == 400, f'CL+TE 前置代理应拒绝 400，实际 {st2}'
+                assert len(up.seen) == before_seen, 'CL+TE 走私请求不应转发到上游'
             finally:
                 proxy_server.close()
                 await proxy_server.wait_closed()
