@@ -159,7 +159,7 @@ class TerminalUiTests(unittest.TestCase):
         for layout in ('stage', 'portrait', 'compact', 'minimal'):
             window = self._window(layout, 'hidden')
             self.assertIsNotNone(window.console, layout)
-            self.assertIsNotNone(window.entry, layout)
+            self.assertIsNotNone(window.admin_pill, layout)  # 747e30e 起隐藏入口改为底部「管理员」按钮
             self.assertIsNotNone(window.sheet, layout)
 
     def test_pure_layout_renders_frame_and_result(self):
@@ -177,7 +177,7 @@ class TerminalUiTests(unittest.TestCase):
     def test_hidden_entry_and_pin_first_time_setup(self):
         window = self._window('stage', 'hidden')
         self.assertIsNotNone(window.console)
-        self.assertIsNotNone(window.entry)
+        self.assertIsNotNone(window.admin_pill)
         self.assertFalse(window.sheet.isVisible())
 
         window._on_entry()

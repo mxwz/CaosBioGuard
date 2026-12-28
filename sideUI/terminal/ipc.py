@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, Optional
 ROOT = Path(__file__).resolve().parents[2]
 LIVE_DIR = ROOT / 'dd' / 'live'
 IPC_PATH = LIVE_DIR / 'ipc.json'
+MAX_IPC_BODY = 1024 * 1024  # IPC 控制指令上限 1 MiB，防止慢连接/大包耗尽线程
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -56,6 +57,13 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(403, {'ok': False, 'message': 'token 校验失败'})
         try:
             length = int(self.headers.get('Content-Length') or 0)
+        except (TypeError, ValueError):
+            return self._send(400, {'ok': False, 'message': '非法 Content-Length'})
+        if length < 0:
+            return self._send(400, {'ok': False, 'message': '非法 Content-Length'})
+        if length > MAX_IPC_BODY:
+            return self._send(413, {'ok': False, 'message': '请求体过大'})
+        try:
             payload = json.loads(self.rfile.read(length) or b'{}')
         except Exception:
             return self._send(400, {'ok': False, 'message': '请求体不是合法 JSON'})
@@ -106,9 +114,17 @@ class CameraIpcServer:
             LIVE_DIR.mkdir(parents=True, exist_ok=True)
             payload = {'port': self.port, 'token': self.token, 'pid': os.getpid(),
                        'ts': round(time.time(), 3), 'protocol': 1}
-            tmp = IPC_PATH.with_name(IPC_PATH.name + '.tmp')
+            tmp = IPC_PATH.with_name(f'{IPC_PATH.name}.{os.getpid()}.tmp')
             tmp.write_text(json.dumps(payload), encoding='utf-8')
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
             os.replace(tmp, IPC_PATH)
+            try:
+                os.chmod(IPC_PATH, 0o600)
+            except OSError:
+                pass
         except Exception:
             pass
 

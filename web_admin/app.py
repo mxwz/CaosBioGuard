@@ -8,6 +8,8 @@ import hashlib
 import base64
 import configparser
 import time
+import threading
+from collections import deque
 import atexit
 from typing import List, Optional
 from functools import wraps
@@ -56,13 +58,14 @@ app.secret_key = _resolve_flask_secret(config_manager)
 # Ensure we are using absolute paths based on the project root
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The data is located in sideUI/dd and sideUI/face_images
-DB_PATH = os.path.join(BASE_DIR, "sideUI", "dd", "face_database.pkl")
-SQLITE_PATH = os.path.join(BASE_DIR, "sideUI", "dd", "records.db")
-FACE_IMAGES_DIR = os.path.join(BASE_DIR, "sideUI", "face_images")
-UPLOAD_FOLDER = os.path.join(BASE_DIR, "web_admin", "uploads")
+DATA_ROOT = os.environ.get('CAOS_DATA_DIR', '').strip() or BASE_DIR
+DB_PATH = os.path.join(DATA_ROOT, "sideUI", "dd", "face_database.pkl")
+SQLITE_PATH = os.path.join(DATA_ROOT, "sideUI", "dd", "records.db")
+FACE_IMAGES_DIR = os.path.join(DATA_ROOT, "sideUI", "face_images")
+UPLOAD_FOLDER = os.path.join(DATA_ROOT, "web_admin", "uploads")
 
 # 云边同步接收端：边缘端 POST /api/sync/events（HMAC + 幂等），落在本地 SQLite
-SYNC_INBOX_PATH = os.path.join(BASE_DIR, "dd", "sync_inbox.db")
+SYNC_INBOX_PATH = os.path.join(DATA_ROOT, "dd", "sync_inbox.db")
 sync_inbox = init_sync_receiver(app, config_manager, SYNC_INBOX_PATH)
 
 # 云端→单机模式切换检测：enabled 从 True 变为 False 时，自动反向迁移（MySQL+R2 → 本地 SQLite+目录）
@@ -107,7 +110,7 @@ db_manager.face_images_dir = FACE_IMAGES_DIR
 if not os.path.exists(FACE_IMAGES_DIR):
     os.makedirs(FACE_IMAGES_DIR)
 capture_repo = CaptureRepository(
-    os.path.join(BASE_DIR, 'dd', 'capture_versions.db'),
+    os.path.join(DATA_ROOT, 'dd', 'capture_versions.db'),
     config_manager=config_manager,
 )
 
@@ -374,7 +377,8 @@ def _sync_hmac_secret() -> str:
     return (os.environ.get('CAOS_SYNC_HMAC_SECRET')
             or os.environ.get('CAOS_HMAC_SECRET')
             or str((config_manager.get_section('Sync') or {}).get('hmac_secret') or '')
-            or str((config_manager.get_section('Security') or {}).get('sync_hmac_secret') or ''))
+            or str((config_manager.get_section('Security') or {}).get('sync_hmac_secret') or '')
+            or str((config_manager.get_section('Sync') or {}).get('secret') or ''))
 
 
 def _valid_sync_signature() -> bool:
@@ -490,24 +494,78 @@ if (
 else:
     logger.info("Face model lazy loading enabled; set CAOS_PRELOAD_FACE=1 to preload.")
 
-@app.after_request
-def apply_cors(response):
-    """按白名单返回 CORS；默认空表示仅同源访问。"""
-    origin = request.headers.get('Origin')
+_MOBILE_CORS_ORIGINS = frozenset({
+    'https://localhost', 'capacitor://localhost', 'http://localhost',
+    'https://127.0.0.1', 'http://127.0.0.1',
+})
+_CORS_METHODS = 'GET, POST, PUT, PATCH, DELETE, OPTIONS'
+_CORS_ALLOW_HEADERS = (
+    'Content-Type, Authorization, X-Sync-Timestamp, X-Sync-Signature, '
+    'X-Auth-Token, X-Mobile-Subject'
+)
+
+
+def _cors_config():
     try:
         raw = (config_manager.get_section('WebAdmin') or {}).get('cors_origins', '')
     except Exception:
         raw = ''
+    raw_text = ','.join(str(x).strip() for x in raw if str(x).strip()) if isinstance(raw, (list, tuple, set)) else str(raw or '').strip()
     if isinstance(raw, (list, tuple, set)):
         allowed = [str(item).strip() for item in raw if str(item).strip()]
     else:
-        allowed = [item.strip() for item in str(raw).split(',') if item.strip()]
-    if origin and origin in allowed:
+        allowed = [item.strip() for item in raw_text.split(',') if item.strip()]
+    return raw_text, allowed
+
+
+def _origin_allowed_for_csrf(origin: str) -> bool:
+    from urllib.parse import urlparse
+    netloc = urlparse(origin).netloc.lower()
+    if not netloc:
+        return False
+    if netloc == request.host.lower():
+        return True
+    _raw_text, allowed = _cors_config()
+    # 注意：'*' 绝不作为 CSRF 可信 Origin（即使 CORS 允许 '*' 读取公开响应，也不允许跨站携带 Cookie 写操作）
+    if '*' not in allowed and origin in allowed:
+        return True
+    if request.path.startswith('/api/') and origin in _MOBILE_CORS_ORIGINS:
+        return True
+    return False
+
+
+def _apply_cors_policy(response):
+    """统一 CORS 与安全响应头：'*' 不带凭据；白名单回显凭据并保留全部自定义头。"""
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
+    response.headers.setdefault('Content-Security-Policy', "frame-ancestors 'self'")
+    response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+
+    origin = request.headers.get('Origin', '').strip()
+    if not origin:
+        return response
+    raw_text, allowed = _cors_config()
+    if raw_text == '*':
+        response.headers['Access-Control-Allow-Origin'] = '*'
+        response.headers.pop('Access-Control-Allow-Credentials', None)
+        response.headers['Access-Control-Allow-Methods'] = _CORS_METHODS
+        response.headers['Access-Control-Allow-Headers'] = _CORS_ALLOW_HEADERS
+        return response
+    if origin in allowed or (origin in _MOBILE_CORS_ORIGINS and request.path.startswith('/api/')):
         response.headers['Access-Control-Allow-Origin'] = origin
-        response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, PATCH, DELETE, OPTIONS'
-        response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Sync-Timestamp, X-Sync-Signature'
-        response.headers['Vary'] = 'Origin'
+        response.headers['Access-Control-Allow-Credentials'] = 'true'
+        response.headers['Access-Control-Allow-Methods'] = _CORS_METHODS
+        response.headers['Access-Control-Allow-Headers'] = _CORS_ALLOW_HEADERS
+        prev_vary = response.headers.get('Vary', '')
+        if 'Origin' not in prev_vary:
+            response.headers['Vary'] = (prev_vary + ', Origin') if prev_vary else 'Origin'
     return response
+
+
+@app.after_request
+def apply_cors(response):
+    """统一按 CORS 策略与安全响应头处理响应。"""
+    return _apply_cors_policy(response)
 
 # --- Auth Setup ---
 def hash_password(password, salt):
@@ -537,31 +595,91 @@ def verify_password(password: str, stored: str, legacy_salt: str = '') -> bool:
     return hmac.compare_digest(hash_password(password, legacy_salt), stored)
 
 
-_LOGIN_ATTEMPTS: dict[str, list] = {}
+_LOGIN_ATTEMPTS: dict[str, dict] = {}
+_LOGIN_LOCK = threading.Lock()
+_LOGIN_WINDOW_SEC = 900.0
+_LOGIN_MAX_FAILURES = 5
+_LOGIN_ATTEMPTS_MAX = 5000
+_LOOPBACK_FAIL_WINDOW = 60.0
+_LOOPBACK_GLOBAL_MAX = 30
+_LOOPBACK_FAIL_TS: 'deque' = deque()
 
 
-def _login_rate_limited(ip: str) -> bool:
-    record = _LOGIN_ATTEMPTS.get(ip)
-    if not record:
-        return False
-    count, blocked_until = record
-    if blocked_until and time.time() < blocked_until:
-        return True
-    if blocked_until and time.time() >= blocked_until:
-        _LOGIN_ATTEMPTS.pop(ip, None)
-    return False
+def _is_loopback_ip(ip: str) -> bool:
+    return ip in ('127.0.0.1', '::1', 'localhost', '::ffff:127.0.0.1')
 
 
-def _record_failed_login(ip: str) -> None:
-    count, blocked_until = _LOGIN_ATTEMPTS.get(ip, (0, 0))
-    count += 1
-    if count >= 5:
-        blocked_until = time.time() + 900
-    _LOGIN_ATTEMPTS[ip] = [count, blocked_until]
+def _is_loopback_key(key: str) -> bool:
+    return key.startswith('loopback:') or _is_loopback_ip(str(key))
 
 
-def _clear_login_attempts(ip: str) -> None:
-    _LOGIN_ATTEMPTS.pop(ip, None)
+def _login_bucket_key(ip: str) -> str:
+    """回环 IP（如 HTTPS TCP 代理后所有来源都是 127.0.0.1）按浏览器会话分桶，避免一人失误全员连坐。"""
+    ip = str(ip or 'unknown')
+    if not _is_loopback_ip(ip):
+        return ip
+    try:
+        bid = session.get('_login_bucket')
+        if not bid:
+            bid = secrets.token_hex(12)
+            session['_login_bucket'] = bid
+            session.modified = True
+        return f'loopback:{ip}|{bid}'
+    except RuntimeError:
+        return f'loopback:{ip}'
+
+
+def _prune_loopback_window(now: float) -> None:
+    while _LOOPBACK_FAIL_TS and now - _LOOPBACK_FAIL_TS[0] > _LOOPBACK_FAIL_WINDOW:
+        _LOOPBACK_FAIL_TS.popleft()
+
+
+def _login_rate_limited(key: str) -> bool:
+    now = time.time()
+    with _LOGIN_LOCK:
+        if _is_loopback_key(key):
+            _prune_loopback_window(now)
+            if len(_LOOPBACK_FAIL_TS) >= _LOOPBACK_GLOBAL_MAX:
+                return True
+        record = _LOGIN_ATTEMPTS.get(key)
+        if not record:
+            return False
+        if now - record.get('updated', now) > _LOGIN_WINDOW_SEC:
+            _LOGIN_ATTEMPTS.pop(key, None)
+            return False
+        return bool(record.get('blocked_until', 0) and now < record['blocked_until'])
+
+
+def _record_failed_login(key: str) -> None:
+    now = time.time()
+    cap = max(10, int(_LOGIN_ATTEMPTS_MAX))
+    with _LOGIN_LOCK:
+        if _is_loopback_key(key):
+            _prune_loopback_window(now)
+            _LOOPBACK_FAIL_TS.append(now)
+            while len(_LOOPBACK_FAIL_TS) > 1000:
+                _LOOPBACK_FAIL_TS.popleft()
+        for k, rec in list(_LOGIN_ATTEMPTS.items()):
+            if now - rec.get('updated', 0) > _LOGIN_WINDOW_SEC:
+                _LOGIN_ATTEMPTS.pop(k, None)
+        if len(_LOGIN_ATTEMPTS) >= cap and key not in _LOGIN_ATTEMPTS:
+            # 优先淘汰未封禁的最旧条目，再按最旧 updated 淘汰，保证字典有界
+            victims = sorted(
+                _LOGIN_ATTEMPTS.items(),
+                key=lambda kv: (kv[1].get('blocked_until', 0) > now, kv[1].get('updated', 0)),
+            )
+            for k, _ in victims[:max(1, len(_LOGIN_ATTEMPTS) - cap + 1)]:
+                _LOGIN_ATTEMPTS.pop(k, None)
+        rec = _LOGIN_ATTEMPTS.get(key) or {'count': 0, 'blocked_until': 0.0, 'updated': now}
+        count = int(rec.get('count', 0)) + 1
+        blocked_until = (now + _LOGIN_WINDOW_SEC if count >= _LOGIN_MAX_FAILURES
+                         else float(rec.get('blocked_until', 0) or 0))
+        _LOGIN_ATTEMPTS[key] = {'count': count, 'blocked_until': blocked_until, 'updated': now}
+
+
+def _clear_login_attempts(key: str) -> None:
+    with _LOGIN_LOCK:
+        _LOGIN_ATTEMPTS.pop(key, None)
 
 def setup_auth():
     """Setup Admin Auth"""
@@ -644,7 +762,7 @@ def check_auth():
         return None
 
     # Allow API endpoints to bypass session auth (they should use tokens if needed, but for now we open them for client sync)
-    allowed_endpoints = ['login', 'static', 'favicon_ico', 'face_image', 'sync_config', 'api_face_sync_push', 'api_face_sync_meta', 'api_face_sync_one', 'api_face_sync_all', 'api_face_delete', 'sync_now', 'mobile_app', 'health', 'api_sync_events', 'api_sync_stats', 'api_sync_conflicts', 'api_sync_commands', 'api_sync_command_ack']
+    allowed_endpoints = ['login', 'static', 'favicon_ico', 'sync_config', 'api_face_sync_push', 'api_face_sync_meta', 'api_face_sync_one', 'api_face_sync_all', 'api_face_delete', 'mobile_app', 'health', 'api_sync_events', 'api_sync_conflicts', 'api_sync_commands', 'api_sync_command_ack']
     
     # We must explicitly allow the delete method, since the endpoint name might be generated differently
     if request.path.startswith('/api/face/') and request.method == 'DELETE':
@@ -667,8 +785,17 @@ def check_auth():
             session['user'] = 'admin'
             session['last_active'] = time.time()
 
-    # 多模态 API / 手机端 API：Blueprint 内部用 Bearer token 或 session 双向鉴权
+    # 多模态 API / 手机端 API：Blueprint 内部用 Bearer token 或 session 双向鉴权；
+    # 但若凭的是 Cookie 会话，同样必须执行空闲超时检查，不能绕过 10 分钟超时。
     if request.path.startswith('/api/biometrics/') or request.path.startswith('/api/mobile/'):
+        if session.get('logged_in'):
+            now = time.time()
+            last = session.get('last_active')
+            timeout = config_manager.get_session_timeout() * 60
+            if last is not None and timeout > 0 and now - last > timeout:
+                session.clear()
+                return None
+            session['last_active'] = now
         return None
 
     # 边缘机位 API：由 edge_camera 蓝图自己做 HMAC / token 校验。
@@ -695,31 +822,30 @@ def check_auth():
             session['last_active'] = now
 
 
-@app.after_request
 def add_mobile_cors_headers(response):
-    """给移动端/PWA 的 API 请求补 CORS；Capacitor 的 origin 是 https://localhost。"""
-    if not request.path.startswith('/api/'):
-        return response
+    """兼容外部引用保留该函数名；CORS 统一由 apply_cors -> _apply_cors_policy 执行。"""
+    return _apply_cors_policy(response)
+
+
+@app.before_request
+def csrf_protect():
+    """Cookie 会话防跨站写：拦截 Sec-Fetch-Site: cross-site 与不可信 Origin。
+
+    携带 Authorization / X-Auth-Token / X-Sync-Signature 的请求豁免（非简单请求头无法被跨站
+    表单伪造，且接口自身已验 token/签名）；无 Origin 的 curl/脚本/测试客户端保持兼容。
+    """
+    if request.method not in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        return None
+    if (request.headers.get('Authorization', '').strip()
+            or request.headers.get('X-Auth-Token', '').strip()
+            or request.headers.get('X-Sync-Signature', '').strip()):
+        return None
+    if request.headers.get('Sec-Fetch-Site', '').strip().lower() == 'cross-site':
+        return jsonify({'message': '跨站请求已被 CSRF 策略拒绝'}), 403
     origin = request.headers.get('Origin', '').strip()
-    if not origin:
-        return response
-    configured = ''
-    try:
-        configured = str((config_manager.get_section('WebAdmin') or {}).get('cors_origins') or '')
-    except Exception:
-        pass
-    allowed = [o.strip() for o in configured.split(',') if o.strip()]
-    defaults = {'https://localhost', 'capacitor://localhost', 'http://localhost',
-                'https://127.0.0.1', 'http://127.0.0.1'}
-    if configured.strip() == '*' or origin in defaults or origin in allowed:
-        response.headers['Access-Control-Allow-Origin'] = origin
-        response.headers['Access-Control-Allow-Credentials'] = 'true'
-        response.headers['Access-Control-Allow-Headers'] = (
-            'Authorization, Content-Type, X-Auth-Token, X-Mobile-Subject')
-        response.headers['Access-Control-Allow-Methods'] = (
-            'GET, POST, PUT, PATCH, DELETE, OPTIONS')
-        response.headers['Vary'] = 'Origin'
-    return response
+    if origin and origin != 'null' and not _origin_allowed_for_csrf(origin):
+        return jsonify({'message': '请求 Origin 不受信任'}), 403
+    return None
 
 def _legacy_admin_modalities(name: str) -> List[str]:
     """旧数据兜底：没有 admin_roles.json 时，从人脸记录 metadata 推断登录钥匙。"""
@@ -817,9 +943,11 @@ def login():
     """Login Page"""
     if request.method == 'POST':
         ip = request.remote_addr or 'unknown'
-        if _login_rate_limited(ip):
+        rate_key = _login_bucket_key(ip)
+        if _login_rate_limited(rate_key):
             flash('登录失败次数过多，请 15 分钟后再试', 'error')
-            return redirect(url_for('login'))
+            return render_template('login.html', login_modalities=_available_admin_login_modalities(),
+                                   bio_modalities=_admin_bio_modalities()), 429
         login_type = request.form.get('login_type')
 
         if login_type == 'password':
@@ -828,7 +956,7 @@ def login():
             salt = app.config.get('ADMIN_SALT')
 
             if verify_password(password, stored_hash, salt):
-                _clear_login_attempts(ip)
+                _clear_login_attempts(rate_key)
                 session.permanent = True
                 session['logged_in'] = True
                 session['user'] = 'admin'
@@ -840,7 +968,6 @@ def login():
                 
                 return redirect(url_for('index'))
             else:
-                _record_failed_login(ip)
                 # Log failed login
                 db_manager.add_admin_log('unknown', 'login_failed', 'web_admin', 'Password login failed', 'medium')
                 flash('密码错误', 'error')
@@ -880,7 +1007,7 @@ def login():
                                 if match_name and similarity > 0.6:
                                     role = _admin_role_for_login(match_name)
                                     if role and 'face' in (role.get('login_modalities') or []):
-                                        _clear_login_attempts(ip)
+                                        _clear_login_attempts(rate_key)
                                         return _complete_feature_login(match_name, 'face')
                                     db_manager.add_admin_log(match_name, 'login_failed', 'web_admin',
                                                              'Face login failed: not allowed', 'medium')
@@ -909,6 +1036,7 @@ def login():
                         wav = _read_wav(raw)
                         if wav is None:
                             flash('无法解析录音，请重新录制 WAV', 'error')
+                            _record_failed_login(rate_key)
                             return redirect(url_for('login'))
                         sample = BioSample.audio(*wav)
                         result = match_login_modality(config_manager, BASE_DIR, login_type,
@@ -923,7 +1051,7 @@ def login():
                         )
                     role = _admin_role_for_login(result.subject) if result.passed else None
                     if result.passed and role and login_type in (role.get('login_modalities') or []):
-                        _clear_login_attempts(ip)
+                        _clear_login_attempts(rate_key)
                         return _complete_feature_login(result.subject, login_type)
                     db_manager.add_admin_log(result.subject or 'unknown', 'login_failed', 'web_admin',
                                              f'{login_type} login failed: score={result.score:.3f}', 'medium')
@@ -939,6 +1067,7 @@ def login():
                     logger.error(f"{login_type} login error: {e}")
 
         # If POST failed, redirect back to login (flashed messages will show)
+        _record_failed_login(rate_key)
         return redirect(url_for('login'))
 
     # GET request
@@ -1556,22 +1685,45 @@ def api_device_cameras(device_id):
                         'message': f'边缘端不可达或未启用机位服务：{exc}'}), 502
 
 
+_CAM_SNAPSHOT_CACHE: dict = {}
+_CAM_SNAPSHOT_LOCK = threading.Lock()
+_CAM_SNAPSHOT_TTL = 1.0  # 与边缘 0.8s 快照节奏对齐，吸收多标签页/手动刷新叠加
+
+
 @app.route('/api/device_camera_snapshot/<device_id>')
 def api_device_camera_snapshot(device_id):
-    """代理一张边缘快照（1–2 fps 轮询即可，不做流式转发）。"""
+    """代理一张边缘快照（串行轮询 1fps 左右，短 TTL 服务端合帧防止抓图风暴）。"""
     if 'user' not in session:
         return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
     import urllib.request
     import urllib.parse
     key = request.args.get('key', '')
+    ck = (device_id, key)
+    now = time.time()
+    with _CAM_SNAPSHOT_LOCK:
+        hit = _CAM_SNAPSHOT_CACHE.get(ck)
+        if hit and now - hit[0] < _CAM_SNAPSHOT_TTL:
+            response = Response(hit[1], status=200, mimetype='image/jpeg')
+            response.headers['Cache-Control'] = 'no-store, max-age=0'
+            response.headers['X-Snapshot-Cache'] = 'hit'
+            return response
     try:
         url = (_edge_base_url(device_id) + '/api/edge/cameras/snapshot?key='
                + urllib.parse.quote(key, safe=':'))
         req = urllib.request.Request(url, headers=_edge_headers())
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             payload = resp.read()
+        with _CAM_SNAPSHOT_LOCK:
+            for k_old, v_old in list(_CAM_SNAPSHOT_CACHE.items()):
+                if time.time() - v_old[0] > 10.0:
+                    _CAM_SNAPSHOT_CACHE.pop(k_old, None)
+            if len(_CAM_SNAPSHOT_CACHE) >= 64:
+                oldest_k = min(_CAM_SNAPSHOT_CACHE, key=lambda k: _CAM_SNAPSHOT_CACHE[k][0])
+                _CAM_SNAPSHOT_CACHE.pop(oldest_k, None)
+            _CAM_SNAPSHOT_CACHE[ck] = (time.time(), payload)
         response = Response(payload, status=200, mimetype='image/jpeg')
         response.headers['Cache-Control'] = 'no-store, max-age=0'
+        response.headers['X-Snapshot-Cache'] = 'miss'
         return response
     except Exception as exc:
         return jsonify({'ok': False, 'message': f'取画面失败：{exc}'}), 502
@@ -3269,7 +3421,12 @@ def _run_waitress(port: int) -> None:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(('0.0.0.0', port))
     sock.listen(1024)
-    server = create_server(app, sockets=[sock], threads=4)
+    try:
+        threads = int((config_manager.get_section('WebAdmin') or {}).get('threads') or 16)
+    except Exception:
+        threads = 16
+    threads = max(4, min(64, threads))
+    server = create_server(app, sockets=[sock], threads=threads)
     server.run()
 
 

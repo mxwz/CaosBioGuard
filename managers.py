@@ -9,6 +9,9 @@ import configparser
 import asyncio
 import concurrent.futures
 import sqlite3
+import sys
+from contextlib import contextmanager
+from safe_serialization import safe_pickle_load
 from datetime import datetime
 import threading
 import uuid
@@ -79,32 +82,56 @@ def detect_lan_ip() -> str:
         pass
     return ''
 
+_LOG_NOISY_LOGGER_PREFIXES = ('werkzeug', 'urllib3', 'http.client', 'asyncio', 'PIL')
+
+
 class DatabaseLogHandler(logging.Handler):
-    """Custom logging handler to write logs to database"""
+    """写日志到 system_logs；过滤访问/连接池 INFO 噪声并用线程本地状态防重入。"""
     def __init__(self, db_manager):
         super().__init__()
         self.db_manager = db_manager
+        self._tls = threading.local()
 
     def emit(self, record):
+        if record.levelno < logging.WARNING and any(
+                record.name.startswith(p) for p in _LOG_NOISY_LOGGER_PREFIXES):
+            return
+        if getattr(self._tls, 'busy', False):
+            return
+        self._tls.busy = True
         try:
-            # Format message
             msg = self.format(record)
-            
-            # Avoid recursion: don't log if the message comes from within db_manager's logging
-            # This is tricky.
-            # We should probably filter out logs from 'managers' if they are about DB operations?
-            # Or just catch exceptions in add_system_log and not log them?
-            
-            # Use module name as module
-            module = record.name
-            
             self.db_manager.add_system_log(
                 level=record.levelname,
                 message=msg,
-                module=module
+                module=record.name,
             )
         except Exception:
-            self.handleError(record)
+            try:
+                self.handleError(record)
+            except Exception:
+                pass
+        finally:
+            self._tls.busy = False
+
+
+_DB_LOG_ERR_LOCK = threading.Lock()
+_DB_LOG_ERR_LAST = 0.0
+
+
+def _report_db_log_error(label: str, exc: Exception) -> None:
+    """日志写库失败时旁路写 stderr（5s 限频），绝不回灌 logger 触发 DatabaseLogHandler 自激。"""
+    global _DB_LOG_ERR_LAST
+    now = time.monotonic()
+    with _DB_LOG_ERR_LOCK:
+        if now - _DB_LOG_ERR_LAST < 5.0:
+            return
+        _DB_LOG_ERR_LAST = now
+    try:
+        sys.stderr.write(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] {label} write failed: {exc}\n')
+        sys.stderr.flush()
+    except Exception:
+        pass
 
 def mkdir_if_not_exists(path):
     if not os.path.exists(path):
@@ -118,9 +145,6 @@ class ConfigManager:
             from config_paths import cloud_config_path, ensure_runtime_configs
             ensure_runtime_configs()
             config_path = str(cloud_config_path())
-        env_config_path = os.environ.get('CAOS_CONFIG_PATH', '').strip()
-        if env_config_path:
-            config_path = env_config_path
         self.config_path = os.path.join(base_dir, config_path)
         self.config = configparser.ConfigParser()
         if not os.path.exists(self.config_path):
@@ -513,7 +537,10 @@ def send_signed_request(method: str, url: str, cm, **kwargs):
         ).hexdigest()
         prepared.headers['X-Sync-Timestamp'] = timestamp
         prepared.headers['X-Sync-Signature'] = signature
-    return session.send(prepared, timeout=timeout)
+    try:
+        return session.send(prepared, timeout=timeout)
+    finally:
+        session.close()
 
 
 
@@ -679,23 +706,27 @@ class LocalFaceStore(FaceStore):
         if not faces and os.path.exists(self.database_path):
             try:
                 with open(self.database_path, "rb") as f:
-                    old_faces = pickle.load(f)
+                    old_faces = safe_pickle_load(f)
                 conn = sqlite3.connect(self.sqlite_path)
-                cursor = conn.cursor()
-                for name, emb in old_faces.items():
-                    encrypted_emb = self._encrypt(emb)
-                    cursor.execute(
-                        "INSERT OR REPLACE INTO faces (user_name, embedding, groups, list_type, metadata, device_id, sync_status) VALUES (?, ?, ?, ?, ?, ?, 'synced')",
-                        (name, encrypted_emb, 'all', 'white', '{}', 'admin')
-                    )
-                    faces[name] = [{
-                        'embedding': emb,
-                        'groups': 'all',
-                        'list_type': 'white',
-                        'metadata': {},
-                        'device_id': 'admin'
-                    }]
-                conn.commit()
+                try:
+                    conn = sqlite3.connect(self.sqlite_path)
+                    cursor = conn.cursor()
+                    for name, emb in old_faces.items():
+                        encrypted_emb = self._encrypt(emb)
+                        cursor.execute(
+                            "INSERT OR REPLACE INTO faces (user_name, embedding, groups, list_type, metadata, device_id, sync_status) VALUES (?, ?, ?, ?, ?, ?, 'synced')",
+                            (name, encrypted_emb, 'all', 'white', '{}', 'admin')
+                        )
+                        faces[name] = [{
+                            'embedding': emb,
+                            'groups': 'all',
+                            'list_type': 'white',
+                            'metadata': {},
+                            'device_id': 'admin'
+                        }]
+                    conn.commit()
+                finally:
+                    conn.close()
                 conn.close()
                 logger.info("Migrated faces from pickle to SQLite")
             except Exception as e:
@@ -1233,6 +1264,7 @@ class DatabaseManagerBase:
         self._mysql_initializing = False
 
         # Initialize SQLite database
+        os.makedirs(os.path.dirname(os.path.abspath(self.sqlite_path)), exist_ok=True)
         self.init_sqlite_db()
 
         # 只有真正使用云端人脸库时才初始化 MySQL；单机/边缘本地模式不碰 MySQL
@@ -1264,9 +1296,26 @@ class DatabaseManagerBase:
         except Exception:
             return False
 
+    @contextmanager
+    def _db_conn(self, path=None, **kwargs):
+        """SQLite 连接上下文：退出时按原语义 commit/rollback，并在 finally 中 close 释放句柄。"""
+        kwargs.setdefault('timeout', 10.0)
+        conn = sqlite3.connect(path or self.sqlite_path, **kwargs)
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def init_sqlite_db(self):
         """Initialize SQLite database tables and add new columns if missing"""
         conn = sqlite3.connect(self.sqlite_path)
+        # 开启 WAL 降低读写互斥；不支持 WAL 的环境回退默认日志模式，不阻断启动
+        try:
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('PRAGMA busy_timeout=5000')
+        except Exception:
+            pass
         cursor = conn.cursor()
         
         # Helper to add column if not exists
@@ -1539,6 +1588,20 @@ class DatabaseManagerBase:
         )
         ''')
 
+        # 同步 pending 增量拉取与时间排序索引（此前 0 索引导致每次同步全表扫描）
+        for idx_sql in (
+            'CREATE INDEX IF NOT EXISTS idx_attendance_sync ON attendance_records(sync_status, id)',
+            'CREATE INDEX IF NOT EXISTS idx_access_sync ON access_records(sync_status, id)',
+            'CREATE INDEX IF NOT EXISTS idx_system_logs_sync ON system_logs(sync_status, id)',
+            'CREATE INDEX IF NOT EXISTS idx_admin_logs_sync ON admin_logs(sync_status, id)',
+            'CREATE INDEX IF NOT EXISTS idx_system_logs_ts ON system_logs(timestamp)',
+            'CREATE INDEX IF NOT EXISTS idx_attendance_ts ON attendance_records(timestamp)',
+        ):
+            try:
+                cursor.execute(idx_sql)
+            except Exception:
+                pass
+
         conn.commit()
         conn.close()
 
@@ -1555,7 +1618,7 @@ class DatabaseManagerBase:
 
     def get_device_info(self):
         """Get device information (id, machine_code, registered_at)"""
-        with sqlite3.connect(self.sqlite_path) as conn:
+        with self._db_conn() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT device_id, machine_code, registered_at FROM device_info LIMIT 1")
             row = cursor.fetchone()
@@ -2668,70 +2731,95 @@ install_path: ""
         sqlite_cursor = sqlite_conn.cursor()
         
         try:
-            # Sync Attendance
-            sqlite_cursor.execute("SELECT id, user_name, timestamp, status, remarks, device_id FROM attendance_records WHERE sync_status='pending'")
-            rows = sqlite_cursor.fetchall()
-            if rows:
-                with mysql_conn.cursor() as cursor:
-                    for row in rows:
-                        sql = "INSERT IGNORE INTO attendance_records (user_name, timestamp, status, remark, device_id) VALUES (%s, %s, %s, %s, %s)"
-                        cursor.execute(sql, (row[1], row[2], row[3], row[4], row[5]))
-                    mysql_conn.commit()
+            try:
+                batch_size = int((self.config_manager.get_section('Sync') or {}).get('batch_size') or 500)
+            except Exception:
+                batch_size = 500
+            batch_size = max(10, min(5000, batch_size))
+            # 单次同步每表最多排空的批数（默认 20 批）：单批大小仍受 batch_size 约束，
+            # 防止瞬时大积压拖垮多个同步周期，同时避免单次调用无限循环。
+            try:
+                max_batches = int((self.config_manager.get_section('Sync') or {}).get('max_batches_per_run') or 20)
+            except Exception:
+                max_batches = 20
+            max_batches = max(1, min(100, max_batches))
+
+            for _batch in range(max_batches):
+                # Sync Attendance
+                sqlite_cursor.execute(f"SELECT id, user_name, timestamp, status, remarks, device_id FROM attendance_records WHERE sync_status='pending' ORDER BY id ASC LIMIT {batch_size}")
+                rows = sqlite_cursor.fetchall()
+                if not rows:
+                    break
+                if rows:
+                    with mysql_conn.cursor() as cursor:
+                        for row in rows:
+                            sql = "INSERT IGNORE INTO attendance_records (user_name, timestamp, status, remark, device_id) VALUES (%s, %s, %s, %s, %s)"
+                            cursor.execute(sql, (row[1], row[2], row[3], row[4], row[5]))
+                        mysql_conn.commit()
                 
-                # Update status in SQLite
-                ids = [row[0] for row in rows]
-                sqlite_cursor.execute(f"UPDATE attendance_records SET sync_status='synced', sync_timestamp=? WHERE id IN ({','.join(['?']*len(ids))})",
-                                      (datetime.now(), *ids))
-                sqlite_conn.commit()
-                logger.info(f"Synced {len(rows)} attendance records")
+                    # Update status in SQLite
+                    ids = [row[0] for row in rows]
+                    sqlite_cursor.execute(f"UPDATE attendance_records SET sync_status='synced', sync_timestamp=? WHERE id IN ({','.join(['?']*len(ids))})",
+                                          (datetime.now(), *ids))
+                    sqlite_conn.commit()
+                    logger.info(f"Synced {len(rows)} attendance records")
 
-            # Sync Access
-            sqlite_cursor.execute("SELECT id, user_name, timestamp, direction, status, remarks, device_id FROM access_records WHERE sync_status='pending'")
-            rows = sqlite_cursor.fetchall()
-            if rows:
-                with mysql_conn.cursor() as cursor:
-                    for row in rows:
-                        sql = "INSERT IGNORE INTO access_records (user_name, timestamp, direction, status, remark, device_id) VALUES (%s, %s, %s, %s, %s, %s)"
-                        cursor.execute(sql, (row[1], row[2], row[3], row[4], row[5], row[6]))
-                    mysql_conn.commit()
+            for _batch in range(max_batches):
+                # Sync Access
+                sqlite_cursor.execute(f"SELECT id, user_name, timestamp, direction, status, remarks, device_id FROM access_records WHERE sync_status='pending' ORDER BY id ASC LIMIT {batch_size}")
+                rows = sqlite_cursor.fetchall()
+                if not rows:
+                    break
+                if rows:
+                    with mysql_conn.cursor() as cursor:
+                        for row in rows:
+                            sql = "INSERT IGNORE INTO access_records (user_name, timestamp, direction, status, remark, device_id) VALUES (%s, %s, %s, %s, %s, %s)"
+                            cursor.execute(sql, (row[1], row[2], row[3], row[4], row[5], row[6]))
+                        mysql_conn.commit()
                 
-                ids = [row[0] for row in rows]
-                sqlite_cursor.execute(f"UPDATE access_records SET sync_status='synced', sync_timestamp=? WHERE id IN ({','.join(['?']*len(ids))})",
-                                      (datetime.now(), *ids))
-                sqlite_conn.commit()
-                logger.info(f"Synced {len(rows)} access records")
+                    ids = [row[0] for row in rows]
+                    sqlite_cursor.execute(f"UPDATE access_records SET sync_status='synced', sync_timestamp=? WHERE id IN ({','.join(['?']*len(ids))})",
+                                          (datetime.now(), *ids))
+                    sqlite_conn.commit()
+                    logger.info(f"Synced {len(rows)} access records")
 
-            # Sync Logs
-            sqlite_cursor.execute("SELECT id, level, message, timestamp, module, device_id FROM system_logs WHERE sync_status='pending'")
-            rows = sqlite_cursor.fetchall()
-            if rows:
-                with mysql_conn.cursor() as cursor:
-                    for row in rows:
-                        sql = "INSERT INTO system_logs (level, message, timestamp, module, device_id) VALUES (%s, %s, %s, %s, %s)"
-                        cursor.execute(sql, (row[1], row[2], row[3], row[4], row[5]))
-                    mysql_conn.commit()
+            for _batch in range(max_batches):
+                # Sync Logs
+                sqlite_cursor.execute(f"SELECT id, level, message, timestamp, module, device_id FROM system_logs WHERE sync_status='pending' ORDER BY id ASC LIMIT {batch_size}")
+                rows = sqlite_cursor.fetchall()
+                if not rows:
+                    break
+                if rows:
+                    with mysql_conn.cursor() as cursor:
+                        for row in rows:
+                            sql = "INSERT INTO system_logs (level, message, timestamp, module, device_id) VALUES (%s, %s, %s, %s, %s)"
+                            cursor.execute(sql, (row[1], row[2], row[3], row[4], row[5]))
+                        mysql_conn.commit()
                 
-                ids = [row[0] for row in rows]
-                sqlite_cursor.execute(f"UPDATE system_logs SET sync_status='synced', sync_timestamp=? WHERE id IN ({','.join(['?']*len(ids))})",
-                                      (datetime.now(), *ids))
-                sqlite_conn.commit()
-                logger.info(f"Synced {len(rows)} system logs")
+                    ids = [row[0] for row in rows]
+                    sqlite_cursor.execute(f"UPDATE system_logs SET sync_status='synced', sync_timestamp=? WHERE id IN ({','.join(['?']*len(ids))})",
+                                          (datetime.now(), *ids))
+                    sqlite_conn.commit()
+                    logger.info(f"Synced {len(rows)} system logs")
 
-            # Sync Admin Logs
-            sqlite_cursor.execute("SELECT id, admin_name, action, target, details, sensitivity, timestamp, device_id FROM admin_logs WHERE sync_status='pending'")
-            rows = sqlite_cursor.fetchall()
-            if rows:
-                with mysql_conn.cursor() as cursor:
-                    for row in rows:
-                        sql = "INSERT INTO admin_logs (admin_name, action, target, details, sensitivity, timestamp, device_id) VALUES (%s, %s, %s, %s, %s, %s, %s)"
-                        cursor.execute(sql, (row[1], row[2], row[3], row[4], row[5], row[6], row[7]))
-                    mysql_conn.commit()
+            for _batch in range(max_batches):
+                # Sync Admin Logs
+                sqlite_cursor.execute(f"SELECT id, admin_name, action, target, details, sensitivity, timestamp, device_id FROM admin_logs WHERE sync_status='pending' ORDER BY id ASC LIMIT {batch_size}")
+                rows = sqlite_cursor.fetchall()
+                if not rows:
+                    break
+                if rows:
+                    with mysql_conn.cursor() as cursor:
+                        for row in rows:
+                            sql = "INSERT INTO admin_logs (admin_name, action, target, details, sensitivity, timestamp, device_id) VALUES (%s, %s, %s, %s, %s, %s, %s)"
+                            cursor.execute(sql, (row[1], row[2], row[3], row[4], row[5], row[6], row[7]))
+                        mysql_conn.commit()
 
-                ids = [row[0] for row in rows]
-                sqlite_cursor.execute(f"UPDATE admin_logs SET sync_status='synced', sync_timestamp=? WHERE id IN ({','.join(['?']*len(ids))})",
-                                      (datetime.now(), *ids))
-                sqlite_conn.commit()
-                logger.info(f"Synced {len(rows)} admin logs")
+                    ids = [row[0] for row in rows]
+                    sqlite_cursor.execute(f"UPDATE admin_logs SET sync_status='synced', sync_timestamp=? WHERE id IN ({','.join(['?']*len(ids))})",
+                                          (datetime.now(), *ids))
+                    sqlite_conn.commit()
+                    logger.info(f"Synced {len(rows)} admin logs")
 
             # Sync Device Config
             client_mode = self.config_manager.get_mode()
@@ -2770,13 +2858,8 @@ install_path: ""
                         del_name, del_device_id = row
                         url = f"{web_config.get('protocol', 'http')}://{web_config['host']}:{web_config['port']}/api/face/{del_name}?device_id={del_device_id}"
                         try:
-                            # Add auth headers if token exists
-                            headers = {}
-                            if web_config.get('token'):
-                                headers['Authorization'] = f"Bearer {web_config['token']}"
-                                
                             logger.info(f"Syncing deletion for {del_name} ({del_device_id}) to {url}")
-                            resp = requests.delete(url, headers=headers, timeout=10)
+                            resp = send_signed_request('DELETE', url, self.config_manager, timeout=10)
                             if resp.status_code == 200 or resp.status_code == 404:
                                 # Successfully deleted on remote or already gone
                                 # Now we can safely physically delete it from local SQLite
@@ -2860,6 +2943,11 @@ install_path: ""
             mysql_conn.commit()
 
         except Exception as e:
+            for _c in (mysql_conn, sqlite_conn):
+                try:
+                    _c.rollback()
+                except Exception:
+                    pass
             logger.error(f"Sync failed: {e}")
         finally:
             sqlite_conn.close()
@@ -2971,23 +3059,26 @@ install_path: ""
             return False
 
     def add_system_log(self, level, message, module="System", device_id=None, sync_status='pending'):
-        # Skip if called from log handler to avoid recursion
-        # But we need to distinguish direct calls vs log handler calls
-        # Let's trust the handler logic above.
-        
+        conn = None
         try:
             conn = sqlite3.connect(self.sqlite_path)
             cursor = conn.cursor()
             cursor.execute("INSERT INTO system_logs (level, message, module, device_id, sync_status) VALUES (?, ?, ?, ?, ?)",
                            (level, message, module, device_id or self.device_id, sync_status))
             conn.commit()
-            conn.close()
             return True
         except Exception as e:
-            logger.error(f"Failed to add system log: {e}")
+            _report_db_log_error('system_log', e)
             return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def add_admin_log(self, admin_name, action, target, details="", sensitivity="normal", device_id=None):
+        conn = None
         try:
             timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             conn = sqlite3.connect(self.sqlite_path)
@@ -2995,16 +3086,24 @@ install_path: ""
             cursor.execute("INSERT INTO admin_logs (admin_name, action, target, details, sensitivity, timestamp, device_id, sync_status) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')",
                            (admin_name, action, target, details, sensitivity, timestamp, device_id or self.device_id))
             conn.commit()
-            conn.close()
-            
-            # Check for real-time sync
+        except Exception as e:
+            _report_db_log_error('admin_log', e)
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        # Check for real-time sync（在 SQLite 连接释放后执行，避免嵌套句柄占用）
+        try:
             if self.config_manager.get_sync_interval() == 0:
                 self.sync_data_now()
-                
-            return True
         except Exception as e:
-            logger.error(f"Failed to add admin log: {e}")
-            return False
+            logger.error(f"Immediate sync after admin log failed: {e}")
+
+        return True
 
     @staticmethod
     def _decode_report_categories(value):
@@ -3669,7 +3768,7 @@ install_path: ""
         if not admins and os.path.exists(admin_pkl):
              try:
                 with open(admin_pkl, "rb") as f:
-                    old_admins = pickle.load(f)
+                    old_admins = safe_pickle_load(f)
                 for name in old_admins:
                     self.set_admin_db(name)
                     admins.add(name)

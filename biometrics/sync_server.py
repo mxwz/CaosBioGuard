@@ -17,6 +17,7 @@ import json
 import os
 import secrets
 import sqlite3
+from contextlib import contextmanager
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -129,8 +130,9 @@ class SyncInbox:
     """接收端存储；线程安全，WAL 模式，读多写少。"""
 
     def __init__(self, db_path: str):
-        self.db_path = db_path
-        os.makedirs(os.path.dirname(os.path.abspath(db_path)) or '.', exist_ok=True)
+        from .paths import resolve_store_db_path
+        self.db_path = resolve_store_db_path(db_path)
+        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)) or '.', exist_ok=True)
         self._lock = threading.RLock()
         # 事件投影回调：accept 成功后把事件写进业务表（记录/设备在线状态）。
         # 由 web_admin/app.py 在 db_manager 就绪后注入，签名 (device_id, event_type, payload, created_at)。
@@ -138,11 +140,16 @@ class SyncInbox:
         with self._conn() as conn:
             conn.executescript(_SCHEMA)
 
+    @contextmanager
     def _conn(self):
         conn = sqlite3.connect(self.db_path, timeout=15)
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA journal_mode=WAL')
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def accept(self, device_id: str, events: List[Dict[str, Any]]) -> Dict[str, List[str]]:
         accepted: List[str] = []
@@ -387,6 +394,9 @@ def init_sync_receiver(app, config_manager, db_path: str,
 
     @app.route('/api/sync/stats')
     def api_sync_stats():
+        from flask import session
+        if not session.get('logged_in') and 'user' not in session:
+            return jsonify({'message': 'Unauthorized'}), 401
         return jsonify(store.stats())
 
     @app.route('/api/sync/conflicts', methods=['GET', 'POST'])

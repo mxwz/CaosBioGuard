@@ -1421,7 +1421,7 @@ document.querySelectorAll('.feature-detail').forEach(btn => btn.addEventListener
     if (!row) { body.innerHTML = '<div class="text-muted">没有找到该主体</div>'; return; }
     const modalities = (row.modalities || []).map(m => {
         const deviceText = (m.devices && m.devices.length ? m.devices : [m.device_id || '—']).join('、');
-        return `<tr><td>${SPEC_MAP[m.modality]?.label || m.modality}</td><td>${deviceText}</td>
+        return `<tr><td>${escHtml(SPEC_MAP[m.modality]?.label || m.modality)}</td><td>${escHtml(deviceText)}</td>
          <td>${m.quality == null ? '—' : Number(m.quality).toFixed(3)}</td></tr>`;
     }).join('');
     const roleText = row.is_super ? '内置管理员（唯一）' : (row.is_admin ? '云端管理员' : '普通人员');
@@ -1449,11 +1449,11 @@ document.querySelectorAll('.feature-detail').forEach(btn => btn.addEventListener
     }).join('') : '<span class="text-muted">—</span>';
     body.innerHTML = `<table class="table table-bordered mb-0">
         <tr><th style="width:30%">姓名</th><td>${escHtml(row.subject)}</td></tr>
-        <tr><th>所属设备</th><td>${(row.devices || []).join('、') || '—'}</td></tr>
-        <tr><th>分组</th><td>${row.groups === 'all' ? '全部' : row.groups}</td></tr>
+        <tr><th>所属设备</th><td>${escHtml((row.devices || []).join('、') || '—')}</td></tr>
+        <tr><th>分组</th><td>${escHtml(row.groups === 'all' ? '全部' : (row.groups || '—'))}</td></tr>
         <tr><th>名单类型</th><td>${row.list_type === 'black' ? '黑名单' : '白名单'}</td></tr>
         <tr><th>角色</th><td>${roleText}</td></tr>
-        <tr><th>后台登录钥匙</th><td>${keys}</td></tr>
+        <tr><th>后台登录钥匙</th><td>${escHtml(keys)}</td></tr>
     </table>
     <h6 class="mt-3">业务信息模板</h6>
     ${infoHtml}

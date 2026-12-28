@@ -273,8 +273,9 @@ class TerminalWindow(QMainWindow):
         self._cloud_timer = QTimer(self)
         self._cloud_timer.setInterval(60000)
         self._cloud_timer.timeout.connect(self._probe_cloud)
-        self._cloud_timer.start()
-        QTimer.singleShot(1200, self._probe_cloud)
+        if not self.preview:
+            self._cloud_timer.start()
+            QTimer.singleShot(1200, self._probe_cloud)
 
         # 现场自检钩子：CAOS_SELFTEST_EXIT_SEC=N 时 N 秒后走真实强制退出路径，
         # 用来在没有键盘/鼠标触屏的环境下验证“退出不卡死”。生产默认不设置即无影响。
@@ -1022,6 +1023,8 @@ class TerminalWindow(QMainWindow):
 
     def _probe_cloud(self) -> None:
         """云边灯：按 AdminConsole 的云端地址探测，区分未启用/不可达/未绑定/已连接。"""
+        if getattr(self, 'preview', False) or getattr(self, '_shutting_down', False):
+            return
         from sideUI.cloud_sync import CloudSyncClient
 
         client = CloudSyncClient(self.config)
@@ -1225,7 +1228,7 @@ class TerminalWindow(QMainWindow):
                 pass
             self._ipc_server = None
         if self._live_feed is not None:
-            self._live_feed.clear()
+            self._live_feed.close()
         for timer in (getattr(self, '_demo_fallback', None), getattr(self, '_demo_kick', None),
                       getattr(self, '_remote_cmd_timer', None),
                       getattr(self, '_stats_timer', None), getattr(self, '_fps_timer', None),

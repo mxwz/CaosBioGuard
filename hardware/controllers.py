@@ -27,8 +27,9 @@ class RelayController(abc.ABC):
     def close(self) -> None: ...
 
     def pulse(self, seconds: float) -> None:
-        self.open()
-        self._schedule_close(max(0.1, float(seconds)))
+        with self._lock:
+            self.open()
+            self._schedule_close(max(0.1, float(seconds)))
 
     @abc.abstractmethod
     def _schedule_close(self, seconds: float) -> None: ...
@@ -39,6 +40,7 @@ class SimulatedRelay(RelayController):
         self.name = name
         self._state = False
         self._timer: Optional[threading.Timer] = None
+        self._timer_seq = 0
         self._lock = threading.RLock()
 
     @property
@@ -50,6 +52,7 @@ class SimulatedRelay(RelayController):
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
+            self._timer_seq += 1
             self._state = True
 
     def close(self) -> None:
@@ -57,11 +60,22 @@ class SimulatedRelay(RelayController):
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
+            self._timer_seq += 1
             self._state = False
+
+    def _auto_close(self, seq: Optional[int] = None) -> None:
+        with self._lock:
+            if seq is not None and seq != self._timer_seq:
+                return
+            self.close()
 
     def _schedule_close(self, seconds: float) -> None:
         with self._lock:
-            timer = threading.Timer(seconds, self.close)
+            if self._timer is not None:
+                self._timer.cancel()
+            self._timer_seq += 1
+            timer = threading.Timer(float(seconds), self._auto_close,
+                                    args=(self._timer_seq,))
             timer.daemon = True
             self._timer = timer
             timer.start()
@@ -90,6 +104,7 @@ class SerialRelay(RelayController):
         self._serial = None
         self._state = False
         self._timer: Optional[threading.Timer] = None
+        self._timer_seq = 0
         self._lock = threading.RLock()
         self.on_relock_failure: Optional[Callable[['SerialRelay'], None]] = None
 
@@ -130,43 +145,61 @@ class SerialRelay(RelayController):
             raise RuntimeError(f'串口命令发送失败: {last_error}')
 
     def open(self) -> None:
-        self._send(self.open_command)
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
-        self._state = True
+        with self._lock:
+            self._send(self.open_command)
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            self._timer_seq += 1
+            self._state = True
 
     def close(self) -> None:
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
-        self._send(self.close_command)
-        self._state = False
-
-    def _auto_close(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            logger.exception('门禁自动重锁失败，门可能保持打开')
-            if callable(self.on_relock_failure):
-                self.on_relock_failure(self)
-
-    def _schedule_close(self, seconds: float) -> None:
-        timer = threading.Timer(seconds, self._auto_close)
-        timer.daemon = True
-        self._timer = timer
-        timer.start()
-
-    def shutdown(self) -> None:
         with self._lock:
             if self._timer is not None:
                 self._timer.cancel()
+                self._timer = None
+            self._timer_seq += 1
+            self._send(self.close_command)
+            self._state = False
+
+    def _auto_close(self, seq: Optional[int] = None) -> None:
+        with self._lock:
+            if seq is not None and seq != self._timer_seq:
+                return
+            try:
+                self.close()
+            except Exception:
+                logger.exception('门禁自动重锁失败，门可能保持打开')
+                if callable(self.on_relock_failure):
+                    self.on_relock_failure(self)
+
+    def _schedule_close(self, seconds: float) -> None:
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+            self._timer_seq += 1
+            timer = threading.Timer(max(0.05, float(seconds)), self._auto_close,
+                                    args=(self._timer_seq,))
+            timer.daemon = True
+            self._timer = timer
+            timer.start()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._timer_seq += 1
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
             try:
                 self._send(self.close_command)
             except Exception:
                 logger.exception('关闭硬件前发送落锁命令失败')
+            self._state = False
             if self._serial is not None:
-                self._serial.close()
+                try:
+                    self._serial.close()
+                finally:
+                    self._serial = None
 
 
 class WiegandEncoder:

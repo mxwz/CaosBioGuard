@@ -19,6 +19,7 @@ import json
 import os
 import random
 import sqlite3
+from contextlib import contextmanager
 import threading
 import time
 import urllib.request
@@ -80,9 +81,10 @@ class SyncOutbox:
     """SQLite 持久化 outbox；线程安全，进程重启不丢。"""
 
     def __init__(self, db_path: str = './dd/sync_outbox.db'):
-        self.db_path = db_path
+        from .paths import resolve_store_db_path
+        self.db_path = resolve_store_db_path(db_path)
         self._lock = threading.RLock()
-        os.makedirs(os.path.dirname(os.path.abspath(db_path)) or '.', exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)) or '.', exist_ok=True)
         with self._conn() as conn:
             conn.execute('''CREATE TABLE IF NOT EXISTS sync_outbox (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -98,10 +100,15 @@ class SyncOutbox:
             )''')
             conn.execute('CREATE INDEX IF NOT EXISTS idx_outbox_status ON sync_outbox(status, next_at)')
 
+    @contextmanager
     def _conn(self):
         conn = sqlite3.connect(self.db_path, timeout=15)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def enqueue(self, event_type: str, payload: Dict[str, Any],
                 key: Optional[str] = None) -> str:

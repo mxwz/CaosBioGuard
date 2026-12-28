@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
 import threading
 import time
 from dataclasses import dataclass
@@ -52,15 +53,21 @@ class ConsentRepository:
     """线程安全的单独同意记录仓库。"""
 
     def __init__(self, db_path: str = './dd/consent_records.db'):
-        self.db_path = db_path
+        from .paths import resolve_store_db_path
+        self.db_path = resolve_store_db_path(db_path)
         self._lock = threading.RLock()
-        os.makedirs(os.path.dirname(os.path.abspath(db_path)) or '.', exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)) or '.', exist_ok=True)
         self._init_db()
 
-    def _conn(self) -> sqlite3.Connection:
+    @contextmanager
+    def _conn(self):
         conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._lock, self._conn() as conn:

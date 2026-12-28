@@ -12,12 +12,14 @@ import json
 import logging
 import os
 import sqlite3
+from contextlib import contextmanager
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .base import ModalityEngine
+from .paths import resolve_store_db_path
 from .types import BioTemplate
 
 logger = logging.getLogger(__name__)
@@ -102,18 +104,23 @@ class BioTemplateStore:
 
     def __init__(self, db_path: str = './dd/biometrics.db', config_manager: Any = None,
                  cipher: Optional[TemplateCipher] = None, allow_plaintext: bool = False):
-        self.db_path = db_path
+        self.db_path = resolve_store_db_path(db_path)
         self._lock = threading.RLock()
         self.cipher = cipher or _cipher_from_config(
             config_manager, allow_plaintext=allow_plaintext
         )
-        os.makedirs(os.path.dirname(os.path.abspath(db_path)) or '.', exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)) or '.', exist_ok=True)
         self._init_db()
 
-    def _conn(self) -> sqlite3.Connection:
+    @contextmanager
+    def _conn(self):
         conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._lock, self._conn() as conn:

@@ -543,6 +543,7 @@ async function testDeviceMic(btn) {
 
 // ---------------------------------------------------------------- 摄像头（只读）
 var currentCameraDevice = '';
+var cameraPollSeq = 0;
 var cameraTimer = null;
 
 function resetCameraPane() {
@@ -660,7 +661,8 @@ function syncResolutionSelect(resolution, resolutions) {
     }
 }
 
-function onCameraPick() {    stopCameraPoll();
+function onCameraPick() {
+    stopCameraPoll();
     var sel = document.getElementById('cameraSelect');
     var key = sel ? sel.value : '';
     var shot = document.getElementById('cameraShot');
@@ -668,24 +670,64 @@ function onCameraPick() {    stopCameraPoll();
     if (!key || !currentCameraDevice) { return; }
     if (ph) { ph.style.display = 'none'; }
     if (shot) { shot.style.display = 'block'; }
-    pollSnapshot(key);
-    cameraTimer = setInterval(function () { pollSnapshot(key); }, 900);
+    var seq = cameraPollSeq;
+    // 串行轮询：等上一张图加载完成（或失败/超时取消）后再排下一帧，杜绝请求叠加堆积服务端线程。
+    function tick() {
+        if (seq !== cameraPollSeq || !currentCameraDevice) { return; }
+        if (document.hidden) {
+            cameraTimer = setTimeout(tick, 3000);  // 后台标签页降频探测且不发图请求
+            return;
+        }
+        pollSnapshot(key, seq, function () {
+            if (seq !== cameraPollSeq) { return; }
+            cameraTimer = setTimeout(tick, 900);
+        });
+    }
+    tick();
 }
 
-function pollSnapshot(key) {
+function pollSnapshot(key, seq, done) {
     var shot = document.getElementById('cameraShot');
-    if (!shot || !currentCameraDevice) { return; }
-    shot.src = '/api/device_camera_snapshot/' + currentCameraDevice +
-               '?key=' + encodeURIComponent(key) + '&t=' + Date.now();
+    if (!shot || !currentCameraDevice) { if (done && seq === cameraPollSeq) { done(); } return; }
+    var finished = false;
+    var watchdog = null;
+    function finish() {
+        if (finished) { return; }
+        finished = true;
+        if (watchdog) { clearTimeout(watchdog); watchdog = null; }
+        // 上下文切换后旧工作不得再驱动新状态或排下一帧
+        if (done && seq === cameraPollSeq) { done(); }
+    }
+    shot.onload = function () {
+        if (seq !== cameraPollSeq) { finish(); return; }
+        finish();
+    };
     shot.onerror = function () {
+        if (seq !== cameraPollSeq) { finish(); return; }
         var st = document.getElementById('cameraStatus');
         if (st) { st.textContent = '这台机位当前没有画面（端侧界面未运行或设备被占用）'; }
+        finish();
     };
+    // 服务端 urlopen 超时 5s，浏览器端 15s 看门狗兜底取消仍挂起的加载后再排下一帧。
+    watchdog = setTimeout(function () {
+        if (seq !== cameraPollSeq) { finish(); return; }
+        shot.onload = null;
+        shot.onerror = null;
+        shot.src = '';
+        finish();
+    }, 15000);
+    shot.src = '/api/device_camera_snapshot/' + currentCameraDevice +
+               '?key=' + encodeURIComponent(key) + '&t=' + Date.now();
 }
 
 function stopCameraPoll() {
-    if (cameraTimer) { clearInterval(cameraTimer); cameraTimer = null; }
+    cameraPollSeq++;
+    if (cameraTimer) { clearTimeout(cameraTimer); cameraTimer = null; }
+    var shot = document.getElementById('cameraShot');
+    if (shot) { shot.onload = null; shot.onerror = null; }
 }
+
+window.addEventListener('pagehide', function () { stopCameraPoll(); });
 
 function applyCamera() {
     var sel = document.getElementById('cameraSelect');

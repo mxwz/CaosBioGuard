@@ -402,13 +402,19 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         if upload is None or not upload.filename:
             return _err('plugin 压缩包必填')
         import shutil
-        tmp, plugin_root = safe_extract_zip(upload.read(), 'plugin.toml')
+        from biometrics.plugins import archive as _archive
+        tmp = None
         try:
+            raw = upload.stream.read(_archive.MAX_ARCHIVE_BYTES + 1)
+            if len(raw) > _archive.MAX_ARCHIVE_BYTES:
+                return _err('压缩包超过允许的大小上限', 413)
+            tmp, plugin_root = _archive.safe_extract_zip(raw, 'plugin.toml')
             item = plugin_manager.install(plugin_root)
         except Exception as exc:
             return _err(str(exc), 400)
         finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            if tmp is not None:
+                shutil.rmtree(tmp, ignore_errors=True)
         return jsonify({'status': 'ok', 'data': item.to_dict()})
 
     def _set_plugin_state(enabled: bool):
@@ -528,13 +534,19 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         if upload is None or not upload.filename:
             return _err('template 压缩包必填')
         import shutil
-        tmp, template_root = safe_extract_zip(upload.read(), 'template.toml')
+        from biometrics.plugins import archive as _archive
+        tmp = None
         try:
+            raw = upload.stream.read(_archive.MAX_ARCHIVE_BYTES + 1)
+            if len(raw) > _archive.MAX_ARCHIVE_BYTES:
+                return _err('压缩包超过允许的大小上限', 413)
+            tmp, template_root = _archive.safe_extract_zip(raw, 'template.toml')
             result = import_template_package(template_root, store, capture_repo)
         except Exception as exc:
             return _err(str(exc), 400)
         finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            if tmp is not None:
+                shutil.rmtree(tmp, ignore_errors=True)
         return jsonify({'status': 'ok', 'data': result.to_dict()})
 
     @bp.delete('/subjects/<path:subject>')

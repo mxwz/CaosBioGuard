@@ -13,11 +13,13 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from .paths import resolve_store_db_path
 from .store import TemplateCipher
 from .types import BioTemplate
 
@@ -64,7 +66,7 @@ class CaptureRepository:
                  config_manager: Any = None,
                  cipher: Optional[TemplateCipher] = None,
                  allow_plaintext: bool = False):
-        self.db_path = db_path
+        self.db_path = resolve_store_db_path(db_path)
         self._lock = threading.RLock()
         if cipher is not None:
             self.cipher = cipher
@@ -74,13 +76,18 @@ class CaptureRepository:
                 raw = config_manager.get_encryption_key()
                 key = raw.encode() if isinstance(raw, str) else raw
             self.cipher = TemplateCipher(key, allow_plaintext=allow_plaintext)
-        os.makedirs(os.path.dirname(os.path.abspath(db_path)) or '.', exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)) or '.', exist_ok=True)
         self._init_db()
 
-    def _conn(self) -> sqlite3.Connection:
+    @contextmanager
+    def _conn(self):
         conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._lock, self._conn() as conn:

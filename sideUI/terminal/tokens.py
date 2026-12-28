@@ -236,7 +236,7 @@ class TerminalTheme(QObject):
     def __init__(self, app: Optional[QApplication] = None) -> None:
         super().__init__()
         self._app = app
-        self._key = 'obsidian'
+        self._key = THEME_MANAGER.current.key
         THEME_MANAGER.themeChanged.connect(self._on_theme_changed)
 
     @property
@@ -244,7 +244,16 @@ class TerminalTheme(QObject):
         return self._key
 
     def apply(self, key: str) -> str:
-        theme = THEME_MANAGER.apply(self._app, key)
+        from ui_kit.theme import THEMES
+        target = THEMES.get(key, THEMES['obsidian'])
+        desired = qss_for(target) + terminal_qss(target)
+        self._key = target.key
+        if (self._app is not None
+                and THEME_MANAGER.current.key == target.key
+                and self._app.styleSheet() == desired):
+            self.changed.emit(target.key)
+            return target.key
+        theme = THEME_MANAGER.apply(self._app, target.key)
         self._key = theme.key
         self._restyle(theme)
         self.changed.emit(theme.key)
@@ -257,4 +266,7 @@ class TerminalTheme(QObject):
     def _restyle(self, theme: Theme) -> None:
         if self._app is None:
             return
-        self._app.setStyleSheet(qss_for(theme) + terminal_qss(theme))
+        desired = qss_for(theme) + terminal_qss(theme)
+        if self._app.styleSheet() == desired:
+            return
+        self._app.setStyleSheet(desired)

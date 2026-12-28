@@ -24,7 +24,8 @@ def sync_secret(config_manager) -> str:
     return (os.environ.get('CAOS_SYNC_HMAC_SECRET')
             or os.environ.get('CAOS_HMAC_SECRET')
             or str((config_manager.get_section('Sync') or {}).get('hmac_secret') or '')
-            or str((config_manager.get_section('Security') or {}).get('sync_hmac_secret') or ''))
+            or str((config_manager.get_section('Security') or {}).get('sync_hmac_secret') or '')
+            or str((config_manager.get_section('Sync') or {}).get('secret') or ''))
 
 
 def sync_token(config_manager) -> str:

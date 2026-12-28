@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import pickle
+from safe_serialization import safe_pickle_load
 import sqlite3
 import threading
 import time
@@ -20,7 +21,8 @@ import numpy as np
 from biometrics import BioTemplate, BioTemplateStore, CaptureRepository
 
 ROOT = Path(__file__).resolve().parents[2]
-DD_DIR = ROOT / 'dd'
+from biometrics.paths import data_dir as _default_data_dir
+DD_DIR = _default_data_dir()
 DD_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -257,7 +259,7 @@ class SubjectRepository:
             return {}
         try:
             with open(self.face_db_path, 'rb') as f:
-                data = pickle.load(f)
+                data = safe_pickle_load(f)
             return {str(k): np.asarray(v, dtype=np.float32) for k, v in data.items()}
         except Exception:
             return {}
