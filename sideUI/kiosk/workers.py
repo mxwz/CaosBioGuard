@@ -193,6 +193,11 @@ class InferenceWorker(QThread):
         self._names: list = []
         self._matrix: Optional[np.ndarray] = None
         self._last_person_ts = time.time()
+        # 工作线程自身的推理节流状态（与投递端 submit 的节流独立，保证慢推理不背靠背跑满 CPU）
+        self._wake_event = threading.Event()
+        self._last_infer_start_mono = 0.0
+        self._last_infer_end_mono = 0.0
+        self._last_infer_duration = 0.0
         self._refresh()
 
     def _build_gate(self) -> FacePadGate:
@@ -273,6 +278,7 @@ class InferenceWorker(QThread):
 
     def stop(self) -> None:
         self._running = False
+        self._wake_event.set()  # 立即打断推理间隔休眠，避免关窗卡顿
         # 队列只有 1 格：满时 put 会永久阻塞（退出卡死就是这么来的），必须 put_nowait
         sentinel = (np.zeros((2, 2, 3), np.uint8), -1, 0.0)
         try:
@@ -307,8 +313,44 @@ class InferenceWorker(QThread):
         second = float(np.sort(sims)[-2]) if len(sims) > 1 else 0.0
         return self._names[best], score, score - second
 
+    def _pacing_delay(self) -> float:
+        """计算本次推理前需要额外休眠的秒数。
+
+        为什么必须在工作线程里做：submit() 只能限制投递频率，而队列长度是 1，
+        当单帧推理耗时接近或超过投递周期时，工作线程一取完队列就立刻算下一帧，
+        永远 100% 占空比，infer_fps/idle_fps 形同虚设（Pi 实测空闲桌面 CPU ~192%）。
+        这里同时保证：
+        1) 两次推理起点间隔不小于 1/fps（不超限）；
+        2) 空闲时两次推理之间保留真实休息窗口（慢帧也不会背靠背空转）。
+        """
+        now_mono = time.monotonic()
+        if self._last_infer_start_mono <= 0.0:
+            return 0.0
+        try:
+            idle_after = max(0.0, float(self.config.get_float('Kiosk', 'idle_after_sec', 10.0)))
+        except Exception:
+            idle_after = 10.0
+        is_idle = (time.time() - self._last_person_ts) > idle_after
+        infer_fps = self.config.get_float('Kiosk', 'infer_fps', 0.0)
+        idle_fps = self.config.get_float('Kiosk', 'idle_fps', 1.0)
+        if is_idle and idle_fps > 0:
+            target_period = 1.0 / float(idle_fps)
+            by_period = (self._last_infer_start_mono + target_period) - now_mono
+            try:
+                ratio = max(0.0, min(float(self.config.get_float('Kiosk', 'idle_rest_ratio', 0.5)), 4.0))
+            except Exception:
+                ratio = 0.5
+            min_rest = max(0.02, min(target_period, self._last_infer_duration * ratio))
+            by_rest = (self._last_infer_end_mono + min_rest) - now_mono
+            return max(by_period, by_rest, 0.0)
+        if not is_idle and infer_fps > 0:
+            target_period = 1.0 / float(infer_fps)
+            return max(0.0, (self._last_infer_start_mono + target_period) - now_mono)
+        return 0.0
+
     def run(self) -> None:
         self._running = True
+        self._wake_event.clear()
         self._load_model()
         while self._running:
             try:
@@ -325,12 +367,22 @@ class InferenceWorker(QThread):
                 frame, seq, job_ts = item, -1, 0.0
             if frame is None or frame.size == 0 or frame.shape[0] < 4:
                 continue
+            pace = self._pacing_delay()
+            if pace > 0:
+                self._wake_event.wait(pace)
+                if not self._running:
+                    break
+            self._last_infer_start_mono = time.monotonic()
             t0 = time.perf_counter()
             try:
                 res = self._process(frame)
             except Exception as exc:
                 res = FaceResult(reason=f'推理异常: {exc}')
                 traceback.print_exc()
+            finally:
+                self._last_infer_end_mono = time.monotonic()
+                self._last_infer_duration = max(
+                    0.0, self._last_infer_end_mono - self._last_infer_start_mono)
             res.seq = int(seq)
             if getattr(res, 'faces', 0):
                 self._last_person_ts = time.time()

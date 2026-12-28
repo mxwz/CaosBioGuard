@@ -36,6 +36,31 @@ FACE_SPEC = ModalitySpec(
 )
 
 _ORT_TUNED = False
+_DEFAULT_FACE_MODULES = ('detection', 'recognition')
+
+
+def resolve_face_modules(model_modules: Optional[Any] = None) -> Optional[list]:
+    """解析 FaceAnalysis 需要加载的任务模块。
+
+    业务身份核验与活体只需 ``detection``（bbox + 5 点 kps）与 ``recognition``（embedding）。
+    buffalo_l 默认还会加载 ``genderage`` / ``landmark_2d_106`` / ``landmark_3d_68`` 三个任务：
+    光 1k3d68 权重就 143MB，在树莓派实测会让 RSS 多占约 200MB、单帧 CPU 时间增加约 21%，
+    并为每个模型各建一套 onnxruntime 线程池。默认只加载检测与识别；
+    需要年龄性别/稠密关键点时设 ``CAOS_FACE_MODULES=all``（或传 ``model_modules=None`` 配合 all）。
+    """
+    raw = model_modules
+    if raw is None:
+        raw = os.environ.get('CAOS_FACE_MODULES', '').strip() or 'detection,recognition'
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in ('all', '*'):
+            return None
+        items = [p.strip() for p in raw.split(',') if p.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        items = [str(p).strip() for p in raw if str(p).strip()]
+    else:
+        items = []
+    return items or list(_DEFAULT_FACE_MODULES)
 
 
 def tune_onnxruntime_threads() -> None:
@@ -91,11 +116,13 @@ class FaceEngine(ImageEngine):
     spec = FACE_SPEC
 
     def __init__(self, app: Any = None, ctx_id: Optional[int] = None,
-                 det_size: Tuple[int, int] = (640, 640), model_name: str = 'buffalo_l'):
+                 det_size: Tuple[int, int] = (640, 640), model_name: str = 'buffalo_l',
+                 model_modules: Optional[Any] = None):
         self._app = app
         self._model_name = model_name
         self._det_size = det_size
         self._ctx_id = ctx_id
+        self._model_modules = model_modules
         self._lock = threading.RLock()
         self._load_error = ''
         self._pad_gate = None
@@ -154,7 +181,16 @@ class FaceEngine(ImageEngine):
                     ctx = 0 if 'CUDAExecutionProvider' in providers else -1
                 except Exception:
                     ctx = -1
-            app = FaceAnalysis(name=self._model_name_or_path())
+            name_or_path = self._model_name_or_path()
+            modules = resolve_face_modules(self._model_modules)
+            try:
+                if modules:
+                    app = FaceAnalysis(name=name_or_path, allowed_modules=list(modules))
+                else:
+                    app = FaceAnalysis(name=name_or_path)
+            except TypeError:
+                # 兼容不支持 allowed_modules 参数的极老 InsightFace 版本
+                app = FaceAnalysis(name=name_or_path)
             app.prepare(ctx_id=ctx, det_size=self._det_size)
             self._app = app
             return app
