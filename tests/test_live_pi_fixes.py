@@ -167,18 +167,21 @@ def test_edge_cameras_endpoint_never_reopens_active_csi(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_camera_probe_worker_forwards_skip_arguments():
-    from PySide6.QtCore import QCoreApplication
+def test_camera_probe_worker_forwards_skip_arguments(qapp):
     from sideUI.terminal.camera import CameraProbeWorker, probe_camera_options  # noqa: F401
 
-    QCoreApplication.instance() or QCoreApplication([])
     fake_opt = SimpleNamespace(backend='usb', index=2, label='USB #2', detail='ok')
-    with patch('sideUI.terminal.camera.probe_camera_options', return_value=[fake_opt]) as p:
-        worker = CameraProbeWorker(max_index=3, skip=(0,), skip_backends=('csi',))
-        # 直接同步调用 run（信号无跨线程阻塞），验证透传参数
-        worker.run()
-    p.assert_called_once_with(3, skip=(0,), skip_backends=('csi',))
-    worker.deleteLater()
+    worker = None
+    try:
+        with patch('sideUI.terminal.camera.probe_camera_options', return_value=[fake_opt]) as p:
+            worker = CameraProbeWorker(max_index=3, skip=(0,), skip_backends=('csi',))
+            # 直接同步调用 run（信号无跨线程阻塞），验证透传参数
+            worker.run()
+        p.assert_called_once_with(3, skip=(0,), skip_backends=('csi',))
+    finally:
+        if worker is not None:
+            worker.deleteLater()
+            qapp.processEvents()
 
 
 def _make_admin_stub(config_backend: str, config_index: int):
@@ -476,3 +479,126 @@ def test_trusted_proxy_rejects_when_tcp_peer_not_in_trusted_spec():
     }
     mw(env, lambda s, h: None)
     assert env['REMOTE_ADDR'] == '127.0.0.1' and env['wsgi.url_scheme'] == 'http'
+
+
+# ---------------------------------------------------------------------------
+# 7. 树莓派实景截图发现：亮墙背景下终端左上角副标题与时钟日期几乎不可见（对比度 ~1.1:1）
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope='module')
+def qapp():
+    import os
+    os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    yield app
+
+
+def test_camera_stage_top_scrim_protects_header_zone_over_bright_background(qapp):
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QColor, QImage, QPainter
+    from sideUI.terminal.widgets import CameraStage
+
+    stage = CameraStage()
+    try:
+        stage._timer.stop()
+        stage.set_scrim(80, 170)  # view.py 识别页实际传入的顶部 alpha
+        img = QImage(320, 800, QImage.Format_RGB32)
+        img.fill(QColor('#d8d4c8'))  # 实机亮墙背景色
+        p = QPainter(img)
+        stage._paint_scrims(p, QRectF(0, 0, 320, 800))
+        p.end()
+        # 副标题所在高度（y≈48px，原线性渐变衰减处背景 R 约 190+）：
+        # 修复后顶部托底应使亮度显著压暗（R <= 150），为浅色文字提供足够对比底。
+        r_sub = img.pixelColor(120, 48).red()
+        assert r_sub <= 150, f'顶部副标题区域暗度托底不足: R={r_sub}'
+        # 底部中心区域不应被顶部渐变额外污染
+        assert img.pixelColor(120, 300).red() > 195
+    finally:
+        stage.close()
+        stage.deleteLater()
+        qapp.processEvents()
+
+
+def test_brand_and_clock_overlay_text_have_halo_and_readable_colors(qapp):  # noqa: ARG001
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QFont, QImage, QPainter
+    from PySide6.QtWidgets import QLabel
+    from sideUI.terminal import widgets as wmod
+    from sideUI.terminal.tokens import Metrics
+
+    brand = wmod.BrandMark()
+    brand.resize(360, 64)
+    captured = []
+    orig_draw = wmod._draw_with_halo
+
+    def _spy_draw(p, rect, text, align, color, halo_alpha=190):
+        captured.append((text, color.name(), color.alpha(), halo_alpha))
+        return orig_draw(p, rect, text, align, color, halo_alpha)
+
+    try:
+        bimg = QImage(360, 64, QImage.Format_RGB32)
+        bimg.fill(QColor('#d8d4c8'))
+        with patch.object(wmod, '_draw_with_halo', side_effect=_spy_draw):
+            # 通过 Qt 官方 render(QPaintDevice) 进入绘制生命周期，禁止直接调 paintEvent(None)
+            brand.render(bimg)
+        by_text = {t: (hex_c, a, ha) for t, hex_c, a, ha in captured}
+        assert 'MULTIMODAL ACCESS TERMINAL' in by_text
+        sub_hex, sub_a, sub_ha = by_text['MULTIMODAL ACCESS TERMINAL']
+        theme = wmod.THEME_MANAGER.current
+        assert sub_hex == QColor(theme.text_muted).name(), f'副标题未提亮为 text_muted: {sub_hex}'
+        assert sub_a >= 230 and sub_ha >= 180
+    finally:
+        brand.close()
+        brand.deleteLater()
+
+    clock = wmod.ClockBlock()
+    lbl = None
+    try:
+        clock.set_metrics(Metrics())
+        assert isinstance(clock.time, QLabel) and isinstance(clock.date, QLabel)
+        clock.tick()
+        assert len(clock.time.text()) == 8 and '周' in clock.date.text()
+        faint_hex = QColor(theme.text_faint).name()
+        assert faint_hex not in clock.date.styleSheet(), '日期仍在使用低对比 text_faint'
+
+        # 用 QWidget.render 渲染到带亮底色的 QImage 上：验证 4 次 Python 光晕调用 + 原生 QLabel.paintEvent
+        # （Qt C++ 的 QLabel 内部绘制直接走 C++ QPainter::drawText，不经 Python 包装，因此分别断言）
+        lbl = wmod._HaloLabel('TEST')
+        lbl.resize(120, 32)
+        lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        lbl.setFont(wmod._font(20, QFont.Weight.Bold))
+        lbl.setStyleSheet('color: #ffffff;')
+        real_dt = QPainter.drawText
+        halo_calls = []
+        super_calls = []
+
+        def _spy_qt_draw(self_p, *args):
+            halo_calls.append(args)
+            return real_dt(self_p, *args)
+
+        real_base_paint = QLabel.paintEvent
+
+        def _spy_base_paint(self_l, ev):
+            super_calls.append(self_l)
+            return real_base_paint(self_l, ev)
+
+        img = QImage(120, 32, QImage.Format_RGB32)
+        img.fill(QColor('#d8d4c8'))
+        with patch.object(QPainter, 'drawText', _spy_qt_draw), \
+             patch.object(QLabel, 'paintEvent', _spy_base_paint):
+            lbl.render(img)
+        assert len(halo_calls) == 4, f'_HaloLabel 4 向光晕绘制次数异常: {len(halo_calls)}'
+        assert lbl in super_calls and len(super_calls) >= 1, '未调用原生 QLabel.paintEvent'
+        colors = {img.pixelColor(x, y).name() for x in range(0, 120) for y in range(0, 32)}
+        assert any(QColor(c).red() > 220 for c in colors), '亮字前景缺失'
+        assert any(QColor(c).red() < 110 for c in colors), '深色光晕未体现'
+        assert any(QColor(c).red() > 200 for c in colors), '亮背景被错误整块填充'
+    finally:
+        if lbl is not None:
+            lbl.close()
+            lbl.deleteLater()
+        clock.close()
+        clock.deleteLater()
+        qapp.processEvents()

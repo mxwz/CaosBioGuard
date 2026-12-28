@@ -235,11 +235,14 @@ class CameraStage(QWidget):
 
     def _paint_scrims(self, p: QPainter, rect: QRectF) -> None:
         if self._top_scrim > 0:
-            top = QLinearGradient(0, rect.top(), 0, rect.top() + rect.height() * 0.26)
-            top.setColorAt(0, _c('#000000', self._top_scrim))
+            span = rect.height() * 0.26
+            top = QLinearGradient(0, rect.top(), 0, rect.top() + span)
+            # 顶部品牌/时钟区（约前 9% 屏高）需要暗度托底，避免亮墙/逆光实景下文字融进背景；
+            # 只调整同一渐变带的停靠点，不扩大填充面积（零额外像素开销）。
+            top.setColorAt(0, _c('#000000', min(210, max(self._top_scrim, int(self._top_scrim * 1.55)))))
+            top.setColorAt(0.42, _c('#000000', min(190, max(self._top_scrim, int(self._top_scrim * 1.25)))))
             top.setColorAt(1, _c('#000000', 0))
-            p.fillRect(QRectF(rect.left(), rect.top(), rect.width(), rect.height() * 0.26),
-                       QBrush(top))
+            p.fillRect(QRectF(rect.left(), rect.top(), rect.width(), span), QBrush(top))
         if self._bottom_scrim > 0:
             start = rect.top() + rect.height() * 0.52
             bottom = QLinearGradient(0, start, 0, rect.bottom())
@@ -306,6 +309,16 @@ class CameraStage(QWidget):
             p.drawLine(box.left() + 4, y, box.right() - 4, y)
 
 
+def _draw_with_halo(p: QPainter, rect: QRectF, text: str, align: int, color,
+                    halo_alpha: int = 190) -> None:
+    """带 1px 深色光晕绘制文字：摄像头实景为亮墙/逆光时也能保证文字从背景中脱出。"""
+    p.setPen(_c('#000000', halo_alpha))
+    for dx, dy in ((-1, -1), (-1, 1), (1, -1), (1, 1)):
+        p.drawText(rect.translated(dx, dy), align, text)
+    p.setPen(color)
+    p.drawText(rect, align, text)
+
+
 class BrandMark(QWidget):
     """CAOS BIOGUARD 字标，字距由 QFont 控制，缩放时保持比例。"""
 
@@ -335,18 +348,37 @@ class BrandMark(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         base = _font(m.brand, QFont.Weight.Bold, 2.4)
         p.setFont(base)
-        p.setPen(_c(theme.text, 235))
-        p.drawText(QRectF(0, 0, self.width(), m.brand * 1.25),
-                   Qt.AlignLeft | Qt.AlignVCenter, 'CAOS')
+        title_rect = QRectF(0, 0, self.width(), m.brand * 1.25)
+        _draw_with_halo(p, title_rect, 'CAOS', Qt.AlignLeft | Qt.AlignVCenter, _c(theme.text, 240))
         offset = QFontMetrics(base).horizontalAdvance('CAOS ')
-        p.setPen(_c(theme.accent, 245))
-        p.drawText(QRectF(offset, 0, max(0.0, self.width() - offset), m.brand * 1.25),
-                   Qt.AlignLeft | Qt.AlignVCenter, 'BIOGUARD')
+        _draw_with_halo(p, title_rect.translated(offset, 0), 'BIOGUARD',
+                        Qt.AlignLeft | Qt.AlignVCenter, _c(theme.accent, 248))
         p.setFont(_font(max(8, m.tiny), QFont.Weight.Medium, 1.2))
-        p.setPen(_c(theme.text_faint, 215))
-        p.drawText(QRectF(1, m.brand * 1.22, self.width(), m.tiny * 2.0),
-                   Qt.AlignLeft | Qt.AlignVCenter, 'MULTIMODAL ACCESS TERMINAL')
+        # 副标题用暖亮铜 text_muted 取代暗色 text_faint：暗背景不喧宾夺主，亮墙实景也不与背景同亮度
+        _draw_with_halo(p, QRectF(1, m.brand * 1.22, self.width(), m.tiny * 2.0),
+                        'MULTIMODAL ACCESS TERMINAL', Qt.AlignLeft | Qt.AlignVCenter,
+                        _c(theme.text_muted, 245), halo_alpha=205)
         p.end()
+
+
+class _HaloLabel(QLabel):
+    """叠在实时摄像头画面上的标签：先垫 1px 深色描边光晕再走原生 QLabel 绘制。
+
+    保留 QLabel 全部接口与样式表颜色（super().paintEvent 负责绘制最终文字颜色），
+    只在文字改变时重绘（时钟每秒一次），不使用高开销的 QGraphicsDropShadowEffect。
+    """
+
+    def paintEvent(self, event) -> None:
+        text = self.text()
+        if text:
+            p = QPainter(self)
+            p.setFont(self.font())
+            rect = QRectF(self.rect())
+            p.setPen(_c('#000000', 195))
+            for dx, dy in ((-1, -1), (-1, 1), (1, -1), (1, 1)):
+                p.drawText(rect.translated(dx, dy), self.alignment(), text)
+            p.end()
+        super().paintEvent(event)
 
 
 class ClockBlock(QWidget):
@@ -356,8 +388,8 @@ class ClockBlock(QWidget):
         box = QVBoxLayout(self)
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(0)
-        self.time = QLabel('--:--:--')
-        self.date = QLabel('')
+        self.time = _HaloLabel('--:--:--')
+        self.date = _HaloLabel('')
         self.time.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.date.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         box.addWidget(self.time)
@@ -365,10 +397,12 @@ class ClockBlock(QWidget):
         self._metrics = Metrics()
 
     def set_metrics(self, metrics: Metrics) -> None:
+        theme = THEME_MANAGER.current
         self._metrics = metrics
         self.time.setFont(_font(metrics.clock, QFont.Weight.DemiBold, 1.2))
         self.date.setFont(_font(metrics.date))
-        self.date.setStyleSheet(f'color:{THEME_MANAGER.current.text_faint};')
+        self.time.setStyleSheet(f'color:{_rgba(theme.text, 0.96)};')
+        self.date.setStyleSheet(f'color:{_rgba(theme.text, 0.85)};')
         self.updateGeometry()
 
     def tick(self, now=None) -> None:
