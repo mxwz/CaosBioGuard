@@ -131,8 +131,29 @@ def status() -> Dict[str, object]:
         enabled = windows_startup_file().exists()
     elif method == 'labwc':
         path = str(labwc_autostart_file())
-        enabled = BEGIN in _read(labwc_autostart_file())
-        detail = 'labwc 桌面自启脚本'
+        body = _read(labwc_autostart_file())
+        has_block = BEGIN in body
+        active_launch = False
+        if has_block:
+            # 只统计标记块内部「未被注释且实际执行 launch.py --autostart」的行：
+            # 以前只查 BEGIN 标记在不在，导致行首加 # 注释掉后仍报 enabled=True，
+            # 管理台开关显示开启、重启后终端却不会自启。
+            for segment in body.split(BEGIN)[1:]:
+                inner = segment.split(END, 1)[0] if END in segment else ''
+                for raw_line in inner.splitlines():
+                    line = raw_line.strip()
+                    if line and not line.startswith('#') and 'launch.py' in line and '--autostart' in line:
+                        active_launch = True
+                        break
+                if active_launch:
+                    break
+        enabled = bool(has_block and active_launch)
+        if not has_block:
+            detail = 'labwc 桌面自启脚本（未写入标记块）'
+        elif active_launch:
+            detail = 'labwc 桌面自启脚本'
+        else:
+            detail = 'labwc 自启块存在，但 launch.py --autostart 行被注释或缺失'
     elif method == 'xdg':
         path = str(xdg_desktop_file())
         enabled = xdg_desktop_file().exists()
