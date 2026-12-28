@@ -19,7 +19,7 @@ if ROOT not in sys.path:
 repo_model_dir = os.path.join(ROOT, 'models', 'insightface', 'buffalo_l')
 user_model_dir = os.path.expanduser(os.path.join('~', '.insightface', 'models', 'buffalo_l'))
 model_dir = repo_model_dir if os.path.isdir(repo_model_dir) else user_model_dir
-datas = []
+datas = [('iic/digit_hmm.npz', 'iic')]
 if os.path.isdir(model_dir):
     datas.append((model_dir, os.path.join('insightface', 'models', 'buffalo_l')))
 

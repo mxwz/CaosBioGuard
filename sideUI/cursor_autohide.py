@@ -22,7 +22,7 @@ class CursorAutoHide(QObject):
         self._hidden = False
         self._timer: QTimer | None = None
 
-        app.aboutToQuit.connect(self.restore)
+        app.aboutToQuit.connect(self.stop)
         if self._timeout_ms <= 0:
             return
 
@@ -63,3 +63,15 @@ class CursorAutoHide(QObject):
         if current is not None and current.shape() == Qt.BlankCursor:
             QApplication.restoreOverrideCursor()
         self._hidden = False
+
+    def stop(self) -> None:
+        """停止定时隐藏并移除全局事件过滤器（幂等，供应用退出或测试收尾调用）。"""
+        if self._timer is not None:
+            self._timer.stop()
+        self.restore()
+        app = self._app
+        if app is not None:
+            try:
+                app.removeEventFilter(self)
+            except Exception:
+                pass

@@ -43,6 +43,10 @@ TERMINAL_DEFAULTS = {
     'attendance_precision': 'second',
     'attendance_late_check': '1',
     'attendance_unlock': '0',
+    # 浅待机屏保：light = 浅待机屏保（人脸/触摸/鼠标/键盘唤醒），off = 无待机常亮
+    'standby_mode': 'light',
+    'standby_enter_sec': '30',
+    'standby_fps': '2.0',
 }
 
 

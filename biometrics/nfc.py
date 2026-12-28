@@ -1,0 +1,386 @@
+"""NFC 卡持有物认证因子（非生物特征）：卡号哈希模板、多卡绑定、原子写入与本人卡集核验。
+
+设计要点：
+1. **隐私与落盘安全**：``bio_templates.meta`` 列是明文 JSON，因此 ``template.meta`` **绝不存放原始卡号
+   UID**，只放 ``card_fp``（域分离 SHA-256 前 16 hex 字符）、``uid_len``、脱敏尾号 ``masked_uid``、
+   用户备注 ``label``；完整哈希放在 ``arrays['uid_hash']`` 中，随整个模板 ``encode()`` 经 Fernet 加密后
+   写入 ``bio_templates.template`` BLOB。比对时用 ``hmac.compare_digest`` 常量时间比较。
+2. **多卡并存、卡归属唯一**：每张物理卡在同一主体下使用固定槽位 ``device_id='nfc_<card_fp>'``
+   （满足 ``UNIQUE(subject, modality, device_id, backend)``）：
+   - 同一人绑定不同卡 → 新增独立行，不互相覆盖，一人可绑多张卡；
+   - 同一人重绑同一张卡 → 原地更新备注等元信息；
+   - 把别人已绑定的卡绑给另一人 → 明确拒绝（409），不悄悄共享或抢绑。
+3. **核验语义**：NFC 因子回答「当前刷的卡是否属于主体本人已绑定的卡之一」（1:1 对本人卡集）。
+   普通 IC 卡 UID 可被复制，因此 UI 与目录说明均建议与生物因子或口令组成 ``all`` 多因子使用。
+4. **原子性**：复用 ``biometrics.enroll_tx`` 的行级快照/恢复机制，``save_capture`` 抛错或返回 None
+   时精确回滚模板表与原始样本表，不留半份绑定。
+"""
+
+from __future__ import annotations
+
+import hmac
+import hashlib
+import json
+import re
+import time
+from typing import Any, Dict, List, Optional, Sequence
+
+import numpy as np
+
+from .base import ModalityEngine
+from .enroll_tx import restore_enrollment, snapshot_enrollment
+from .service import EnrollResult
+from .types import BioSample, BioTemplate, ModalitySpec, QualityReport
+
+NFC_MODALITY = 'nfc'
+_UID_DOMAIN = b'CaosBioGuard-NFC-v1\x00'
+_HEX_RE = re.compile(r'^[0-9A-F]+$')
+_CARD_SLOT_RE = re.compile(r'^nfc_[0-9a-f]{16}$')
+_VALID_UID_BYTE_LENS = {4, 5, 6, 7, 8, 10}
+
+
+def normalize_uid(raw: Any) -> str:
+    """把卡号输入规范为大写无分隔十六进制字符串。
+
+    支持 bytes/bytearray（直接转 hex）与字符串（容忍 ``04:A3-1B``、空格、``0x`` 前缀）。
+    拒绝奇数长度、非十六进制、非标准 UID 字节长度以及全零空卡号（很多读卡器无卡时返回 ``00000000``）。
+    """
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        b = bytes(raw)
+        if len(b) not in _VALID_UID_BYTE_LENS or not any(b):
+            raise ValueError('无效或全零的 NFC 卡号（UID）')
+        return b.hex().upper()
+    s = str(raw or '').strip()
+    if not s:
+        raise ValueError('卡号为空，请先刷卡或输入卡号')
+    if s[:2].lower() == '0x' and len(s) > 2 and ' ' not in s[2:] and ':' not in s[2:]:
+        s = s[2:]
+    for sep in (':', '-', '_', '.', ' ', '\t', '\r', '\n'):
+        s = s.replace(sep, '')
+    s = s.upper()
+    if len(s) % 2 != 0:
+        raise ValueError(f'卡号十六进制位数为奇数（{len(s)} 位），请检查是否漏输一位')
+    if not (8 <= len(s) <= 20):
+        raise ValueError('卡号长度应为 4~10 字节（8/14/20 位十六进制常见），当前为 '
+                         f'{len(s)} 位十六进制')
+    if not _HEX_RE.match(s):
+        raise ValueError('卡号只能包含十六进制字符（0-9、A-F）')
+    if int(s, 16) == 0:
+        raise ValueError('读到的卡号全为 0（通常是未感应到卡或读卡器空返回），请贴近卡片重刷')
+    b = bytes.fromhex(s)
+    if len(b) not in _VALID_UID_BYTE_LENS:
+        raise ValueError(f'暂不支持 {len(b)} 字节长度的卡号')
+    return s
+
+
+def card_uid_hash(uid_hex: str) -> bytes:
+    """域分离 SHA-256 卡号哈希（32 字节；跨设备一致，便于模板在端云间迁移）。"""
+    u = normalize_uid(uid_hex)
+    return hashlib.sha256(_UID_DOMAIN + bytes.fromhex(u)).digest()
+
+
+def card_slot_device_id(uid_hex: str) -> str:
+    h = card_uid_hash(uid_hex)
+    return 'nfc_' + h.hex()[:16]
+
+
+def _extract_uid_label(sample: Any) -> tuple[str, str, str]:
+    data: Any = sample.data if isinstance(sample, BioSample) else sample
+    if not isinstance(data, dict):
+        raw = data if isinstance(data, (str, bytes, bytearray)) else ''
+        return normalize_uid(raw), '', 'iso14443'
+    uid_raw = data.get('uid') or data.get('uid_hex') or data.get('card_uid') or data.get('uid_text')
+    label = str(data.get('label') or data.get('card_label') or '').strip()[:40]
+    kind = str(data.get('card_kind') or data.get('card_type') or 'iso14443').strip()[:40] or 'iso14443'
+    return normalize_uid(uid_raw), label, kind
+
+
+class NfcEngine(ModalityEngine):
+    """NFC 卡模板引擎：``extract`` 只产出哈希与脱敏信息，``compare`` 做常量时间等值比对。"""
+
+    def __init__(self) -> None:
+        self.spec = ModalitySpec(
+            name=NFC_MODALITY, label='NFC 门禁卡', kind='nfc',
+            description='13.56MHz IC/NFC 卡持有物因子（卡号哈希比对；卡号可被复制，建议与生物特征或口令组合多因子）',
+            hardware='免驱 USB HID 键盘读卡器 / USB PC/SC 读卡器（如 ACR122U）/ PN532 串口模块',
+            supports_liveness=False, default_threshold=1.0, security_level=1,
+        )
+
+    def quality(self, sample: BioSample) -> QualityReport:
+        try:
+            uid, _, _ = _extract_uid_label(sample)
+        except Exception as exc:
+            return QualityReport(score=0.0, passed=False, metrics={}, issues=[str(exc)])
+        nbytes = len(uid) // 2
+        return QualityReport(score=0.95, passed=True,
+                             metrics={'uid_bytes': float(nbytes)}, issues=[])
+
+    def extract(self, sample: BioSample) -> BioTemplate:
+        uid, label, kind = _extract_uid_label(sample)
+        h = card_uid_hash(uid)
+        fp = h.hex()[:16]
+        meta = {
+            'nfc_v': 1,
+            'uid_len': len(uid) // 2,
+            'card_fp': fp,
+            'masked_uid': '****' + uid[-4:],
+            'label': label or f'NFC 卡(尾号 {uid[-4:]})',
+            'card_kind': kind,
+            'anti_clone': 'uid_sha256_domain',
+        }
+        arr = np.frombuffer(h, dtype=np.uint8).copy()
+        return BioTemplate(modality=NFC_MODALITY, version=1,
+                           arrays={'uid_hash': arr}, meta=meta, quality=0.95)
+
+    def compare(self, a: BioTemplate, b: BioTemplate) -> float:
+        ah = (a.arrays or {}).get('uid_hash')
+        bh = (b.arrays or {}).get('uid_hash')
+        if ah is None or bh is None or ah.shape != (32,) or bh.shape != (32,):
+            return 0.0
+        return 1.0 if hmac.compare_digest(bytes(ah.tobytes()), bytes(bh.tobytes())) else 0.0
+
+    def aggregate(self, templates: Sequence[BioTemplate]) -> BioTemplate:
+        valid = [t for t in templates if t is not None]
+        if not valid:
+            raise ValueError('没有可用的 NFC 卡样本')
+        first_hash = valid[0].arrays['uid_hash'].tobytes()
+        if any(t.arrays.get('uid_hash', b'').tobytes() != first_hash for t in valid[1:]):
+            raise ValueError('多次读取到的卡号不一致，请确认全程只刷同一张卡')
+        labels = [t.meta.get('label') for t in valid if t.meta.get('label')]
+        best = valid[-1]
+        return BioTemplate(
+            modality=NFC_MODALITY, version=best.version,
+            arrays={'uid_hash': np.frombuffer(first_hash, dtype=np.uint8).copy()},
+            meta=dict(best.meta, label=(labels[-1] if labels else best.meta.get('label', 'NFC 卡'))),
+            quality=max(float(t.quality) for t in valid),
+        )
+
+
+_ENGINE = NfcEngine()
+
+
+def get_nfc_engine() -> NfcEngine:
+    return _ENGINE
+
+
+def _mk_out(ok: bool, code: int, error: str = '', result: Optional[EnrollResult] = None,
+            capture: Any = None, rolled_back: bool = False,
+            payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    return {
+        'ok': bool(ok), 'code': int(code), 'error': str(error or ''), 'result': result,
+        'capture': capture, 'rolled_back': bool(rolled_back), 'payload': payload,
+    }
+
+
+def list_nfc_cards(store: Any, subject: str) -> List[Dict[str, Any]]:
+    """列出某人已绑定的全部 NFC 卡（只读明文非敏感 meta，不返回完整卡号）。"""
+    subject = str(subject or '').strip()
+    if not subject:
+        return []
+    with store._lock, store._conn() as conn:
+        rows = conn.execute(
+            'SELECT device_id, meta, quality, updated_at FROM bio_templates '
+            'WHERE subject=? AND modality=? ORDER BY updated_at DESC',
+            (subject, NFC_MODALITY),
+        ).fetchall()
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        try:
+            m = json.loads(r['meta'] or '{}')
+        except Exception:
+            m = {}
+        out.append({
+            'device_id': str(r['device_id']),
+            'label': str(m.get('label') or '未命名 NFC 卡'),
+            'masked_uid': str(m.get('masked_uid') or '****'),
+            'uid_len': int(m.get('uid_len') or 0),
+            'card_kind': str(m.get('card_kind') or 'iso14443'),
+            'updated_at': float(r['updated_at'] or 0),
+        })
+    return out
+
+
+def enroll_nfc_card(
+    store: Any,
+    capture_repo: Any,
+    subject: str,
+    samples: Sequence[Any],
+    raw_source: Optional[bytes] = None,
+    *,
+    card_label: str = '',
+    capture_meta: Optional[Dict[str, Any]] = None,
+    require_capture: bool = True,
+) -> Dict[str, Any]:
+    """原子绑定一张 NFC 卡（支持一人多卡、同卡幂等更新备注、跨人抢绑拒绝、失败快照回滚）。
+
+    返回字段与 ``enroll_tx.enroll_with_capture`` 完全一致，便于直接嵌入 Web ``/enroll``
+    与终端管理台录入面板。
+    """
+    subject = str(subject or '').strip()
+    if not subject:
+        return _mk_out(False, 400, 'subject 不能为空')
+    clean_samples = [s for s in (samples or []) if s is not None]
+    if not clean_samples:
+        return _mk_out(False, 400, '缺少 NFC 卡号样本')
+    try:
+        q = _ENGINE.quality(clean_samples[0])
+    except Exception as exc:
+        return _mk_out(False, 422, f'卡号质量评估失败: {exc}')
+    if not q.passed:
+        return _mk_out(False, 422, '；'.join(q.issues) or '卡号格式无效',
+                       payload={'status': 'error', 'data': {
+                           'ok': False, 'subject': subject, 'modality': NFC_MODALITY,
+                           'quality': q.score, 'issues': list(q.issues)}})
+    try:
+        templates = [_ENGINE.extract(s) for s in clean_samples]
+        tmpl = _ENGINE.aggregate(templates)
+    except Exception as exc:
+        msg = str(exc)
+        return _mk_out(False, 422, msg,
+                       payload={'status': 'error', 'data': {
+                           'ok': False, 'subject': subject, 'modality': NFC_MODALITY,
+                           'quality': 0.0, 'issues': [msg]}})
+    if card_label and str(card_label).strip():
+        tmpl.meta['label'] = str(card_label).strip()[:40]
+
+    # 从样本提取规范化卡号（仅用于生成加密原始记录，不写进 meta/result/payload）
+    try:
+        uid_hex, _, _ = _extract_uid_label(clean_samples[0])
+    except Exception as exc:
+        return _mk_out(False, 422, str(exc))
+
+    slot = 'nfc_' + tmpl.meta['card_fp']
+    # 卡归属唯一：若该物理卡槽位已被其他主体绑定，直接拒绝且不写库
+    with store._lock, store._conn() as conn:
+        owner_rows = conn.execute(
+            'SELECT DISTINCT subject FROM bio_templates WHERE modality=? AND device_id=?',
+            (NFC_MODALITY, slot),
+        ).fetchall()
+    other_owners = sorted({str(r['subject']) for r in owner_rows if str(r['subject']) != subject})
+    if other_owners:
+        msg = (f'该 NFC 卡已绑定给「{"、".join(other_owners)}」，一张卡只能归属一名人员；'
+               '请先在原人员名下解绑该卡，再绑定给当前人员')
+        return _mk_out(False, 409, msg, payload={'status': 'error', 'error': msg})
+
+    if require_capture and not raw_source:
+        raw_source = json.dumps({'uid': uid_hex, 'ts': time.time()}, ensure_ascii=False).encode('utf-8')
+
+    snap = snapshot_enrollment(store, capture_repo, subject, NFC_MODALITY, slot)
+    try:
+        saved = store.save(subject, tmpl, device_id=slot, replace_lower_quality=True, backend='model')
+        if not saved:
+            restore_enrollment(store, capture_repo, subject, NFC_MODALITY, slot, snap)
+            return _mk_out(False, 500, 'NFC 模板写入未完成，已回滚', rolled_back=True)
+        entry = store.get_entry(subject, NFC_MODALITY, device_id=slot, backend='model')
+        if entry is None:
+            restore_enrollment(store, capture_repo, subject, NFC_MODALITY, slot, snap)
+            return _mk_out(False, 500, '模板写入后读取失败，已回滚本次绑定', rolled_back=True)
+    except Exception as exc:
+        restore_enrollment(store, capture_repo, subject, NFC_MODALITY, slot, snap)
+        return _mk_out(False, 500, f'NFC 模板入库失败，已回滚: {exc}', rolled_back=True)
+
+    result = EnrollResult(
+        ok=True, subject=subject, modality=NFC_MODALITY, quality=float(tmpl.quality),
+        samples=len(clean_samples), template_bytes=tmpl.size_bytes(), issues=[],
+        detail={
+            'label': tmpl.meta['label'], 'masked_uid': tmpl.meta['masked_uid'],
+            'card_slot': slot, 'samples_used': len(clean_samples),
+            'accepted': len(clean_samples), 'saved': True,
+        },
+    )
+
+    capture = None
+    if capture_repo is not None:
+        if require_capture and not raw_source:
+            restore_enrollment(store, capture_repo, subject, NFC_MODALITY, slot, snap)
+            return _mk_out(False, 400, '原始采集样本缺失，已回滚本次绑定',
+                           result=result, rolled_back=True)
+        if raw_source:
+            try:
+                capture = capture_repo.save_capture(
+                    subject, NFC_MODALITY, raw_source, entry.template,
+                    device_id=slot, image_mime='application/json',
+                    meta=dict(capture_meta or {'source': 'nfc'}),
+                )
+                if capture is None:
+                    raise RuntimeError('save_capture 未返回版本对象')
+            except Exception as exc:
+                restore_enrollment(store, capture_repo, subject, NFC_MODALITY, slot, snap)
+                return _mk_out(False, 500,
+                               f'原始样本加密保存失败，已回滚本次绑定: {exc}',
+                               result=result, rolled_back=True)
+            result.detail['capture'] = capture.to_dict()
+
+    return _mk_out(True, 200, result=result, capture=capture,
+                   payload={'status': 'ok', 'data': result.to_dict()})
+
+
+def delete_nfc_card(store: Any, capture_repo: Any, subject: str, card_device_id: str) -> int:
+    """解绑某人的指定一张 NFC 卡（``device_id`` 严格限定 ``nfc_<16hex>`` 槽位，绝不误删其他模态）。"""
+    subject = str(subject or '').strip()
+    slot = str(card_device_id or '').strip()
+    if not subject or not _CARD_SLOT_RE.match(slot):
+        return 0
+    removed_capture = 0
+    if capture_repo is not None and hasattr(capture_repo, '_conn'):
+        with capture_repo._lock, capture_repo._conn() as conn:
+            cur = conn.execute(
+                'DELETE FROM bio_capture_versions WHERE subject=? AND modality=? AND device_id=?',
+                (subject, NFC_MODALITY, slot),
+            )
+            conn.commit()
+            removed_capture = int(cur.rowcount or 0)
+    with store._lock, store._conn() as conn:
+        cur = conn.execute(
+            'DELETE FROM bio_templates WHERE subject=? AND modality=? AND device_id=?',
+            (subject, NFC_MODALITY, slot),
+        )
+        conn.commit()
+        removed_t = int(cur.rowcount or 0)
+    return removed_t if removed_t else 0
+
+
+def verify_nfc_for_subject(store: Any, subject: str, sample: Any) -> Dict[str, Any]:
+    """多因子核验中 ``nfc`` 因子的评估：当前刷卡是否在主体本人已绑定的卡集中。"""
+    label = 'NFC 门禁卡'
+    subject = str(subject or '').strip()
+    try:
+        probe = _ENGINE.extract(sample)
+    except Exception as exc:
+        return {'factor': 'nfc', 'label': label, 'state': 'fail', 'passed': False,
+                'score': 0.0, 'threshold': 1.0, 'reason': str(exc)}
+
+    with store._lock, store._conn() as conn:
+        rows = conn.execute(
+            'SELECT template FROM bio_templates WHERE subject=? AND modality=?',
+            (subject, NFC_MODALITY),
+        ).fetchall()
+    if not rows:
+        return {'factor': 'nfc', 'label': label, 'state': 'fail', 'passed': False,
+                'score': 0.0, 'threshold': 1.0,
+                'reason': f'「{subject}」尚未绑定任何 NFC 卡，请先在管理端绑定卡片'}
+
+    templates: List[BioTemplate] = []
+    for r in rows:
+        try:
+            templates.append(BioTemplate.decode(store.cipher.decrypt(r['template'])))
+        except Exception:
+            continue
+    for t in templates:
+        if _ENGINE.compare(probe, t) >= 1.0:
+            card_lbl = str(t.meta.get('label') or 'NFC 卡')
+            masked = str(t.meta.get('masked_uid') or '****')
+            return {'factor': 'nfc', 'label': label, 'state': 'pass', 'passed': True,
+                    'score': 1.0, 'threshold': 1.0,
+                    'reason': f'NFC 卡核验通过（匹配已绑定卡片「{card_lbl}」{masked}）',
+                    'card_label': card_lbl}
+    return {'factor': 'nfc', 'label': label, 'state': 'fail', 'passed': False,
+            'score': 0.0, 'threshold': 1.0,
+            'reason': '刷入的 NFC 卡未绑定到该人员名下（请使用本人已登记的卡片）'}
+
+
+__all__ = [
+    'NFC_MODALITY', 'NfcEngine', 'get_nfc_engine', 'normalize_uid', 'card_uid_hash',
+    'card_slot_device_id', 'list_nfc_cards', 'enroll_nfc_card', 'delete_nfc_card',
+    'verify_nfc_for_subject',
+]

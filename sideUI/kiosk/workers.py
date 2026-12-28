@@ -227,7 +227,20 @@ class InferenceWorker(QThread):
         self._last_infer_start_mono = 0.0
         self._last_infer_end_mono = 0.0
         self._last_infer_duration = 0.0
+        # 浅待机实例级限频（0.0 表示未在待机；绝不写入 Kiosk.idle_fps/infer_fps 配置）
+        self._standby_fps = 0.0
+        self._standby_lock = threading.Lock()
+        self._last_sb_submit_ts = 0.0
         self._refresh()
+
+    def set_standby_pacing(self, active: bool, fps: float = 2.0) -> None:
+        """浅待机低频巡检覆盖：active=True 时投递端与工作端同时按 ``fps`` 慢跑。"""
+        try:
+            target = max(0.2, min(float(fps or 2.0), 30.0))
+        except Exception:
+            target = 2.0
+        with self._standby_lock:
+            self._standby_fps = target if active else 0.0
 
     def _build_gate(self) -> FacePadGate:
         mode = self.config.get('Kiosk', 'liveness_mode', 'strict')
@@ -279,6 +292,13 @@ class InferenceWorker(QThread):
 
     def submit(self, frame: np.ndarray, seq: int = -1, ts: float = 0.0) -> None:
         """投递一帧；``seq``/``ts`` 原样带回结果，便于判断结果有多旧。"""
+        with self._standby_lock:
+            sb_fps = self._standby_fps
+        if sb_fps > 0:
+            now_ts = time.time()
+            if now_ts - self._last_sb_submit_ts < (1.0 / sb_fps):
+                return
+            self._last_sb_submit_ts = now_ts
         job = (frame, int(seq), float(ts) or time.time())
         # 识别帧率上限：0 表示每帧都跑（默认）。调低可明显降低 CPU，
         # 但会牺牲响应速度；配置在管理台「参数 → 识别帧率」热生效。
@@ -374,6 +394,14 @@ class InferenceWorker(QThread):
         now_mono = time.monotonic()
         if self._last_infer_start_mono <= 0.0:
             return 0.0
+        with self._standby_lock:
+            sb_fps = self._standby_fps
+        if sb_fps > 0:
+            target_period = 1.0 / sb_fps
+            by_period = (self._last_infer_start_mono + target_period) - now_mono
+            min_rest = max(0.05, self._last_infer_duration * 0.5)
+            by_rest = (self._last_infer_end_mono + min_rest) - now_mono
+            return max(by_period, by_rest, 0.0)
         try:
             idle_after = max(0.0, float(self.config.get_float('Kiosk', 'idle_after_sec', 10.0)))
         except Exception:

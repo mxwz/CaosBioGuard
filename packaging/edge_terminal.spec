@@ -20,7 +20,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 model_dir = os.path.expanduser(os.path.join('~', '.insightface', 'models', 'buffalo_l'))
-datas = []
+datas = [('iic/digit_hmm.npz', 'iic')]
 if os.path.isdir(model_dir):
     datas.append((model_dir, os.path.join('insightface', 'models', 'buffalo_l')))
 

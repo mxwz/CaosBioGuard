@@ -1,0 +1,794 @@
+"""NFC 持有物认证因子与边缘端声纹「仅麦克风实采、禁止文件导入」回归测试。
+
+覆盖：
+1. 卡号规范化、域分离哈希与明文不落 meta、加密落盘；
+2. 一人多卡、卡归属唯一、同卡重绑幂等更新备注；
+3. ``save_capture`` 失败时新卡零残留、旧卡备注快照恢复的原子回滚；
+4. MFA 单/多因子（``all`` / ``any``、分步锁存 ``pre_results``）与 PolicyStore 已录入校验；
+5. ``sample_from_payload_for_factor`` 拒绝服务端 ``path`` 任意本地文件读取；
+6. PN532 串口协议帧金标准向量 / 4 与 7 字节 UID 响应解析 / 坏校验拒绝，以及 PC/SC 读卡 mock；
+7. Web NFC API（绑定、列表、解绑、感应读卡、MFA 核验）及未登录 / 非管理员权限边界；
+8. 边缘端声纹无麦禁录、提交前硬件二次兜底校验（含防绕过）、录入面板 NFC 支持与解绑；
+9. 边缘多因子会话弹窗刷 NFC 卡（含模拟键盘读卡器回车与自动感应回调）自动核验放行；
+10. Web 页面严格 CSP（零内联事件、NFC 页签与 DOM id 完整）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import io
+import json
+import os
+import re
+import sys
+import types
+import wave
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+from cryptography.fernet import Fernet
+from flask import Flask
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+from PySide6.QtCore import QEvent
+from PySide6.QtWidgets import QApplication, QWidget
+
+from biometrics import BioSample, BioTemplateStore, BiometricService, build_biometric_registry
+from biometrics import mfa as mfa_mod
+from biometrics import nfc as nfc_mod
+from biometrics import nfc_reader
+from biometrics.capture_store import CaptureRepository
+from biometrics.types import BioTemplate
+
+
+@pytest.fixture(scope='module')
+def qapp():
+    app = QApplication.instance() or QApplication([])
+    yield app
+
+
+def _flush_qt_deletes(qapp) -> None:
+    """投递 DeferredDelete 事件，立即销毁 deleteLater 的 C++ 控件，避免活到解释器退出阶段。"""
+    qapp.processEvents()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv('CAOS_BIO_ALLOW_PLAINTEXT', '0')
+    key = Fernet.generate_key().decode()
+    monkeypatch.setenv('CAOS_ENCRYPTION_KEY', key)
+
+    class CM:
+        def __init__(self):
+            self.sec = {}
+
+        def get_web_admin_config(self):
+            return {'token': 'nfc-test-token'}
+
+        def get_section(self, name):
+            return dict(self.sec.get(name, {}))
+
+        def set_section(self, name, values):
+            self.sec.setdefault(name, {}).update(values)
+
+        def set(self, section, k, v):
+            self.sec.setdefault(section, {})[k] = str(v)
+
+        def get(self, section, k, default=None):
+            return self.sec.get(section, {}).get(k, default)
+
+        def get_bool(self, section, k, default=False):
+            return bool(self.sec.get(section, {}).get(k, default))
+
+        def get_encryption_key(self):
+            return key
+
+    cm = CM()
+    store = BioTemplateStore(str(tmp_path / 'dd' / 'biometrics.db'), config_manager=cm)
+    cap_repo = CaptureRepository(str(tmp_path / 'dd' / 'capture_versions.db'), config_manager=cm)
+    registry = build_biometric_registry(config_manager=cm)
+    service = BiometricService(registry, store, config_manager=cm)
+
+    app = Flask(__name__)
+    app.secret_key = 'test-nfc-secret'
+    from web_admin.biometric_api import create_biometric_blueprint
+    bp = create_biometric_blueprint(cm, str(tmp_path))
+    app.register_blueprint(bp)
+    client = app.test_client()
+    with client.session_transaction() as sess:
+        sess['logged_in'] = True
+        sess['user'] = 'admin'
+    return {
+        'tmp': tmp_path, 'cm': cm, 'store': store, 'cap_repo': cap_repo,
+        'service': service, 'registry': registry, 'app': app, 'client': client,
+    }
+
+
+UID_A = '04A31234'
+UID_B = '04B1C2D3E4F5'  # 6 字节 UID
+UID_C = '04DEADBEEF'
+
+
+def _bind(store, cap_repo, subject, uid, label=''):
+    return nfc_mod.enroll_nfc_card(
+        store, cap_repo, subject,
+        [BioSample('nfc', {'uid': uid, 'label': label, 'card_kind': 'iso14443'})],
+        card_label=label,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. 卡号规范化、哈希、隐私与模板引擎
+# ---------------------------------------------------------------------------
+
+def test_normalize_uid_and_hash():
+    assert nfc_mod.normalize_uid('04:a3-12 34') == UID_A
+    assert nfc_mod.normalize_uid('0x04A31234') == UID_A
+    assert nfc_mod.normalize_uid(bytes.fromhex(UID_B)) == UID_B
+    for bad in ('', None, '123', '04A3GG', '00000000', '0000000000000000', '112233', '0102030405060708090A0B', '../../etc'):
+        with pytest.raises(ValueError):
+            nfc_mod.normalize_uid(bad)
+
+    expect = hashlib.sha256(b'CaosBioGuard-NFC-v1\x00' + bytes.fromhex(UID_A)).digest()
+    assert nfc_mod.card_uid_hash(UID_A) == expect
+    slot = nfc_mod.card_slot_device_id(UID_A)
+    assert re.match(r'^nfc_[0-9a-f]{16}$', slot)
+    assert slot == 'nfc_' + expect.hex()[:16]
+
+
+def test_nfc_engine_template_meta_never_contains_plain_uid(env):
+    store, cap_repo = env['store'], env['cap_repo']
+    out = _bind(store, cap_repo, '张三', UID_A, '蓝色门禁卡')
+    assert out['ok'] is True, out
+    assert out['result'] is not None and out['result'].ok and out['result'].subject == '张三'
+
+    with store._lock, store._conn() as conn:
+        rows = conn.execute('SELECT meta, template FROM bio_templates WHERE modality=?', ('nfc',)).fetchall()
+        assert len(rows) == 1
+        meta_txt = rows[0]['meta']
+        assert UID_A.lower() not in meta_txt.lower()
+        m = json.loads(meta_txt)
+        assert m['masked_uid'] == '****1234' and m['label'] == '蓝色门禁卡' and m['uid_len'] == 4
+        # 模板 BLOB 必须加密，且连明文卡号字节都不在密文里
+        blob = bytes(rows[0]['template'])
+        assert bytes.fromhex(UID_A) not in blob
+
+    payload_str = json.dumps(out['payload'], ensure_ascii=False)
+    assert UID_A.lower() not in payload_str.lower()  # 对外响应不回显完整卡号
+    assert out['payload']['data']['detail']['masked_uid'] == '****1234'
+
+    eng = nfc_mod.get_nfc_engine()
+    t1 = eng.extract(BioSample('nfc', {'uid': UID_A}))
+    t2 = eng.extract(BioSample('nfc', {'uid': UID_B}))
+    assert eng.compare(t1, t1) == 1.0 and eng.compare(t1, t2) == 0.0
+    with pytest.raises(ValueError):
+        eng.aggregate([t1, t2])
+    assert eng.aggregate([t1, eng.extract(BioSample('nfc', {'uid': '04:A3:12:34'}))]).arrays['uid_hash'].tobytes() == t1.arrays['uid_hash'].tobytes()
+
+
+# ---------------------------------------------------------------------------
+# 2. 多卡并存、归属唯一、回滚与解绑
+# ---------------------------------------------------------------------------
+
+def test_multi_card_binding_unique_owner_and_idempotent_update(env):
+    store, cap_repo = env['store'], env['cap_repo']
+    assert _bind(store, cap_repo, '张三', UID_A, '门禁卡A')['ok']
+    assert _bind(store, cap_repo, '张三', UID_B, '门禁卡B')['ok']
+    assert _bind(store, cap_repo, '李四', UID_C, '李四卡')['ok']
+
+    cards_zs = nfc_mod.list_nfc_cards(store, '张三')
+    assert len(cards_zs) == 2
+    assert len({c['device_id'] for c in cards_zs}) == 2
+
+    # 本人两张卡各自都能过；别人卡、陌生卡不能过
+    va = nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_A})
+    vb = nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_B})
+    vc = nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_C})
+    v_other = nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': '04FFFFFF01'})
+    v_ls = nfc_mod.verify_nfc_for_subject(store, '李四', {'uid': UID_A})
+    assert va['passed'] and va['card_label'] == '门禁卡A'
+    assert vb['passed'] and vb['card_label'] == '门禁卡B'
+    assert not vc['passed'] and not v_other['passed'] and not v_ls['passed']
+    assert nfc_mod.verify_nfc_for_subject(store, '未绑卡者', {'uid': UID_A})['passed'] is False
+
+    # 李四抢绑张三的卡 → 409 拒绝，原归属不受影响
+    steal = _bind(store, cap_repo, '李四', UID_A, '抢绑尝试')
+    assert steal['ok'] is False and steal['code'] == 409
+    assert len(nfc_mod.list_nfc_cards(store, '李四')) == 1
+    assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_A})['passed'] is True
+
+    # 张三重刷同一张卡改备注 → 原地更新，卡数仍 2 张
+    reb = _bind(store, cap_repo, '张三', UID_A, '门禁卡A-新备注')
+    assert reb['ok'] is True
+    cards_after = nfc_mod.list_nfc_cards(store, '张三')
+    assert len(cards_after) == 2
+    labels = {c['label'] for c in cards_after}
+    assert '门禁卡A-新备注' in labels and '门禁卡A' not in labels
+
+
+def test_enroll_nfc_capture_failure_atomic_rollback(env):
+    store, cap_repo = env['store'], env['cap_repo']
+    assert _bind(store, cap_repo, '张三', UID_A, '原备注A')['ok']
+
+    orig_save = cap_repo.save_capture
+
+    # 场景 1：新卡绑定到加密样本保存失败 → 新卡模板行与样本行均无残留
+    def boom(*a, **kw):
+        raise RuntimeError('模拟磁盘写满')
+
+    cap_repo.save_capture = boom
+    try:
+        r_new = _bind(store, cap_repo, '张三', UID_B, '新卡B')
+        assert r_new['ok'] is False and r_new['code'] == 500 and r_new['rolled_back'] is True
+        assert '已回滚' in r_new['error']
+        assert len(nfc_mod.list_nfc_cards(store, '张三')) == 1  # 只有原卡 A
+        slot_b = nfc_mod.card_slot_device_id(UID_B)
+        assert store.get_entry('张三', 'nfc', device_id=slot_b) is None
+        with cap_repo._lock, cap_repo._conn() as conn:
+            n = conn.execute('SELECT COUNT(*) FROM bio_capture_versions WHERE device_id=?', (slot_b,)).fetchone()[0]
+            assert int(n) == 0
+
+        # 场景 2：给已有卡改备注时 save_capture 失败 → 恢复原快照（备注仍是「原备注A」而非「被改坏的新名」）
+        r_exist = _bind(store, cap_repo, '张三', UID_A, '被改坏的新名')
+        assert r_exist['ok'] is False and r_exist['rolled_back'] is True
+        labels = [c['label'] for c in nfc_mod.list_nfc_cards(store, '张三')]
+        assert labels == ['原备注A']
+        assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_A})['passed'] is True
+    finally:
+        cap_repo.save_capture = orig_save
+
+
+def test_delete_nfc_card_strict_slot_and_precise(env):
+    store, cap_repo = env['store'], env['cap_repo']
+    assert _bind(store, cap_repo, '张三', UID_A, '卡A')['ok']
+    assert _bind(store, cap_repo, '张三', UID_B, '卡B')['ok']
+    assert _bind(store, cap_repo, '李四', UID_C, '李四卡')['ok']
+
+    for bad_id in ('EDGE', 'admin', 'nfc_short', 'nfc_' + 'g' * 16, "' OR 1=1 --", ''):
+        assert nfc_mod.delete_nfc_card(store, cap_repo, '张三', bad_id) == 0
+    assert len(nfc_mod.list_nfc_cards(store, '张三')) == 2
+
+    # 李四的卡 slot 拿去张三名下解绑 → 只删张三的行，不影响李四
+    slot_c = nfc_mod.card_slot_device_id(UID_C)
+    assert nfc_mod.delete_nfc_card(store, cap_repo, '张三', slot_c) == 0
+    assert len(nfc_mod.list_nfc_cards(store, '李四')) == 1
+
+    # 正常解绑张三的卡 A：只删这一张卡及其历史样本，卡 B 与李四卡均在
+    slot_a = nfc_mod.card_slot_device_id(UID_A)
+    assert nfc_mod.delete_nfc_card(store, cap_repo, '张三', slot_a) == 1
+    remain_zs = nfc_mod.list_nfc_cards(store, '张三')
+    assert len(remain_zs) == 1 and remain_zs[0]['label'] == '卡B'
+    assert len(nfc_mod.list_nfc_cards(store, '李四')) == 1
+    assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_A})['passed'] is False
+    assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_B})['passed'] is True
+
+
+# ---------------------------------------------------------------------------
+# 3. MFA 因子集成（all / any / pre_results 锁存 / enforce_enrolled / 禁读本地文件）
+# ---------------------------------------------------------------------------
+
+def test_mfa_policy_enrolled_and_nfc_factor_combinations(env):
+    store = env['store']
+    ps = mfa_mod.PolicyStore(store)
+    # 未绑卡时 enforce_enrolled=True 拒绝保存 nfc 策略
+    with pytest.raises(ValueError) as ei:
+        ps.save('未绑卡用户', ['nfc'], rule='all', enforce_enrolled=True)
+    assert 'NFC' in str(ei.value)
+    # enforce_enrolled=False 可先保存策略，后续再绑卡
+    ps.save('未绑卡用户', ['nfc', 'face'], rule='all', enforce_enrolled=False)
+    assert ps.effective('未绑卡用户')['factors'] == ['nfc', 'face']
+
+    assert _bind(store, env['cap_repo'], '张三', UID_A, '门禁卡A')['ok']
+    saved = ps.save('张三', ['nfc'], rule='all', enforce_enrolled=True)
+    assert saved['factors'] == ['nfc']
+    with pytest.raises(ValueError):
+        ps.save('张三', ['nfc', 'signature'], rule='all', enforce_enrolled=True)
+
+    pol_all = {'factors': ['nfc', 'signature'], 'rule': 'all', 'enabled': True}
+    # 第一步只刷 NFC 卡：nfc pass，signature missing，整体未完成
+    out1 = mfa_mod.evaluate_factors(None, store, '张三', {'nfc': {'uid': UID_A}}, policy=pol_all)
+    assert out1['passed'] is False and out1['done'] is False
+    assert out1['results']['nfc']['passed'] is True and 'signature' in out1['missing']
+
+    # 第二步补签名 pre_results 锁存 + signature 样本模拟通过：利用 pre_results 同时传入两个已过项验证完成态
+    pre_all = {'nfc': out1['results']['nfc'],
+               'signature': {'factor': 'signature', 'passed': True, 'score': 0.9, 'reason': '签名匹配'}}
+    out2 = mfa_mod.evaluate_factors(None, store, '张三', {}, policy=pol_all, pre_results=pre_all)
+    assert out2['passed'] is True and out2['done'] is True
+
+    # any 规则：刷对卡即过，刷错卡且其它未过则不过
+    pol_any = {'factors': ['nfc', 'signature'], 'rule': 'any', 'enabled': True}
+    any_ok = mfa_mod.evaluate_factors(None, store, '张三', {'nfc': {'uid': UID_A}}, policy=pol_any)
+    any_bad = mfa_mod.evaluate_factors(None, store, '张三', {'nfc': {'uid': UID_B}}, policy=pol_any)
+    assert any_ok['passed'] is True
+    assert any_bad['passed'] is False
+
+
+def test_sample_parser_never_opens_local_path(env):
+    payload = {'path': os.path.abspath(__file__)}
+    assert mfa_mod.sample_from_payload_for_factor('voiceprint', payload) is None
+    assert mfa_mod.sample_from_payload_for_factor('signature', payload) is None
+    assert mfa_mod.sample_from_payload_for_factor('face', payload) is None
+
+    opened = []
+    real_open = open
+
+    def spy_open(file, *a, **kw):
+        opened.append(str(file))
+        return real_open(file, *a, **kw)
+
+    with patch('builtins.open', side_effect=spy_open):
+        mfa_mod.sample_from_payload_for_factor('voiceprint', {'sample': {'path': os.path.abspath(__file__)}})
+    assert not opened
+
+    s = mfa_mod.sample_from_payload_for_factor('nfc', {'sample': {'uid': '04:a3:12:34'}})
+    assert s is not None and s.data['uid'] == UID_A
+    assert mfa_mod.sample_from_payload_for_factor('nfc', {'sample': {'uid': '00000000'}}) is None
+    assert mfa_mod.sample_from_payload_for_factor('nfc', {'sample': {}}) is None
+
+
+# ---------------------------------------------------------------------------
+# 4. 读卡器协议与 PC/SC 硬件抽象
+# ---------------------------------------------------------------------------
+
+def _pn532_resp_frame(nbtg_payload: bytes) -> bytes:
+    body = bytes([0xD5, 0x4B]) + nbtg_payload
+    ln = len(body)
+    lcs = (0x100 - ln) & 0xFF
+    dcs = (0x100 - sum(body)) & 0xFF
+    return b'\x00\x00\xff' + bytes([ln, lcs]) + body + bytes([dcs, 0x00])
+
+
+def test_pn532_protocol_golden_and_parse():
+    assert nfc_reader.pn532_build_frame([0x14, 0x01]).hex().upper() == '0000FF03FDD414011700'
+    assert nfc_reader.pn532_build_frame([0x4A, 0x01, 0x00]).hex().upper() == '0000FF04FCD44A0100E100'
+
+    # ACK + 4 字节 UID 的 InListPassiveTarget 响应（NbTg=1, Tg=1, ATQA=04 00, SAK=08, Len=4, UID）
+    ack = b'\x00\x00\xff\x00\xff\x00'
+    payload4 = bytes([0x01, 0x01, 0x04, 0x00, 0x08, 0x04]) + bytes.fromhex(UID_A)
+    frame4 = ack + _pn532_resp_frame(payload4)
+    r4 = nfc_reader.pn532_parse_inlist_response(frame4)
+    assert r4 and r4['card_found'] is True and r4['uid'] == UID_A and r4['uid_len'] == 4 and r4['sak'] == 0x08
+
+    uid7 = bytes.fromhex('04A1B2C3D4E5F6')
+    payload7 = bytes([0x01, 0x01, 0x44, 0x00, 0x00, 0x07]) + uid7
+    r7 = nfc_reader.pn532_parse_inlist_response(_pn532_resp_frame(payload7))
+    assert r7 and r7['card_found'] is True and r7['uid'] == uid7.hex().upper() and r7['uid_len'] == 7
+
+    # DCS 校验错 1 位 → 拒绝；半截帧 → None 继续读；无卡 NbTg=0 → card_found False
+    bad = bytearray(_pn532_resp_frame(payload4))
+    bad[-2] ^= 0x01
+    assert nfc_reader.pn532_parse_inlist_response(bytes(bad)) is None
+    assert nfc_reader.pn532_parse_inlist_response(frame4[:12]) is None
+    r0 = nfc_reader.pn532_parse_inlist_response(_pn532_resp_frame(bytes([0x00])))
+    assert r0 == {'card_found': False}
+
+
+class _FakePcscConn:
+    def __init__(self, uid_hex=None, atr=(0x3B, 0x8F, 0x80, 0x01)):
+        self.uid_hex = uid_hex
+        self.atr = list(atr)
+        self.disconnected = False
+
+    def connect(self):
+        return None
+
+    def disconnect(self):
+        self.disconnected = True
+
+    def getATR(self):
+        return self.atr
+
+    def transmit(self, apdu):
+        if self.uid_hex:
+            return [int(x, 16) for x in re.findall(r'..', self.uid_hex)], 0x90, 0x00
+        return [], 0x63, 0x00
+
+
+class _FakePcscReader:
+    def __init__(self, name, conn_factory):
+        self.name = name
+        self._factory = conn_factory
+
+    def __str__(self):
+        return self.name
+
+    def createConnection(self):
+        return self._factory()
+
+
+def _install_fake_smartcard(monkeypatch, readers_list):
+    m_pkg = types.ModuleType('smartcard')
+    m_sys = types.ModuleType('smartcard.System')
+    m_sys.readers = lambda: readers_list
+    m_pkg.System = m_sys
+    monkeypatch.setitem(sys.modules, 'smartcard', m_pkg)
+    monkeypatch.setitem(sys.modules, 'smartcard.System', m_sys)
+
+
+def test_pcsc_read_and_auto_fallback_safety(monkeypatch):
+    _install_fake_smartcard(monkeypatch, [])
+    r_none = nfc_reader.read_card_once(timeout_sec=0, backend='pcsc')
+    assert r_none['ok'] is False and r_none['error_code'] == 'no_reader'
+    # auto 模式未配置 uart_port 时绝不占用串口回退
+    r_auto = nfc_reader.read_card_once(timeout_sec=0, backend='auto', port='')
+    assert r_auto['ok'] is False and r_auto['backend'] == 'pcsc'
+
+    last_conns = []
+
+    def make_conn():
+        c = _FakePcscConn(uid_hex='04A31234567880')
+        last_conns.append(c)
+        return c
+
+    _install_fake_smartcard(monkeypatch, [_FakePcscReader('ACR122U PICC', make_conn)])
+    r_ok = nfc_reader.read_card_once(timeout_sec=1.0, backend='pcsc')
+    assert r_ok['ok'] is True and r_ok['uid'] == '04A31234567880' and r_ok['uid_len'] == 7
+    assert r_ok['masked_uid'] == '****7880' and r_ok['backend'] == 'pcsc'
+    assert last_conns and all(c.disconnected for c in last_conns)
+
+    # 超时路径：timeout_sec=0 单次探测无卡立即返回且断开连接
+    last_conns.clear()
+    _install_fake_smartcard(monkeypatch, [_FakePcscReader('ACR122U', lambda: _track(_FakePcscConn(None), last_conns))])
+    r_to = nfc_reader.read_card_once(timeout_sec=-3, backend='pcsc')
+    assert r_to['ok'] is False and r_to['error_code'] == 'timeout'
+    assert all(c.disconnected for c in last_conns)
+
+    # pyscard 未安装分支：彻底清掉模块缓存
+    monkeypatch.setitem(sys.modules, 'smartcard', None)
+    monkeypatch.setitem(sys.modules, 'smartcard.System', None)
+    r_lib = nfc_reader.read_card_once(timeout_sec=0, backend='pcsc')
+    assert r_lib['ok'] is False and r_lib['error_code'] == 'no_pyscard'
+
+
+def _track(obj, lst):
+    lst.append(obj)
+    return obj
+
+
+# ---------------------------------------------------------------------------
+# 5. Web NFC API 权限与全流程
+# ---------------------------------------------------------------------------
+
+def test_nfc_web_api_flow_and_permissions(env):
+    client = env['client']
+
+    # 未登录：所有 NFC 路由与 enroll/verify 均 401
+    with client.session_transaction() as sess:
+        sess.clear()
+    assert client.get('/api/biometrics/nfc/cards?subject=张三').status_code == 401
+    assert client.post('/api/biometrics/nfc/cards/delete', json={'subject': '张三', 'device_id': 'nfc_' + 'a' * 16}).status_code == 401
+    assert client.get('/api/biometrics/nfc/readers').status_code == 401
+    assert client.post('/api/biometrics/nfc/read', json={'timeout_sec': 0}).status_code == 401
+    assert client.post('/api/biometrics/enroll', json={'subject': '张三', 'modality': 'nfc', 'uid': UID_A}).status_code == 401
+    assert client.post('/api/biometrics/verify/mfa', json={'subject': '张三', 'samples': {'nfc': {'uid': UID_A}}}).status_code == 401
+
+    # 非管理员：删除、读卡器读卡与探测、override_policy 均 403
+    with client.session_transaction() as sess:
+        sess['logged_in'] = True
+        sess['user'] = 'alice'
+    assert client.post('/api/biometrics/nfc/cards/delete', json={'subject': '张三', 'device_id': 'nfc_' + 'a' * 16}).status_code == 403
+    assert client.post('/api/biometrics/nfc/read', json={'timeout_sec': 0}).status_code == 403
+    assert client.get('/api/biometrics/nfc/readers').status_code == 403
+    r403 = client.post('/api/biometrics/verify/mfa', json={
+        'subject': '张三', 'override_policy': {'rule': 'all', 'factors': ['nfc']},
+        'samples': {'nfc': {'uid': UID_A}},
+    })
+    assert r403.status_code == 403
+
+    # 管理员：绑定、查询、MFA 核验、解绑
+    with client.session_transaction() as sess:
+        sess['user'] = 'admin'
+    r1 = client.post('/api/biometrics/enroll', json={'subject': 'API张三', 'modality': 'nfc', 'uid': '04:a3:12:34', 'card_label': '蓝色卡'})
+    assert r1.status_code == 200, r1.get_json()
+    j1 = r1.get_json()
+    assert j1['status'] == 'ok' and j1['data']['detail']['label'] == '蓝色卡'
+    assert j1['data']['detail']['masked_uid'] == '****1234'
+    # 未通过 registry 的 modality specs 污染 9 类生物特征引擎注册表
+    mods = client.get('/api/biometrics/modalities').get_json()['data']
+    assert 'nfc' not in [m.get('name') for m in mods]
+    health = client.get('/api/biometrics/health').get_json()['data']
+    assert health['engines'] == len(mods)
+
+    r2 = client.post('/api/biometrics/enroll', json={'subject': 'API张三', 'modality': 'nfc', 'uid': UID_C})
+    assert r2.status_code == 200
+    lst = client.get('/api/biometrics/nfc/cards?subject=API张三').get_json()['data']
+    assert isinstance(lst, list) and len(lst) == 2
+
+    # 跨人重绑同一卡 409，非法卡号 422
+    r_conflict = client.post('/api/biometrics/enroll', json={'subject': 'API李四', 'modality': 'nfc', 'uid': UID_A})
+    assert r_conflict.status_code == 409 and r_conflict.get_json()['status'] == 'error'
+    r_baduid = client.post('/api/biometrics/enroll', json={'subject': 'API李四', 'modality': 'nfc', 'uid': '00000000'})
+    assert r_baduid.status_code in (400, 422) and r_baduid.get_json().get('error')
+
+    # MFA 核验：本人卡 pass，他人卡 fail；path 参数拒绝读取服务器文件
+    r_vok = client.post('/api/biometrics/verify/mfa', json={
+        'subject': 'API张三', 'override_policy': {'rule': 'all', 'factors': ['nfc']},
+        'samples': {'nfc': {'uid': UID_A}},
+    })
+    assert r_vok.status_code == 200 and r_vok.get_json()['data']['passed'] is True
+
+    r_vno = client.post('/api/biometrics/verify/mfa', json={
+        'subject': 'API张三', 'override_policy': {'rule': 'all', 'factors': ['nfc']},
+        'samples': {'nfc': {'uid': '04CAFEBABE'}},
+    })
+    assert r_vno.status_code == 200 and r_vno.get_json()['data']['passed'] is False
+
+    r_path = client.post('/api/biometrics/verify/mfa', json={
+        'subject': 'API张三', 'override_policy': {'rule': 'all', 'factors': ['voiceprint']},
+        'samples': {'voiceprint': {'path': os.path.abspath(__file__)}},
+    })
+    assert r_path.status_code == 200 and r_path.get_json()['data']['passed'] is False
+
+    # 感应读卡 API：mock 读卡器返回卡号与超时两种分支（HTTP 均 200，由 data.ok 区分）
+    with patch('biometrics.nfc_reader.read_card_once', return_value={
+        'ok': True, 'uid': UID_B, 'masked_uid': nfc_reader.mask_uid(UID_B), 'uid_len': 6, 'backend': 'pcsc', 'card_kind': 'iso14443',
+    }):
+        r_rd = client.post('/api/biometrics/nfc/read', json={'timeout_sec': 1, 'backend': 'pcsc'})
+        assert r_rd.status_code == 200 and r_rd.get_json()['data']['ok'] is True and r_rd.get_json()['data']['uid'] == UID_B
+    with patch('biometrics.nfc_reader.read_card_once', return_value={
+        'ok': False, 'error': '3 秒内未感应到有效卡片', 'error_code': 'timeout', 'backend': 'pcsc',
+    }):
+        r_rto = client.post('/api/biometrics/nfc/read', json={'timeout_sec': 3})
+        assert r_rto.status_code == 200 and r_rto.get_json()['data']['ok'] is False
+    assert client.post('/api/biometrics/nfc/read', json={'backend': 'bad_backend'}).status_code in (400, 422)
+
+    # 精确解绑：先 404（不存在卡），再删一张（剩 1 张）
+    missing_del = client.post('/api/biometrics/nfc/cards/delete', json={'subject': 'API张三', 'device_id': 'nfc_' + '0' * 16})
+    assert missing_del.status_code == 404
+    slot_a = nfc_mod.card_slot_device_id(UID_A)
+    del_ok = client.post('/api/biometrics/nfc/cards/delete', json={'subject': 'API张三', 'device_id': slot_a})
+    assert del_ok.status_code == 200 and del_ok.get_json()['data']['deleted'] is True
+    assert len(del_ok.get_json()['data']['nfc_cards']) == 1
+
+    # 策略 enforce_enrolled 联动：/policy 给已绑卡人设 nfc 因子成功
+    r_pol = client.post('/api/biometrics/policy', json={
+        'subject': 'API张三', 'factors': ['nfc', 'face'], 'rule': 'all', 'enforce_enrolled': False,
+    })
+    assert r_pol.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# 6. 边缘端声纹仅麦克风实采（禁文件导入 + 硬件二次兜底）与 NFC 录入 / 会话核验
+# ---------------------------------------------------------------------------
+
+def _synth_voice_wav(seconds=3.0, sr=16000) -> bytes:
+    from tests import synthetic
+    wav = synthetic.voice_wave(101, speaker=3, seconds=seconds)
+    pcm = (np.clip(wav, -1.0, 1.0) * 32767).astype('<i2').tobytes()
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+
+class _FakeConsoleRepo:
+    def __init__(self, store, cap_repo):
+        self.bio_store = store
+        self.capture_repo = cap_repo
+
+    def names(self):
+        return []
+
+
+class _FakeConsole:
+    def __init__(self, cm, store, cap_repo):
+        self.config = cm
+        self.repo = _FakeConsoleRepo(store, cap_repo)
+
+
+def test_edge_voice_no_file_import_and_hardware_guard(qapp, env, monkeypatch):
+    from sideUI.terminal import mfa_widgets as mw
+
+    # 目录契约：边缘无麦时声纹两类均不可选且说明必须麦克风实采；Web 端不受服务器无麦影响仍支持 WAV；NFC 两端均可选
+    monkeypatch.setattr(mw, 'cached_mic_probe', lambda ttl=20.0: {'ok': False, 'detail': '本机无麦克风测试', 'device': ''})
+    monkeypatch.setattr('biometrics.hardware.probe_microphone',
+                        lambda: {'ok': False, 'detail': '本机无麦克风测试', 'device': ''})
+    monkeypatch.setitem(mfa_mod._HW_CACHE, 'mic', None)
+    monkeypatch.setitem(mfa_mod._HW_CACHE, 'ts', 0.0)
+
+    cat_edge = mfa_mod.factor_catalog(env['store'], '张三', context='edge', camera_ok=True, config_manager=env['cm'])
+    em = {x['key']: x for x in cat_edge}
+    assert em['voiceprint']['selectable'] is False and em['voice_challenge']['selectable'] is False
+    assert '边缘端不支持导入音频文件' in em['voiceprint']['note']
+    assert em['nfc']['selectable'] is True and em['nfc']['enrollable_here'] is True
+
+    cat_web = mfa_mod.factor_catalog(env['store'], '张三', context='web', camera_ok=True, config_manager=env['cm'])
+    wm = {x['key']: x for x in cat_web}
+    assert wm['voiceprint']['selectable'] is True and 'WAV' in wm['voiceprint']['note']
+
+    # VoiceCapturePanel 源码层面彻底无文件导入入口
+    src_vc = inspect.getsource(mw.VoiceCapturePanel)
+    assert 'QFileDialog' not in src_vc and '_pick_wav' not in src_vc and 'file_btn' not in src_vc
+
+    vc = mw.VoiceCapturePanel()
+    try:
+        assert vc.rec_btn.isEnabled() is False
+        assert not hasattr(vc, 'file_btn') and not hasattr(vc, '_pick_wav') and not hasattr(vc, 'set_audio_bytes')
+        assert '导入 WAV' not in vc.status_label.text() and '麦克风' in vc.status_label.text()
+    finally:
+        vc.cleanup()
+        vc.close()
+        vc.deleteLater()
+        _flush_qt_deletes(qapp)
+
+    # 录入面板：有 NFC 项且不存在「NFC（导入图像文件）」伪项；无麦强制设置 wav_bytes 也拒绝提交声纹
+    panel = mw.FeatureEnrollPanel(
+        _FakeConsole(env['cm'], env['store'], env['cap_repo']), initial_subject='张三')
+    try:
+        datas = [panel.mod_combo.itemData(i) for i in range(panel.mod_combo.count())]
+        assert 'nfc' in datas and 'voiceprint' in datas and 'signature' in datas
+        texts = [panel.mod_combo.itemText(i) for i in range(panel.mod_combo.count())]
+        assert not any('NFC' in t and '导入图像' in t for t in texts)
+
+        idx_nfc = panel.mod_combo.findData('nfc')
+        panel.mod_combo.setCurrentIndex(idx_nfc)
+        qapp.processEvents()
+        assert not panel.nfc_box.isHidden() and panel.sig_box.isHidden() and panel.voice_box.isHidden() and panel.file_box.isHidden()
+
+        # 无麦时即使手工塞入 wav_bytes 也拒绝落库（防绕过）
+        panel.mod_combo.setCurrentIndex(panel.mod_combo.findData('voiceprint'))
+        panel.subject_combo.setCurrentText('无麦绕过测试员')
+        panel.voice_panel.wav_bytes = _synth_voice_wav(3.0)
+        panel._submit()
+        qapp.processEvents()
+        assert '麦克风' in panel.result_label.text()
+        assert env['store'].modalities_of('无麦绕过测试员') == []
+
+        # 有麦时现场实采（mock 系统麦克风采集接口）正常录入新版声纹与加密原始样本
+        monkeypatch.setattr(mw, 'cached_mic_probe', lambda ttl=20.0: {'ok': True, 'detail': '模拟USB麦克风', 'device': 'MockMic'})
+        panel.subject_combo.setCurrentText('有麦录入员')
+        with patch('biometrics.hardware.record_microphone', return_value=_synth_voice_wav(3.0, sr=16000)):
+            panel.voice_panel._start_record()
+            for _ in range(80):
+                qapp.processEvents()
+                if not panel.voice_panel._recording and panel.voice_panel.wav_bytes is not None:
+                    break
+                import time as _t
+                _t.sleep(0.02)
+            qapp.processEvents()
+        assert panel.voice_panel.wav_bytes is not None
+        panel._submit()
+        qapp.processEvents()
+        assert '成功' in panel.result_label.text() or env['store'].get_entry('有麦录入员', 'voiceprint') is not None
+
+        # NFC 录入与多卡解绑 UI
+        panel.mod_combo.setCurrentIndex(idx_nfc)
+        panel.subject_combo.setCurrentText('张三')
+        panel.nfc_panel.uid_edit.setText('04:a3:12:34')
+        panel.nfc_panel.uid_edit.returnPressed.emit()  # 模拟键盘读卡器自动回车
+        assert panel.nfc_panel.uid_hex == UID_A
+        assert panel.nfc_panel.uid_edit.text() == ''  # 确认后清空输入框防串卡
+        assert panel.nfc_panel.label_edit is not None
+        panel.nfc_panel.label_edit.setText('终端蓝卡')
+        panel._submit()
+        qapp.processEvents()
+        assert nfc_mod.verify_nfc_for_subject(env['store'], '张三', {'uid': UID_A})['passed'] is True
+        assert panel.nfc_bound_combo.count() == 1
+
+        panel.nfc_panel.uid_edit.setText(UID_B)
+        panel.nfc_panel.confirm_btn.click()
+        panel.nfc_panel.label_edit.setText('终端白卡')
+        panel._submit()
+        qapp.processEvents()
+        assert panel.nfc_bound_combo.count() == 2
+
+        # 解绑第一张卡（索引 0）只影响一张
+        panel.nfc_bound_combo.setCurrentIndex(0)
+        panel._unbind_selected_nfc()
+        qapp.processEvents()
+        assert panel.nfc_bound_combo.count() == 1
+        assert len(nfc_mod.list_nfc_cards(env['store'], '张三')) == 1
+    finally:
+        panel.cleanup()
+        panel.close()
+        panel.deleteLater()
+        _flush_qt_deletes(qapp)
+
+
+def test_mfa_session_dialog_nfc_swipe_auto_verify_and_latch(qapp, env, monkeypatch):
+    from sideUI.terminal import mfa_widgets as mw
+
+    store, cap_repo = env['store'], env['cap_repo']
+    ps = mfa_mod.PolicyStore(store)
+    assert _bind(store, cap_repo, '刷卡李四', UID_A, '李四门禁卡')['ok']
+    # all 规则：人脸 + NFC；刷脸已通过 pre_results 锁存后，只需刷本人卡
+    ps.save('刷卡李四', ['nfc', 'face'], rule='all', enforce_enrolled=False)
+    host = QWidget()
+    dlg = mw.MfaSessionDialog(
+        host, '刷卡李四', env['service'], store, env['cm'],
+        pre_results={'face': {'factor': 'face', 'label': '人脸', 'state': 'pass', 'passed': True, 'score': 0.99, 'reason': '人脸已通过'}},
+        timeout_sec=30.0,
+    )
+    try:
+        dlg.show()
+        qapp.processEvents()
+        assert 'nfc' in dlg._card_widgets
+        nfc_ref = dlg._card_widgets['nfc']
+        nc = nfc_ref['nfc_panel']
+        assert '导入' not in nc.uid_edit.placeholderText()  # 边缘 NFC 也没有文件导入
+
+        # 非本人卡核验 → 不通过、不关闭弹窗、可继续重刷
+        emitted = []
+        dlg.verified.connect(emitted.append)
+        nc.uid_edit.setText(UID_C)
+        nc.confirm_from_input()
+        qapp.processEvents()
+        assert dlg.result() != 1 and emitted == []
+        assert 'nfc' not in dlg._passed
+
+        # 键盘读卡器刷本人卡回车 → 自动提交并通过（all 里 face 已 pre_results 锁存）
+        nc.uid_edit.setText('04:A3:12:34')
+        nc.uid_edit.returnPressed.emit()
+        qapp.processEvents()
+        assert dlg.result() == 1 and len(emitted) == 1 and emitted[0]['subject'] == '刷卡李四'
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        host.close()
+        host.deleteLater()
+        _flush_qt_deletes(qapp)
+
+    # any 规则纯 NFC 单因子：模拟外接读卡器后台感应回调直接触发核验通过（注意卡归属唯一，用未占用的卡号）
+    UID_W = '04CAFE2026'
+    assert _bind(store, cap_repo, '纯刷卡王五', UID_W, '王五卡')['ok']
+    ps.save('纯刷卡王五', ['nfc'], rule='any', enforce_enrolled=True)
+    host3 = QWidget()
+    dlg3 = mw.MfaSessionDialog(host3, '纯刷卡王五', env['service'], store, env['cm'], timeout_sec=30.0)
+    try:
+        dlg3.show()
+        qapp.processEvents()
+        nc3 = dlg3._card_widgets['nfc']['nfc_panel']
+        em3 = []
+        dlg3.verified.connect(em3.append)
+        # 模拟外接读卡器后台感应完成回调（非手动输入）
+        nc3._on_read_done({'ok': True, 'uid': UID_W, 'card_kind': 'iso14443', 'backend': 'pcsc'})
+        qapp.processEvents()
+        assert dlg3.result() == 1 and len(em3) == 1
+    finally:
+        dlg3.close()
+        dlg3.deleteLater()
+        host3.close()
+        host3.deleteLater()
+        _flush_qt_deletes(qapp)
+
+
+# ---------------------------------------------------------------------------
+# 7. Web 严格 CSP 与 NFC UI 静态契约
+# ---------------------------------------------------------------------------
+
+def test_web_mfa_html_and_js_contract():
+    root = Path(__file__).resolve().parents[1]
+    html = (root / 'web_admin' / 'templates' / 'features.html').read_text(encoding='utf-8')
+    js = (root / 'web_admin' / 'static' / 'js' / 'pages' / 'mfa_admin.js').read_text(encoding='utf-8')
+
+    assert 'data-mfa-tab="nfc"' in html and 'id="mfaTabNfc"' in html
+    assert 'id="mfaNfcUidInput"' in html and 'id="mfaNfcBoundList"' in html and 'id="mfaVerifyNfcBtn"' in html
+    assert "nfc: 'mfaTabNfc'" in js
+    assert '内联' in js.splitlines()[0] or 'script-src' in js.splitlines()[0]
+
+    # Web 声纹 WAV 导入保留；边缘声纹无导入入口（由前面的源码检查保证）
+    assert 'id="mfaVoiceFileInput"' in html and 'id="mfaVerifyVoiceFile"' in html
+
+    # 多因子卡片区域内零内联事件属性
+    i0 = html.index('id="mfaAdminCard"')
+    i1 = html.index('id="sampleGuideModal"')
+    block = html[i0:i1]
+    inline_ev = re.findall(r'\son[a-z]+\s*=', block, flags=re.IGNORECASE)
+    assert inline_ev == []
+
+    # JS 中所有 $('xxx') 字面 id 均能在 HTML 找到（动态生成的 mfaCb_xxx 复选框除外）
+    ids = set(re.findall(r"\$\('([A-Za-z0-9_]+)'\)", js))
+    for x in sorted(ids):
+        if x.startswith('mfaCb_'):
+            continue
+        assert f'id="{x}"' in html, f'JS 引用了不存在的 DOM id: {x}'

@@ -23,10 +23,14 @@ def test_cursor_hides_and_restores() -> None:
         assert manager.hidden is False
     finally:
         manager.restore()
+        manager.stop()
 
 
 def test_disabled_timeout_does_not_start_timer() -> None:
     app = QApplication.instance() or QApplication([])
     manager = CursorAutoHide(app, 0)
-    assert manager._timer is None
-    assert manager.hidden is False
+    try:
+        assert manager._timer is None
+        assert manager.hidden is False
+    finally:
+        manager.stop()

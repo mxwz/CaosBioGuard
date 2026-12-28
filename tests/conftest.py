@@ -18,3 +18,86 @@ if not os.environ.get('CAOS_ENCRYPTION_KEY'):
     from cryptography.fernet import Fernet
 
     os.environ['CAOS_ENCRYPTION_KEY'] = Fernet.generate_key().decode()
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """测试会话结束时收口 Qt 对象生命周期，避免解释器退出阶段纯虚调用崩溃。
+
+    PySide 内置的 ``PySide::runCleanupFunctions`` 会在 ``atexit`` 中通过
+    ``BindingManager::visitAllPyObjects`` 按任意堆遍历顺序销毁仍存活的 Qt C++ 对象；
+    若大量 Python 派生的 QWidget/QObject 子类、定时器或全局事件过滤器残留到该阶段，
+    先销毁的对象析构时会回调到已半销毁的兄弟包装器，在 ``QObject::~QObject`` 内触发
+    ``_purecall``（Windows 表现为 ``abort()`` / 退出码 ``0xC0000409``）。
+
+    这里在 Python 与 Qt 均完整存活时，按受控顺序 ``close()`` + ``deleteLater()`` 并冲刷
+    ``DeferredDelete``。只清理顶层控件和非 PySide 包的项目对象，绝不触碰 Qt 自身的
+    ``QApplication`` 内部子对象（如 ``QSessionManager``、``QAbstractEventDispatcher``）。
+    """
+    del session, exitstatus
+    try:
+        import gc
+        import shiboken6
+        from PySide6.QtCore import QEvent, QThread, QTimer
+        from PySide6.QtWidgets import QApplication
+    except Exception:
+        return
+
+    app = QApplication.instance()
+    if app is None:
+        return
+    try:
+        if not shiboken6.isValid(app):
+            return
+    except Exception:
+        return
+
+    try:
+        app.closeAllWindows()
+    except Exception:
+        pass
+
+    for _ in range(3):
+        for widget in list(app.topLevelWidgets()):
+            try:
+                if not shiboken6.isValid(widget):
+                    continue
+                widget.close()
+                widget.deleteLater()
+            except Exception:
+                pass
+        for child in list(app.children()):
+            try:
+                if not shiboken6.isValid(child):
+                    continue
+                mod = type(child).__module__ or ''
+                if mod.startswith('PySide6') or mod.startswith('shiboken'):
+                    continue
+                stop = getattr(child, 'stop', None)
+                if callable(stop):
+                    try:
+                        stop()
+                    except Exception:
+                        pass
+                if isinstance(child, QTimer):
+                    child.stop()
+                app.removeEventFilter(child)
+                child.deleteLater()
+            except Exception:
+                pass
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+        gc.collect()
+
+    # 对仍未挂到 app 树下的活动定时器与线程做非破坏性停止（不直接 delete，避免误伤 Qt 内部对象）
+    for obj in gc.get_objects():
+        try:
+            if isinstance(obj, QTimer):
+                if obj.isActive() and shiboken6.isValid(obj):
+                    obj.stop()
+            elif isinstance(obj, QThread):
+                if obj.isRunning() and shiboken6.isValid(obj):
+                    obj.quit()
+                    obj.wait(1500)
+        except Exception:
+            pass
+    gc.collect()

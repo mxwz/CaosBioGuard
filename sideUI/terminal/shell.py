@@ -15,9 +15,10 @@ import time
 from typing import Dict, Optional
 
 import numpy as np
-from PySide6.QtCore import QPoint, QRect, QThreadPool, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QThreadPool, QTimer, Qt, Signal
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (QApplication, QDialog, QMainWindow, QSizePolicy, QStackedWidget,
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox,
+                               QLabel, QMainWindow, QSizePolicy, QStackedWidget,
                                QVBoxLayout, QWidget)
 
 from hardware import HardwareManager
@@ -35,6 +36,7 @@ from .config import TerminalConfig
 from .edition import current_edition, is_pure_edition
 from .ipc import CameraIpcServer
 from .livefeed import LiveSnapshot
+from .standby import StandbyOverlay, StandbyStateMachine
 from .tokens import (LAYOUTS, TerminalTheme, admin_metrics, metrics_for, safe_layout)
 from .tracking import TrackingWorker
 from .view import build_view
@@ -98,6 +100,22 @@ class TerminalWindow(QMainWindow):
         self._last_fps_count = 0
         self._last_emit: Dict[str, float] = {}
         self._suspended = False
+        # 浅待机与多因子状态
+        self._standby_sm = StandbyStateMachine(
+            mode=self.config.get('Terminal', 'standby_mode', 'light'),
+            enter_sec=self.config.get_float('Terminal', 'standby_enter_sec', 30.0),
+            fps=self.config.get_float('Terminal', 'standby_fps', 2.0),
+            now=time.time(),
+        )
+        self._standby_overlay: Optional[StandbyOverlay] = None
+        self._standby_timer: Optional[QTimer] = None
+        self._standby_entered_ts = 0.0
+        self._standby_face_hits = 0
+        self._standby_last_face_ts = 0.0
+        self._mfa_dialog = None
+        self._policy_store = None
+        self._bio_service = None
+        self._in_preview_dialog = False
         # 进入管理台时主摄像头会被释放；记录恢复方式，避免退出后台后错误地拉起演示流
         self._admin_camera_mode = 'camera'
         self._shutting_down = False
@@ -118,6 +136,10 @@ class TerminalWindow(QMainWindow):
 
         self.setWindowTitle('Caos BioGuard · 端侧终端')
         self._build()
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+            app.aboutToQuit.connect(self._on_app_about_to_quit)
         # 退出兜底：Ctrl+Q 立即退出；底部「退出」短按要口令、长按 10 秒强制退出
         install_exit_shortcut(self)
 
@@ -180,6 +202,8 @@ class TerminalWindow(QMainWindow):
         if timer is not None:
             timer.stop()
         loading.finish()
+        if self._standby_sm is not None:
+            self._standby_sm.touch(time.time())
 
     def _set_loading_status(self, text: str) -> None:
         loading = getattr(self, '_loading', None)
@@ -233,6 +257,7 @@ class TerminalWindow(QMainWindow):
             self.console.cameraChanged.connect(self._restart_camera)
             self.console.purposeChanged.connect(self.set_purpose)
             self.console.subjectsChanged.connect(self._on_subjects_changed)
+            self.console.standbyChanged.connect(self._reload_standby_config)
             self.console.message.connect(self.toast_message)
             self.console.cloudStatus.connect(self._on_cloud_status)
             self.console.pool = self._pool
@@ -261,6 +286,17 @@ class TerminalWindow(QMainWindow):
         self.exit_pill.tapped.connect(self._request_exit)
         self.exit_pill.held.connect(lambda: force_quit(self))
         self.exit_pill.show()
+
+        self.mfa_pill: Optional[ControlPill] = ControlPill('其他核验', hold_ms=0, parent=self.view, min_width=110, height=44)
+        self.mfa_pill.tapped.connect(self._open_other_verify)
+        self.mfa_pill.setVisible(self._has_nonface_policies())
+
+        self._standby_overlay = StandbyOverlay(central)
+        self._standby_overlay.wakeRequested.connect(self._exit_standby)
+        self._standby_timer = QTimer(self)
+        self._standby_timer.setInterval(500)
+        self._standby_timer.timeout.connect(self._tick_standby)
+        self._standby_timer.start()
 
         self._place_overlays()
 
@@ -321,7 +357,8 @@ class TerminalWindow(QMainWindow):
             bar_on = bar is not None and bar.isVisible() and bar.height() >= 30
             exit_pill = getattr(self, 'exit_pill', None)
             admin_pill = getattr(self, 'admin_pill', None)
-            pills = [w for w in (admin_pill, exit_pill) if w is not None]
+            mfa_pill = getattr(self, 'mfa_pill', None)
+            pills = [w for w in (mfa_pill, admin_pill, exit_pill) if w is not None and not w.isHidden()]
             reserve = 0
             if pills:
                 reserve = sum(w.width() for w in pills) + 10 * (len(pills) - 1) + 14
@@ -360,6 +397,10 @@ class TerminalWindow(QMainWindow):
         if loading is not None:
             loading.setGeometry(central.rect())
             loading.raise_()
+        ov = getattr(self, '_standby_overlay', None)
+        if ov is not None and ov.isVisible():
+            ov.setGeometry(central.rect())
+            ov.raise_()
 
     # ------------------------------------------------------------------
     # 隐藏入口与认证
@@ -390,6 +431,12 @@ class TerminalWindow(QMainWindow):
     def enter_admin(self) -> None:
         if self.console is None:
             return
+        self._exit_standby('进入管理台')
+        if self._mfa_dialog is not None:
+            try:
+                self._mfa_dialog.reject()
+            except Exception:
+                pass
         self._suspended = True
         self._tracker.clear()
         self._last_box = None
@@ -409,6 +456,8 @@ class TerminalWindow(QMainWindow):
         self.stack.setCurrentWidget(self.view)
         self._suspended = False
         self.view.reset_result()
+        if self._standby_sm is not None:
+            self._standby_sm.touch(time.time())
         self._resume_camera_after_admin()
         self._refresh_stats()
         self.toast_message('已锁定，返回识别界面', 'info')
@@ -1064,11 +1113,24 @@ class TerminalWindow(QMainWindow):
     def _on_result(self, result: FaceResult) -> None:
         if self._suspended:
             return
-        self._last_result_ts = time.time()
+        now = time.time()
+        # 浅待机屏保：只负责「有人靠近 → 唤醒回检测界面」，屏保期间绝不打卡/开门
+        if self._standby_sm is not None and self._standby_sm.active:
+            age = abs(now - float(getattr(result, 'ts', 0.0) or now))
+            if result.faces > 0 and age < 2.5 and (now - self._standby_entered_ts) >= 1.2:
+                if now - self._standby_last_face_ts >= 0.35:
+                    self._standby_face_hits += 1
+                    self._standby_last_face_ts = now
+                if self._standby_face_hits >= 2:
+                    self._exit_standby('检测到人脸自动唤醒')
+            else:
+                self._standby_face_hits = 0
+            return
+        self._last_result_ts = now
         if result.bbox:
             # 几何只由跟踪线程决定：推理结果最多在“框已经丢了”时补种一次，
             # 而且必须足够新鲜（旧帧的框会把跟得好好的框拽到别处，表现为乱飘）。
-            age = max(0.0, time.time() - float(result.ts))
+            age = max(0.0, now - float(result.ts))
             if not self._tracker.active and age < 0.35:
                 self._tracker.reseed(result.bbox)
                 print(f'[track] 用推理结果补种模板 age={age*1000:.0f}ms', flush=True)
@@ -1081,12 +1143,36 @@ class TerminalWindow(QMainWindow):
             return
         if result.faces == 0:
             return
-        now = time.time()
+        if self._standby_sm is not None:
+            self._standby_sm.touch(now)
+        # 多因子会话弹窗打开期间，忽略背景人脸扫描，避免打断当前会话或并发开门
+        if self._mfa_dialog is not None:
+            return
         key = result.name or result.reason or 'unknown'
         cooldown = self.config.get_float('Kiosk', 'cooldown', 3.0)
         shown = now - self._last_emit.get(key, 0.0) >= cooldown
         if shown:
             self._last_emit[key] = now
+
+        # 多因子策略路由：仅对配置了「非人脸因子」策略的人员介入，未配置者走原人脸流程
+        if result.name and result.passed and not self._in_preview_dialog:
+            pol = self._effective_policy(result.name)
+            if pol and pol.get('configured'):
+                non_face_factors = [f for f in pol['factors'] if f != 'face']
+                if non_face_factors:
+                    if not shown:
+                        return
+                    if 'face' in pol['factors']:
+                        # 策略含人脸：刷脸已通过人脸这一项，继续完成其余非人脸因子
+                        pre = {'face': {'factor': 'face', 'label': '人脸', 'state': 'pass',
+                                        'passed': True, 'score': float(result.score),
+                                        'threshold': 0.0, 'reason': '主屏人脸识别已通过'}}
+                        self._start_mfa_session(result.name, pre_results=pre)
+                    else:
+                        # 纯非人脸因子策略：绝不凭人脸放行，仅给出温和指引（不写拒绝流水）
+                        self.view.set_result(result.name, False, result.score, result.liveness,
+                                             result.latency_ms, '该人员需使用非人脸方式核验，请点下方「其他核验」')
+                    return
 
         # 考勤模式：识别通过后先算打卡结论，再决定是否开闸
         if self.purpose == 'attendance' and result.passed and result.name:
@@ -1163,7 +1249,259 @@ class TerminalWindow(QMainWindow):
     def _on_subjects_changed(self) -> None:
         if self._inference is not None:
             self._inference.refresh_gallery()
+        if getattr(self, 'mfa_pill', None) is not None:
+            self.mfa_pill.setVisible(self._has_nonface_policies())
+            self._place_overlays()
         self.view.camera.set_mirror(self.config.get_bool('Terminal', 'mirror', False))
+
+    # ------------------------------------------------------------------
+    # 多因子策略与浅待机
+    # ------------------------------------------------------------------
+    def _policy_store_obj(self):
+        if self._policy_store is None:
+            from biometrics.mfa import PolicyStore
+            self._policy_store = PolicyStore(self.repo.bio_store)
+        return self._policy_store
+
+    def _effective_policy(self, subject: str) -> Optional[Dict]:
+        try:
+            return self._policy_store_obj().effective(subject)
+        except Exception:
+            return None
+
+    def _has_nonface_policies(self) -> bool:
+        try:
+            for p in self._policy_store_obj().list_all():
+                if p.get('enabled') and any(f != 'face' for f in (p.get('factors') or [])):
+                    return True
+        except Exception:
+            return False
+        return False
+
+    def _get_bio_service(self):
+        if self._bio_service is None:
+            from .mfa_widgets import get_bio_service
+            self._bio_service = get_bio_service(self.repo.bio_store, self.config)
+        return self._bio_service
+
+    def _start_mfa_session(self, subject: str, pre_results: Optional[Dict] = None) -> bool:
+        """打开主屏多因子会话弹窗（非阻塞 WindowModal，避免嵌套 exec 卡死后台定时器）。"""
+        if self._mfa_dialog is not None or self._suspended:
+            return False
+        pol = self._effective_policy(subject)
+        if not pol or not pol.get('configured'):
+            return False
+        self._exit_standby('开始多因子核验')
+        from .mfa_widgets import MfaSessionDialog
+        dlg = MfaSessionDialog(
+            self, subject, self._get_bio_service(), self.repo.bio_store, self.config,
+            pre_results=pre_results, timeout_sec=90.0,
+            face_frame_provider=lambda: (self._last_frame.copy()
+                                         if self._last_frame is not None else None),
+        )
+        dlg.verified.connect(self._on_mfa_verified)
+        dlg.finished.connect(self._on_mfa_dialog_finished)
+        self._mfa_dialog = dlg
+        # 居中放在主窗口上方
+        c = self.centralWidget().rect().center()
+        dlg.move(c.x() - dlg.width() // 2, c.y() - dlg.height() // 2)
+        dlg.open()
+        dlg.raise_()
+        return True
+
+    def _on_mfa_dialog_finished(self, _code: int = 0) -> None:
+        dlg = self._mfa_dialog
+        self._mfa_dialog = None
+        if self._standby_sm is not None:
+            self._standby_sm.touch(time.time())
+        if dlg is not None:
+            dlg.deleteLater()
+
+    def _on_mfa_verified(self, payload: object) -> None:
+        data = dict(payload) if isinstance(payload, dict) else {}
+        if not data.get('subject'):
+            return
+        # 延后到弹窗 accept/finished 清理完 _mfa_dialog 之后再执行放行
+        QTimer.singleShot(0, lambda d=data: self._grant_mfa_pass(d))
+
+    def _grant_mfa_pass(self, data: Dict) -> None:
+        """多因子全部通过后，复用原考勤/门禁打卡、事件入库与硬件开锁链路（含去重冷却）。"""
+        name = str(data.get('subject') or '')
+        if not name or self._suspended:
+            return
+        now = time.time()
+        cooldown = self.config.get_float('Kiosk', 'cooldown', 3.0)
+        # 同人冷却窗口内不重复弹多因子/不重复打卡开门
+        last_ts = float(self._last_emit.get(name, 0.0) or 0.0)
+        summary = str(data.get('summary') or '多因子')
+        score = float(data.get('score') or 1.0)
+        device_id = self.config.get('Kiosk', 'device_id', '')
+        if self.purpose == 'attendance':
+            punch = self.attendance.punch(name, now)
+            self.view.show_attendance(name, punch)
+            if punch.kind != 'too_early':
+                from sideUI.kiosk.data import EdgeEvent
+                self._record_event(EdgeEvent(
+                    ts=now, subject=name, modality='mfa',
+                    score=score, liveness=1.0, passed=True, device_id=device_id,
+                    detail=f'多因子考勤（{summary}）：{punch.title} {punch.subtitle}'))
+                self._refresh_stats()
+                self._last_emit[name] = now
+            if punch.unlock and self.hardware is not None:
+                try:
+                    self.hardware.unlock()
+                except Exception:
+                    pass
+            return
+
+        self.view.set_result(name, True, score, 1.0, 0.0, f'多因子核验通过（{summary}）')
+        from sideUI.kiosk.data import EdgeEvent
+        self._record_event(EdgeEvent(
+            ts=now, subject=name, modality='mfa',
+            score=score, liveness=1.0, passed=True, device_id=device_id,
+            detail=f'多因子核验通过：{summary}'))
+        self._refresh_stats()
+        self._last_emit[name] = max(now, last_ts)
+        if self.hardware is not None:
+            try:
+                self.hardware.unlock()
+            except Exception:
+                pass
+
+    def _open_other_verify(self) -> None:
+        """纯非人脸因子（如仅签名/仅声纹）人员的显式入口：选人或唯一候选直接进入 1:1 核验。"""
+        if self._suspended or self._mfa_dialog is not None:
+            return
+        self._exit_standby('打开其他核验')
+        candidates = []
+        try:
+            for p in self._policy_store_obj().list_all():
+                if p.get('enabled') and any(f != 'face' for f in (p.get('factors') or [])):
+                    candidates.append(p)
+        except Exception:
+            pass
+        candidates.sort(key=lambda x: x['subject'])
+        if not candidates:
+            self.toast_message('暂未配置含非人脸因子的多因子人员，请先在管理台「认证因子」中配置', 'info')
+            return
+        if len(candidates) == 1:
+            self._start_mfa_session(candidates[0]['subject'])
+            return
+
+        from biometrics.mfa import FACTOR_MAP
+        chooser = QDialog(self)
+        chooser.setWindowTitle('选择核验人员')
+        chooser.setWindowModality(Qt.WindowModal)
+        lay = QVBoxLayout(chooser)
+        lay.setContentsMargins(24, 22, 24, 20)
+        lay.setSpacing(14)
+        lay.addWidget(QLabel('选择本次要进行多因子核验的人员（将按该人员配置的因子规则核验）：'))
+        combo = QComboBox(chooser)
+        for p in candidates:
+            labels = '+'.join(FACTOR_MAP.get(k, {}).get('label', k) for k in p['factors'])
+            combo.addItem(f"{p['subject']}  [{'全部通过' if p['rule'] == 'all' else '任一通过'}：{labels}]", p['subject'])
+        combo.setMinimumHeight(38)
+        lay.addWidget(combo)
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, parent=chooser)
+        btns.button(QDialogButtonBox.Ok).setText('开始核验')
+        btns.button(QDialogButtonBox.Cancel).setText('取消')
+        btns.accepted.connect(chooser.accept)
+        btns.rejected.connect(chooser.reject)
+        lay.addWidget(btns)
+        self._in_preview_dialog = True
+        try:
+            code = chooser.exec()
+            chosen = str(combo.currentData() or '')
+        finally:
+            self._in_preview_dialog = False
+        if code == QDialog.DialogCode.Accepted and chosen:
+            self._start_mfa_session(chosen)
+
+    def _reload_standby_config(self) -> None:
+        self._standby_sm.configure(
+            mode=self.config.get('Terminal', 'standby_mode', 'light'),
+            enter_sec=self.config.get_float('Terminal', 'standby_enter_sec', 30.0),
+            fps=self.config.get_float('Terminal', 'standby_fps', 2.0),
+        )
+        self._standby_sm.touch(time.time())
+        self._tick_standby()
+
+    def _is_standby_suppressed(self) -> bool:
+        if self._shutting_down or self._suspended or self._in_preview_dialog:
+            return True
+        if getattr(self, '_loading', None) is not None:
+            return True
+        if self.console is not None and self.stack.currentWidget() is self.console:
+            return True
+        if self.sheet is not None and self.sheet.isVisible():
+            return True
+        if self._mfa_dialog is not None or not self.isVisible():
+            return True
+        if QApplication.activeModalWidget() is not None:
+            return True
+        return False
+
+    def _tick_standby(self) -> None:
+        now = time.time()
+        was = self._standby_sm.active
+        want = self._standby_sm.tick(now, self._is_standby_suppressed())
+        self._apply_standby_state(want, was)
+
+    def _apply_standby_state(self, active: bool, was_active: bool) -> None:
+        ov = getattr(self, '_standby_overlay', None)
+        changed = (active != was_active)
+        if active:
+            if changed:
+                self._standby_entered_ts = time.time()
+                self._standby_face_hits = 0
+                self._standby_last_face_ts = 0.0
+            if ov is not None:
+                ov.setGeometry(self.centralWidget().rect())
+                ov.show_overlay()
+            if self._inference is not None and (changed or getattr(self, '_sb_paced', False) is False):
+                self._inference.set_standby_pacing(True, self._standby_sm.fps)
+            self._sb_paced = True
+            if changed:
+                self.view.reset_result()
+                print(f'[standby] 进入浅待机屏保（巡检 {self._standby_sm.fps:g} fps）', flush=True)
+        else:
+            if changed or getattr(self, '_sb_paced', False):
+                if ov is not None:
+                    ov.hide_overlay()
+                if self._inference is not None:
+                    self._inference.set_standby_pacing(False)
+                self._sb_paced = False
+                if changed:
+                    self.view.reset_result()
+                    print('[standby] 退出屏保，恢复检测画面', flush=True)
+
+    def _exit_standby(self, reason: str = '唤醒') -> bool:
+        now = time.time()
+        was = self._standby_sm.wake(now)
+        if was:
+            self._apply_standby_state(False, True)
+            print(f'[standby] {reason}', flush=True)
+        return was
+
+    def _on_app_about_to_quit(self) -> None:
+        """应用退出前解除全局事件过滤器并停止待机轮询（不依赖窗口 closeEvent 一定被调用）。"""
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                app.removeEventFilter(self)
+            except Exception:
+                pass
+        if self._standby_timer is not None:
+            self._standby_timer.stop()
+
+    def eventFilter(self, obj, event) -> bool:
+        # 屏保激活时：鼠标/触摸/滚轮/按键一碰即醒，并消费该事件（防止穿透点到下方按钮或误触退出）
+        if self._standby_sm is not None and self._standby_sm.active:
+            if event.type() in (QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress,
+                               QEvent.Type.TouchBegin, QEvent.Type.Wheel):
+                self._exit_standby('触摸/鼠标/按键唤醒')
+                return True
+        return super().eventFilter(obj, event)
 
     def _tick_clock(self) -> None:
         self.view.tick_clock()
@@ -1202,6 +1540,10 @@ class TerminalWindow(QMainWindow):
 
     # ------------------------------------------------------------------
     def keyPressEvent(self, event) -> None:
+        if self._standby_sm is not None and self._standby_sm.active:
+            self._exit_standby('按键唤醒')
+            event.accept()
+            return
         if handle_exit_key(event):
             return
         if event.key() == Qt.Key_Escape and self.allow_escape:
@@ -1218,6 +1560,22 @@ class TerminalWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._shutting_down = True
         self._suspended = True
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                app.removeEventFilter(self)
+            except Exception:
+                pass
+        if self._standby_timer is not None:
+            self._standby_timer.stop()
+        if self._standby_overlay is not None:
+            self._standby_overlay.hide_overlay()
+        if self._mfa_dialog is not None:
+            try:
+                self._mfa_dialog.reject()
+            except Exception:
+                pass
+            self._mfa_dialog = None
         self._stop_x2000()
         self._sync_stop.set()
         self._tracker.stop()
@@ -1230,7 +1588,7 @@ class TerminalWindow(QMainWindow):
         if self._live_feed is not None:
             self._live_feed.close()
         for timer in (getattr(self, '_demo_fallback', None), getattr(self, '_demo_kick', None),
-                      getattr(self, '_remote_cmd_timer', None),
+                      getattr(self, '_remote_cmd_timer', None), getattr(self, '_standby_timer', None),
                       getattr(self, '_stats_timer', None), getattr(self, '_fps_timer', None),
                       getattr(self, '_clock', None), getattr(self, '_cloud_timer', None)):
             if timer is not None:

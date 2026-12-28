@@ -1,0 +1,1321 @@
+"""端侧终端多因子认证 UI 组件。
+
+包含：
+- ``FeatureEnrollPanel``：管理台内部弹层面板，录入非人脸特征（手写签名、声纹 WAV/麦克风、可用图像类模组）；
+  统一走 ``enroll_with_capture`` 原子写入，失败回滚，不残留半份模板。
+- ``PolicyConfigPanel``：管理台内部弹层面板，为某个人配置认证因子组合（单因子/多因子、all/any）；
+  可选因子按边缘本机硬件可用性与已录入模板动态过滤。
+- ``MfaSessionDialog``：主屏识别通过后（或点「其他方式核验」选人后）弹出的分步多因子会话；
+  已通过的因子锁存（重试其它因子时无需重刷人脸），声纹口令每次提交后自动换发新口令防重放。
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from typing import Any, Dict, List, Optional
+
+import cv2
+import numpy as np
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
+                              QHBoxLayout, QLabel, QLineEdit, QPushButton, QRadioButton,
+                              QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
+
+from ui_kit import THEME_MANAGER
+from ui_kit.widgets import SignaturePad
+
+from biometrics.enroll_tx import enroll_with_capture
+from biometrics import nfc as nfc_mod
+from biometrics import nfc_reader
+from biometrics.mfa import (FACTOR_MAP, PolicyStore, evaluate_factors, factor_catalog,
+                            voice_settings, write_config_values)
+from biometrics.signature_workflow import signature_calibration_settings
+from biometrics.types import BioSample
+from biometrics.voice_challenge import generate_challenge
+
+_SERVICE_CACHE: Dict[str, Any] = {}
+_SERVICE_LOCK = threading.Lock()
+_MIC_CACHE: Dict[str, Any] = {'ts': 0.0, 'value': None}
+
+
+def get_bio_service(store: Any, config: Any) -> Any:
+    """按模板库路径缓存 ``BiometricService``，避免每次开弹窗重复加载 InsightFace/PAD 模型。"""
+    key = str(getattr(store, 'db_path', 'default'))
+    with _SERVICE_LOCK:
+        svc = _SERVICE_CACHE.get(key)
+        if svc is None:
+            from biometrics.service import BiometricService
+            svc = BiometricService(store=store, config_manager=config)
+            _SERVICE_CACHE[key] = svc
+        return svc
+
+
+def cached_mic_probe(ttl: float = 20.0) -> Dict[str, Any]:
+    now = time.monotonic()
+    if _MIC_CACHE['value'] is not None and now - _MIC_CACHE['ts'] < ttl:
+        return _MIC_CACHE['value']
+    try:
+        from biometrics.hardware import probe_microphone
+        val = probe_microphone() or {'ok': False, 'detail': '未知'}
+    except Exception as exc:
+        val = {'ok': False, 'detail': f'探测失败: {exc}'}
+    _MIC_CACHE['ts'] = now
+    _MIC_CACHE['value'] = val
+    return val
+
+
+def signature_sample_from_pad(pad: SignaturePad) -> tuple:
+    """从 Qt SignaturePad 提取 (BioSample, PNG bytes)。"""
+    strokes = pad.dynamic_strokes()
+    img = pad.image()
+    sample = BioSample.strokes(
+        strokes, image=img, input_type=pad.input_type or 'mouse',
+        t_unit='s', canvas_w=SignaturePad.LOGICAL_W, canvas_h=SignaturePad.LOGICAL_H,
+    )
+    png_bytes = b''
+    if img is not None:
+        ok, buf = cv2.imencode('.png', img)
+        if ok:
+            png_bytes = bytes(buf.tobytes())
+    return sample, png_bytes
+
+
+def _button(text: str, kind: str = '') -> QPushButton:
+    b = QPushButton(text)
+    b.setMinimumHeight(34)
+    if kind:
+        b.setProperty('class', kind)
+    b.setCursor(Qt.PointingHandCursor)
+    return b
+
+
+class VoiceCapturePanel(QWidget):
+    """边缘端麦克风现场实采面板（后台线程录音，不卡 UI）。
+
+    铁律：边缘端只支持麦克风硬件现场实采，不支持导入任何音频文件；无麦克风时禁录并明确提示。
+    """
+
+    _recordFinished = Signal(object)
+
+    def __init__(self, parent: Optional[QWidget] = None, default_seconds: int = 5) -> None:
+        super().__init__(parent)
+        self.wav_bytes: Optional[bytes] = None
+        self._recording = False
+        self._closed = False
+        self._record_seconds = int(default_seconds)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        row = QHBoxLayout()
+        self.rec_btn = _button(f'麦克风现场录音（{self._record_seconds}秒）')
+        self.sec_spin = QSpinBox()
+        self.sec_spin.setRange(3, 10)
+        self.sec_spin.setValue(self._record_seconds)
+        self.sec_spin.setSuffix(' 秒')
+        self.sec_spin.setToolTip('建议 4~6 秒，包含完整朗读的一组数字')
+        self.rec_btn.clicked.connect(self._start_record)
+        self.sec_spin.valueChanged.connect(self._on_sec_changed)
+        row.addWidget(self.rec_btn)
+        row.addWidget(self.sec_spin)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        self.status_label = QLabel('')
+        self.status_label.setWordWrap(True)
+        lay.addWidget(self.status_label)
+        self._recordFinished.connect(self._on_record_done)
+        self.refresh_mic_state()
+
+    def _on_sec_changed(self, v: int) -> None:
+        self._record_seconds = int(v)
+        self.rec_btn.setText(f'麦克风现场录音（{v}秒）')
+
+    def refresh_mic_state(self) -> None:
+        mic = cached_mic_probe()
+        ok = bool(mic.get('ok'))
+        self.rec_btn.setEnabled(bool(ok and not self._recording))
+        if ok:
+            self.rec_btn.setToolTip(f"麦克风可用：{mic.get('device', '')}（现场实采）")
+        else:
+            detail = str(mic.get('detail') or '未检测到麦克风采集设备')
+            self.rec_btn.setToolTip(f'本机无可用麦克风（{detail}）。边缘端仅支持麦克风实采，不支持导入音频文件。')
+            if self.wav_bytes is None:
+                self._set_status(
+                    f'未检测到麦克风硬件（{detail}）。边缘端仅支持麦克风现场实采、不支持导入音频文件；'
+                    '请接好麦克风后重开窗口，或前往 Web 云端录入声纹。', 'warn')
+
+    def _set_status(self, text: str, tone: str = 'text') -> None:
+        theme = THEME_MANAGER.current
+        color = {'ok': theme.accent, 'warn': '#e6b450', 'error': '#ff6b6b', 'text': theme.text_muted}.get(tone, theme.text)
+        self.status_label.setStyleSheet(f'color:{color}; font-size:12px;')
+        self.status_label.setText(text)
+
+    def _accept_mic_wav(self, wav: bytes, label: str = '麦克风录音') -> bool:
+        try:
+            from biometrics.engines.audio_utils import read_wav
+            audio, sr = read_wav(wav)
+            dur = len(audio) / float(sr or 16000)
+            if dur < 0.6:
+                self.wav_bytes = None
+                self._set_status(f'音频太短（{dur:.1f} 秒），请至少录 1 秒以上的清晰语音。', 'error')
+                return False
+            self.wav_bytes = wav
+            self._set_status(f'✔ 已完成麦克风实采（{label}，时长 {dur:.1f} 秒，{sr} Hz），可重录或提交。', 'ok')
+            return True
+        except Exception as exc:
+            self.wav_bytes = None
+            self._set_status(f'实采音频解析失败：{exc}', 'error')
+            return False
+
+    def _start_record(self) -> None:
+        if self._recording:
+            return
+        mic = cached_mic_probe(ttl=0.0)
+        if not mic.get('ok'):
+            self.wav_bytes = None
+            self.rec_btn.setEnabled(False)
+            self._set_status(
+                f"本机当前无可用麦克风：{mic.get('detail', '未检测到录音设备')}。"
+                '边缘端不支持导入音频文件，请接好麦克风硬件后再录音。', 'error')
+            return
+        self._recording = True
+        self.rec_btn.setEnabled(False)
+        secs = self._record_seconds
+        self._set_status(f'正在通过麦克风现场录音（{secs} 秒），请清晰朗读…', 'warn')
+        seconds = secs
+
+        def worker() -> None:
+            data = None
+            err = ''
+            try:
+                from biometrics.hardware import record_microphone
+                data = record_microphone(seconds=float(seconds), samplerate=16000)
+                if not data:
+                    err = '录音返回为空（请确认麦克风未被占用且音量正常）'
+            except Exception as exc:
+                err = str(exc)
+            if not self._closed:
+                try:
+                    self._recordFinished.emit(data if data else {'error': err or '录音失败'})
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=worker, daemon=True, name='voice-record').start()
+
+    def _on_record_done(self, payload: Any) -> None:
+        self._recording = False
+        self.rec_btn.setEnabled(bool(cached_mic_probe(ttl=1.0).get('ok')))
+        if isinstance(payload, dict) and payload.get('error'):
+            self._set_status(f"录音失败：{payload['error']}", 'error')
+            return
+        if not payload:
+            self._set_status('未录到声音，请检查麦克风。', 'error')
+            return
+        self._accept_mic_wav(bytes(payload), label='麦克风实采')
+
+    def cleanup(self) -> None:
+        self._closed = True
+
+
+class _NfcLineEdit(QLineEdit):
+    """点击/聚焦时全选已有内容，防止免驱键盘读卡器把新卡号拼接在旧卡号后面。"""
+
+    def focusInEvent(self, event) -> None:  # type: ignore[override]
+        super().focusInEvent(event)
+        QTimer.singleShot(0, self.selectAll)
+
+
+class NfcCaptureWidget(QWidget):
+    """可复用 NFC 刷卡组件：支持免驱 USB 键盘读卡器（输入框自动回车）与 PC/SC / 串口读卡器自动感应。
+
+    - ``mode='enroll'``：读到的卡号暂存于 ``uid_hex``，由外层录入面板统一原子提交；
+    - ``mode='verify'``：每次确认卡号（键盘读卡器回车 / 点确认 / 自动读卡成功）立即发出 ``cardConfirmed`` 信号。
+    输入框禁用中文输入法（``WA_InputMethodEnabled=False``），避免中文拼音 IME 吞掉键盘读卡器的 A~F 字符。
+    """
+
+    cardConfirmed = Signal(str)
+    _readFinished = Signal(object)
+
+    def __init__(self, parent: Optional[QWidget] = None, mode: str = 'enroll',
+                 show_label: bool = True, config_manager: Any = None) -> None:
+        super().__init__(parent)
+        self.mode = mode
+        self.uid_hex = ''
+        self.last_card_kind = 'iso14443'
+        self._reading = False
+        self._closed = False
+        self.config_manager = config_manager
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        r1 = QHBoxLayout()
+        self.read_btn = _button('读卡器感应读卡（最长 8 秒）')
+        self.read_btn.setToolTip('使用接在本机上的 USB PC/SC 读卡器或配置的 PN532 串口自动读卡（后台读取，不卡界面）')
+        self.read_btn.clicked.connect(self._start_hw_read)
+        r1.addWidget(self.read_btn)
+        r1.addStretch(1)
+        lay.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        self.uid_edit = _NfcLineEdit(self)
+        self.uid_edit.setMinimumHeight(38)
+        self.uid_edit.setMaxLength(64)
+        self.uid_edit.setPlaceholderText('点此框后刷免驱键盘读卡器（自动输入并回车），或手动输入十六进制卡号')
+        self.uid_edit.setStyleSheet('font-family: Consolas, monospace; font-size: 13px;')
+        # 禁用中文输入法候选框，确保键盘模拟读卡器直接输入 A~F 十六进制字符
+        self.uid_edit.setAttribute(Qt.WA_InputMethodEnabled, False)
+        self.uid_edit.returnPressed.connect(self.confirm_from_input)
+        self.confirm_btn = _button('确认卡号')
+        self.confirm_btn.clicked.connect(self.confirm_from_input)
+        self.clear_card_btn = _button('清除')
+        self.clear_card_btn.clicked.connect(self.clear_card)
+        r2.addWidget(self.uid_edit, 1)
+        r2.addWidget(self.confirm_btn)
+        r2.addWidget(self.clear_card_btn)
+        lay.addLayout(r2)
+
+        self.label_edit: Optional[QLineEdit] = None
+        if mode == 'enroll' and show_label:
+            self.label_edit = QLineEdit(self)
+            self.label_edit.setMinimumHeight(32)
+            self.label_edit.setMaxLength(40)
+            self.label_edit.setPlaceholderText('卡片备注（可选），如：蓝色门禁卡 / 工牌卡贴；留空自动按尾号命名')
+            lay.addWidget(self.label_edit)
+
+        self.status_label = QLabel('支持两类读卡器：① 免驱 USB 键盘读卡器（光标放上方输入框直接刷）；② 本机 PC/SC 或串口读卡器（点上方按钮）。')
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet(f'color:{THEME_MANAGER.current.text_muted}; font-size:12px;')
+        lay.addWidget(self.status_label)
+        self._readFinished.connect(self._on_read_done)
+
+    def _set_status(self, text: str, tone: str = 'text') -> None:
+        theme = THEME_MANAGER.current
+        color = {'ok': theme.accent, 'warn': '#e6b450', 'error': '#ff6b6b', 'text': theme.text_muted}.get(tone, theme.text)
+        self.status_label.setStyleSheet(f'color:{color}; font-size:12px;')
+        self.status_label.setText(text)
+
+    def _accept_uid(self, uid: str, source: str, card_kind: str = '') -> None:
+        self.uid_hex = uid
+        if card_kind:
+            self.last_card_kind = card_kind
+        masked = nfc_reader.mask_uid(uid)
+        self.uid_edit.clear()
+        self.uid_edit.setPlaceholderText(f'已读取 {masked}（再刷下一张卡会直接替换）')
+        self._set_status(f'✔ 已获取 NFC 卡：{masked}（{len(uid) // 2} 字节 UID · {source}），卡号未明文展示。', 'ok')
+
+    def clear_card(self) -> None:
+        self.uid_hex = ''
+        self.uid_edit.clear()
+        self.uid_edit.setPlaceholderText('点此框后刷免驱键盘读卡器（自动输入并回车），或手动输入十六进制卡号')
+        self._set_status('已清除当前卡号，请重新刷卡。', 'text')
+
+    def confirm_from_input(self) -> str:
+        raw = self.uid_edit.text().strip()
+        try:
+            uid = nfc_mod.normalize_uid(raw)
+        except Exception as exc:
+            self._set_status(str(exc), 'error')
+            return ''
+        self._accept_uid(uid, '输入框读卡')
+        self.cardConfirmed.emit(uid)
+        return uid
+
+    def _start_hw_read(self) -> None:
+        if self._reading or self._closed:
+            return
+        self._reading = True
+        self.read_btn.setEnabled(False)
+        self._set_status('正在等待卡片贴近本机读卡器（最长 8 秒）…', 'warn')
+        cm = self.config_manager
+
+        def worker() -> None:
+            try:
+                res = nfc_reader.read_card_once(timeout_sec=8.0, config_manager=cm)
+            except Exception as exc:
+                res = {'ok': False, 'error': f'读卡异常：{exc}'}
+            if not self._closed:
+                try:
+                    self._readFinished.emit(res)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=worker, daemon=True, name='nfc-hw-read').start()
+
+    def _on_read_done(self, res: Any) -> None:
+        self._reading = False
+        self.read_btn.setEnabled(True)
+        r = res if isinstance(res, dict) else {}
+        if r.get('ok') and r.get('uid'):
+            try:
+                uid = nfc_mod.normalize_uid(r['uid'])
+            except Exception as exc:
+                self._set_status(str(exc), 'error')
+                return
+            self._accept_uid(uid, f"读卡器感应（{r.get('backend', 'auto')}）", str(r.get('card_kind') or ''))
+            self.cardConfirmed.emit(uid)
+        else:
+            self._set_status(str(r.get('error') or '未感应到卡片，请重试'), 'warn')
+
+    def cleanup(self) -> None:
+        self._closed = True
+
+
+class SignatureCaptureWidget(QWidget):
+    """签名板 + 常用操作 + 可多次收录列表（录入场景用 ``samples``；核验场景直接用 ``read_current()``）。"""
+
+    def __init__(self, parent: Optional[QWidget] = None, multi_collect: bool = True) -> None:
+        super().__init__(parent)
+        self.multi_collect = multi_collect
+        self.samples: List[BioSample] = []
+        self.raw_pngs: List[bytes] = []
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        self.pad = SignaturePad(self)
+        self.pad.setMinimumHeight(170)
+        lay.addWidget(self.pad)
+        row = QHBoxLayout()
+        b_clear = _button('清空画板')
+        b_undo = _button('撤销一笔')
+        b_clear.clicked.connect(self.pad.clear)
+        b_undo.clicked.connect(self.pad.undo)
+        row.addWidget(b_clear)
+        row.addWidget(b_undo)
+        if multi_collect:
+            b_add = _button('收录本次签名（再签下一段）', 'primary')
+            b_add.clicked.connect(self.collect_current)
+            row.addWidget(b_add)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.hint_label = QLabel('支持鼠标、触摸屏、手写笔；请本人按平时习惯书写。')
+        self.hint_label.setWordWrap(True)
+        self.hint_label.setStyleSheet(f'color:{THEME_MANAGER.current.text_muted}; font-size:12px;')
+        lay.addWidget(self.hint_label)
+
+    def collect_current(self) -> bool:
+        if not self.pad.has_ink or self.pad.point_count < 8:
+            self.hint_label.setText('签名笔迹过少，请先完整写一个名字再收录。')
+            return False
+        sample, png = signature_sample_from_pad(self.pad)
+        self.samples.append(sample)
+        self.raw_pngs.append(png)
+        self.pad.clear()
+        self.hint_label.setText(f'已收录 {len(self.samples)} 次签名（提交时将多样本聚合，更稳定）。')
+        return True
+
+    def collect_all_for_enroll(self) -> tuple:
+        """返回 (samples, 第一段PNG原始字节)；画板还有未收录笔迹时自动追加收录。"""
+        if self.pad.has_ink and self.pad.point_count >= 8:
+            sample, png = signature_sample_from_pad(self.pad)
+            self.samples.append(sample)
+            self.raw_pngs.append(png)
+            self.pad.clear()
+        return list(self.samples), (self.raw_pngs[0] if self.raw_pngs else b'')
+
+    def reset_collected(self) -> None:
+        self.samples.clear()
+        self.raw_pngs.clear()
+        self.pad.clear()
+
+
+class _BaseModalPanel(QFrame):
+    """管理台内部弹层面板的公共外观（与 EnrollPanel 风格一致的 QFrame 卡片）。"""
+
+    closed = Signal(bool)
+
+    def __init__(self, parent: Optional[QWidget] = None, max_width: int = 820) -> None:
+        super().__init__(parent)
+        self.setObjectName('AdminModalPanel')
+        theme = THEME_MANAGER.current
+        self.setStyleSheet(
+            f'QFrame#AdminModalPanel {{ background: {theme.surface}; border: 1px solid {theme.border};'
+            f' border-radius: 16px; }} QLabel {{ color: {theme.text}; }}')
+        self.setMinimumWidth(min(max_width, 540))
+        self.setMaximumWidth(max_width)
+
+    def _make_scroll_body(self) -> tuple:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(22, 20, 22, 20)
+        outer.setSpacing(12)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        inner = QWidget(scroll)
+        body = QVBoxLayout(inner)
+        body.setContentsMargins(2, 2, 8, 2)
+        body.setSpacing(10)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, 1)
+        foot = QHBoxLayout()
+        outer.addLayout(foot)
+        return body, foot
+
+
+class FeatureEnrollPanel(_BaseModalPanel):
+    """管理台：为指定人员录入非人脸特征（也可录入后去因子配置勾选）。"""
+
+    def __init__(self, console: Any, initial_subject: str = '', parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent, max_width=860)
+        self.console = console
+        self.config = console.config
+        self.repo = console.repo
+        self.store = self.repo.bio_store
+        self.capture_repo = self.repo.capture_repo
+        self._enrolled_any = False
+
+        body, foot = self._make_scroll_body()
+        title = QLabel('录入认证特征与 NFC 卡（手写签名、声纹、NFC 门禁卡）')
+        title.setStyleSheet('font-size:18px; font-weight:700;')
+        body.addWidget(title)
+        sub = QLabel('录入与策略分离：先在这里把某人的特征/卡片录入模板库，再到「认证因子配置」决定用哪些因子核验。'
+                     '边缘端声纹仅限本机麦克风现场实采（不支持导入文件）。')
+        sub.setWordWrap(True)
+        sub.setStyleSheet('font-size:12px; color:#9aa6bd;')
+        body.addWidget(sub)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel('人员姓名：'))
+        self.subject_combo = QComboBox()
+        self.subject_combo.setEditable(True)
+        names = sorted(set(list(self.repo.names() or []) + self._safe_subjects()))
+        self.subject_combo.addItems(names)
+        if initial_subject:
+            self.subject_combo.setCurrentText(initial_subject)
+        self.subject_combo.setMinimumWidth(220)
+        self.subject_combo.setMinimumHeight(34)
+        row.addWidget(self.subject_combo, 1)
+        row.addWidget(QLabel('特征类型：'))
+        self.mod_combo = QComboBox()
+        self.mod_combo.setMinimumHeight(34)
+        self.mod_combo.addItem('手写签名（signature）', 'signature')
+        self.mod_combo.addItem('声纹（voiceprint，需麦克风实采）', 'voiceprint')
+        self.mod_combo.addItem('NFC 门禁卡（nfc）', 'nfc')
+        self._vendor_items: Dict[str, str] = {}
+        try:
+            svc = get_bio_service(self.store, self.config)
+            for f in factor_catalog(self.store, context='edge', registry=svc.registry,
+                                    config_manager=self.config):
+                k = f['key']
+                if k in ('face', 'signature', 'voiceprint', 'voice_challenge', 'nfc'):
+                    continue
+                if f.get('hardware_ok') or self.config.get_bool('Terminal', 'show_all_vendor_enroll', True):
+                    self._vendor_items[k] = f.get('label') or k
+                    self.mod_combo.addItem(f"{f.get('label') or k}（导入图像文件）", k)
+        except Exception:
+            pass
+        self.mod_combo.currentIndexChanged.connect(self._switch_mod)
+        row.addWidget(self.mod_combo, 1)
+        body.addLayout(row)
+
+        self.sig_box = SignatureCaptureWidget(self, multi_collect=True)
+        body.addWidget(self.sig_box)
+
+        self.voice_box = QWidget(self)
+        vb = QVBoxLayout(self.voice_box)
+        vb.setContentsMargins(0, 0, 0, 0)
+        vb.setSpacing(8)
+        vrow = QHBoxLayout()
+        self.digits_label = QLabel('')
+        self.digits_label.setStyleSheet('font-size:26px; font-weight:700; letter-spacing:6px;')
+        b_new_d = _button('换一组提示数字')
+        b_new_d.clicked.connect(self._new_digits)
+        vrow.addWidget(self.digits_label)
+        vrow.addWidget(b_new_d)
+        vrow.addStretch(1)
+        vb.addLayout(vrow)
+        vhint = QLabel('朗读提示：声纹录入只需要对着麦克风自然读出上方数字（录入的是声纹本身，之后用于自由声纹或数字口令核验均可）。')
+        vhint.setWordWrap(True)
+        vhint.setStyleSheet('font-size:12px; color:#9aa6bd;')
+        vb.addWidget(vhint)
+        self.voice_panel = VoiceCapturePanel(self, default_seconds=5)
+        vb.addWidget(self.voice_panel)
+        body.addWidget(self.voice_box)
+
+        self.nfc_box = QWidget(self)
+        nb = QVBoxLayout(self.nfc_box)
+        nb.setContentsMargins(0, 0, 0, 0)
+        nb.setSpacing(8)
+        nhint = QLabel('NFC 属于「持有物」因子（非生物特征）。一人可绑定多张卡，一张卡只能归属一名人员；'
+                       '普通卡号可被复制，推荐与签名、人脸或声纹组成「全部通过」组合。')
+        nhint.setWordWrap(True)
+        nhint.setStyleSheet('font-size:12px; color:#e6b450;')
+        nb.addWidget(nhint)
+        self.nfc_panel = NfcCaptureWidget(self, mode='enroll', show_label=True, config_manager=self.config)
+        nb.addWidget(self.nfc_panel)
+
+        b_row = QHBoxLayout()
+        b_row.addWidget(QLabel('本人已绑定的 NFC 卡：'))
+        self.nfc_bound_combo = QComboBox()
+        self.nfc_bound_combo.setMinimumHeight(32)
+        self.nfc_unbind_btn = _button('解绑选中卡')
+        self.nfc_unbind_btn.clicked.connect(self._unbind_selected_nfc)
+        b_row.addWidget(self.nfc_bound_combo, 1)
+        b_row.addWidget(self.nfc_unbind_btn)
+        nb.addLayout(b_row)
+        body.addWidget(self.nfc_box)
+        self.subject_combo.currentTextChanged.connect(lambda _t: self._refresh_nfc_cards())
+
+        self.file_box = QWidget(self)
+        fb = QHBoxLayout(self.file_box)
+        fb.setContentsMargins(0, 0, 0, 0)
+        self.file_path_edit = QLabel('未选择图像文件')
+        self.file_path_edit.setWordWrap(True)
+        self._vendor_file_path = ''
+        b_browse = _button('选择图片（PNG/JPG）…')
+        b_browse.clicked.connect(self._pick_vendor_file)
+        fb.addWidget(self.file_path_edit, 1)
+        fb.addWidget(b_browse)
+        body.addWidget(self.file_box)
+
+        self.result_label = QLabel('')
+        self.result_label.setWordWrap(True)
+        body.addWidget(self.result_label)
+
+        b_ok = _button('录入并原子保存', 'primary')
+        b_ok.clicked.connect(self._submit)
+        b_close = _button('关闭')
+        b_close.clicked.connect(self._close)
+        foot.addStretch(1)
+        foot.addWidget(b_ok)
+        foot.addWidget(b_close)
+
+        self._new_digits()
+        self._refresh_nfc_cards()
+        self._switch_mod(0)
+
+    def _safe_subjects(self) -> List[str]:
+        try:
+            return [str(s) for s in (self.store.subjects() or [])]
+        except Exception:
+            return []
+
+    def _refresh_nfc_cards(self) -> None:
+        if not hasattr(self, 'nfc_bound_combo'):
+            return
+        subj = self.subject_combo.currentText().strip()
+        cards = nfc_mod.list_nfc_cards(self.store, subj) if subj else []
+        self.nfc_bound_combo.blockSignals(True)
+        self.nfc_bound_combo.clear()
+        for c in cards:
+            self.nfc_bound_combo.addItem(
+                f"{c['label']}（{c['masked_uid']}，{c['uid_len']} 字节）", c['device_id'])
+        self.nfc_bound_combo.blockSignals(False)
+        self.nfc_unbind_btn.setEnabled(bool(cards))
+
+    def _unbind_selected_nfc(self) -> None:
+        subj = self.subject_combo.currentText().strip()
+        slot = str(self.nfc_bound_combo.currentData() or '')
+        if not subj or not slot:
+            self._set_result('当前人员没有可解绑的 NFC 卡。', False)
+            return
+        removed = nfc_mod.delete_nfc_card(self.store, self.capture_repo, subj, slot)
+        if removed > 0:
+            self._enrolled_any = True
+            self._refresh_nfc_cards()
+            self._set_result(f'✔ 已解绑「{subj}」的一张 NFC 卡（不影响其余已绑卡片）。', True)
+        else:
+            self._set_result('解绑失败：未找到该卡片绑定或卡槽参数无效。', False)
+
+    def _new_digits(self) -> None:
+        length = int(voice_settings(self.config).get('challenge_length', 6) or 6)
+        self.digits_label.setText(' '.join(list(generate_challenge(length))))
+
+    def _switch_mod(self, _index: int) -> None:
+        mod = str(self.mod_combo.currentData() or 'signature')
+        self.sig_box.setVisible(mod == 'signature')
+        self.voice_box.setVisible(mod == 'voiceprint')
+        self.nfc_box.setVisible(mod == 'nfc')
+        self.file_box.setVisible(mod not in ('signature', 'voiceprint', 'nfc'))
+
+    def _pick_vendor_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, '选择特征图像', '', '图片 (*.png *.jpg *.jpeg *.bmp)')
+        if path:
+            self._vendor_file_path = path
+            self.file_path_edit.setText(path)
+
+    def _set_result(self, text: str, ok: Optional[bool] = None) -> None:
+        theme = THEME_MANAGER.current
+        color = theme.accent if ok is True else ('#ff6b6b' if ok is False else theme.text_muted)
+        self.result_label.setStyleSheet(f'color:{color}; font-size:13px;')
+        self.result_label.setText(text)
+
+    def _submit(self) -> None:
+        subject = self.subject_combo.currentText().strip()
+        if not subject:
+            self._set_result('请先选择或输入人员姓名。', False)
+            return
+        modality = str(self.mod_combo.currentData() or 'signature')
+        try:
+            if modality == 'nfc':
+                uid = self.nfc_panel.uid_hex
+                if not uid:
+                    raw_txt = self.nfc_panel.uid_edit.text().strip()
+                    if raw_txt:
+                        uid = nfc_mod.normalize_uid(raw_txt)
+                if not uid:
+                    self._set_result('请先刷卡或在输入框输入有效的 NFC 卡号。', False)
+                    return
+                label = self.nfc_panel.label_edit.text().strip() if self.nfc_panel.label_edit is not None else ''
+                samples = [BioSample('nfc', {
+                    'uid': uid, 'label': label,
+                    'card_kind': getattr(self.nfc_panel, 'last_card_kind', 'iso14443') or 'iso14443',
+                })]
+                raw_bytes = json.dumps({'uid': uid, 'source': 'terminal_admin_nfc'},
+                                       ensure_ascii=False).encode('utf-8')
+                out = nfc_mod.enroll_nfc_card(
+                    self.store, self.capture_repo, subject, samples, raw_bytes,
+                    card_label=label,
+                    capture_meta={'source': 'terminal_admin', 'operator': 'admin_console'},
+                    require_capture=True,
+                )
+            else:
+                device_id = str(self.config.get('Kiosk', 'device_id', 'EDGE') or 'EDGE')
+                service = get_bio_service(self.store, self.config)
+                if modality == 'signature':
+                    samples, png = self.sig_box.collect_all_for_enroll()
+                    if not samples:
+                        self._set_result('请先在手写板上签名（笔迹点数至少 8 个）。', False)
+                        return
+                    raw_bytes, mime = png, 'image/png'
+                elif modality == 'voiceprint':
+                    # 边缘铁律：必须有本机麦克风硬件才能实采录入，任何情况下不接受文件导入
+                    mic_now = cached_mic_probe(ttl=0.0)
+                    if not mic_now.get('ok'):
+                        self._set_result(
+                            f"边缘端声纹录入必须使用本机麦克风现场实采，当前未检测到麦克风硬件（{mic_now.get('detail', '')}）。",
+                            False)
+                        return
+                    wav = self.voice_panel.wav_bytes
+                    if not wav:
+                        self._set_result('请先点击「麦克风现场录音」完成现场实采。', False)
+                        return
+                    from biometrics.engines.audio_utils import read_wav
+                    audio, sr = read_wav(wav)
+                    samples = [BioSample.audio(audio, sr)]
+                    raw_bytes, mime = wav, 'audio/wav'
+                else:
+                    path = self._vendor_file_path
+                    if not path:
+                        self._set_result('请先选择特征图像文件。', False)
+                        return
+                    raw_bytes = open(path, 'rb').read()
+                    arr = cv2.imdecode(np.frombuffer(raw_bytes, np.uint8), cv2.IMREAD_COLOR)
+                    if arr is None:
+                        self._set_result('图像解码失败，请换一张有效图片。', False)
+                        return
+                    samples = [BioSample.image(arr)]
+                    mime = 'image/png' if path.lower().endswith('.png') else 'image/jpeg'
+
+                out = enroll_with_capture(
+                    service, self.store, self.capture_repo, subject, modality, samples, raw_bytes,
+                    device_id=device_id, image_mime=mime, min_quality=0.45,
+                    replace_lower_quality=True,
+                    capture_meta={'source': 'terminal_admin', 'operator': 'admin_console'},
+                    require_capture=True,
+                )
+            if out.get('ok'):
+                self._enrolled_any = True
+                extra = ''
+                res = out.get('result')
+                if res is not None and getattr(res, 'issues', None):
+                    extra = '（' + '；'.join(str(x) for x in res.issues if x and '未覆盖' not in str(x)) + '）'
+                if modality == 'nfc':
+                    lbl = ((res.detail or {}).get('label') if res is not None else '') or 'NFC 卡'
+                    self._set_result(f'✔ 已为「{subject}」绑定 NFC 卡「{lbl}」（模板与加密原始样本已原子写入）。', True)
+                    self.nfc_panel.clear_card()
+                    self._refresh_nfc_cards()
+                else:
+                    self._set_result(
+                        f'✔ 「{subject}」{FACTOR_MAP.get(modality, {}).get("label", modality)}录入成功，模板与加密原始样本已原子写入。{extra}',
+                        True)
+                if modality == 'signature':
+                    self.sig_box.reset_collected()
+            else:
+                detail = out.get('error') or ''
+                if not detail and out.get('payload'):
+                    data = (out['payload'] or {}).get('data') or {}
+                    issues = data.get('issues') or []
+                    detail = '；'.join(str(x) for x in issues) or str(out['payload'])
+                if out.get('rolled_back'):
+                    detail = (detail + '（已回滚，库中原有模板未受影响）').strip()
+                self._set_result(f'录入未完成：{detail}', False)
+        except Exception as exc:
+            self._set_result(f'录入异常：{exc}', False)
+
+    def cleanup(self) -> None:
+        try:
+            self.voice_panel.cleanup()
+        except Exception:
+            pass
+        try:
+            self.nfc_panel.cleanup()
+        except Exception:
+            pass
+
+    def closeEvent(self, event) -> None:
+        self.cleanup()
+        super().closeEvent(event)
+
+    def _close(self) -> None:
+        self.cleanup()
+        self.closed.emit(self._enrolled_any)
+
+
+class PolicyConfigPanel(_BaseModalPanel):
+    """管理台：按人配置认证因子组合（单因子 / 多因子，all / any）。"""
+
+    def __init__(self, console: Any, initial_subject: str = '', parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent, max_width=880)
+        self.console = console
+        self.config = console.config
+        self.store = console.repo.bio_store
+        self.policy_store = PolicyStore(self.store)
+        self._changed = False
+
+        body, foot = self._make_scroll_body()
+        title = QLabel('认证因子配置（有什么就设置什么，设置什么就用什么）')
+        title.setStyleSheet('font-size:18px; font-weight:700;')
+        body.addWidget(title)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel('人员姓名：'))
+        self.subject_combo = QComboBox()
+        self.subject_combo.setEditable(True)
+        names = set()
+        try:
+            names.update(str(x) for x in self.store.subjects())
+        except Exception:
+            pass
+        for p in self.policy_store.list_all():
+            names.add(p['subject'])
+        try:
+            names.update(self.console.repo.names() or [])
+        except Exception:
+            pass
+        self.subject_combo.addItems(sorted(names))
+        self.subject_combo.setMinimumHeight(34)
+        if initial_subject:
+            self.subject_combo.setCurrentText(initial_subject)
+        b_load = _button('加载该人员')
+        b_load.clicked.connect(lambda: self.load_subject(self.subject_combo.currentText()))
+        self.subject_combo.lineEdit().editingFinished.connect(
+            lambda: self.load_subject(self.subject_combo.currentText()))
+        row.addWidget(self.subject_combo, 1)
+        row.addWidget(b_load)
+        body.addLayout(row)
+
+        self.status_label = QLabel('')
+        self.status_label.setStyleSheet('font-size:13px; font-weight:600;')
+        body.addWidget(self.status_label)
+
+        opts_row = QHBoxLayout()
+        self.rule_all = QRadioButton('全部通过（all）')
+        self.rule_any = QRadioButton('任一通过（any）')
+        self.rule_all.setChecked(True)
+        opts_row.addWidget(self.rule_all)
+        opts_row.addWidget(self.rule_any)
+        self.enforce_check = QCheckBox('仅允许保存已录入的因子')
+        self.enforce_check.setChecked(True)
+        opts_row.addWidget(self.enforce_check)
+        body.addLayout(opts_row)
+
+        self.force_hw_check = QCheckBox('允许勾选当前硬件未就绪因子（如外接麦克风稍后接上，谨慎使用）')
+        self.force_hw_check.toggled.connect(self._apply_enabled_states)
+        body.addWidget(self.force_hw_check)
+
+        self._factor_rows: List[Dict[str, Any]] = []
+        self._factors_container = QVBoxLayout()
+        body.addLayout(self._factors_container)
+
+        self.msg_label = QLabel('提示：「声纹·数字口令挑战」包含朗读内容识别与说话人声纹双重校验；未配置策略的人员默认走人脸单因子。')
+        self.msg_label.setWordWrap(True)
+        self.msg_label.setStyleSheet('font-size:12px; color:#9aa6bd;')
+        body.addWidget(self.msg_label)
+
+        b_save = _button('保存策略', 'primary')
+        b_save.clicked.connect(self._save)
+        b_del = _button('恢复默认人脸单因子')
+        b_del.clicked.connect(self._delete)
+        b_close = _button('关闭')
+        b_close.clicked.connect(lambda: self.closed.emit(self._changed))
+        foot.addWidget(b_save)
+        foot.addWidget(b_del)
+        foot.addStretch(1)
+        foot.addWidget(b_close)
+
+        self.load_subject(initial_subject or (self.subject_combo.currentText() or ''))
+
+    def load_subject(self, subject: str) -> None:
+        subject = str(subject or '').strip()
+        self.subject_combo.blockSignals(True)
+        self.subject_combo.setCurrentText(subject)
+        self.subject_combo.blockSignals(False)
+        while self._factors_container.count():
+            item = self._factors_container.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._factor_rows.clear()
+        try:
+            service = get_bio_service(self.store, self.config)
+            cat = factor_catalog(self.store, subject or None, context='edge',
+                                 registry=service.registry, config_manager=self.config)
+        except Exception as exc:
+            self.status_label.setText(f'读取因子可用性失败：{exc}')
+            return
+        pol = self.policy_store.get(subject) if subject else None
+        pol_factors = list(pol['factors']) if (pol and pol.get('enabled')) else []
+        pol_rule = (pol or {}).get('rule', 'all')
+        self.rule_all.setChecked(pol_rule != 'any')
+        self.rule_any.setChecked(pol_rule == 'any')
+        if subject:
+            if pol and pol.get('enabled') and pol_factors:
+                self.status_label.setText(
+                    f'当前策略：{("全部通过 (all)" if pol_rule == "all" else "任一通过 (any)")} → '
+                    + ' + '.join(FACTOR_MAP.get(k, {}).get('label', k) for k in pol_factors))
+            else:
+                self.status_label.setText('当前策略：默认人脸单因子（未配置专属多因子）')
+        else:
+            self.status_label.setText('请先选择或输入人员姓名')
+
+        for f in cat:
+            card = QFrame(self)
+            card.setStyleSheet('QFrame { border: 1px solid rgba(128,140,170,0.28); border-radius: 8px; }')
+            vb = QVBoxLayout(card)
+            vb.setContentsMargins(12, 8, 12, 8)
+            vb.setSpacing(4)
+            if f['key'] == 'nfc':
+                state_txt = (f"已绑 {f.get('nfc_card_count', 0)} 张卡" if f.get('enrolled') else '未绑卡')
+            else:
+                state_txt = '已录入' if f.get('enrolled') else '未录入'
+            cb = QCheckBox(f"{f['label']}   [{state_txt}]")
+            cb.setChecked(f['key'] in pol_factors)
+            cb.setProperty('factor_key', f['key'])
+            vb.addWidget(cb)
+            note = f.get('note') or ''
+            if f.get('legacy_voice_only') and not f.get('enrolled'):
+                note = '已存在旧版声纹模板（区分度不足），请重新录入新版声纹后再启用。'
+            if f['key'] == 'nfc' and f.get('hardware_detail'):
+                note = (note + '\n当前读卡环境：' + str(f.get('hardware_detail'))).strip()
+            if note:
+                nl = QLabel(note)
+                nl.setWordWrap(True)
+                nl.setStyleSheet('color:#8f9bb3; font-size:11px; border:none;')
+                vb.addWidget(nl)
+            self._factors_container.addWidget(card)
+            self._factor_rows.append({'key': f['key'], 'selectable': bool(f.get('selectable')), 'cb': cb})
+        self._apply_enabled_states()
+
+    def _apply_enabled_states(self) -> None:
+        force = self.force_hw_check.isChecked()
+        for r in self._factor_rows:
+            r['cb'].setEnabled(bool(r['selectable'] or force))
+
+    def _save(self) -> None:
+        subject = self.subject_combo.currentText().strip()
+        if not subject:
+            self.msg_label.setText('请先填写人员姓名。')
+            return
+        factors = [r['key'] for r in self._factor_rows if r['cb'].isChecked()]
+        rule = 'all' if self.rule_all.isChecked() else 'any'
+        try:
+            self.policy_store.save(
+                subject, factors, rule=rule, enabled=True,
+                updated_by='terminal_admin',
+                enforce_enrolled=self.enforce_check.isChecked(),
+            )
+            self._changed = True
+            self.msg_label.setStyleSheet('color:#4cd137; font-size:13px;')
+            self.msg_label.setText(f'✔ 已保存「{subject}」的认证策略：{("全部通过" if rule == "all" else "任一通过")} {factors}')
+            self.load_subject(subject)
+        except Exception as exc:
+            self.msg_label.setStyleSheet('color:#ff6b6b; font-size:13px;')
+            self.msg_label.setText(f'保存失败：{exc}')
+
+    def _delete(self) -> None:
+        subject = self.subject_combo.currentText().strip()
+        if not subject:
+            self.msg_label.setText('请先填写人员姓名。')
+            return
+        self.policy_store.delete(subject)
+        self._changed = True
+        self.load_subject(subject)
+        self.msg_label.setStyleSheet('color:#4cd137; font-size:13px;')
+        self.msg_label.setText(f'✔ 已删除「{subject}」的专属策略，恢复默认人脸单因子。')
+
+
+class MfaSessionDialog(QDialog):
+    """主屏多因子会话弹窗：分步采集、通过项锁存、失败项可单独重试、超时自动取消。
+
+    - 使用非嵌套事件循环（``open()`` + ``WindowModal``），不阻塞主窗口时钟与退出清理；
+    - 声纹口令由终端本地 ``secrets`` 生成并显示，每次提交后立即换发新口令，防录音重放。
+    """
+
+    verified = Signal(object)
+
+    def __init__(self, parent: QWidget, subject: str, service: Any, store: Any,
+                 config: Any, pre_results: Optional[Dict[str, Dict[str, Any]]] = None,
+                 timeout_sec: float = 90.0,
+                 face_frame_provider: Any = None) -> None:
+        super().__init__(parent)
+        self.subject = str(subject)
+        self.service = service
+        self.store = store
+        self.config = config
+        self._face_frame_provider = face_frame_provider
+        self.policy = PolicyStore(store).effective(self.subject)
+        self._policy_factors: List[str] = list(self.policy.get('factors') or [])
+        self._passed: Dict[str, Dict[str, Any]] = {
+            k: dict(v) for k, v in (pre_results or {}).items()
+            if k in self._policy_factors and isinstance(v, dict) and v.get('passed')
+        }
+        self._last_results: Dict[str, Dict[str, Any]] = {}
+        self._challenge_digits = ''
+        self._deadline = time.monotonic() + max(20.0, float(timeout_sec))
+        self._finished_clean = False
+
+        self.setWindowTitle(f'多因子核验 · {self.subject}')
+        self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint | Qt.WindowCloseButtonHint)
+        self.setWindowModality(Qt.WindowModal)
+        self.resize(860, min(700, max(480, parent.height() - 80 if parent else 640)))
+
+        theme = THEME_MANAGER.current
+        self.setStyleSheet(
+            f'QDialog {{ background: {theme.bg}; color: {theme.text}; }}'
+            f' QLabel {{ color: {theme.text}; }}'
+            f' QPushButton {{ background: {theme.surface_2}; color: {theme.text}; border: 1px solid {theme.border};'
+            f' border-radius: 8px; padding: 7px 14px; font-size: 13px; }}'
+            f' QPushButton#PrimaryMfaBtn {{ background: {theme.accent}; color: #061018; font-weight: 700; border: none; }}')
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(22, 18, 22, 18)
+        outer.setSpacing(12)
+
+        head = QHBoxLayout()
+        title = QLabel(f'{self.subject} · 多因子核验')
+        title.setStyleSheet('font-size:22px; font-weight:800;')
+        head.addWidget(title)
+        head.addStretch(1)
+        rule_txt = '全部因子通过' if self.policy.get('rule', 'all') == 'all' else '任一因子通过'
+        rlabel = QLabel(f'规则：{rule_txt}')
+        rlabel.setStyleSheet('font-size:13px; color:#8fa2c8;')
+        head.addWidget(rlabel)
+        self.time_label = QLabel('')
+        self.time_label.setStyleSheet('font-size:14px; font-weight:700; color:#e6b450; margin-left:14px;')
+        head.addWidget(self.time_label)
+        outer.addLayout(head)
+
+        rule_desc = ('依次完成下方标注「待核验」的因子，全部通过后自动放行；已通过的因子无需重复。'
+                     if self.policy.get('rule', 'all') == 'all' else
+                     '完成下方任意一个「待核验」因子通过即可立即放行。')
+        dlabel = QLabel(rule_desc)
+        dlabel.setWordWrap(True)
+        dlabel.setStyleSheet('color:#a8b6d3; font-size:13px;')
+        outer.addWidget(dlabel)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        body_w = QWidget(scroll)
+        self.cards_lay = QVBoxLayout(body_w)
+        self.cards_lay.setContentsMargins(0, 0, 4, 0)
+        self.cards_lay.setSpacing(10)
+        scroll.setWidget(body_w)
+        outer.addWidget(scroll, 1)
+
+        self._card_widgets: Dict[str, Dict[str, Any]] = {}
+        self._build_factor_cards()
+
+        self.msg_label = QLabel('请开始核验')
+        self.msg_label.setWordWrap(True)
+        self.msg_label.setStyleSheet('font-size:14px; color:#9fb0d0;')
+        outer.addWidget(self.msg_label)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        cancel = QPushButton('取消核验')
+        cancel.setMinimumHeight(38)
+        cancel.clicked.connect(self.reject)
+        foot.addWidget(cancel)
+        outer.addLayout(foot)
+
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(500)
+        self._tick_timer.timeout.connect(self._on_tick)
+        self._tick_timer.start()
+        self._refresh_cards()
+        self._on_tick()
+
+    def _new_challenge(self) -> None:
+        length = int(voice_settings(self.config).get('challenge_length', 6) or 6)
+        self._challenge_digits = generate_challenge(length)
+        w = self._card_widgets.get('voice_challenge')
+        if w and w.get('digits_label') is not None:
+            w['digits_label'].setText(' '.join(list(self._challenge_digits)))
+        return self._challenge_digits
+
+    def _build_factor_cards(self) -> None:
+        for key in self._policy_factors:
+            fdef = FACTOR_MAP.get(key, {'label': key})
+            card = QFrame(self)
+            card.setObjectName('MfaFactorCard')
+            vb = QVBoxLayout(card)
+            vb.setContentsMargins(16, 12, 16, 12)
+            vb.setSpacing(8)
+            top = QHBoxLayout()
+            name_l = QLabel(fdef['label'])
+            name_l.setStyleSheet('font-size:16px; font-weight:700;')
+            st_l = QLabel('待核验')
+            st_l.setStyleSheet('font-size:14px; font-weight:600;')
+            top.addWidget(name_l)
+            top.addStretch(1)
+            top.addWidget(st_l)
+            vb.addLayout(top)
+
+            area = QWidget(card)
+            av = QVBoxLayout(area)
+            av.setContentsMargins(0, 0, 0, 0)
+            av.setSpacing(6)
+            ref: Dict[str, Any] = {'card': card, 'status': st_l, 'area': area}
+
+            if key == 'signature':
+                sc = SignatureCaptureWidget(area, multi_collect=False)
+                sc.pad.setMinimumHeight(150)
+                av.addWidget(sc)
+                row = QHBoxLayout()
+                b_submit = QPushButton('提交签名核验')
+                b_submit.setObjectName('PrimaryMfaBtn')
+                b_submit.clicked.connect(lambda _=False, k=key, s=sc: self._submit_signature(k, s))
+                row.addStretch(1)
+                row.addWidget(b_submit)
+                av.addLayout(row)
+                ref['submit_btns'] = [b_submit]
+            elif key == 'nfc':
+                hint = QLabel('请刷本人已绑定的 NFC 卡：光标放在下方输入框用免驱读卡器刷卡会自动提交核验，也可点「读卡器感应读卡」。')
+                hint.setWordWrap(True)
+                hint.setStyleSheet('color:#9fb0d0; font-size:12px;')
+                av.addWidget(hint)
+                nc = NfcCaptureWidget(area, mode='verify', show_label=False, config_manager=self.config)
+                nc.cardConfirmed.connect(lambda u, k=key: self._submit_nfc_uid(k, u))
+                av.addWidget(nc)
+                ref['nfc_panel'] = nc
+                ref['submit_btns'] = []
+            elif key == 'voice_challenge':
+                digits_l = QLabel('')
+                digits_l.setStyleSheet('font-size:32px; font-weight:800; letter-spacing:8px; color:#5fd3ff;')
+                digits_l.setAlignment(Qt.AlignCenter)
+                av.addWidget(digits_l)
+                ref['digits_label'] = digits_l
+                hint = QLabel('请对着本机麦克风完整朗读上方随机数字口令。每次提交后口令自动换发，防录音重放。')
+                hint.setWordWrap(True)
+                hint.setStyleSheet('color:#9fb0d0; font-size:12px;')
+                av.addWidget(hint)
+                vc = VoiceCapturePanel(area, default_seconds=5)
+                av.addWidget(vc)
+                b_new = QPushButton('换一组口令（重新朗读）')
+                b_new.clicked.connect(self._new_challenge)
+                row = QHBoxLayout()
+                row.addWidget(b_new)
+                row.addStretch(1)
+                b_submit = QPushButton('提交声纹口令核验')
+                b_submit.setObjectName('PrimaryMfaBtn')
+                b_submit.clicked.connect(lambda _=False, k=key, p=vc: self._submit_voice(k, p))
+                row.addWidget(b_submit)
+                av.addLayout(row)
+                ref['voice_panel'] = vc
+                ref['submit_btns'] = [b_submit]
+            elif key == 'voiceprint':
+                hint = QLabel('请对着本机麦克风自由朗读一段自然语音（建议 3~8 秒，与录入人一致）；边缘端仅支持麦克风实采。')
+                hint.setWordWrap(True)
+                hint.setStyleSheet('color:#9fb0d0; font-size:12px;')
+                av.addWidget(hint)
+                vc = VoiceCapturePanel(area, default_seconds=5)
+                av.addWidget(vc)
+                row = QHBoxLayout()
+                row.addStretch(1)
+                b_submit = QPushButton('提交声纹核验')
+                b_submit.setObjectName('PrimaryMfaBtn')
+                b_submit.clicked.connect(lambda _=False, k=key, p=vc: self._submit_voice(k, p))
+                row.addWidget(b_submit)
+                av.addLayout(row)
+                ref['voice_panel'] = vc
+                ref['submit_btns'] = [b_submit]
+            elif key == 'face':
+                hint = QLabel('点击下方按钮采集当前主摄像头画面进行人脸 1:1 核验（正常主屏刷脸进入时已自动通过本项）。')
+                hint.setWordWrap(True)
+                hint.setStyleSheet('color:#9fb0d0; font-size:12px;')
+                av.addWidget(hint)
+                row = QHBoxLayout()
+                row.addStretch(1)
+                b_submit = QPushButton('拍摄当前画面核验人脸')
+                b_submit.setObjectName('PrimaryMfaBtn')
+                b_submit.clicked.connect(lambda _=False, k=key: self._submit_face(k))
+                row.addWidget(b_submit)
+                av.addLayout(row)
+                ref['submit_btns'] = [b_submit]
+            else:
+                hint = QLabel('该硬件因子需由对应外接模组采集；若未接入模组且规则为 all，本项不会自动放行。')
+                hint.setWordWrap(True)
+                hint.setStyleSheet('color:#e6b450; font-size:12px;')
+                av.addWidget(hint)
+                ref['submit_btns'] = []
+
+            vb.addWidget(area)
+            self.cards_lay.addWidget(card)
+            self._card_widgets[key] = ref
+
+        if 'voice_challenge' in self._card_widgets:
+            self._new_challenge()
+
+    def _submit_signature(self, key: str, sc: SignatureCaptureWidget) -> None:
+        if not sc.pad.has_ink or sc.pad.point_count < 8:
+            self.msg_label.setText('请先在签名板完整签名（笔迹过少无法核验）。')
+            return
+        sample, _ = signature_sample_from_pad(sc.pad)
+        sc.pad.clear()
+        self._evaluate_one(key, sample)
+
+    def _submit_nfc_uid(self, key: str, uid_hex: str) -> None:
+        uid = str(uid_hex or '').strip()
+        if not uid or key in self._passed:
+            return
+        self._evaluate_one(key, BioSample('nfc', {'uid': uid}))
+
+    def _submit_voice(self, key: str, vc: VoiceCapturePanel) -> None:
+        if not cached_mic_probe(ttl=1.0).get('ok'):
+            vc._set_status('当前未检测到麦克风硬件，边缘端声纹核验仅支持麦克风现场实采。', 'error')
+            return
+        wav = vc.wav_bytes
+        if not wav:
+            vc._set_status('请先使用本机麦克风现场录音。', 'error')
+            return
+        try:
+            from biometrics.engines.audio_utils import read_wav
+            audio, sr = read_wav(wav)
+        except Exception as exc:
+            vc._set_status(f'音频读取失败：{exc}', 'error')
+            return
+        digits = self._challenge_digits if key == 'voice_challenge' else None
+        self._evaluate_one(key, BioSample.audio(audio, sr), digits=digits)
+
+    def _submit_face(self, key: str) -> None:
+        frame = None
+        if callable(self._face_frame_provider):
+            try:
+                frame = self._face_frame_provider()
+            except Exception:
+                frame = None
+        if frame is None or getattr(frame, 'size', 0) == 0:
+            self.msg_label.setText('主摄像头当前无画面（若摄像头已交给管理台，请先返回识别界面再刷脸）。')
+            return
+        self._evaluate_one(key, BioSample.image(np.asarray(frame).copy()))
+
+    def _evaluate_one(self, key: str, sample: BioSample, digits: Optional[str] = None) -> None:
+        try:
+            out = evaluate_factors(
+                self.service, self.store, self.subject, {key: sample},
+                policy=self.policy, challenge_digits=digits,
+                config_manager=self.config, require_face_liveness=False,
+                pre_results=self._passed,
+            )
+        except Exception as exc:
+            self.msg_label.setText(f'核验异常：{exc}')
+            return out
+        for k, r in (out.get('results') or {}).items():
+            self._last_results[k] = r
+            if r.get('passed'):
+                self.passed_update(k, r)
+        # 每次声纹挑战尝试后立刻换发新口令（一次性使用，重放旧录音不再匹配屏幕口令）
+        if key == 'voice_challenge':
+            self._new_challenge()
+        self._refresh_cards()
+
+        if out.get('passed'):
+            passed_labels = ' + '.join(
+                FACTOR_MAP.get(k, {}).get('label', k) for k in self._policy_factors
+                if k in self._passed and self._passed[k].get('passed'))
+            scores = [float(self._passed[k].get('score') or 0.0) for k in self._policy_factors
+                      if k in self._passed and self._passed[k].get('passed')]
+            avg_score = float(sum(scores) / len(scores)) if scores else 1.0
+            self.msg_label.setText('✔ 多因子核验通过，正在放行…')
+            self._finished_clean = True
+            self.verified.emit({'subject': self.subject, 'summary': passed_labels,
+                                'score': avg_score, 'results': dict(self._passed)})
+            self.accept()
+        else:
+            labels = FACTOR_MAP.get(key, {}).get('label', key)
+            r = (out.get('results') or {}).get(key, {})
+            if r.get('passed'):
+                rem = [FACTOR_MAP.get(m, {}).get('label', m) for m in (out.get('missing') or [])]
+                self.msg_label.setText(f'✔ {labels} 已通过' + (f'；还需完成：{"、".join(rem)}' if rem else '；请继续完成其余因子'))
+            else:
+                tail = '（已换发新口令，请按上方新数字重读）' if key == 'voice_challenge' else '（可直接在该项下方重新采集重试）'
+                self.msg_label.setText(f"✘ {labels} 未通过：{r.get('reason') or '请重试'}{tail}")
+        return out
+
+    def passed_update(self, key: str, result: Dict[str, Any]) -> None:
+        item = dict(result)
+        item['passed'] = True
+        item['state'] = 'pass'
+        self._passed[key] = item
+
+    def _refresh_cards(self) -> None:
+        theme = THEME_MANAGER.current
+        for key, ref in self._card_widgets.items():
+            passed = key in self._passed
+            ref['area'].setVisible(not passed)
+            if passed:
+                score = self._passed[key].get('score')
+                extra = f'（得分 {float(score):.3f}）' if score else ''
+                ref['status'].setText(f'✔ 已通过{extra}')
+                ref['status'].setStyleSheet('font-size:14px; font-weight:700; color:#4cd137;')
+                ref['card'].setStyleSheet('QFrame#MfaFactorCard { border: 1px solid rgba(76,209,55,0.45); border-radius: 12px; }')
+            else:
+                lr = self._last_results.get(key) or {}
+                if lr and not lr.get('passed'):
+                    ref['status'].setText('✘ 上次未通过，可重试')
+                    ref['status'].setStyleSheet('font-size:14px; font-weight:600; color:#ff6b6b;')
+                else:
+                    ref['status'].setText('○ 待核验')
+                    ref['status'].setStyleSheet('font-size:14px; font-weight:600; color:#e6b450;')
+                ref['card'].setStyleSheet(
+                    f'QFrame#MfaFactorCard {{ border: 1px solid {theme.border}; border-radius: 12px; }}')
+
+    def _on_tick(self) -> None:
+        remain = int(max(0, round(self._deadline - time.monotonic())))
+        self.time_label.setText(f'剩余 {remain // 60:02d}:{remain % 60:02d}')
+        if remain <= 0 and not self._finished_clean:
+            self._finished_clean = True
+            self.msg_label.setText('核验超时，已自动取消')
+            self.reject()
+
+    def closeEvent(self, event) -> None:
+        self._cleanup_panels()
+        super().closeEvent(event)
+
+    def reject(self) -> None:
+        self._cleanup_panels()
+        super().reject()
+
+    def accept(self) -> None:
+        self._cleanup_panels()
+        super().accept()
+
+    def _cleanup_panels(self) -> None:
+        if getattr(self, '_panels_cleaned', False):
+            return
+        self._panels_cleaned = True
+        if hasattr(self, '_tick_timer'):
+            self._tick_timer.stop()
+        for ref in getattr(self, '_card_widgets', {}).values():
+            vc = ref.get('voice_panel')
+            if vc is not None:
+                vc.cleanup()
+            nc = ref.get('nfc_panel')
+            if nc is not None:
+                nc.cleanup()

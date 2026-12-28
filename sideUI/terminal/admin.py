@@ -112,6 +112,8 @@ class AdminConsole(QWidget):
     cloudStatus = Signal(str, str)
     # 摄像头机位切换：backend（usb/csi）+ index；由 shell 热重启主采集线程
     cameraChanged = Signal(str, int)
+    # 浅待机参数保存后立即生效（由 shell 重新读取 [Terminal] standby_*）
+    standbyChanged = Signal()
 
     def __init__(self, config, repo, events, auth: AdminAuth,
                  parent: Optional[QWidget] = None, attendance=None) -> None:
@@ -138,6 +140,8 @@ class AdminConsole(QWidget):
         self._hardware_live = not bool(getattr(parent, 'preview', True))
         self._enroll_host: Optional[QWidget] = None
         self._enroll_panel: Optional['EnrollPanel'] = None
+        self._mfa_modal_host: Optional[QWidget] = None
+        self._mfa_modal_panel = None
         self._nav_buttons: List[QPushButton] = []
         self.setAttribute(Qt.WA_StyledBackground, False)
         self._build()
@@ -356,6 +360,16 @@ class AdminConsole(QWidget):
         self.enroll_btn.setMinimumHeight(36)
         self.enroll_btn.clicked.connect(self._open_enroll)
         bar.addWidget(self.enroll_btn)
+        self.factor_enroll_btn = QPushButton('录入签名/声纹/NFC')
+        self.factor_enroll_btn.setMinimumHeight(36)
+        self.factor_enroll_btn.setToolTip('录入手写签名、绑定 NFC 门禁卡；声纹仅限本机麦克风现场实采（不支持导入音频文件）')
+        self.factor_enroll_btn.clicked.connect(self._open_feature_enroll)
+        bar.addWidget(self.factor_enroll_btn)
+        self.policy_btn = QPushButton('认证因子')
+        self.policy_btn.setMinimumHeight(36)
+        self.policy_btn.setToolTip('为选中人员配置单因子或多因子核验策略（all / any），不配置则默认人脸单因子')
+        self.policy_btn.clicked.connect(self._open_policy_config)
+        bar.addWidget(self.policy_btn)
         self.del_btn = QPushButton('删除选中')
         self.del_btn.setProperty('class', 'danger')
         self.del_btn.setMinimumHeight(36)
@@ -796,12 +810,80 @@ class AdminConsole(QWidget):
         layout.addStretch(1)
         box.addWidget(card)
         box.addWidget(self._build_camera_card())
+        box.addWidget(self._build_standby_card())
         box.addStretch(1)
         self.threshold_slider.valueChanged.connect(
             lambda v: self.threshold_value.setText(f'{v / 100:.2f}'))
         self.live_threshold.valueChanged.connect(
             lambda v: self.live_value.setText(f'{v / 100:.2f}'))
         return page
+
+    # ------------------------------------------------------------------
+    # 参数页 · 浅待机屏保
+    # ------------------------------------------------------------------
+    def _build_standby_card(self) -> QWidget:
+        card = Card()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(12)
+        layout.addWidget(SectionHeader(
+            '浅待机屏保',
+            '浅待机保持摄像头与引擎热机、低频巡检（不改动上方「无人时帧率」配置）；屏保期间不开门不打卡'))
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(28)
+        grid.setVerticalSpacing(12)
+        grid.setColumnStretch(1, 1)
+
+        self.standby_mode_combo = QComboBox()
+        self.standby_mode_combo.addItem('浅待机（推荐）：全屏暗色屏保，人脸 / 触摸 / 按键自动唤醒', 'light')
+        self.standby_mode_combo.addItem('无待机（常亮）：始终显示识别画面，不进入屏保', 'off')
+        cur_mode = str(self.config.get('Terminal', 'standby_mode', 'light') or 'light').strip().lower()
+        idx = self.standby_mode_combo.findData('off' if cur_mode == 'off' else 'light')
+        if idx >= 0:
+            self.standby_mode_combo.setCurrentIndex(idx)
+        grid.addWidget(QLabel('待机模式'), 0, 0)
+        grid.addWidget(self.standby_mode_combo, 0, 1)
+
+        self.standby_sec_spin = QSpinBox()
+        self.standby_sec_spin.setRange(5, 600)
+        self.standby_sec_spin.setSuffix(' 秒')
+        self.standby_sec_spin.setValue(max(5, min(600, self.config.get_int('Terminal', 'standby_enter_sec', 30))))
+        grid.addWidget(QLabel('无操作进入屏保时间'), 1, 0)
+        grid.addWidget(self.standby_sec_spin, 1, 1)
+
+        self.standby_fps_spin = QDoubleSpinBox()
+        self.standby_fps_spin.setRange(0.5, 10.0)
+        self.standby_fps_spin.setSingleStep(0.5)
+        self.standby_fps_spin.setSuffix(' fps')
+        self.standby_fps_spin.setValue(max(0.5, min(10.0, self.config.get_float('Terminal', 'standby_fps', 2.0))))
+        grid.addWidget(QLabel('待机巡检推理帧率'), 2, 0)
+        grid.addWidget(self.standby_fps_spin, 2, 1)
+        layout.addLayout(grid)
+
+        row = QHBoxLayout()
+        save = QPushButton('保存待机设置')
+        save.setProperty('class', 'primary')
+        save.setMinimumHeight(36)
+        save.setMaximumWidth(180)
+        save.clicked.connect(self._save_standby)
+        row.addWidget(save)
+        row.addStretch(1)
+        layout.addLayout(row)
+        return card
+
+    def _save_standby(self) -> None:
+        mode = str(self.standby_mode_combo.currentData() or 'light')
+        secs = int(self.standby_sec_spin.value())
+        fps = float(self.standby_fps_spin.value())
+        self.config.set('Terminal', 'standby_mode', mode)
+        self.config.set('Terminal', 'standby_enter_sec', str(secs))
+        self.config.set('Terminal', 'standby_fps', f'{fps:.2f}')
+        self.standbyChanged.emit()
+        self.message.emit(
+            '已切换为「无待机」模式，屏保关闭' if mode == 'off'
+            else f'浅待机设置已保存：{secs} 秒无操作进入屏保，巡检 {fps:g} fps',
+            'ok')
 
     # ------------------------------------------------------------------
     # 参数页 · 摄像头机位
@@ -1535,6 +1617,18 @@ class AdminConsole(QWidget):
         if host is not None:
             host.hide()
             host.deleteLater()
+        mfa_host = getattr(self, '_mfa_modal_host', None)
+        mfa_panel = getattr(self, '_mfa_modal_panel', None)
+        self._mfa_modal_host = None
+        self._mfa_modal_panel = None
+        if mfa_panel is not None and hasattr(mfa_panel, 'cleanup'):
+            try:
+                mfa_panel.cleanup()
+            except Exception:
+                pass
+        if mfa_host is not None:
+            mfa_host.hide()
+            mfa_host.deleteLater()
         # 退出管理台必须释放预览设备，否则识别主视频流开同一台会失败
         self._stop_camera_preview()
         probe = self._probe
@@ -1653,8 +1747,17 @@ class AdminConsole(QWidget):
                                               else THEME_MANAGER.current.danger))
                 self.recent_table.setItem(row, col, item)
 
-        self.people_table.setRowCount(len(names))
-        for row, name in enumerate(names):
+        table_names = list(names)
+        try:
+            from biometrics.mfa import PolicyStore
+            for p in PolicyStore(self.repo.bio_store).list_all():
+                if p['subject'] not in table_names:
+                    table_names.append(p['subject'])
+            table_names.sort()
+        except Exception:
+            pass
+        self.people_table.setRowCount(len(table_names))
+        for row, name in enumerate(table_names):
             has_face = self.repo.embedding(name) is not None
             mods = 0
             try:
@@ -1889,6 +1992,82 @@ class AdminConsole(QWidget):
         host.raise_()
         panel.start()
 
+    def _selected_subject(self) -> str:
+        for idx in (self.people_table.currentIndex(),):
+            if idx is not None and idx.isValid():
+                item = self.people_table.item(idx.row(), 0)
+                if item is not None:
+                    return item.text().strip()
+        rows = sorted({i.row() for i in self.people_table.selectedIndexes()})
+        if rows:
+            item = self.people_table.item(rows[0], 0)
+            if item is not None:
+                return item.text().strip()
+        return ''
+
+    def _open_feature_enroll(self) -> None:
+        if self._mfa_modal_host is not None:
+            return
+        from .mfa_widgets import FeatureEnrollPanel
+        self._stop_camera_preview()
+        self._session_timer.stop()
+        host = AdminModalHost(self)
+        host.setGeometry(self.rect())
+        host.setStyleSheet('QWidget#AdminModalHost { background: rgba(0, 0, 0, 130); }')
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(16, 16, 16, 16)
+        panel = FeatureEnrollPanel(self, initial_subject=self._selected_subject(), parent=host)
+        panel.setMinimumHeight(min(600, max(460, self.height() - 60)))
+        layout.addWidget(panel, 1, Qt.AlignCenter)
+        host.show()
+        host.raise_()
+        self._mfa_modal_host = host
+        self._mfa_modal_panel = panel
+        panel.closed.connect(self._close_mfa_modal)
+
+    def _open_policy_config(self) -> None:
+        if self._mfa_modal_host is not None:
+            return
+        from .mfa_widgets import PolicyConfigPanel
+        self._stop_camera_preview()
+        self._session_timer.stop()
+        host = AdminModalHost(self)
+        host.setGeometry(self.rect())
+        host.setStyleSheet('QWidget#AdminModalHost { background: rgba(0, 0, 0, 130); }')
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(16, 16, 16, 16)
+        panel = PolicyConfigPanel(self, initial_subject=self._selected_subject(), parent=host)
+        panel.setMinimumHeight(min(600, max(460, self.height() - 60)))
+        layout.addWidget(panel, 1, Qt.AlignCenter)
+        host.show()
+        host.raise_()
+        self._mfa_modal_host = host
+        self._mfa_modal_panel = panel
+        panel.closed.connect(self._close_mfa_modal)
+
+    def _close_mfa_modal(self, changed: bool = False) -> None:
+        panel = self._mfa_modal_panel
+        host = self._mfa_modal_host
+        self._mfa_modal_panel = None
+        self._mfa_modal_host = None
+        if panel is not None:
+            try:
+                if hasattr(panel, 'cleanup'):
+                    panel.cleanup()
+                elif hasattr(panel, 'voice_panel'):
+                    panel.voice_panel.cleanup()
+            except Exception:
+                pass
+        if host is not None:
+            host.hide()
+            host.deleteLater()
+        if self._session is not None:
+            self._session.touch()
+            self._session_timer.start()
+        if changed:
+            self.refresh()
+            self.subjectsChanged.emit()
+
     def _finish_enroll(self, accepted: bool) -> None:
         panel = self._enroll_panel
         host = self._enroll_host
@@ -1912,6 +2091,8 @@ class AdminConsole(QWidget):
         self._apply_responsive(self.width())
         if self._enroll_host is not None:
             self._enroll_host.setGeometry(self.rect())
+        if getattr(self, '_mfa_modal_host', None) is not None:
+            self._mfa_modal_host.setGeometry(self.rect())
 
     # ------------------------------------------------------------------
     def _apply_responsive(self, width: int) -> None:

@@ -481,6 +481,12 @@ def match_login_modality(config_manager, base_dir: str, modality: str, sample: B
     registry = BiometricRegistry(config_manager=config_manager)
     service = BiometricService(registry, store, config_manager=config_manager)
     need_live = bool(modality == 'signature' and sample.kind == 'strokes')
+    if modality == 'voiceprint' and threshold is None:
+        try:
+            from biometrics.mfa import voice_settings
+            threshold = float(voice_settings(config_manager)['voice_threshold'])
+        except Exception:
+            threshold = None
     return service.match_one(modality, sample, device_id=None, threshold=threshold,
                              require_liveness=need_live)
 

@@ -84,7 +84,22 @@ class CameraStage(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(40)
         self._timer.timeout.connect(self._tick)
+        # 定时器仅在舞台可见时运行：避免隐藏/关闭窗口残留 25Hz 空转定时器
+        # （降低树莓派待机/管理台期间 CPU 唤醒，并杜绝进程退出期无窗口态回调析构风险）。
+        if self.isVisible():
+            self._timer.start()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
         self._timer.start()
+
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self._timer.stop()
+        super().closeEvent(event)
 
     # ------------------------------------------------------------------
     def set_metrics(self, metrics: Metrics) -> None:

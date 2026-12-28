@@ -1,0 +1,1114 @@
+/* 多因子认证策略与非人脸特征录入 / 校准页面脚本（严格 script-src 'self' 合规，零内联事件）。 */
+(function () {
+    'use strict';
+
+    function $(id) { return document.getElementById(id); }
+
+    function el(tag, className, text) {
+        var node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+    }
+
+    function setMsg(node, text, kind) {
+        if (!node) return;
+        node.className = 'small mt-1 ' + (kind === 'error' ? 'text-danger' : (kind === 'ok' ? 'text-success' : (kind === 'warn' ? 'text-warning' : 'text-muted')));
+        node.textContent = text || '';
+    }
+
+    function post(path, body) {
+        return fetch(path, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+            body: JSON.stringify(body || {})
+        }).then(function (resp) {
+            return resp.json().catch(function () { return {error: '响应解析失败 (HTTP ' + resp.status + ')'}; })
+                .then(function (j) {
+                    if (!resp.ok || j.status === 'error') {
+                        var err = new Error(j.error || j.message || ('请求失败 (HTTP ' + resp.status + ')'));
+                        err.status = resp.status;
+                        err.data = j;
+                        throw err;
+                    }
+                    return j.data !== undefined ? j.data : j;
+                });
+        });
+    }
+
+    function get(path) {
+        return fetch(path, {credentials: 'same-origin', headers: {'Accept': 'application/json'}})
+            .then(function (resp) {
+                return resp.json().catch(function () { return {error: '响应解析失败'}; })
+                    .then(function (j) {
+                        if (!resp.ok || j.status === 'error') {
+                            throw new Error(j.error || j.message || ('HTTP ' + resp.status));
+                        }
+                        return j.data !== undefined ? j.data : j;
+                    });
+            });
+    }
+
+    function errText(e) {
+        return (e && e.message) ? e.message : String(e);
+    }
+
+    /* ---------- WAV 编码与录音 ---------- */
+    function encodeWav16k(input, sampleRate) {
+        var targetSr = 16000;
+        var data;
+        if (Math.abs(sampleRate - targetSr) < 1) {
+            data = input;
+        } else {
+            // 先做一次简单抗混叠平滑再线性重采样到 16kHz
+            var sm = new Float32Array(input.length);
+            for (var i = 0; i < input.length; i++) {
+                var a = input[Math.max(0, i - 1)];
+                var b = input[i];
+                var c = input[Math.min(input.length - 1, i + 1)];
+                sm[i] = 0.25 * a + 0.5 * b + 0.25 * c;
+            }
+            var outLen = Math.max(1, Math.floor(input.length * targetSr / sampleRate));
+            data = new Float32Array(outLen);
+            var ratio = sampleRate / targetSr;
+            for (var j = 0; j < outLen; j++) {
+                var pos = j * ratio;
+                var i0 = Math.floor(pos);
+                var frac = pos - i0;
+                var v0 = sm[Math.min(i0, sm.length - 1)];
+                var v1 = sm[Math.min(i0 + 1, sm.length - 1)];
+                data[j] = v0 + (v1 - v0) * frac;
+            }
+        }
+        var n = data.length;
+        var buf = new ArrayBuffer(44 + n * 2);
+        var view = new DataView(buf);
+        function wstr(off, s) { for (var k = 0; k < s.length; k++) view.setUint8(off + k, s.charCodeAt(k)); }
+        wstr(0, 'RIFF');
+        view.setUint32(4, 36 + n * 2, true);
+        wstr(8, 'WAVE');
+        wstr(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
+        view.setUint32(24, targetSr, true);
+        view.setUint32(28, targetSr * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        wstr(36, 'data');
+        view.setUint32(40, n * 2, true);
+        var off = 44;
+        for (var m = 0; m < n; m++) {
+            var v = Math.max(-1, Math.min(1, data[m]));
+            view.setInt16(off, v < 0 ? v * 0x8000 : v * 0x7FFF, true);
+            off += 2;
+        }
+        return new Uint8Array(buf);
+    }
+
+    function bytesToDataUrl(bytes, mime) {
+        var binary = '';
+        var chunk = 0x8000;
+        for (var i = 0; i < bytes.length; i += chunk) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        }
+        return 'data:' + (mime || 'audio/wav') + ';base64,' + btoa(binary);
+    }
+
+    function blobToDataUrl(blob) {
+        return new Promise(function (resolve, reject) {
+            var fr = new FileReader();
+            fr.onload = function () { resolve(String(fr.result || '')); };
+            fr.onerror = function () { reject(new Error('文件读取失败')); };
+            fr.readAsDataURL(blob);
+        });
+    }
+
+    function makeMicRecorder(stateLabelEl, btnEl, idleHtmlText, onDone) {
+        var rt = {recording: false, ctx: null, stream: null, source: null, proc: null, sink: null, chunks: [], startedAt: 0, timer: null};
+
+        function cleanup() {
+            if (rt.timer) { clearInterval(rt.timer); rt.timer = null; }
+            try { if (rt.proc) { rt.proc.disconnect(); rt.proc.onaudioprocess = null; } } catch (e) { /* ignore */ }
+            try { if (rt.source) rt.source.disconnect(); } catch (e) { /* ignore */ }
+            try { if (rt.sink) rt.sink.disconnect(); } catch (e) { /* ignore */ }
+            try { if (rt.stream) rt.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { /* ignore */ }
+            try { if (rt.ctx) rt.ctx.close(); } catch (e) { /* ignore */ }
+            rt.proc = null; rt.source = null; rt.sink = null; rt.stream = null; rt.ctx = null;
+            rt.recording = false;
+            if (btnEl) btnEl.textContent = idleHtmlText || '开始麦克风录音';
+            if (stateLabelEl) stateLabelEl.textContent = '未在录音';
+        }
+
+        function toggle() {
+            if (rt.recording) {
+                var elapsed = (Date.now() - rt.startedAt) / 1000;
+                var ctx = rt.ctx;
+                var sr = (ctx && ctx.sampleRate) || 48000;
+                var total = rt.chunks.reduce(function (s, c) { return s + c.length; }, 0);
+                var merged = new Float32Array(total);
+                var off = 0;
+                rt.chunks.forEach(function (c) { merged.set(c, off); off += c.length; });
+                cleanup();
+                if (total < sr * 0.5) {
+                    onDone({error: '录音太短（仅 ' + elapsed.toFixed(1) + ' 秒），请至少朗读 1 秒以上'});
+                    return;
+                }
+                var wavBytes = encodeWav16k(merged, sr);
+                onDone({dataUrl: bytesToDataUrl(wavBytes, 'audio/wav'), seconds: (total / sr).toFixed(1)});
+                return;
+            }
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                onDone({error: '当前浏览器不支持麦克风录音（需 HTTPS 或 localhost 环境）'});
+                return;
+            }
+            navigator.mediaDevices.getUserMedia({audio: true}).then(function (stream) {
+                var AC = window.AudioContext || window.webkitAudioContext;
+                var ctx = new AC();
+                var source = ctx.createMediaStreamSource(stream);
+                var proc = ctx.createScriptProcessor(4096, 1, 1);
+                var sink = ctx.createGain();
+                sink.gain.value = 0;
+                rt.chunks = [];
+                rt.stream = stream; rt.ctx = ctx; rt.source = source; rt.proc = proc; rt.sink = sink;
+                rt.startedAt = Date.now();
+                proc.onaudioprocess = function (ev) {
+                    if (!rt.recording) return;
+                    var ch = ev.inputBuffer.getChannelData(0);
+                    rt.chunks.push(new Float32Array(ch));
+                };
+                source.connect(proc);
+                proc.connect(sink);
+                sink.connect(ctx.destination);
+                rt.recording = true;
+                if (btnEl) btnEl.textContent = '停止录音（已录 0.0s）';
+                if (stateLabelEl) stateLabelEl.textContent = '正在录音…请清晰朗读';
+                rt.timer = setInterval(function () {
+                    var s = ((Date.now() - rt.startedAt) / 1000).toFixed(1);
+                    if (btnEl) btnEl.textContent = '停止录音（已录 ' + s + 's）';
+                    if (s > 20) toggle();
+                }, 200);
+            }).catch(function (e) {
+                cleanup();
+                onDone({error: '无法打开麦克风：' + ((e && e.message) || e)});
+            });
+        }
+        return {toggle: toggle, isRecording: function () { return rt.recording; }, cancel: cleanup};
+    }
+
+    /* ---------- 页面状态 ---------- */
+    var state = {
+        subject: '',
+        catalog: [],
+        policy: null,
+        voiceSettings: {},
+        sigPad: null,
+        sigSamples: [],
+        sigThumbs: [],
+        verifySigPad: null,
+        voiceClips: [],          // [{name, dataUrl}]
+        verifyAudioDataUrl: '',
+        verifyChallengeId: '',
+        calibBusy: false,
+        nfcUid: '',
+        verifyNfcUid: ''
+    };
+
+    function activeSubject() {
+        var typed = ($('mfaPersonInput').value || '').trim();
+        var sel = ($('mfaPersonSelect').value || '').trim();
+        return typed || sel || state.subject || '';
+    }
+
+    function ensureSubject(actionName) {
+        var s = activeSubject();
+        if (!s) {
+            alert('请先选择或在输入框中填写人员姓名，再执行「' + actionName + '」。');
+            if ($('mfaPersonInput')) $('mfaPersonInput').focus();
+            return '';
+        }
+        state.subject = s;
+        return s;
+    }
+
+    function badge(text, cls) {
+        var b = el('span', 'badge ' + cls + ' ms-1', text);
+        return b;
+    }
+
+    function renderCatalog() {
+        var box = $('mfaFactorList');
+        box.textContent = '';
+        if (!state.catalog.length) {
+            box.appendChild(el('div', 'col-12 text-muted small', '未获取到因子列表。'));
+            return;
+        }
+        state.policy = state.policy || null;
+        var enabledFactors = state.policy && state.policy.enabled ? (state.policy.factors || []) : [];
+        state.catalog.forEach(function (f) {
+            var col = el('div', 'col-md-6 col-xl-4');
+            var card = el('div', 'border rounded p-2 h-100');
+            if (f.selectable) card.classList.add('border-primary-subtle');
+            var top = el('div', 'form-check mb-1');
+            var cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.className = 'form-check-input mfa-factor-cb';
+            cb.value = f.key;
+            cb.id = 'mfaCb_' + f.key;
+            cb.disabled = !f.selectable;
+            cb.checked = enabledFactors.indexOf(f.key) >= 0;
+            var lab = document.createElement('label');
+            lab.className = 'form-check-label fw-semibold small';
+            lab.htmlFor = cb.id;
+            lab.textContent = f.label || f.key;
+            top.appendChild(cb);
+            top.appendChild(lab);
+            if (f.key === 'nfc') {
+                top.appendChild(f.enrolled ? badge('已绑 ' + (f.nfc_card_count || 0) + ' 张卡', 'text-bg-success') : badge('未绑卡', 'text-bg-secondary'));
+            } else {
+                top.appendChild(f.enrolled ? badge('已录入', 'text-bg-success') : badge('未录入', 'text-bg-secondary'));
+            }
+            if (!f.selectable) top.appendChild(badge('当前端不可选', 'text-bg-warning'));
+            card.appendChild(top);
+            var noteText = f.note || '';
+            if (f.key === 'face') noteText = '人脸模板请在上方特征列表/人脸管理或边缘端录入；此处决定是否把人脸纳入组合。';
+            if (f.key === 'nfc') noteText = '绑定/解卡请切到下方「NFC 卡管理」页签。' + (f.hardware_detail ? ' 读卡环境：' + f.hardware_detail : '');
+            if (f.legacy_voice_only) noteText = '存在旧版声纹模板（区分度不足），请在本页重新录入新版声纹后再勾选。';
+            card.appendChild(el('div', 'small text-muted', noteText));
+            col.appendChild(card);
+            box.appendChild(col);
+        });
+        if ($('mfaNfcBoundList')) {
+            var nfcItem = null;
+            state.catalog.forEach(function (f) { if (f.key === 'nfc') nfcItem = f; });
+            renderNfcCards(nfcItem ? (nfcItem.nfc_cards || []) : []);
+        }
+    }
+
+    /* ---------- NFC 卡管理与核验 ---------- */
+    function normalizeUidClient(raw) {
+        var s = String(raw || '').trim();
+        if (/^0x/i.test(s)) s = s.slice(2);
+        s = s.replace(/[\s:-]/g, '').toUpperCase();
+        if (!s || s.length % 2 !== 0 || !/^[0-9A-F]+$/.test(s)) {
+            throw new Error('卡号无效：需为偶数位十六进制字符（4~10 字节，支持冒号/横线分隔）');
+        }
+        if ([8, 10, 12, 14, 16, 20].indexOf(s.length) < 0) {
+            throw new Error('卡号长度异常：常见为 4、7、10 字节（当前 ' + (s.length / 2) + ' 字节），请确认完整读入');
+        }
+        if (/^0+$/.test(s)) throw new Error('卡号全为 0，疑似无效占位卡号，请重刷');
+        return s;
+    }
+
+    function unbindNfcCard(slot, label) {
+        var s = ensureSubject('解绑 NFC 卡');
+        if (!s || !slot) return;
+        post('/api/biometrics/nfc/cards/delete', {subject: s, device_id: slot}).then(function () {
+            setMsg($('mfaNfcMsg'), '已解绑「' + s + '」的卡片「' + (label || slot) + '」，其余卡片绑定保持不变。', 'ok');
+            return loadSubject(s);
+        }).catch(function (e) {
+            setMsg($('mfaNfcMsg'), '解绑失败：' + errText(e), 'error');
+        });
+    }
+
+    function renderNfcCards(cards) {
+        var list = $('mfaNfcBoundList');
+        if (!list) return;
+        list.textContent = '';
+        if (!cards.length) {
+            var li0 = el('li', 'list-group-item px-0 small text-muted', '当前人员尚未绑定 NFC 卡（或尚未选择人员）。');
+            list.appendChild(li0);
+            return;
+        }
+        cards.forEach(function (c) {
+            var li = el('li', 'list-group-item px-0 d-flex justify-content-between align-items-center gap-2 flex-wrap');
+            var info = el('div');
+            info.appendChild(el('div', 'small fw-semibold', c.label || 'NFC 卡'));
+            info.appendChild(el('div', 'small text-muted',
+                '掩码 ' + (c.masked_uid || '') + ' · ' + (c.uid_len || '-') + ' 字节' + (c.updated_at ? ' · 更新于 ' + c.updated_at : '')));
+            var btn = el('button', 'btn btn-outline-danger btn-sm py-0', '解绑');
+            btn.type = 'button';
+            btn.addEventListener('click', function () { unbindNfcCard(c.device_id, c.label); });
+            li.appendChild(info);
+            li.appendChild(btn);
+            list.appendChild(li);
+        });
+    }
+
+    function acceptNfcInput(inputNode, stateKey, statusNode) {
+        try {
+            var uid = normalizeUidClient(inputNode ? inputNode.value : '');
+            state[stateKey] = uid;
+            if (inputNode) {
+                inputNode.value = '';
+                inputNode.placeholder = '已确认 ' + ('****' + uid.slice(-4)) + '（继续刷下一张卡会直接替换，不会拼接）';
+            }
+            return uid;
+        } catch (e) {
+            state[stateKey] = '';
+            if (statusNode) setMsg(statusNode, errText(e), 'error');
+            return '';
+        }
+    }
+
+    function readNfcHardware(btn, statusNode, onUid) {
+        btn.disabled = true;
+        setMsg(statusNode, '正在等待卡片贴近读卡器（最长 8 秒）…', 'warn');
+        post('/api/biometrics/nfc/read', {timeout_sec: 8}).then(function (d) {
+            btn.disabled = false;
+            if (d && d.ok && d.uid) {
+                setMsg(statusNode, '读卡器感应成功：' + (d.masked_uid || '') + (d.card_kind ? '（' + d.card_kind + '）' : ''), 'ok');
+                onUid(d.uid);
+            } else {
+                setMsg(statusNode, (d && d.error) || '未读到卡片，请重试或使用免驱键盘读卡器/手动输入。', 'warn');
+            }
+        }).catch(function (e) {
+            btn.disabled = false;
+            setMsg(statusNode, '读卡失败：' + errText(e), 'error');
+        });
+    }
+
+    function runNfcVerify(useSavedPolicy) {
+        var s = ensureSubject('NFC 核验');
+        if (!s) return;
+        var input = $('mfaVerifyNfcInput');
+        var uid = '';
+        if (input.value.trim()) {
+            try {
+                uid = normalizeUidClient(input.value);
+            } catch (e) {
+                setMsg($('mfaVerifyNfcResult'), errText(e), 'error');
+                return;
+            }
+            state.verifyNfcUid = uid;
+            input.value = '';
+        } else if (state.verifyNfcUid) {
+            uid = state.verifyNfcUid;
+        } else {
+            setMsg($('mfaVerifyNfcResult'), '请先刷卡或在输入框输入有效卡号。', 'warn');
+            return;
+        }
+        var body = {subject: s, samples: {nfc: {uid: uid}}};
+        var label = '单因子核对：该卡是否属于本人已绑卡';
+        if (useSavedPolicy) {
+            label = '按已保存策略代入 NFC 样本核验';
+        } else {
+            body.override_policy = {rule: 'all', factors: ['nfc']};
+        }
+        setMsg($('mfaVerifyNfcResult'), '正在核验…', '');
+        post('/api/biometrics/verify/mfa', body).then(function (d) {
+            renderVerifyResult($('mfaVerifyNfcResult'), d, label);
+        }).catch(function (e) {
+            var msg = '核验失败：' + errText(e);
+            if (!useSavedPolicy && e && e.status === 403) {
+                msg += '（单因子临时策略核验仅管理员可用；您可改用「按已保存策略核验」）';
+            }
+            setMsg($('mfaVerifyNfcResult'), msg, 'error');
+        });
+    }
+
+    function updatePolicyStatus(d) {
+        var st = $('mfaPolicyStatus');
+        var eff = (d && d.policy && d.policy.enabled && d.policy.factors && d.policy.factors.length) ? d.policy : null;
+        if (!state.subject) {
+            st.className = 'badge text-bg-secondary';
+            st.textContent = '未选择人员';
+        } else if (eff) {
+            st.className = 'badge text-bg-primary';
+            st.textContent = state.subject + '：' + (eff.rule === 'all' ? '多因子·全部通过' : '多因子·任一通过') + ' (' + eff.factors.length + ' 项)';
+        } else {
+            st.className = 'badge text-bg-success';
+            st.textContent = state.subject + '：默认人脸单因子';
+        }
+        $('mfaSavePolicyBtn').disabled = !state.subject;
+        $('mfaDeletePolicyBtn').disabled = !state.subject;
+    }
+
+    function refreshVoiceSettingsFields(vs) {
+        if (!vs) return;
+        state.voiceSettings = vs;
+        $('mfaVoiceThreshold').value = vs.voice_threshold;
+        $('mfaContentThreshold').value = (vs.content_threshold !== undefined ? vs.content_threshold : vs.voice_content_threshold);
+        $('mfaChallengeLen').value = (vs.challenge_length !== undefined ? vs.challenge_length : vs.voice_challenge_length);
+    }
+
+    function loadSubject(subject) {
+        subject = (subject || '').trim();
+        if (!subject) {
+            setMsg($('mfaPolicyMsg'), '请先输入或选择人员姓名。', 'warn');
+            return;
+        }
+        state.subject = subject;
+        $('mfaPersonInput').value = subject;
+        return get('/api/biometrics/factors?subject=' + encodeURIComponent(subject) + '&context=web')
+            .then(function (d) {
+                state.catalog = d.factors || [];
+                state.policy = d.policy || null;
+                refreshVoiceSettingsFields(d.voice_settings);
+                renderCatalog();
+                updatePolicyStatus(d);
+                var ruleTxt = (state.policy && state.policy.enabled && state.policy.factors && state.policy.factors.length)
+                    ? ('当前策略：' + (state.policy.rule === 'all' ? '全部通过' : '任一通过') + '，因子：' + state.policy.factors.join(' + '))
+                    : '当前未配置专属策略，默认使用人脸单因子。';
+                setMsg($('mfaPolicyMsg'), ruleTxt, 'ok');
+            })
+            .catch(function (e) {
+                setMsg($('mfaPolicyMsg'), '加载失败：' + errText(e), 'error');
+            });
+    }
+
+    function loadPeople(keepSelection) {
+        var prev = keepSelection ? activeSubject() : '';
+        return get('/api/biometrics/mfa/people').then(function (list) {
+            var sel = $('mfaPersonSelect');
+            sel.textContent = '';
+            var ph = document.createElement('option');
+            ph.value = '';
+            ph.textContent = '-- 请选择或下方输入姓名 --';
+            sel.appendChild(ph);
+            (list || []).forEach(function (item) {
+                var o = document.createElement('option');
+                o.value = item.subject;
+                o.textContent = item.subject + ' · ' + (item.mode_label || '');
+                sel.appendChild(o);
+            });
+            if (prev) sel.value = prev;
+        }).catch(function () { /* 列表加载失败不阻断手动输入 */ });
+    }
+
+    function localDigitsPrompt(len) {
+        var n = Math.max(4, Math.min(8, parseInt(len, 10) || 6));
+        var out = [];
+        for (var i = 0; i < n; i++) out.push(Math.floor(Math.random() * 10));
+        return out.join('');
+    }
+
+    function refreshPromptDigits() {
+        var len = parseInt($('mfaChallengeLen').value, 10) || 6;
+        var arr = localDigitsPrompt(len).split('').join(' ');
+        $('mfaDigitsText').textContent = arr;
+    }
+
+    /* ---------- 签名录入 ---------- */
+    function ensureSigPad() {
+        if (state.sigPad || !window.CaosSignaturePad) return;
+        state.sigPad = new window.CaosSignaturePad($('mfaSigPadBox'), {});
+        if (state.sigPad && state.sigPad._resize) state.sigPad._resize();
+    }
+
+    function ensureVerifySigPad() {
+        if (state.verifySigPad || !window.CaosSignaturePad) return;
+        state.verifySigPad = new window.CaosSignaturePad($('mfaVerifySigBox'), {});
+        if (state.verifySigPad && state.verifySigPad._resize) state.verifySigPad._resize();
+    }
+
+    function renderSigList() {
+        $('mfaSigCount').textContent = '待提交签名：' + state.sigSamples.length + ' 次';
+        var box = $('mfaSigThumbs');
+        box.textContent = '';
+        state.sigThumbs.forEach(function (src, idx) {
+            var wrap = el('div', 'border rounded p-1 text-center');
+            var img = document.createElement('img');
+            img.src = src;
+            img.alt = '签名' + (idx + 1);
+            img.className = 'd-block';
+            img.style.maxWidth = '150px';
+            img.style.maxHeight = '64px';
+            var rm = el('button', 'btn btn-link btn-sm text-danger p-0', '移除 #' + (idx + 1));
+            rm.type = 'button';
+            rm.setAttribute('data-mfa-remove-sig', String(idx));
+            wrap.appendChild(img);
+            wrap.appendChild(rm);
+            box.appendChild(wrap);
+        });
+    }
+
+    /* ---------- 声纹片段列表 ---------- */
+    function renderClips() {
+        var ul = $('mfaClipList');
+        ul.textContent = '';
+        if (!state.voiceClips.length) {
+            var li0 = el('li', 'list-group-item small text-muted px-0', '暂无待提交录音。可上方麦克风录音，或上传 WAV 文件。');
+            ul.appendChild(li0);
+        }
+        state.voiceClips.forEach(function (c, idx) {
+            var li = el('li', 'list-group-item d-flex align-items-center gap-2 px-0 flex-wrap');
+            li.appendChild(el('span', 'small fw-semibold', '#' + (idx + 1) + ' ' + c.name));
+            var audio = document.createElement('audio');
+            audio.controls = true;
+            audio.src = c.dataUrl;
+            audio.style.height = '32px';
+            audio.style.maxWidth = '230px';
+            li.appendChild(audio);
+            var rm = el('button', 'btn btn-outline-danger btn-sm ms-auto', '删除');
+            rm.type = 'button';
+            rm.setAttribute('data-mfa-remove-clip', String(idx));
+            li.appendChild(rm);
+            ul.appendChild(li);
+        });
+        $('mfaVoiceSubmitBtn').disabled = state.voiceClips.length === 0;
+    }
+
+    /* ---------- 核验结果渲染 ---------- */
+    function renderVerifyResult(container, data, modeLabel) {
+        container.textContent = '';
+        var head = el('div', 'alert ' + (data.passed ? 'alert-success' : (data.missing && data.missing.length ? 'alert-warning' : 'alert-danger')) + ' py-2 mb-2',
+            (data.passed ? '✔ 核验通过' : '✘ 核验未通过') + (modeLabel ? '（' + modeLabel + '）' : '') + (data.reason ? '：' + data.reason : ''));
+        container.appendChild(head);
+        var results = data.results || {};
+        Object.keys(results).forEach(function (k) {
+            var r = results[k] || {};
+            var line = el('div', 'border rounded p-2 mb-1 bg-white');
+            var tag = (r.state === 'pass') ? badge('通过', 'text-bg-success')
+                : (r.state === 'missing' ? badge('未提交/缺少样本', 'text-bg-warning')
+                    : (r.state === 'error' ? badge('异常', 'text-bg-danger') : badge('未通过', 'text-bg-danger')));
+            line.appendChild(el('span', 'fw-semibold me-1', r.label || k));
+            line.appendChild(tag);
+            if (typeof r.score === 'number' && r.score > 0) {
+                line.appendChild(el('span', 'ms-2 text-muted', '得分 ' + r.score.toFixed(3) + (r.threshold !== undefined ? ' / 阈值 ' + Number(r.threshold).toFixed(3) : '')));
+            }
+            if (r.reason) line.appendChild(el('div', 'text-muted mt-1', r.reason));
+            if (r.content_score !== undefined && r.content_score !== null) {
+                line.appendChild(el('div', 'text-muted', '口令内容得分 ' + Number(r.content_score).toFixed(3)));
+            }
+            container.appendChild(line);
+        });
+        if (data.missing && data.missing.length) {
+            container.appendChild(el('div', 'small text-muted', '缺少因子的样本：' + data.missing.join(', ') + '（多因子 all 规则下缺少任何一项都不会放行；如需在本端验证部分因子可先用「临时勾选组合」测试）'));
+        }
+    }
+
+    /* ---------- 校准行与执行 ---------- */
+    function addCalibRow(nameVal) {
+        var box = $('mfaCalibRows');
+        var row = el('div', 'row g-2 align-items-end border rounded p-2 mb-2 mfa-calib-row');
+        var c1 = el('div', 'col-md-3');
+        c1.appendChild(el('label', 'form-label small mb-1', '人员姓名'));
+        var nameIn = document.createElement('input');
+        nameIn.type = 'text';
+        nameIn.className = 'form-control form-control-sm mfa-calib-name';
+        nameIn.placeholder = '姓名（各行者不能重复）';
+        nameIn.value = nameVal || '';
+        c1.appendChild(nameIn);
+        var c2 = el('div', 'col-md-8');
+        c2.appendChild(el('label', 'form-label small mb-1', '朗读 WAV 文件（选 2~4 段不同的朗读）'));
+        var fileIn = document.createElement('input');
+        fileIn.type = 'file';
+        fileIn.accept = '.wav,audio/wav';
+        fileIn.multiple = true;
+        fileIn.className = 'form-control form-control-sm mfa-calib-files';
+        c2.appendChild(fileIn);
+        var c3 = el('div', 'col-md-1 d-flex align-items-end');
+        var rm = el('button', 'btn btn-outline-danger btn-sm w-100', '×');
+        rm.type = 'button';
+        rm.setAttribute('data-mfa-remove-calib', '1');
+        rm.title = '删除该行';
+        c3.appendChild(rm);
+        row.appendChild(c1); row.appendChild(c2); row.appendChild(c3);
+        box.appendChild(row);
+    }
+
+    function renderCalibResult(ev) {
+        var box = $('mfaCalibResult');
+        box.textContent = '';
+        var cal = (ev && ev.calibration) ? ev.calibration : (ev || {});
+        var card = el('div', 'border rounded p-3 bg-light');
+        var meta = el('div', 'small mb-2',
+            '样本统计：同人得分对 ' + (ev.genuine_count !== undefined ? ev.genuine_count : '-') + ' 组，异人得分对 ' + (ev.impostor_count !== undefined ? ev.impostor_count : '-') + ' 组');
+        card.appendChild(meta);
+        var tbl = document.createElement('table');
+        tbl.className = 'table table-sm table-bordered bg-white mb-3';
+        var tb = document.createElement('tbody');
+        var rows = [
+            ['等错误率 EER', cal.eer !== undefined ? (Number(cal.eer) * 100).toFixed(2) + '%' : '-'],
+            ['EER 对应阈值', cal.eer_threshold !== undefined ? Number(cal.eer_threshold).toFixed(4) : '-'],
+            ['1% FAR 对应阈值', cal.threshold_at_far_1pct !== undefined && cal.threshold_at_far_1pct !== null ? Number(cal.threshold_at_far_1pct).toFixed(4) : '-'],
+            ['推荐阈值（目标 FAR ≤ ' + (cal.target_far !== undefined ? cal.target_far : 0.01) + '）', cal.recommended_threshold !== undefined && cal.recommended_threshold !== null ? Number(cal.recommended_threshold).toFixed(4) : '-'],
+            ['推荐点实测 FAR / FRR', (cal.recommended_far !== undefined && cal.recommended_frr !== undefined) ? ((Number(cal.recommended_far) * 100).toFixed(2) + '% / ' + (Number(cal.recommended_frr) * 100).toFixed(2) + '%') : '-']
+        ];
+        rows.forEach(function (kv) {
+            var tr = document.createElement('tr');
+            var th = document.createElement('th'); th.className = 'w-50'; th.textContent = kv[0];
+            var td = document.createElement('td'); td.textContent = kv[1];
+            tr.appendChild(th); tr.appendChild(td); tb.appendChild(tr);
+        });
+        tbl.appendChild(tb);
+        card.appendChild(tbl);
+        if (cal.recommended_threshold !== undefined && cal.recommended_threshold !== null) {
+            var applyBtn = el('button', 'btn btn-success btn-sm', '一键应用推荐阈值 ' + Number(cal.recommended_threshold).toFixed(4));
+            applyBtn.type = 'button';
+            applyBtn.addEventListener('click', function () {
+                applyBtn.disabled = true;
+                post('/api/biometrics/settings/voice', {voice_threshold: Number(cal.recommended_threshold)})
+                    .then(function () {
+                        $('mfaVoiceThreshold').value = Number(cal.recommended_threshold).toFixed(4);
+                        applyBtn.textContent = '已应用推荐阈值到 Biometrics.voiceprint_threshold';
+                        refreshPromptDigits();
+                    })
+                    .catch(function (e) {
+                        applyBtn.disabled = false;
+                        applyBtn.textContent = '应用失败：' + errText(e);
+                    });
+            });
+            card.appendChild(applyBtn);
+        }
+        box.appendChild(card);
+    }
+
+    /* ---------- Tab 切换 ---------- */
+    function switchTab(name) {
+        var tabs = {sig: 'mfaTabSig', voice: 'mfaTabVoice', nfc: 'mfaTabNfc', verify: 'mfaTabVerify', calib: 'mfaTabCalib'};
+        Object.keys(tabs).forEach(function (k) {
+            $(tabs[k]).hidden = (k !== name);
+        });
+        var navBtns = document.querySelectorAll('#mfaTabsNav [data-mfa-tab]');
+        navBtns.forEach(function (b) {
+            b.classList.toggle('active', b.getAttribute('data-mfa-tab') === name);
+        });
+        if (name === 'sig') ensureSigPad();
+        if (name === 'verify') {
+            ensureVerifySigPad();
+            if (state.verifySigPad && state.verifySigPad._resize) state.verifySigPad._resize();
+        }
+    }
+
+    /* ---------- 绑定事件 ---------- */
+    function init() {
+        var card = $('mfaAdminCard');
+        if (!card) return;
+
+        loadPeople(false);
+        get('/api/biometrics/factors?context=web').then(function (d) {
+            refreshVoiceSettingsFields(d.voice_settings);
+            refreshPromptDigits();
+        }).catch(function () { refreshPromptDigits(); });
+
+        $('mfaRefreshAllBtn').addEventListener('click', function () {
+            loadPeople(true);
+            var s = activeSubject();
+            if (s) loadSubject(s);
+        });
+
+        $('mfaPersonSelect').addEventListener('change', function () {
+            var v = $('mfaPersonSelect').value;
+            if (v) {
+                $('mfaPersonInput').value = v;
+                loadSubject(v);
+            }
+        });
+        $('mfaPersonInput').addEventListener('keydown', function (ev) {
+            if (ev.key === 'Enter') { ev.preventDefault(); loadSubject(activeSubject()); }
+        });
+        $('mfaLoadPersonBtn').addEventListener('click', function () { loadSubject(activeSubject()); });
+
+        // 声纹挑战与自由声纹互斥提示（后端也会强校验，这里提前给用户友好提示）
+        $('mfaFactorList').addEventListener('change', function (ev) {
+            var t = ev.target;
+            if (!t || !t.classList.contains('mfa-factor-cb')) return;
+            if (t.checked && t.value === 'voice_challenge') {
+                var vp = $('mfaCb_voiceprint');
+                if (vp && vp.checked) { vp.checked = false; setMsg($('mfaPolicyMsg'), '「数字口令声纹」与「自由朗读声纹」共用声纹特征，已自动取消后者。', 'warn'); }
+            } else if (t.checked && t.value === 'voiceprint') {
+                var vc = $('mfaCb_voice_challenge');
+                if (vc && vc.checked) { vc.checked = false; setMsg($('mfaPolicyMsg'), '「自由朗读声纹」与「数字口令声纹」共用声纹特征，已自动取消后者。', 'warn'); }
+            }
+        });
+
+        $('mfaSavePolicyBtn').addEventListener('click', function () {
+            var s = ensureSubject('保存策略');
+            if (!s) return;
+            var cbs = document.querySelectorAll('.mfa-factor-cb');
+            var factors = [];
+            cbs.forEach(function (cb) { if (cb.checked && !cb.disabled) factors.push(cb.value); });
+            if (!factors.length) {
+                setMsg($('mfaPolicyMsg'), '请至少勾选 1 个认证因子（若想恢复默认人脸单因子，请点右侧「删除策略」）。', 'warn');
+                return;
+            }
+            var ruleEl = document.querySelector('input[name="mfaRule"]:checked');
+            var body = {
+                subject: s,
+                factors: factors,
+                rule: ruleEl ? ruleEl.value : 'all',
+                enabled: true,
+                enforce_enrolled: $('mfaEnforceEnrolled').checked
+            };
+            post('/api/biometrics/policy', body).then(function () {
+                setMsg($('mfaPolicyMsg'), '已为「' + s + '」保存策略：' + (body.rule === 'all' ? '全部通过' : '任一通过') + ' [' + factors.join(', ') + ']', 'ok');
+                return loadSubject(s).then(function () { return loadPeople(true); });
+            }).catch(function (e) {
+                setMsg($('mfaPolicyMsg'), '保存失败：' + errText(e) + (e.status === 403 ? '（该操作仅管理员可用）' : ''), 'error');
+            });
+        });
+
+        $('mfaDeletePolicyBtn').addEventListener('click', function () {
+            var s = ensureSubject('删除策略');
+            if (!s) return;
+            post('/api/biometrics/policy/delete', {subject: s}).then(function () {
+                state.policy = null;
+                loadSubject(s).then(function () { loadPeople(true); });
+            }).catch(function (e) {
+                setMsg($('mfaPolicyMsg'), '删除失败：' + errText(e), 'error');
+            });
+        });
+
+        document.querySelectorAll('#mfaTabsNav [data-mfa-tab]').forEach(function (b) {
+            b.addEventListener('click', function () { switchTab(b.getAttribute('data-mfa-tab')); });
+        });
+
+        // 签名录入
+        $('mfaSigAddSampleBtn').addEventListener('click', function () {
+            ensureSigPad();
+            if (!state.sigPad || state.sigPad.point_count() < 8) {
+                setMsg($('mfaSigMsg'), '签名笔迹过少，请先完整签一个名字再收录。', 'warn');
+                return;
+            }
+            var p = state.sigPad.get_payload();
+            var img = state.sigPad.toCleanImageDataURL();
+            p.image_base64 = img;
+            state.sigSamples.push(p);
+            state.sigThumbs.push(img);
+            state.sigPad.clear();
+            renderSigList();
+            setMsg($('mfaSigMsg'), '已收录第 ' + state.sigSamples.length + ' 次签名，可继续签下一次或点击「提交签名录入」。', 'ok');
+        });
+        $('mfaSigClearListBtn').addEventListener('click', function () {
+            state.sigSamples = [];
+            state.sigThumbs = [];
+            renderSigList();
+            setMsg($('mfaSigMsg'), '已清空待提交签名列表（已写入库中的模板不受影响）。', '');
+        });
+        $('mfaSigSubmitBtn').addEventListener('click', function () {
+            var s = ensureSubject('签名录入');
+            if (!s) return;
+            ensureSigPad();
+            var list = state.sigSamples.slice();
+            var firstThumb = state.sigThumbs.slice();
+            if (!list.length && state.sigPad && state.sigPad.point_count() >= 8) {
+                var p = state.sigPad.get_payload();
+                p.image_base64 = state.sigPad.toCleanImageDataURL();
+                list.push(p);
+            }
+            if (!list.length) {
+                setMsg($('mfaSigMsg'), '请先在画板签名，或先点击「收录本次签名」。', 'warn');
+                return;
+            }
+            setMsg($('mfaSigMsg'), '正在校验并原子写入 ' + list.length + ' 次签名样本…', '');
+            var body = {subject: s, modality: 'signature', signature_list: list, image_base64: firstThumb[0] || list[0].image_base64};
+            post('/api/biometrics/enroll', body).then(function (r) {
+                setMsg($('mfaSigMsg'), '签名录入成功！' + ((r && r.issues && r.issues.length) ? r.issues.join('；') : ''), 'ok');
+                state.sigSamples = []; state.sigThumbs = [];
+                if (state.sigPad) state.sigPad.clear();
+                renderSigList();
+                loadSubject(s);
+            }).catch(function (e) {
+                setMsg($('mfaSigMsg'), '录入失败（已回滚，不残留半份模板）：' + errText(e), 'error');
+            });
+        });
+
+        card.addEventListener('click', function (ev) {
+            var t = ev.target;
+            if (!t || !t.getAttribute) return;
+            if (t.hasAttribute('data-mfa-remove-sig')) {
+                var i = parseInt(t.getAttribute('data-mfa-remove-sig'), 10);
+                state.sigSamples.splice(i, 1);
+                state.sigThumbs.splice(i, 1);
+                renderSigList();
+            } else if (t.hasAttribute('data-mfa-remove-clip')) {
+                var j = parseInt(t.getAttribute('data-mfa-remove-clip'), 10);
+                state.voiceClips.splice(j, 1);
+                renderClips();
+            } else if (t.hasAttribute('data-mfa-remove-calib')) {
+                var row = t.closest('.mfa-calib-row');
+                if (row && row.parentNode) row.parentNode.removeChild(row);
+            }
+        });
+
+        // 声纹录入与参数
+        $('mfaGenChallengeBtn').addEventListener('click', refreshPromptDigits);
+        var voiceRec = makeMicRecorder($('mfaRecState'), $('mfaMicRecordBtn'), '开始麦克风录音', function (res) {
+            if (res.error) { setMsg($('mfaVoiceMsg'), res.error, 'error'); return; }
+            state.voiceClips.push({name: '麦克风录音 ' + res.seconds + 's', dataUrl: res.dataUrl});
+            renderClips();
+            setMsg($('mfaVoiceMsg'), '已加入录音片段，可继续添加或点击「提交声纹录入」。', 'ok');
+            refreshPromptDigits();
+        });
+        $('mfaMicRecordBtn').addEventListener('click', voiceRec.toggle);
+
+        $('mfaVoiceFileInput').addEventListener('change', function () {
+            var files = Array.prototype.slice.call($('mfaVoiceFileInput').files || []).slice(0, 6);
+            var jobs = files.map(function (f) {
+                return blobToDataUrl(f).then(function (u) { state.voiceClips.push({name: f.name, dataUrl: u}); });
+            });
+            Promise.all(jobs).then(function () {
+                $('mfaVoiceFileInput').value = '';
+                renderClips();
+                setMsg($('mfaVoiceMsg'), '已导入 WAV 文件，点击「提交声纹录入」生效。', 'ok');
+            }).catch(function (e) { setMsg($('mfaVoiceMsg'), errText(e), 'error'); });
+        });
+
+        $('mfaVoiceClearBtn').addEventListener('click', function () {
+            state.voiceClips = [];
+            renderClips();
+            setMsg($('mfaVoiceMsg'), '已清空待提交音频列表。', '');
+        });
+
+        $('mfaVoiceSubmitBtn').addEventListener('click', function () {
+            var s = ensureSubject('声纹录入');
+            if (!s || !state.voiceClips.length) return;
+            var urls = state.voiceClips.map(function (c) { return c.dataUrl; });
+            setMsg($('mfaVoiceMsg'), '正在提取声纹特征并原子录入…', '');
+            post('/api/biometrics/enroll', {
+                subject: s, modality: 'voiceprint', device_id: 'WEB',
+                audio_base64: urls[0], audio_list: urls
+            }).then(function (r) {
+                var issues = (r && r.issues) ? r.issues.join('；') : '';
+                setMsg($('mfaVoiceMsg'), '新版声纹模板录入成功！' + issues + '（之后可在上方勾选「声纹·数字口令挑战」或「声纹·自由朗读」）', 'ok');
+                state.voiceClips = [];
+                renderClips();
+                loadSubject(s);
+            }).catch(function (e) {
+                setMsg($('mfaVoiceMsg'), '声纹录入失败（已回滚）：' + errText(e), 'error');
+            });
+        });
+
+        $('mfaSaveVoiceSettingsBtn').addEventListener('click', function () {
+            var body = {
+                voice_threshold: parseFloat($('mfaVoiceThreshold').value),
+                content_threshold: parseFloat($('mfaContentThreshold').value),
+                challenge_length: parseInt($('mfaChallengeLen').value, 10)
+            };
+            post('/api/biometrics/settings/voice', body).then(function (d) {
+                refreshVoiceSettingsFields(d);
+                setMsg($('mfaVoiceMsg'), '声纹参数已保存并即时生效。', 'ok');
+            }).catch(function (e) {
+                setMsg($('mfaVoiceMsg'), '保存参数失败：' + errText(e) + (e.status === 403 ? '（需管理员登录）' : ''), 'error');
+            });
+        });
+
+        // 核验测试
+        $('mfaVerifyGenBtn').addEventListener('click', function () {
+            var s = activeSubject();
+            post('/api/biometrics/voice/challenge', {subject: s || undefined, length: parseInt($('mfaChallengeLen').value, 10) || 6})
+                .then(function (d) {
+                    state.verifyChallengeId = d.challenge_id;
+                    $('mfaVerifyChallengeText').textContent = String(d.digits || '').split('').join(' ');
+                })
+                .catch(function (e) { setMsg($('mfaVerifyResult'), '口令签发失败：' + errText(e), 'error'); });
+        });
+
+        var verifyRec = makeMicRecorder($('mfaVerifyRecState'), $('mfaVerifyRecBtn'), '开始录音', function (res) {
+            if (res.error) { setMsg($('mfaVerifyAudioInfo'), res.error, 'error'); return; }
+            state.verifyAudioDataUrl = res.dataUrl;
+            $('mfaVerifyAudioInfo').textContent = '已录制测试音频（' + res.seconds + ' 秒）';
+        });
+        $('mfaVerifyRecBtn').addEventListener('click', verifyRec.toggle);
+
+        $('mfaVerifyVoiceFile').addEventListener('change', function () {
+            var f = ($('mfaVerifyVoiceFile').files || [])[0];
+            if (!f) return;
+            blobToDataUrl(f).then(function (u) {
+                state.verifyAudioDataUrl = u;
+                $('mfaVerifyAudioInfo').textContent = '已选择文件：' + f.name;
+            });
+        });
+
+        $('mfaVerifyRunBtn').addEventListener('click', function () {
+            var s = ensureSubject('声纹核验');
+            if (!s) return;
+            if (!state.verifyAudioDataUrl) {
+                renderVerifyResult($('mfaVerifyResult'), {passed: false, results: {}, reason: '请先录音或选择 WAV 测试音频'}, '');
+                return;
+            }
+            if (!state.verifyChallengeId) {
+                renderVerifyResult($('mfaVerifyResult'), {passed: false, results: {}, reason: '请先点击「签发测试口令」并朗读刚签发的数字'}, '');
+                return;
+            }
+            var pol = state.policy;
+            var hasVc = pol && pol.enabled && (pol.factors || []).indexOf('voice_challenge') >= 0;
+            var body = {
+                subject: s,
+                challenge_id: state.verifyChallengeId,
+                samples: {voice_challenge: {audio_base64: state.verifyAudioDataUrl}},
+                require_face_liveness: false
+            };
+            var modeLabel = '';
+            if (!hasVc) {
+                body.override_policy = {rule: 'all', factors: ['voice_challenge']};
+                modeLabel = '临时单因子测试';
+            } else {
+                modeLabel = '按已保存策略（all 缺人脸等其它项时整体不放行，可看下方分项得分）';
+            }
+            post('/api/biometrics/verify/mfa', body).then(function (d) {
+                state.verifyChallengeId = '';
+                $('mfaVerifyChallengeText').textContent = '已作废（请重新签发）';
+                renderVerifyResult($('mfaVerifyResult'), d, modeLabel);
+            }).catch(function (e) {
+                state.verifyChallengeId = '';
+                $('mfaVerifyChallengeText').textContent = '已作废（请重新签发）';
+                renderVerifyResult($('mfaVerifyResult'), {passed: false, results: {}, reason: errText(e)}, '防重放拦截/校验失败');
+            });
+        });
+
+        $('mfaSigVerifyBtn').addEventListener('click', function () {
+            var s = ensureSubject('签名核验');
+            if (!s) return;
+            ensureVerifySigPad();
+            var box = $('mfaSigVerifyResult');
+            if (!state.verifySigPad || state.verifySigPad.point_count() < 8) {
+                setMsg(box, '请先完整签一次名字再核验。', 'warn');
+                return;
+            }
+            var p = state.verifySigPad.get_payload();
+            p.image_base64 = state.verifySigPad.toCleanImageDataURL();
+            setMsg(box, '正在比对…', '');
+            post('/api/biometrics/verify/mfa', {
+                subject: s,
+                override_policy: {rule: 'all', factors: ['signature']},
+                samples: {signature: p}
+            }).then(function (d) {
+                renderVerifyResult(box, d, '签名 1:1 比对');
+            }).catch(function (e) {
+                setMsg(box, '核验失败：' + errText(e), 'error');
+            });
+        });
+
+        // NFC 卡管理（严格 CSP：全部事件绑定在此，无内联事件）
+        $('mfaNfcUidInput').addEventListener('keydown', function (ev) {
+            if (ev.key === 'Enter') {
+                ev.preventDefault();
+                var uid = acceptNfcInput($('mfaNfcUidInput'), 'nfcUid', $('mfaNfcMsg'));
+                if (uid) setMsg($('mfaNfcMsg'), '已读取卡号 ****' + uid.slice(-4) + '（长度 ' + (uid.length / 2) + ' 字节），可填备注后点「绑定给当前人员」。', 'ok');
+            }
+        });
+        $('mfaNfcUidInput').addEventListener('focus', function () {
+            this.select();
+        });
+        $('mfaNfcReaderBtn').addEventListener('click', function () {
+            readNfcHardware($('mfaNfcReaderBtn'), $('mfaNfcMsg'), function (uid) {
+                $('mfaNfcUidInput').value = uid;
+                acceptNfcInput($('mfaNfcUidInput'), 'nfcUid', $('mfaNfcMsg'));
+                setMsg($('mfaNfcMsg'), '读卡器已读取卡号 ****' + uid.slice(-4) + '，可填备注后点「绑定给当前人员」。', 'ok');
+            });
+        });
+        $('mfaNfcBindBtn').addEventListener('click', function () {
+            var s = ensureSubject('绑定 NFC 卡');
+            if (!s) return;
+            var uid = '';
+            if ($('mfaNfcUidInput').value.trim()) {
+                uid = acceptNfcInput($('mfaNfcUidInput'), 'nfcUid', $('mfaNfcMsg'));
+                if (!uid) return;
+            } else if (state.nfcUid) {
+                uid = state.nfcUid;
+            } else {
+                setMsg($('mfaNfcMsg'), '请先刷卡、读卡或输入卡号。', 'warn');
+                return;
+            }
+            var btn = $('mfaNfcBindBtn');
+            btn.disabled = true;
+            setMsg($('mfaNfcMsg'), '正在绑定…', '');
+            post('/api/biometrics/enroll', {
+                subject: s, modality: 'nfc', uid: uid,
+                card_label: $('mfaNfcLabelInput').value.trim()
+            }).then(function (d) {
+                btn.disabled = false;
+                state.nfcUid = '';
+                $('mfaNfcLabelInput').value = '';
+                var detail = d && d.detail ? d.detail : {};
+                setMsg($('mfaNfcMsg'), '已为「' + s + '」绑定卡片「' + (detail.label || '') + '」（' + (detail.masked_uid || '') + '）。', 'ok');
+                return loadSubject(s);
+            }).catch(function (e) {
+                btn.disabled = false;
+                setMsg($('mfaNfcMsg'), '绑定失败：' + errText(e), 'error');
+            });
+        });
+        $('mfaNfcClearBtn').addEventListener('click', function () {
+            state.nfcUid = '';
+            $('mfaNfcUidInput').value = '';
+            $('mfaNfcUidInput').placeholder = '点此框后刷免驱键盘读卡器（自动输入并回车），或手动输入卡号';
+            $('mfaNfcLabelInput').value = '';
+            setMsg($('mfaNfcMsg'), '已清空输入。', '');
+        });
+
+        // NFC 核验测试
+        $('mfaVerifyNfcInput').addEventListener('keydown', function (ev) {
+            if (ev.key === 'Enter') {
+                ev.preventDefault();
+                runNfcVerify(false);
+            }
+        });
+        $('mfaVerifyNfcReadBtn').addEventListener('click', function () {
+            readNfcHardware($('mfaVerifyNfcReadBtn'), $('mfaVerifyNfcResult'), function (uid) {
+                state.verifyNfcUid = uid;
+                $('mfaVerifyNfcInput').value = '';
+                runNfcVerify(false);
+            });
+        });
+        $('mfaVerifyNfcBtn').addEventListener('click', function () { runNfcVerify(false); });
+        $('mfaVerifyNfcPolicyBtn').addEventListener('click', function () { runNfcVerify(true); });
+
+        // 校准
+        addCalibRow('');
+        addCalibRow('');
+        $('mfaCalibAddPersonBtn').addEventListener('click', function () { addCalibRow(''); });
+        $('mfaCalibRunBtn').addEventListener('click', function () {
+            if (state.calibBusy) return;
+            var rows = Array.prototype.slice.call(document.querySelectorAll('.mfa-calib-row'));
+            var tasks = [];
+            var seen = {};
+            try {
+                rows.forEach(function (r) {
+                    var nm = (r.querySelector('.mfa-calib-name').value || '').trim();
+                    var files = Array.prototype.slice.call(r.querySelector('.mfa-calib-files').files || []).slice(0, 5);
+                    if (!nm && !files.length) return;
+                    if (!nm) throw new Error('存在选择了文件但未填写姓名的行');
+                    if (seen[nm]) throw new Error('姓名重复：' + nm);
+                    seen[nm] = true;
+                    tasks.push({name: nm, files: files});
+                });
+            } catch (ve) {
+                $('mfaCalibResult').textContent = ve.message;
+                return;
+            }
+            if (tasks.length < 2 || tasks.some(function (t) { return t.files.length < 2; })) {
+                $('mfaCalibResult').textContent = '请至少提供 2 位不同姓名的人员，且每人至少选择 2 段 WAV 录音。';
+                return;
+            }
+            state.calibBusy = true;
+            var btn = $('mfaCalibRunBtn');
+            btn.disabled = true;
+            btn.textContent = '正在提取声纹并计算分布…';
+            $('mfaCalibResult').textContent = '正在处理，请稍候（大文件可能需要十几秒）…';
+            var bodyPromise = Promise.all(tasks.map(function (t) {
+                return Promise.all(t.files.map(blobToDataUrl)).then(function (urls) {
+                    return {name: t.name, urls: urls};
+                });
+            })).then(function (arr) {
+                var map = {};
+                arr.forEach(function (x) { map[x.name] = x.urls; });
+                return post('/api/biometrics/voice/calibrate', {
+                    samples_by_subject: map,
+                    target_far: parseFloat($('mfaCalibTargetFar').value),
+                    apply: false
+                });
+            });
+            bodyPromise.then(function (ev) {
+                state.calibBusy = false;
+                btn.disabled = false;
+                btn.textContent = '开始实测校准';
+                renderCalibResult(ev);
+            }).catch(function (e) {
+                state.calibBusy = false;
+                btn.disabled = false;
+                btn.textContent = '开始实测校准';
+                $('mfaCalibResult').textContent = '校准失败：' + errText(e);
+            });
+        });
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init);
+    } else {
+        init();
+    }
+})();

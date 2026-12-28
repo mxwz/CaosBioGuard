@@ -256,7 +256,29 @@ app.register_blueprint(mcp_bp)
 
 # 多生物特征 API：Web / 手机 PWA / 微信小程序共用（Bearer token 或管理员 session）
 from web_admin.biometric_api import create_biometric_blueprint
-app.register_blueprint(create_biometric_blueprint(config_manager, BASE_DIR))
+_biometric_bp = create_biometric_blueprint(config_manager, BASE_DIR)
+
+
+def _provide_face_subjects():
+    """供多因子人员列表补充纯人脸名册（人脸主档在 db_manager / face_store，不在 biometrics.db）。"""
+    names = set()
+    try:
+        meta = db_manager.get_face_meta(None) or {}
+        if isinstance(meta, dict):
+            names.update(str(k) for k in meta.keys() if k)
+    except Exception:
+        pass
+    try:
+        db = getattr(db_manager, 'database', None)
+        if isinstance(db, dict):
+            names.update(str(k) for k in db.keys() if k)
+    except Exception:
+        pass
+    return sorted(names)
+
+
+_biometric_bp.face_subjects_provider = _provide_face_subjects
+app.register_blueprint(_biometric_bp)
 
 from web_admin.features_api import (create_features_blueprint, match_login_modality,
                                     verify_signature_login, _read_wav)
@@ -1265,7 +1287,7 @@ def login():
                             return redirect(url_for('login'))
                         sample = BioSample.audio(*wav)
                         result = match_login_modality(config_manager, BASE_DIR, login_type,
-                                                      sample, threshold=0.55)
+                                                      sample, threshold=None)
                     else:
                         result = verify_signature_login(
                             config_manager, BASE_DIR,

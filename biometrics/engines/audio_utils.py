@@ -179,7 +179,15 @@ def frame_energy(wav: np.ndarray, frame_len: int = 400, hop: int = 160) -> np.nd
 
 
 def vad_mask(wav: np.ndarray, frame_len: int = 400, hop: int = 160,
-             rel_threshold: float = 0.25) -> np.ndarray:
+             rel_threshold: float = 0.03) -> np.ndarray:
+    """帧能量 VAD 掩码。
+
+    注意这里比较的是**功率**（幅度平方），不是幅度：`0.03` 约等于峰值功率的
+    1/33（约 -15dB，幅度约为峰值 RMS 的 17%）。历史上默认值 0.25 是功率比，
+    对应幅度门限高达峰值 RMS 的 50%（-6dB），会把正常说话中低于峰值一半音量的
+    音节与摩擦音全部判成静音（`voiced_ratio` 常跌到 0.05），导致声纹提取误报
+    「有效语音过少」并丢失辅音特征。0.03 符合常规语音 VAD 门限。
+    """
     energy = frame_energy(wav, frame_len, hop)
     if energy.size == 0 or energy.max() < EPS:
         return np.zeros(len(energy), dtype=bool)

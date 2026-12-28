@@ -37,6 +37,11 @@ from biometrics.signature_workflow import (
     validate_and_build_signature_bundle,
 )
 from biometrics.engines.signature import canonical_input_type
+from biometrics.enroll_tx import enroll_with_capture
+from biometrics import mfa as mfa_mod
+from biometrics import voice_challenge as vc_mod
+from biometrics import nfc as nfc_mod
+from biometrics import nfc_reader
 
 FACE_MODALITIES = {'face'}
 
@@ -183,6 +188,8 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         return None
 
     def _build_sample(modality: str, payload: Dict[str, Any]) -> Optional[BioSample]:
+        if modality == 'nfc':
+            return mfa_mod.sample_from_payload_for_factor('nfc', payload)
         if modality == 'voiceprint':
             return _decode_audio(payload)
         if modality == 'gait':
@@ -211,17 +218,25 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
                 return base64.b64decode(value)
         if payload.get('strokes'):
             return json.dumps(payload['strokes'], ensure_ascii=False).encode('utf-8')
+        if isinstance(payload.get('signature_list'), list) and payload['signature_list']:
+            return json.dumps(payload['signature_list'][0], ensure_ascii=False).encode('utf-8')
         if payload.get('channels'):
             return json.dumps(payload, ensure_ascii=False).encode('utf-8')
         inner = payload.get('payload')
         if isinstance(inner, dict) and (inner.get('channels') or inner.get('strokes')):
             return json.dumps(inner, ensure_ascii=False).encode('utf-8')
+        uid_val = payload.get('uid') or payload.get('uid_hex') or (
+            inner.get('uid') if isinstance(inner, dict) else None)
+        if uid_val:
+            return json.dumps({'uid': str(uid_val), 'source': 'web_enroll'}, ensure_ascii=False).encode('utf-8')
         return None
 
     def _source_mime(payload: Dict[str, Any], modality: str) -> str:
         f = request.files.get('file')
         if f is not None and f.mimetype:
             return f.mimetype
+        if modality == 'nfc':
+            return 'application/json'
         if modality == 'voiceprint':
             return 'audio/wav'
         if modality == 'gait':
@@ -596,6 +611,35 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             return _err('缺少 subject')
         if modality in FACE_MODALITIES:
             return _err('人脸请在 Web「人脸管理」或边缘端注册', 409)
+        if modality == 'nfc':
+            label = str(payload.get('card_label') or payload.get('label') or '').strip()[:40]
+            sample = mfa_mod.sample_from_payload_for_factor('nfc', payload)
+            if sample is None:
+                return _err('缺少有效 NFC 卡号（uid 字段，需为非全零的 4~10 字节十六进制）', 400)
+            raw_nfc = json.dumps({'uid': sample.data['uid'], 'source': 'web_enroll'},
+                                 ensure_ascii=False).encode('utf-8')
+            out = nfc_mod.enroll_nfc_card(
+                store, capture_repo, subject, [sample], raw_nfc, card_label=label,
+                capture_meta={'source': 'web_biometric_api', 'operator': str(session.get('user') or 'admin')},
+                require_capture=True,
+            )
+            if not out['ok']:
+                code = int(out['code'])
+                if out.get('payload') is not None:
+                    body = dict(out['payload'])
+                    data_d = body.get('data') if isinstance(body.get('data'), dict) else {}
+                    if 'error' not in body:
+                        issues = data_d.get('issues') or []
+                        body['error'] = out.get('error') or '；'.join(str(x) for x in issues if x) or '卡片绑定未通过'
+                    elif not body.get('error') and out.get('error'):
+                        body['error'] = out['error']
+                    return jsonify(body), code
+                return _err(out.get('error') or 'NFC 卡绑定失败', code)
+            resp_payload = dict(out['payload'])
+            data_part = dict(resp_payload.get('data') or {})
+            data_part['nfc_cards'] = nfc_mod.list_nfc_cards(store, subject)
+            resp_payload['data'] = data_part
+            return jsonify(resp_payload), int(out['code'])
         if modality not in {s['name'] for s in registry.specs(with_availability=False)}:
             return _err(f'未知模态: {modality}')
         device_id = str(payload.get('device_id') or 'WEB')
@@ -608,36 +652,65 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             except ValueError as exc:
                 return _err(str(exc), 400)
             sample = samples_list[0]
+        elif modality == 'voiceprint' and isinstance(payload.get('audio_list'), list) and payload['audio_list']:
+            # 多段朗读一次聚合录入（声学统计更稳），原始加密样本保留第一段 WAV
+            samples_list = []
+            from biometrics.engines.audio_utils import read_wav as _rw
+            for b64item in payload['audio_list'][:6]:
+                s = str(b64item or '')
+                if not s:
+                    continue
+                raw_w = base64.b64decode(s.split(',', 1)[-1])
+                w, sr = _rw(raw_w)
+                samples_list.append(BioSample.audio(w, sr))
+            if not samples_list:
+                return _err('audio_list 中没有可解码的 WAV 样本')
+            sample = samples_list[0]
+        elif modality == 'signature' and isinstance(payload.get('signature_list'), list) and payload['signature_list']:
+            # 多次签名多样本聚合录入
+            samples_list = []
+            for sp_item in payload['signature_list'][:6]:
+                if isinstance(sp_item, dict) and (sp_item.get('strokes') or sp_item.get('image_base64')):
+                    try:
+                        samples_list.append(sample_from_signature_dict(dict(sp_item)))
+                    except ValueError as exc:
+                        return _err(f'签名样本格式无效: {exc}')
+            if not samples_list:
+                return _err('signature_list 中没有有效签名样本')
+            sample = samples_list[0]
         else:
             sample = _build_sample(modality, payload)
             if sample is None:
                 return _err('缺少可解析的样本')
             samples_list = [sample]
         raw_source = _raw_source_bytes(inner_payload if isinstance(inner_payload, dict) else payload)
+        if raw_source is None and modality == 'voiceprint' and payload.get('audio_list'):
+            raw_source = base64.b64decode(str(payload['audio_list'][0]).split(',', 1)[-1])
         if raw_source is None:
             return _err('原始采集样本缺失，拒绝完成注册', 400)
-        try:
-            result = service.enroll(subject, modality, samples_list, device_id=device_id,
-                                    min_samples=1, min_quality=float(payload.get('min_quality') or 0.45),
-                                    use_liveness=False,
-                                    replace_lower_quality=bool(payload.get('replace_lower_quality', True)))
-        except Exception as exc:
-            return _err(f'注册失败: {exc}', 500)
-        if result.ok:
-            entry = store.get_entry(subject, modality, device_id)
-            if entry is None:
-                return _err('模板已处理但读取入库模板失败', 500)
-            try:
-                capture = capture_repo.save_capture(
-                    subject, modality, raw_source, entry.template,
-                    device_id=device_id, image_mime=_source_mime(payload, modality),
-                    meta={'source': 'web_biometric_api'},
-                )
-            except Exception as exc:
-                return _err(f'原始样本加密保存失败: {exc}', 500)
-            result.detail['capture'] = capture.to_dict()
-        code = 200 if result.ok else 422
-        return jsonify({'status': 'ok' if result.ok else 'error', 'data': result.to_dict()}), code
+        # 原子注册：模板入库与加密原始样本落盘任一步失败，均回滚到写入前状态（不留残留模板或脏版本）
+        image_mime = _source_mime(payload, modality)
+        if modality == 'signature' and payload.get('image_base64'):
+            # 动态笔画签名以 JSON 提交时，原始样本优先保存可视化 PNG 快照，落盘 MIME 与之保持一致
+            image_mime = 'image/png'
+        out = enroll_with_capture(
+            service, store, capture_repo, subject, modality, samples_list, raw_source,
+            device_id=device_id, image_mime=image_mime,
+            min_quality=float(payload.get('min_quality') or 0.45),
+            replace_lower_quality=bool(payload.get('replace_lower_quality', True)),
+            capture_meta={'source': 'web_biometric_api'}, require_capture=True,
+        )
+        if out['code'] in (500, 400) and out['payload'] is None:
+            return _err(out['error'], int(out['code']))
+        if not out['ok'] and out.get('payload') is not None:
+            body = dict(out['payload'])
+            if 'error' not in body:
+                data_d = body.get('data') if isinstance(body.get('data'), dict) else {}
+                issues = data_d.get('issues') or []
+                body['error'] = out.get('error') or '；'.join(str(x) for x in issues if x) or str(
+                    data_d.get('reason') or data_d.get('message') or '样本质量或模板校验未通过')
+            return jsonify(body), int(out['code'])
+        return jsonify(out['payload']), int(out['code'])
 
     @bp.post('/verify')
     def verify():
@@ -763,6 +836,411 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             'channel_label': CHANNEL_LABELS.get(comparison.get('matched_channel'), '跨通道 / 通用'),
             'disclaimer': '风格校对衡量与本人已录基准的字形、笔序与节奏一致性，不等同于司法笔迹鉴定；参考叠影来自已录入加密模板。',
         })
+
+    # ------------------------------------------------------------------
+    # 多因子认证（MFA）、声纹随机口令挑战与阈值校准
+    # ------------------------------------------------------------------
+    policy_store = mfa_mod.PolicyStore(store)
+    import secrets
+    import threading
+    import time
+
+    _issued_challenges: Dict[str, Dict[str, Any]] = {}
+    _challenge_lock = threading.Lock()
+
+    def _is_admin_call() -> bool:
+        if session.get('logged_in'):
+            return str(session.get('user') or '') == 'admin'
+        try:
+            web = config_manager.get_web_admin_config() or {}
+        except Exception:
+            web = {}
+        token = str(web.get('token') or '')
+        auth = request.headers.get('Authorization', '')
+        provided = auth.replace('Bearer ', '').strip() if auth else request.headers.get('X-Auth-Token', '')
+        return bool(token and provided == token)
+
+    def _admin_guard():
+        guard = _guard()
+        if guard:
+            return guard
+        if not _is_admin_call():
+            return _err('仅管理员可修改认证因子策略或阈值参数', 403)
+        return None
+
+    def _consume_challenge(challenge_id: str, subject: str = '') -> Tuple[Optional[str], str]:
+        cid = str(challenge_id or '').strip()
+        if not cid:
+            return None, '缺少 challenge_id（请先请求下发随机口令）'
+        now = time.time()
+        with _challenge_lock:
+            for k in [k for k, v in _issued_challenges.items() if float(v['expires']) < now]:
+                _issued_challenges.pop(k, None)
+            rec = _issued_challenges.pop(cid, None)  # 一次性消费：pop 后即不可再次使用，防重放请求
+        if not rec:
+            return None, '随机口令不存在、已过期或已使用，请重新下发新口令'
+        if rec.get('subject') and subject and rec['subject'] != subject:
+            return None, '该随机口令绑定的是其他人员，请重新下发'
+        return str(rec['digits']), ''
+
+    @bp.get('/factors')
+    def mfa_factors():
+        guard = _guard()
+        if guard:
+            return guard
+        subject = str(request.args.get('subject') or '').strip() or None
+        context = str(request.args.get('context') or 'web').strip()
+        if context not in ('web', 'edge'):
+            context = 'web'
+        try:
+            cat = mfa_mod.factor_catalog(store, subject, context=context,
+                                         registry=registry, config_manager=config_manager)
+        except Exception as exc:
+            return _err(f'读取因子可用性失败: {exc}', 500)
+        pol = policy_store.get(subject) if subject else None
+        return jsonify({
+            'status': 'ok',
+            'data': {
+                'factors': cat,
+                'policy': pol,
+                'voice_settings': mfa_mod.voice_settings(config_manager),
+                'context': context,
+            },
+        })
+
+    @bp.get('/mfa/people')
+    def mfa_people():
+        guard = _guard()
+        if guard:
+            return guard
+        subjects = set()
+        try:
+            subjects.update(str(s) for s in (store.subjects() or []))
+        except Exception:
+            pass
+        pol_map = {}
+        for p in policy_store.list_all():
+            pol_map[p['subject']] = p
+            subjects.add(p['subject'])
+        # 补充人脸库中已有的人员（人脸存在 MySQL/SQLite db_manager，通过可选 provider 注入）
+        face_people_fn = getattr(bp, 'face_subjects_provider', None)
+        if callable(face_people_fn):
+            try:
+                subjects.update(str(s) for s in (face_people_fn() or []))
+            except Exception:
+                pass
+        items = []
+        for s in sorted(subjects):
+            pol = pol_map.get(s)
+            items.append({
+                'subject': s,
+                'policy': pol,
+                'mode_label': (f"多因子（{'全部通过' if pol['rule'] == 'all' else '任一通过'}）：{len(pol['factors'])} 项"
+                               if pol and pol.get('enabled') and pol.get('factors') else '默认（人脸单因子）'),
+            })
+        return jsonify({'status': 'ok', 'data': items})
+
+    @bp.get('/nfc/cards')
+    def nfc_cards_list():
+        guard = _guard()
+        if guard:
+            return guard
+        subject = str(request.args.get('subject') or '').strip()
+        if not subject:
+            return _err('缺少 subject')
+        return jsonify({'status': 'ok', 'data': nfc_mod.list_nfc_cards(store, subject)})
+
+    @bp.post('/nfc/cards/delete')
+    def nfc_card_delete():
+        guard = _admin_guard()
+        if guard:
+            return guard
+        payload = _payload()
+        subject = str(payload.get('subject') or '').strip()
+        device_id = str(payload.get('device_id') or '').strip()
+        if not subject or not device_id:
+            return _err('缺少 subject 或 device_id')
+        removed = nfc_mod.delete_nfc_card(store, capture_repo, subject, device_id)
+        if removed <= 0:
+            return _err('未找到该人员的对应 NFC 卡绑定（或卡槽标识无效）', 404)
+        return jsonify({'status': 'ok', 'data': {
+            'deleted': True, 'subject': subject,
+            'nfc_cards': nfc_mod.list_nfc_cards(store, subject),
+        }})
+
+    @bp.get('/nfc/readers')
+    def nfc_readers_probe():
+        guard = _admin_guard()
+        if guard:
+            return guard
+        try:
+            info = nfc_reader.probe_nfc(config_manager)
+        except Exception as exc:
+            return _err(f'NFC 硬件探测失败: {exc}', 500)
+        return jsonify({'status': 'ok', 'data': info})
+
+    @bp.post('/nfc/read')
+    def nfc_read_card():
+        guard = _admin_guard()
+        if guard:
+            return guard
+        payload = _payload()
+        try:
+            timeout_sec = min(max(float(payload.get('timeout_sec', 8) or 8), 0.0), 20.0)
+        except Exception:
+            timeout_sec = 8.0
+        backend = payload.get('backend')
+        backend = str(backend).strip() if backend else None
+        if backend and backend not in ('auto', 'pcsc', 'pn532_uart'):
+            return _err('backend 只能是 auto / pcsc / pn532_uart')
+        port = payload.get('port')
+        port = str(port).strip()[:64] if port else None
+        r = nfc_reader.read_card_once(timeout_sec=timeout_sec, config_manager=config_manager,
+                                      backend=backend, port=port)
+        data = dict(r or {})
+        data.pop('ok', None)
+        ok_flag = bool((r or {}).get('ok'))
+        if data.get('uid'):
+            data['masked_uid'] = nfc_reader.mask_uid(str(data['uid']))
+        # 超时/未感应到卡片属于正常业务结果，返回 HTTP 200 由 data.ok 区分，避免前端弹通用请求错误
+        return jsonify({'status': 'ok', 'data': dict(data, ok=ok_flag)})
+
+    @bp.get('/policy')
+    def mfa_get_policy():
+        guard = _guard()
+        if guard:
+            return guard
+        subject = str(request.args.get('subject') or '').strip()
+        if not subject:
+            return _err('缺少 subject')
+        return jsonify({'status': 'ok', 'data': {
+            'policy': policy_store.get(subject),
+            'effective': policy_store.effective(subject),
+        }})
+
+    @bp.post('/policy')
+    def mfa_save_policy():
+        guard = _admin_guard()
+        if guard:
+            return guard
+        payload = _payload()
+        subject = str(payload.get('subject') or '').strip()
+        if not subject:
+            return _err('缺少 subject')
+        rule = str(payload.get('rule') or 'all').strip().lower()
+        factors = payload.get('factors') or []
+        if not isinstance(factors, list):
+            return _err('factors 必须是数组')
+        enabled = bool(payload.get('enabled', True))
+        enforce_enrolled = bool(payload.get('enforce_enrolled', True))
+        try:
+            saved = policy_store.save(
+                subject, factors, rule=rule, enabled=enabled,
+                updated_by=str(session.get('user') or 'token_admin'),
+                enforce_enrolled=enforce_enrolled,
+            )
+        except ValueError as exc:
+            return _err(str(exc), 400)
+        except Exception as exc:
+            return _err(f'保存策略失败: {exc}', 500)
+        return jsonify({'status': 'ok', 'data': saved})
+
+    @bp.route('/policy', methods=['DELETE'])
+    @bp.post('/policy/delete')
+    def mfa_delete_policy():
+        guard = _admin_guard()
+        if guard:
+            return guard
+        payload = _payload() if request.method == 'POST' else {}
+        subject = str(payload.get('subject') or request.args.get('subject') or '').strip()
+        if not subject:
+            return _err('缺少 subject')
+        removed = policy_store.delete(subject)
+        return jsonify({'status': 'ok', 'data': {'subject': subject, 'deleted': bool(removed)}})
+
+    @bp.post('/voice/challenge')
+    def voice_new_challenge():
+        guard = _guard()
+        if guard:
+            return guard
+        payload = _payload()
+        length = payload.get('length', mfa_mod.voice_settings(config_manager)['challenge_length'])
+        try:
+            length = int(length)
+        except Exception:
+            length = 6
+        exclude = payload.get('exclude') or ''
+        subject = str(payload.get('subject') or '').strip()
+        digits = vc_mod.generate_challenge(length, exclude=[exclude])
+        cid = secrets.token_urlsafe(16)
+        ttl = 90
+        with _challenge_lock:
+            now = time.time()
+            for k in [k for k, v in _issued_challenges.items() if float(v['expires']) < now]:
+                _issued_challenges.pop(k, None)
+            _issued_challenges[cid] = {'digits': digits, 'subject': subject, 'expires': now + ttl}
+        return jsonify({'status': 'ok', 'data': {
+            'challenge_id': cid, 'digits': digits, 'length': len(digits), 'expires_in': ttl,
+        }})
+
+    @bp.post('/verify/mfa')
+    def mfa_verify():
+        guard = _guard()
+        if guard:
+            return guard
+        payload = _payload()
+        subject = str(payload.get('subject') or '').strip()
+        if not subject:
+            return _err('缺少 subject')
+        pol = policy_store.effective(subject)
+        override = payload.get('override_policy')
+        if isinstance(override, dict) and override.get('factors'):
+            admin_guard = _admin_guard()
+            if admin_guard:
+                return admin_guard
+            of = [str(x) for x in (override.get('factors') or []) if str(x) in mfa_mod.FACTOR_MAP]
+            orule = str(override.get('rule') or 'all')
+            if not of:
+                return _err('override_policy.factors 不能为空')
+            pol = {'subject': subject, 'configured': True, 'enabled': True,
+                   'rule': orule if orule in ('all', 'any') else 'all', 'factors': of}
+        if not pol.get('configured'):
+            return jsonify({'status': 'ok', 'data': {
+                'subject': subject, 'configured': False, 'passed': False, 'done': False,
+                'missing': [], 'results': {},
+                'reason': '该人员未配置多因子策略，请走默认人脸核验流程',
+            }})
+        raw_samples = payload.get('samples') or {}
+        if not isinstance(raw_samples, dict):
+            return _err('samples 必须是对象（键为因子名）')
+        samples_obj: Dict[str, Any] = {}
+        for k, v in raw_samples.items():
+            if k not in mfa_mod.FACTOR_MAP:
+                continue
+            try:
+                s = mfa_mod.sample_from_payload_for_factor(k, {'sample': v}) if isinstance(v, dict) else None
+            except Exception as exc:
+                return _err(f'因子 {k} 样本解析失败: {exc}')
+            if s is not None:
+                samples_obj[k] = s
+        challenge_digits = None
+        if 'voice_challenge' in pol['factors'] and 'voice_challenge' in samples_obj:
+            challenge_digits, cerr = _consume_challenge(
+                str(payload.get('challenge_id') or ''), subject)
+            if cerr:
+                return _err(cerr, 409)
+        elif 'voice_challenge' in pol['factors'] and payload.get('challenge_id'):
+            # 调用方提前取了 challenge_id 但本轮还没传声纹样本：预校验不消费
+            pass
+        try:
+            out = mfa_mod.evaluate_factors(
+                service, store, subject, samples_obj, policy=pol, policy_store=policy_store,
+                challenge_digits=challenge_digits, config_manager=config_manager,
+                require_face_liveness=bool(payload.get('require_face_liveness', False)),
+            )
+        except Exception as exc:
+            return _err(f'多因子核验异常: {exc}', 500)
+        return jsonify({'status': 'ok', 'data': out})
+
+    @bp.post('/voice/calibrate')
+    def voice_calibrate():
+        guard = _admin_guard()
+        if guard:
+            return guard
+        payload = _payload()
+        target_far = float(payload.get('target_far', 0.01) or 0.01)
+        target_far = min(max(target_far, 0.0001), 0.5)
+        warnings = []
+        genuine_scores = payload.get('genuine_scores')
+        impostor_scores = payload.get('impostor_scores')
+        if not (isinstance(genuine_scores, list) and isinstance(impostor_scores, list)
+                and genuine_scores and impostor_scores):
+            by_subj = payload.get('samples_by_subject') or {}
+            if not isinstance(by_subj, dict) or len(by_subj) < 2:
+                return _err('请提供至少 2 个人员的录音（每人建议 2~4 段）用于计算同人/异人分数分布', 400)
+            import base64 as _b64
+            import numpy as _np
+            from biometrics.engines.audio_utils import read_wav as _rw
+            engine = registry.resolve('voiceprint')
+            embs: Dict[str, list] = {}
+            for subj, clips in by_subj.items():
+                if not isinstance(clips, list):
+                    continue
+                subj = str(subj).strip()
+                arr = []
+                for idx, b64 in enumerate(clips[:12]):
+                    try:
+                        s = str(b64 or '')
+                        if ',' in s and s.startswith('data:'):
+                            s = s.split(',', 1)[1]
+                        raw = _b64.b64decode(s)
+                        wav, sr = _rw(raw)
+                        tpl = engine.extract(BioSample.audio(wav, sr))
+                        arr.append(tpl.arrays['embedding'].reshape(-1))
+                    except Exception as exc:
+                        warnings.append(f'{subj} 第 {idx + 1} 段样本提取失败已跳过: {exc}')
+                if arr:
+                    embs[subj] = arr
+            if len(embs) < 2:
+                return _err('有效声纹样本不足（至少 2 个不同人员提取成功）', 400)
+            genuine_scores, impostor_scores = [], []
+            keys = list(embs.keys())
+            for i, a in enumerate(keys):
+                arr_a = embs[a]
+                for x in range(len(arr_a)):
+                    for y in range(x + 1, len(arr_a)):
+                        genuine_scores.append(min(max(float(_np.dot(arr_a[x], arr_a[y])), 0.0), 1.0))
+                for b in keys[i + 1:]:
+                    for ea in arr_a:
+                        for eb in embs[b]:
+                            impostor_scores.append(min(max(float(_np.dot(ea, eb)), 0.0), 1.0))
+            if not genuine_scores:
+                return _err('每人至少需要 2 段有效录音才能组成同人对', 400)
+        ev = vc_mod.calibrate_thresholds(genuine_scores, impostor_scores, target_far=target_far)
+        if 'error' in ev:
+            return _err(str(ev['error']), 400)
+        applied = False
+        if payload.get('apply'):
+            applied = mfa_mod.write_config_values(
+                config_manager, 'Biometrics',
+                {'voiceprint_threshold': f"{float(ev['recommended_threshold']):.4f}"},
+            )
+        return jsonify({'status': 'ok', 'data': {
+            'calibration': ev, 'applied': applied,
+            'genuine_count': len(genuine_scores), 'impostor_count': len(impostor_scores),
+            'warnings': warnings,
+        }})
+
+    @bp.post('/settings/voice')
+    def voice_settings_update():
+        guard = _admin_guard()
+        if guard:
+            return guard
+        payload = _payload()
+        values = {}
+        if payload.get('voice_threshold') is not None:
+            th = float(payload['voice_threshold'])
+            if not (0.30 <= th <= 0.95):
+                return _err('声纹相似度阈值应在 0.30~0.95 之间')
+            values['voiceprint_threshold'] = f'{th:.4f}'
+        if payload.get('content_threshold') is not None:
+            cth = float(payload['content_threshold'])
+            if not (-10.0 <= cth <= 5.0):
+                return _err('口令内容得分阈值应在 -10.0~5.0 之间（推荐默认 -2.6）')
+            values['voice_content_threshold'] = f'{cth:.3f}'
+        if payload.get('challenge_length') is not None:
+            ln = int(payload['challenge_length'])
+            if not (4 <= ln <= 8):
+                return _err('口令长度支持 4~8 位，推荐默认 6 位')
+            values['voice_challenge_length'] = str(ln)
+        if payload.get('voice_liveness') is not None:
+            values['voice_liveness'] = 'true' if payload['voice_liveness'] else 'false'
+        if not values:
+            return _err('没有需要更新的参数')
+        ok = mfa_mod.write_config_values(config_manager, 'Biometrics', values)
+        if not ok:
+            return _err('当前配置管理器不支持持久化写入', 500)
+        return jsonify({'status': 'ok', 'data': mfa_mod.voice_settings(config_manager)})
 
     @bp.after_request
     def cors(response):
