@@ -551,9 +551,10 @@ class KioskWindow(QMainWindow):
         if old is None:
             return
         # 按具体已连接槽函数断开，避免无参 disconnect() 触发 libpyside: Failed to disconnect (None)
+        # 统一用 getattr 取槽函数：即使窗口构造中途异常缺少部分槽属性，也绝不打断采集线程停止与回收
         for sig_name, slots in (
-            ('frameReady', (self._on_frame, self._on_demo_frame)),
-            ('statusChanged', (self._on_camera_status,)),
+            ('frameReady', (getattr(self, '_on_frame', None), getattr(self, '_on_demo_frame', None))),
+            ('statusChanged', (getattr(self, '_on_camera_status', None),)),
         ):
             try:
                 sig = getattr(old, sig_name, None)
@@ -562,6 +563,8 @@ class KioskWindow(QMainWindow):
             if sig is None:
                 continue
             for slot in slots:
+                if slot is None:
+                    continue
                 try:
                     import warnings
                     with warnings.catch_warnings():

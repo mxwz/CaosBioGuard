@@ -35,6 +35,7 @@ import os
 import secrets
 import ssl
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +43,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CHUNK = 65536
 MAX_HEAD_BYTES = 65536
 DEFAULT_MAX_GZIP_BYTES = 2 * 1024 * 1024  # 超过 2 MiB 的响应不缓冲压缩
+DEFAULT_MAX_PROXY_BODY_BYTES = 256 * 1024 * 1024  # 非 upgrade 桥接单请求体上限：256 MiB，超限 413
 
 _HTTP_METHODS = (
     b'GET ', b'POST ', b'PUT ', b'DELETE ', b'HEAD ',
@@ -62,7 +64,11 @@ _HOP_BY_HOP_DROP = {
 
 
 def resolve_proxy_token(explicit: str | None = None, create: bool = False) -> str:
-    """解析代理共享令牌：显式参数 > CAOS_PROXY_TOKEN 环境变量 > dd/tls/proxy_token 文件。"""
+    """解析代理共享令牌：显式参数 > CAOS_PROXY_TOKEN 环境变量 > dd/tls/proxy_token 文件。
+
+    冷启动并发安全：使用 O_CREAT | O_EXCL 独占创建，绝不覆盖其他进程已写入的令牌；
+    若并发撞车（FileExistsError），回读磁盘上胜出的令牌保证内存与文件一致。
+    """
     if explicit and explicit.strip():
         return explicit.strip()
     env_tok = os.environ.get('CAOS_PROXY_TOKEN', '').strip()
@@ -77,11 +83,25 @@ def resolve_proxy_token(explicit: str | None = None, create: bool = False) -> st
         if create:
             token_file.parent.mkdir(parents=True, exist_ok=True)
             text = secrets.token_urlsafe(32)
-            tmp = token_file.with_name(f'{token_file.name}.{os.getpid()}.tmp')
-            tmp.write_text(text, encoding='utf-8')
-            with contextlib.suppress(OSError):
-                os.chmod(tmp, 0o600)
-            os.replace(tmp, token_file)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            try:
+                fd = os.open(str(token_file), flags, 0o600)
+            except FileExistsError:
+                # 另一进程抢先落盘：重读它的令牌；若对方刚创建尚未写完，做极短有界重试
+                for _ in range(20):
+                    with contextlib.suppress(OSError):
+                        existing = token_file.read_text(encoding='utf-8').strip()
+                        if existing:
+                            return existing
+                    time.sleep(0.01)
+                raise OSError('proxy_token_exists_but_unreadable')
+            try:
+                with contextlib.suppress(OSError):
+                    os.chmod(token_file, 0o600)
+                os.write(fd, text.encode('utf-8'))
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
             return text
     except OSError as exc:
         print(f'[https] 读取/生成代理令牌失败（回退无令牌模式）: {exc}', file=sys.stderr, flush=True)
@@ -176,10 +196,14 @@ def _build_forwarded_request_headers(
     peer_ip: str,
     proxy_token: str,
     keep_upgrade: bool = False,
+    body_length: int | None = None,
 ) -> bytes:
     drop = {'x-forwarded-for', 'x-forwarded-proto', 'x-caos-proxy-token', 'proxy-connection'}
     if not keep_upgrade:
-        drop |= {'connection', 'keep-alive'}
+        # 非升级桥接统一剥离 hop-by-hop 与 Expect/Transfer-Encoding，配合单一 Content-Length 杜绝 CL+TE 走私
+        drop |= {'connection', 'keep-alive', 'expect', 'transfer-encoding', 'te', 'trailer', 'upgrade', 'host'}
+        if body_length is not None:
+            drop.add('content-length')
     out = [req_line]
     conn_tokens: set[str] = set()
     host_val = ''
@@ -197,8 +221,12 @@ def _build_forwarded_request_headers(
     out.append('X-Forwarded-Proto: https')
     if host_val:
         out.append(f'X-Forwarded-Host: {host_val}')
+    if host_val and not keep_upgrade:
+        out.append(f'Host: {host_val}')
     if proxy_token:
         out.append(f'X-Caos-Proxy-Token: {proxy_token}')
+    if body_length is not None and not keep_upgrade:
+        out.append(f'Content-Length: {int(body_length)}')
     out.append('Connection: Upgrade' if keep_upgrade else 'Connection: close')
     return ('\r\n'.join(out) + '\r\n\r\n').encode('iso-8859-1')
 
@@ -245,6 +273,66 @@ def _build_response_head(
         else:
             out.append('Vary: *')
     return ('\r\n'.join(out) + '\r\n\r\n').encode('iso-8859-1')
+
+
+async def _read_chunked_request_body(
+    reader: asyncio.StreamReader,
+    initial: bytes,
+    max_body_bytes: int,
+    *,
+    timeout: float = 30.0,
+) -> bytes:
+    """有界解码 chunked 请求体（消费扩展字段与 trailer）；超限抛 ValueError('too_large')。"""
+    buf = bytearray(initial)
+    out = bytearray()
+
+    async def _readline() -> bytes:
+        while True:
+            idx = buf.find(b'\r\n')
+            if idx >= 0:
+                line = bytes(buf[:idx])
+                del buf[:idx + 2]
+                return line
+            if len(buf) > MAX_HEAD_BYTES:
+                raise ValueError('chunk_line_too_long')
+            chunk = await asyncio.wait_for(reader.read(CHUNK), timeout=timeout)
+            if not chunk:
+                raise ValueError('eof_in_chunk_line')
+            buf.extend(chunk)
+
+    async def _readn(n: int) -> bytes:
+        while len(buf) < n:
+            chunk = await asyncio.wait_for(reader.read(CHUNK), timeout=timeout)
+            if not chunk:
+                raise ValueError('eof_in_chunk_data')
+            buf.extend(chunk)
+        data = bytes(buf[:n])
+        del buf[:n]
+        return data
+
+    while True:
+        size_line = await _readline()
+        hex_part = size_line.split(b';', 1)[0].strip()
+        if not hex_part:
+            raise ValueError('empty_chunk_size')
+        try:
+            n = int(hex_part, 16)
+        except ValueError as exc:
+            raise ValueError('invalid_chunk_size') from exc
+        if n < 0:
+            raise ValueError('negative_chunk_size')
+        if n == 0:
+            while True:
+                trailer = await _readline()
+                if not trailer:
+                    break
+            break
+        if len(out) + n > max_body_bytes:
+            raise ValueError('too_large')
+        out.extend(await _readn(n))
+        if await _readn(2) != b'\r\n':
+            raise ValueError('missing_chunk_crlf')
+    return bytes(out)
 
 
 async def _drain_client(reader: asyncio.StreamReader) -> None:
@@ -294,6 +382,7 @@ async def _handle(
     max_gzip_bytes: int = DEFAULT_MAX_GZIP_BYTES,
     proxy_token: str = '',
     tcp_passthrough: bool = False,
+    max_body_bytes: int = DEFAULT_MAX_PROXY_BODY_BYTES,
 ) -> None:
     try:
         first = await asyncio.wait_for(client_reader.read(CHUNK), timeout=30.0)
@@ -351,12 +440,53 @@ async def _handle(
             )
             return
 
-        # chunked 请求体（浏览器表单/JSON 通常走 Content-Length）：退回原始透传以保完整性
-        if 'chunked' in hmap.get('transfer-encoding', '').lower():
-            await _handle_tcp_passthrough(client_reader, client_writer, head_raw + b'\r\n\r\n' + body_rest, upstream_host, upstream_port)
+        expects_continue = hmap.get('expect', '').strip().lower() == '100-continue'
+        if expects_continue:
+            # 本地立即确认 100 Continue；expect 不传给上游，避免上游 100 被误读为最终响应
+            with contextlib.suppress(Exception):
+                client_writer.write(b'HTTP/1.1 100 Continue\r\n\r\n')
+                await client_writer.drain()
+
+        is_chunked_req = 'chunked' in hmap.get('transfer-encoding', '').lower()
+        try:
+            if is_chunked_req:
+                body = await _read_chunked_request_body(client_reader, body_rest, max_body_bytes)
+            else:
+                cl_raw = hmap.get('content-length', '').strip()
+                if cl_raw and not cl_raw.isdigit():
+                    raise ValueError('bad_content_length')
+                content_length = int(cl_raw) if cl_raw else 0
+                if content_length > max_body_bytes:
+                    raise ValueError('too_large')
+                taken = min(len(body_rest), content_length)
+                chunks: list[bytes] = []
+                if taken > 0:
+                    chunks.append(body_rest[:taken])
+                remaining = content_length - taken
+                while remaining > 0:
+                    chunk = await asyncio.wait_for(client_reader.read(min(CHUNK, remaining)), timeout=60.0)
+                    if not chunk:
+                        raise ValueError('eof_in_body')
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                body = b''.join(chunks)
+        except ValueError as exc:
+            is_large = 'too_large' in str(exc)
+            status_txt = '413 Payload Too Large' if is_large else '400 Bad Request'
+            eb = b'Payload Too Large' if is_large else b'Bad Request'
+            with contextlib.suppress(Exception):
+                client_writer.write(
+                    f'HTTP/1.1 {status_txt}\r\nContent-Type: text/plain\r\nContent-Length: {len(eb)}\r\nConnection: close\r\n\r\n'.encode('iso-8859-1')
+                    + eb
+                )
+                await client_writer.drain()
+            return
+        except Exception:
             return
 
-        new_req_head = _build_forwarded_request_headers(req_lines[0], headers, peer_ip, proxy_token, keep_upgrade=False)
+        new_req_head = _build_forwarded_request_headers(
+            req_lines[0], headers, peer_ip, proxy_token, keep_upgrade=False, body_length=len(body)
+        )
         try:
             upstream_reader, upstream_writer = await asyncio.open_connection(
                 upstream_host, upstream_port, limit=262144
@@ -372,35 +502,26 @@ async def _handle(
                 await client_writer.drain()
             return
 
-        try:
-            cl_raw = hmap.get('content-length', '0').strip()
-            content_length = max(0, int(cl_raw)) if cl_raw.isdigit() else 0
-        except ValueError:
-            content_length = 0
-
-        upstream_writer.write(new_req_head)
-        if content_length > 0:
-            if body_rest:
-                upstream_writer.write(body_rest[:content_length])
-            remaining = max(0, content_length - len(body_rest))
-            while remaining > 0:
-                chunk = await asyncio.wait_for(client_reader.read(min(CHUNK, remaining)), timeout=60.0)
-                if not chunk:
-                    break
-                upstream_writer.write(chunk)
-                remaining -= len(chunk)
+        upstream_writer.write(new_req_head + body)
         await upstream_writer.drain()
 
+        # 读取上游最终响应头：循环跳过所有 1xx 信息性响应（如 100 Continue），101 除外
         try:
-            resp_raw_head = await asyncio.wait_for(upstream_reader.readuntil(b'\r\n\r\n'), timeout=45.0)
+            while True:
+                resp_raw_head = await asyncio.wait_for(upstream_reader.readuntil(b'\r\n\r\n'), timeout=45.0)
+                cand_lines = resp_raw_head[:-4].decode('iso-8859-1', errors='replace').split('\r\n')
+                try:
+                    cand_status = int(cand_lines[0].split()[1])
+                except (IndexError, ValueError):
+                    cand_status = 0
+                if 100 <= cand_status < 200 and cand_status != 101:
+                    continue
+                resp_lines = cand_lines
+                status_line = cand_lines[0]
+                status_code = cand_status
+                break
         except Exception:
             return
-        resp_lines = resp_raw_head[:-4].decode('iso-8859-1', errors='replace').split('\r\n')
-        status_line = resp_lines[0]
-        try:
-            status_code = int(status_line.split()[1])
-        except (IndexError, ValueError):
-            status_code = 0
         resp_headers = _parse_headers(resp_lines[1:])
         rmap = _header_map(resp_headers)
         resp_cl_str = rmap.get('content-length', '').strip()
@@ -471,6 +592,7 @@ async def start_proxy_server(
     max_gzip_bytes: int = DEFAULT_MAX_GZIP_BYTES,
     proxy_token: str = '',
     tcp_passthrough: bool = False,
+    max_body_bytes: int = DEFAULT_MAX_PROXY_BODY_BYTES,
 ) -> asyncio.AbstractServer:
     """创建并监听 HTTPS 代理（不阻塞；调用方负责 ``server.close()``）。"""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -484,6 +606,7 @@ async def start_proxy_server(
             reader, writer, upstream_host, upstream_port,
             enable_gzip=enable_gzip, max_gzip_bytes=max_gzip_bytes,
             proxy_token=proxy_token, tcp_passthrough=tcp_passthrough,
+            max_body_bytes=max_body_bytes,
         )
 
     return await asyncio.start_server(
@@ -505,6 +628,7 @@ async def _serve(args: argparse.Namespace) -> None:
                 max_gzip_bytes=args.max_gzip_bytes,
                 proxy_token=proxy_token,
                 tcp_passthrough=args.tcp_passthrough,
+                max_body_bytes=max(1024 * 1024, int(getattr(args, 'max_body_mb', 256)) * 1024 * 1024),
             )
         except OSError as exc:
             # 典型场景：请求了 443 但没有绑定特权端口的权限；其它端口继续起
@@ -533,6 +657,8 @@ def main() -> int:
     parser.add_argument('--no-gzip', action='store_true', help='关闭文本响应 gzip 压缩（保留真实 IP / 协议透传）')
     parser.add_argument('--max-gzip-bytes', type=int, default=DEFAULT_MAX_GZIP_BYTES,
                         help='单响应缓冲压缩的最大字节数（默认 2 MiB）')
+    parser.add_argument('--max-body-mb', type=int, default=256,
+                        help='桥接模式单请求体最大 MiB（默认 256 MiB，超限返回 413）')
     parser.add_argument('--proxy-token', default=None,
                         help='X-Caos-Proxy-Token 共享令牌（默认读环境变量 CAOS_PROXY_TOKEN 或 dd/tls/proxy_token）')
     parser.add_argument('--tcp-passthrough', action='store_true',

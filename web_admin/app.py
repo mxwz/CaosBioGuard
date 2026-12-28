@@ -41,6 +41,18 @@ config_manager = ConfigManager()
 app = Flask(__name__)
 
 
+def _max_upload_bytes() -> int:
+    """全局请求体上限（默认 256 MiB，可经 [WebAdmin] max_upload_mb 调整，范围 64..4096 MiB）。"""
+    try:
+        mb = int((config_manager.get_section('WebAdmin') or {}).get('max_upload_mb') or 256)
+    except Exception:
+        mb = 256
+    return max(64, min(4096, mb)) * 1024 * 1024
+
+
+app.config.setdefault('MAX_CONTENT_LENGTH', _max_upload_bytes())
+
+
 def _resolve_flask_secret(cm):
     value = os.environ.get('CAOS_FLASK_SECRET_KEY')
     if not value:
@@ -963,6 +975,10 @@ def csrf_protect():
     携带 Authorization / X-Auth-Token / X-Sync-Signature 的请求豁免（非简单请求头无法被跨站
     表单伪造，且接口自身已验 token/签名）；无 Origin 的 curl/脚本/测试客户端保持兼容。
     """
+    _max_body = app.config.get('MAX_CONTENT_LENGTH')
+    _req_len = request.content_length
+    if _max_body and _req_len is not None and _req_len > int(_max_body):
+        return jsonify({'success': False, 'message': '请求体超过允许的大小上限'}), 413
     if request.method not in ('POST', 'PUT', 'PATCH', 'DELETE'):
         return None
     if (request.headers.get('Authorization', '').strip()
@@ -975,6 +991,13 @@ def csrf_protect():
     if origin and origin != 'null' and not _origin_allowed_for_csrf(origin):
         return jsonify({'message': '请求 Origin 不受信任'}), 403
     return None
+
+
+@app.errorhandler(413)
+def _payload_too_large_handler(_err):
+    """统一 413 JSON 响应（含 Flask/Werkzeug 解析 multipart 时的超限）。"""
+    return jsonify({'success': False, 'message': '上传内容超过允许的大小上限'}), 413
+
 
 def _legacy_admin_modalities(name: str) -> List[str]:
     """旧数据兜底：没有 admin_roles.json 时，从人脸记录 metadata 推断登录钥匙。"""
@@ -1085,6 +1108,26 @@ def login():
             salt = app.config.get('ADMIN_SALT')
 
             if verify_password(password, stored_hash, salt):
+                # 旧版 MD5(password+salt) 哈希在登录成功后透明升级为 PBKDF2-SHA256
+                if stored_hash and not str(stored_hash).startswith('pbkdf2_sha256$'):
+                    try:
+                        _web_cfg = config_manager.get_web_admin_config() or {}
+                        _new_hash = hash_password_pbkdf2(password)
+                        _keep_salt = _web_cfg.get('salt') or secrets.token_hex(16)
+                        config_manager.set_web_admin_config(
+                            host=_web_cfg.get('host', '0.0.0.0'),
+                            port=_web_cfg.get('port', 6100),
+                            token=_new_hash,
+                            salt=_keep_salt,
+                        )
+                        app.config['ADMIN_TOKEN'] = _new_hash
+                        app.config['ADMIN_SALT'] = _keep_salt
+                        db_manager.add_admin_log(
+                            'admin', 'password_hash_upgrade', 'web_admin',
+                            'Migrated legacy MD5 password hash to PBKDF2-SHA256', 'medium',
+                        )
+                    except Exception as _up_exc:
+                        logger.warning(f"升级旧版密码哈希失败（不影响本次登录）: {_up_exc}")
                 _clear_login_attempts(rate_key)
                 session.permanent = True
                 session['logged_in'] = True
@@ -2406,11 +2449,11 @@ def api_face_search():
 def sync_now():
     """Trigger manual sync"""
     try:
-        success = db_manager.sync_data_now()
+        success = bool(db_manager.sync_data_now())
+        msg = str(getattr(db_manager, '_last_sync_message', '') or '').strip()
         if success:
-            return jsonify({'success': True, 'message': '同步成功'})
-        else:
-            return jsonify({'success': False, 'message': '同步失败，请检查日志'})
+            return jsonify({'success': True, 'message': msg or '同步成功'})
+        return jsonify({'success': False, 'message': msg or '同步失败，请检查云端 MySQL 连接'})
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)})
 
@@ -3555,7 +3598,7 @@ def _run_waitress(port: int) -> None:
     except Exception:
         threads = 16
     threads = max(4, min(64, threads))
-    server = create_server(app, sockets=[sock], threads=threads)
+    server = create_server(app, sockets=[sock], threads=threads, max_request_body_size=_max_upload_bytes())
     server.run()
 
 

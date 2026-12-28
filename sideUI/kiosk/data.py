@@ -161,11 +161,16 @@ class EdgeEvent:
 class EventStore:
     """本地考勤/门禁事件库（WAL，线程安全）。"""
 
-    def __init__(self, db_path: Optional[Path] = None):
+    def __init__(self, db_path: Optional[Path] = None, retention_days: float = 90.0, max_rows: int = 200000):
         self.path = Path(db_path or (DD_DIR / 'kiosk_events.db'))
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.retention_days = max(0.0, float(retention_days))
+        self.max_rows = max(0, int(max_rows))
+        self._last_prune_ts = 0.0
+        self._closed = False
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._conn.execute('PRAGMA busy_timeout=5000')
         self._conn.execute('PRAGMA journal_mode=WAL')
         self._conn.execute('''
             CREATE TABLE IF NOT EXISTS events (
@@ -191,7 +196,55 @@ class EventStore:
                 (event.ts, event.subject, event.modality, event.score, event.liveness,
                  int(event.passed), event.device_id, event.detail, event.snapshot))
             self._conn.commit()
-            return int(cur.lastrowid)
+            row_id = int(cur.lastrowid)
+            self._maybe_prune()
+            return row_id
+
+    def _maybe_prune(self) -> None:
+        if not self._closed and (time.time() - self._last_prune_ts) >= 3600.0:
+            self.prune(force=False)
+
+    def prune(self, force: bool = False) -> Dict[str, int]:
+        """按保留天数与最大行数分批清理边缘事件，防止 7x24 运行撑爆 SD 卡/磁盘。
+
+        默认每小时最多自动执行一次（force=True 立即执行）；分批删除避免长事务锁库。
+        """
+        stats = {'deleted_old': 0, 'deleted_over': 0}
+        with self._lock:
+            if self._closed:
+                return stats
+            now = time.time()
+            if not force and (now - self._last_prune_ts) < 3600.0:
+                return stats
+            self._last_prune_ts = now
+            try:
+                if self.retention_days > 0:
+                    cutoff = now - self.retention_days * 86400.0
+                    while True:
+                        cur = self._conn.execute(
+                            'DELETE FROM events WHERE id IN '
+                            '(SELECT id FROM events WHERE ts < ? ORDER BY ts ASC LIMIT 2000)',
+                            (cutoff,),
+                        )
+                        n = int(cur.rowcount or 0)
+                        stats['deleted_old'] += n
+                        if n < 2000:
+                            break
+                if self.max_rows > 0:
+                    cur = self._conn.execute(
+                        'DELETE FROM events WHERE id IN '
+                        '(SELECT id FROM events ORDER BY ts DESC, id DESC LIMIT -1 OFFSET ?)',
+                        (self.max_rows,),
+                    )
+                    stats['deleted_over'] = max(0, int(cur.rowcount or 0))
+                self._conn.commit()
+            except Exception as exc:
+                try:
+                    self._conn.rollback()
+                except Exception:
+                    pass
+                logging.getLogger(__name__).debug('EventStore prune skipped: %s', exc)
+        return stats
 
     def recent(self, limit: int = 80, result: str = '', modality: str = '') -> List[EdgeEvent]:
         sql = 'SELECT ts,subject,modality,score,liveness,passed,device_id,detail,snapshot FROM events WHERE 1=1'
@@ -231,6 +284,9 @@ class EventStore:
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self._conn.close()
 
 

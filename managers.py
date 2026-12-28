@@ -1,3 +1,5 @@
+import contextlib
+import functools
 import os
 import pickle
 import hashlib
@@ -151,6 +153,7 @@ def mkdir_if_not_exists(path):
 
 class ConfigManager:
     def __init__(self, config_path: str | None = None):
+        self._config_write_lock = threading.RLock()
         # 云端进程默认读 cloud.ini；不存在时首次运行自动生成，不再回退 config.ini。
         base_dir = os.path.dirname(os.path.abspath(__file__))
         if config_path is None:
@@ -163,10 +166,43 @@ class ConfigManager:
             self.create_default_config()
         self.config.read(self.config_path, encoding='utf-8')
 
+    def _write_config_atomic(self):
+        """原子写入 config.ini：先写同目录临时文件并 fsync，再 os.replace 替换。
+
+        防止掉电/强杀/并发写导致配置文件被截断成空文件或半文件；保留原文件权限位。
+        """
+        target = os.path.abspath(self.config_path)
+        cfg_dir = os.path.dirname(target) or '.'
+        os.makedirs(cfg_dir, exist_ok=True)
+        lock = getattr(self, '_config_write_lock', None)
+        ctx = lock if lock is not None else contextlib.nullcontext()
+        mode = None
+        if os.path.exists(target):
+            with contextlib.suppress(OSError):
+                mode = os.stat(target).st_mode & 0o777
+        tmp_path = os.path.join(
+            cfg_dir,
+            f'.{os.path.basename(target)}.{os.getpid()}.{threading.get_ident()}.tmp',
+        )
+        with ctx:
+            try:
+                with open(tmp_path, 'w', encoding='utf-8') as f:
+                    self.config.write(f)
+                    f.flush()
+                    with contextlib.suppress(OSError):
+                        os.fsync(f.fileno())
+                if mode is not None:
+                    with contextlib.suppress(OSError):
+                        os.chmod(tmp_path, mode)
+                os.replace(tmp_path, target)
+            finally:
+                if os.path.exists(tmp_path):
+                    with contextlib.suppress(OSError):
+                        os.remove(tmp_path)
+
     def create_default_config(self):
         self.config['General'] = {'Mode': 'Test', 'StartMode': 'Sync'}
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
     def get_sync_interval(self):
         self.config.read(self.config_path, encoding='utf-8')
@@ -176,8 +212,7 @@ class ConfigManager:
         if 'General' not in self.config:
             self.config['General'] = {}
         self.config['General']['SyncInterval'] = str(interval)
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
     def get_onboarding_seen(self):
         """首次登录引导是否已确认过（服务端持久化，换浏览器/换访问地址不再重复弹）。"""
@@ -188,8 +223,7 @@ class ConfigManager:
         if 'General' not in self.config:
             self.config['General'] = {}
         self.config['General']['OnboardingSeen'] = '1' if seen else '0'
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
     def get_templates(self):
         """Get parsed template definitions"""
@@ -235,8 +269,7 @@ class ConfigManager:
         else:
             self.config['Enums'][key] = str(values)
             
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
     def get_services(self):
         """本机启用的部署服务：cloud / edge 的集合。缺省视为两者都开（兼容旧配置）。"""
@@ -254,8 +287,7 @@ class ConfigManager:
         if 'Deployment' not in self.config:
             self.config['Deployment'] = {}
         self.config['Deployment']['services'] = ','.join(values)
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
     def get_mode(self):
         self.config.read(self.config_path, encoding='utf-8')
@@ -266,8 +298,7 @@ class ConfigManager:
             self.config['General'] = {}
         self.config['General']['Mode'] = mode
         self.config['General']['ConfigUpdatedAt'] = str(datetime.now().timestamp())
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
     def get_network_mode(self):
         self.config.read(self.config_path, encoding='utf-8')
@@ -278,8 +309,7 @@ class ConfigManager:
             self.config['General'] = {}
         self.config['General']['NetworkMode'] = mode
         self.config['General']['ConfigUpdatedAt'] = str(datetime.now().timestamp())
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
     def get_start_mode(self):
         self.config.read(self.config_path, encoding='utf-8')
@@ -290,8 +320,7 @@ class ConfigManager:
             self.config['General'] = {}
         self.config['General']['StartMode'] = mode
         self.config['General']['ConfigUpdatedAt'] = str(datetime.now().timestamp())
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
     def get_config_updated_at(self):
         self.config.read(self.config_path, encoding='utf-8')
@@ -301,8 +330,7 @@ class ConfigManager:
         if 'General' not in self.config:
             self.config['General'] = {}
         self.config['General']['ConfigUpdatedAt'] = str(timestamp)
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
     def get_mysql_config(self):
         self.config.read(self.config_path, encoding='utf-8')
@@ -322,8 +350,7 @@ class ConfigManager:
         self.config['MySQL']['Password'] = password
         self.config['MySQL']['Database'] = database
         self.config['MySQL']['Port'] = str(port)
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
     def get_web_admin_config(self):
         self.config.read(self.config_path, encoding='utf-8')
@@ -346,8 +373,7 @@ class ConfigManager:
             self.config['WebAdmin']['Token'] = token
         if salt:
             self.config['WebAdmin']['Salt'] = salt
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
     def get_session_timeout(self):
         """登录会话空闲超时（分钟），默认 10 分钟。"""
@@ -358,8 +384,7 @@ class ConfigManager:
         if 'WebAdmin' not in self.config:
             self.config['WebAdmin'] = {}
         self.config['WebAdmin']['SessionTimeout'] = str(int(minutes))
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
     def get_section(self, section):
         """通用读取 config.ini 的某个 section（键名小写），供通知渠道等插件使用。"""
@@ -374,8 +399,7 @@ class ConfigManager:
             self.config.add_section(section)
         for k, v in (values or {}).items():
             self.config[section][str(k)] = str(v)
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
     def get_encryption_key(self):
         self.config.read(self.config_path, encoding='utf-8')
@@ -391,8 +415,7 @@ class ConfigManager:
             if 'Security' not in self.config:
                 self.config['Security'] = {}
             self.config['Security']['EncryptionKey'] = key
-            with open(self.config_path, 'w', encoding='utf-8') as f:
-                self.config.write(f)
+            self._write_config_atomic()
             logger.warning('未配置加密密钥，开发环境已生成并保存临时 Fernet 密钥')
         return key.encode() if key else None
 
@@ -432,8 +455,7 @@ class ConfigManager:
         if 'Database' not in self.config:
             self.config['Database'] = {}
         self.config['Database']['Backend'] = backend
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
     def test_mysql_connection(self, host, user, password, database, port=3306):
         """只做一次短连接测试；不建库、不写配置。"""
@@ -466,8 +488,7 @@ class ConfigManager:
         if 'Cloud' not in self.config:
             self.config['Cloud'] = {}
         self.config['Cloud']['LastEnabled'] = 'true' if enabled else 'false'
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
     def get_cloud_endpoint(self):
         """云端 Web 端地址（边缘端写代理/对账目标），形如 {protocol}://host:port。
@@ -504,8 +525,7 @@ class ConfigManager:
         self.config['S3']['secret_key'] = secret_key
         self.config['S3']['bucket'] = bucket
         self.config['S3']['region'] = region
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            self.config.write(f)
+        self._write_config_atomic()
 
 
 def _sync_bearer(cm):
@@ -747,6 +767,7 @@ class LocalFaceStore(FaceStore):
         return faces
 
     def add_face(self, name, embedding, groups, list_type, metadata, device_id, sync_status):
+        conn = None
         try:
             encrypted_emb = self._encrypt(embedding)
             metadata_json = json.dumps(metadata) if metadata else '{}'
@@ -762,8 +783,13 @@ class LocalFaceStore(FaceStore):
         except Exception as e:
             logger.error(f"Failed to add face to DB: {e}")
             return False
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
 
     def mark_deleted(self, name, device_id, sync_status):
+        conn = None
         try:
             conn = sqlite3.connect(self.sqlite_path)
             cursor = conn.cursor()
@@ -781,8 +807,13 @@ class LocalFaceStore(FaceStore):
             conn.close()
         except Exception as e:
             logger.error(f"Error marking face {name} as deleted in SQLite: {e}")
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
 
     def delete_face(self, name, device_id):
+        conn = None
         try:
             conn = sqlite3.connect(self.sqlite_path)
             cursor = conn.cursor()
@@ -796,6 +827,10 @@ class LocalFaceStore(FaceStore):
         except Exception as e:
             logger.error(f"Failed to delete face from DB: {e}")
             return False
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
 
     def save_image(self, name, device_id, image):
         try:
@@ -854,6 +889,7 @@ class LocalFaceStore(FaceStore):
     def get_meta(self, device_id=None):
         """返回本地 faces 元数据清单：[{name, device_id, updated_at}]，用于对账"""
         meta = []
+        conn = None
         try:
             conn = sqlite3.connect(self.sqlite_path)
             cursor = conn.cursor()
@@ -874,6 +910,10 @@ class LocalFaceStore(FaceStore):
             conn.close()
         except Exception as e:
             logger.error(f"Failed to get faces meta from SQLite: {e}")
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
         return meta
 
 
@@ -1258,6 +1298,26 @@ class FaceStoreRegistry(Registry):
         return LocalFaceStore(*self._local_args)
 
 
+def _serialized_sync(fn):
+    """同步互斥装饰：同一时间只允许一个同步任务运行，并发重复触发立即跳过并返回 False。"""
+
+    @functools.wraps(fn)
+    def _wrapper(self, *args, **kwargs):
+        lock = getattr(self, '_sync_lock', None)
+        if lock is None:
+            lock = self._sync_lock = threading.Lock()
+        if not lock.acquire(blocking=False):
+            with contextlib.suppress(Exception):
+                self._last_sync_message = '上一轮同步仍在执行中，本次触发已跳过以避免并发重叠'
+            return False
+        try:
+            return bool(fn(self, *args, **kwargs))
+        finally:
+            lock.release()
+
+    return _wrapper
+
+
 class DatabaseManagerBase:
     def __init__(self, database_path="./dd/face_database.pkl", sqlite_path="./dd/records.db", face_store=None):
         self.database_path = database_path
@@ -1275,6 +1335,9 @@ class DatabaseManagerBase:
         self._mysql_schema_ready = False
         self._mysql_initializing = False
         self._mysql_log_uid_caps = {}
+        self._sync_lock = threading.Lock()
+        self._last_sync_message = ''
+        self._mysql_init_lock = threading.Lock()
         self._log_maintenance_stop = None
         self._log_maintenance_thread = None
         self._last_log_maintenance_ts = 0.0
@@ -1666,9 +1729,17 @@ class DatabaseManagerBase:
             logger.info("Network mode is Offline, skipping MySQL init")
             return False
 
+        if time.time() < getattr(self, '_mysql_backoff_until', 0.0):
+            # 退避期内不发起 TCP 连接，避免绕过 get_mysql_connection 的退避
+            return False
+
+        init_lock = getattr(self, '_mysql_init_lock', None)
+        if init_lock is not None and not init_lock.acquire(blocking=False):
+            return False
         self._mysql_initializing = True
-        config = self.config_manager.get_mysql_config()
+        conn = None
         try:
+            config = self.config_manager.get_mysql_config()
             # Connect to MySQL Server (without DB first) to create DB
             conn = pymysql.connect(
                 host=config['host'],
@@ -1677,14 +1748,16 @@ class DatabaseManagerBase:
                 port=config['port'],
                 connect_timeout=3
             )
+            db_name_safe = str(config['database']).replace('`', '``')
             cursor = conn.cursor()
-            cursor.execute(f"CREATE DATABASE IF NOT EXISTS {config['database']}")
+            cursor.execute(f"CREATE DATABASE IF NOT EXISTS `{db_name_safe}`")
             conn.close()
+            conn = None
 
             # Connect to specific DB
             conn = self.get_mysql_connection()
             if not conn:
-                return
+                return False
             cursor = conn.cursor()
 
             # Device Info Table
@@ -1861,15 +1934,22 @@ class DatabaseManagerBase:
             ''')
 
             conn.commit()
-            conn.close()
             self._mysql_schema_ready = True
-            logger.info("MySQL database initialized successfully")
+            self._mysql_backoff_until = 0.0
+            logger.info("MySQL database initialized successfully", extra={'skip_db_log': True})
             return True
         except Exception as e:
-            logger.error(f"Failed to initialize MySQL: {e}")
+            self._mysql_backoff_until = time.time() + max(5.0, float(self._mysql_probe_interval))
+            logger.error(f"Failed to initialize MySQL: {e}", extra={'skip_db_log': True})
             return False
         finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
             self._mysql_initializing = False
+            if init_lock is not None:
+                with contextlib.suppress(Exception):
+                    init_lock.release()
 
     def _start_mysql_prober(self):
         """启动后台线程：周期探测 MySQL，可达时清除退避，实现无阻塞自动重连。"""
@@ -1922,13 +2002,18 @@ class DatabaseManagerBase:
         if self.config_manager.get_network_mode() == 'Offline':
             return None
 
-        # 运行中把配置切到云端时，首次取连接主动补建表；单机模式不会走到这里
-        if not self._mysql_schema_ready and not self._mysql_initializing:
-            self.init_mysql_db()
-
-        # 退避期内直接返回，避免 MySQL 不可达时每个页面请求都阻塞 3 秒重连
+        # 先判退避再补建表，避免 MySQL 不可达时 init_mysql_db 每次绕过退避阻塞 3 秒
         if time.time() < self._mysql_backoff_until:
             return None
+
+        # 运行中把配置切到云端时，首次取连接主动补建表；单机模式不会走到这里
+        if not self._mysql_schema_ready and not self._mysql_initializing:
+            if not self.init_mysql_db():
+                if time.time() < self._mysql_backoff_until:
+                    return None
+                # 建表未完成且未进长退避：给一个 5 秒短退避窗口，防每请求重复跑 DDL
+                self._mysql_backoff_until = time.time() + 5.0
+                return None
 
         config = self.config_manager.get_mysql_config()
         try:
@@ -1944,7 +2029,7 @@ class DatabaseManagerBase:
             self._mysql_backoff_until = 0.0
             return conn
         except Exception as e:
-            logger.error(f"Failed to connect to MySQL: {e}")
+            logger.error(f"Failed to connect to MySQL: {e}", extra={'skip_db_log': True})
             # 失败后进入退避期，前台快速回退；后台线程会继续重试
             self._mysql_backoff_until = time.time() + self._mysql_probe_interval
             return None
@@ -2019,6 +2104,7 @@ class DatabaseManagerBase:
     def _get_local_devices(self):
         """读本地 SQLite 的 device_info 作为已注册设备列表（不含本机身份行）。"""
         local_ids = self._local_identity_ids()
+        conn = None
         try:
             conn = sqlite3.connect(self.sqlite_path, timeout=10)
             conn.row_factory = sqlite3.Row
@@ -2030,6 +2116,10 @@ class DatabaseManagerBase:
         except Exception as e:
             logger.error(f"Failed to get local devices: {e}")
             return []
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
         now = datetime.now()
         result = []
         for row in rows:
@@ -2063,6 +2153,7 @@ class DatabaseManagerBase:
         if not device_id:
             return False
         stamp = last_seen or datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        conn = None
         try:
             conn = sqlite3.connect(self.sqlite_path, timeout=10)
             conn.execute(
@@ -2081,6 +2172,10 @@ class DatabaseManagerBase:
         except Exception as e:
             logger.error(f"Failed to register device: {e}")
             return False
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
 
     def touch_device(self, device_id, last_seen=None, ip=''):
         """刷新设备最后在线时间（顺带记录上报 IP）；设备尚未登记时自动登记。"""
@@ -2099,6 +2194,7 @@ class DatabaseManagerBase:
             stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         device_id = (device_id or str(payload.get('device_id') or '')).strip()
         table = 'attendance_records' if str(event_type) == 'attendance' else 'access_records'
+        conn = None
         try:
             conn = sqlite3.connect(self.sqlite_path, timeout=10)
             if table == 'attendance_records':
@@ -2119,6 +2215,10 @@ class DatabaseManagerBase:
         except Exception as e:
             logger.error(f"Failed to project sync record: {e}")
             return False
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
 
     def get_statistics(self, start_date=None, end_date=None, device_id=None):
         """Aggregate statistics for dashboard with optional date and device filtering"""
@@ -2178,6 +2278,7 @@ class DatabaseManagerBase:
         date_filter_sql = ""
         params = []
         
+        conn = None
         use_mysql = False
         if pymysql:
             conn = self.get_mysql_connection()
@@ -2319,6 +2420,10 @@ class DatabaseManagerBase:
             conn.close()
         except Exception as e:
             logger.error(f"Stats aggregation failed: {e}")
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
 
         return stats
 
@@ -2380,6 +2485,7 @@ class DatabaseManagerBase:
 
     def _get_local_device_details(self, device_id):
         """本地 device_info + 云端准入记录拼出详情字段，缺的字段由前端显示为空。"""
+        conn = None
         try:
             conn = sqlite3.connect(self.sqlite_path, timeout=10)
             conn.row_factory = sqlite3.Row
@@ -2390,6 +2496,10 @@ class DatabaseManagerBase:
         except Exception as e:
             logger.error(f"Failed to get local device details: {e}")
             return None
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
         if not row:
             return None
         details = dict(row)
@@ -2690,6 +2800,7 @@ install_path: ""
             mysql_conn.close()
 
     def get_local_device_info(self):
+        conn = None
         try:
             conn = sqlite3.connect(self.sqlite_path)
             cursor = conn.cursor()
@@ -2702,6 +2813,10 @@ install_path: ""
         except Exception as e:
             logger.error(f"Failed to get local device info: {e}")
             return None
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
 
     def start_sync_service(self):
         """Start background synchronization thread"""
@@ -2741,12 +2856,15 @@ install_path: ""
                 time.sleep(30)
 
     def sync_data_now(self):
-        """Manual sync trigger"""
+        """Manual sync trigger（如实返回同步结果，绝不假报成功）"""
         try:
-            self.sync_data()
-            return True
+            ok = bool(self.sync_data())
+            if not ok and not getattr(self, '_last_sync_message', ''):
+                self._last_sync_message = '同步未完成：云端 MySQL 未就绪或已有同步任务在执行'
+            return ok
         except Exception as e:
-            logger.error(f"Manual sync failed: {e}")
+            logger.error(f"Manual sync failed: {e}", extra={'skip_db_log': True})
+            self._last_sync_message = f'同步异常：{str(e)[:160]}'
             return False
 
     def _compute_log_sync_uid(self, table, row_id, device_id, content_fields):
@@ -2817,14 +2935,17 @@ install_path: ""
             )
             return False
 
+    @_serialized_sync
     def sync_data(self):
-        """Sync pending records from SQLite to MySQL"""
+        """Sync pending records from SQLite to MySQL（返回 True 表示实际完成同步）"""
         if not pymysql:
-            return
+            self._last_sync_message = '缺少 pymysql 依赖，无法同步到 MySQL'
+            return False
 
         mysql_conn = self.get_mysql_connection()
         if not mysql_conn:
-            return
+            self._last_sync_message = '无法连接云端 MySQL（未启用云端库、离线模式或连接退避中）；本地数据已保存在 SQLite'
+            return False
 
         sqlite_conn = sqlite3.connect(self.sqlite_path)
         # Use Row factory to access columns by name if needed, but fetchall returns tuples by default
@@ -3060,10 +3181,15 @@ install_path: ""
                     _c.rollback()
                 except Exception:
                     pass
-            logger.error(f"Sync failed: {e}")
+            logger.error(f"Sync failed: {e}", extra={'skip_db_log': True})
+            self._last_sync_message = f'同步失败：{str(e)[:160]}'
+            return False
         finally:
             sqlite_conn.close()
             mysql_conn.close()
+
+        self._last_sync_message = '同步成功'
+        return True
 
     def _push_face_to_remote(self, url, name, image_path, groups, list_type, metadata, headers, synced_faces, embedding=None, full_image_path=None, device_id='admin'):
         try:
@@ -3117,6 +3243,7 @@ install_path: ""
             logger.error(f"Error pushing face {name}: {e}")
 
     def add_attendance_record(self, user_name, status="Normal", remark=""):
+        conn = None
         try:
             timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             conn = sqlite3.connect(self.sqlite_path)
@@ -3134,8 +3261,13 @@ install_path: ""
         except Exception as e:
             logger.error(f"Failed to add attendance record: {e}")
             return False
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
 
     def add_access_record(self, user_name, direction="In", status="Allowed", remark=""):
+        conn = None
         try:
             timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             conn = sqlite3.connect(self.sqlite_path)
@@ -3153,6 +3285,10 @@ install_path: ""
         except Exception as e:
             logger.error(f"Failed to add access record: {e}")
             return False
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
             
     @staticmethod
     def _parse_bool_cfg(raw, default=True):
@@ -3295,12 +3431,16 @@ install_path: ""
                     self.run_log_maintenance(force=True)
                 except Exception as exc:
                     logger.warning(f"启动日志清理失败: {exc}", extra={'skip_db_log': True})
-            if stop_event.wait(max(0.0, float(initial_delay))):
-                return
+            first_pending = not run_immediately
             while not stop_event.is_set():
-                cfg = self._log_maintenance_settings()
-                interval_sec = max(60.0, float(cfg['cleanup_interval_hours']) * 3600.0)
-                if stop_event.wait(interval_sec):
+                if first_pending:
+                    # run_immediately=False 时首次周期清理在 initial_delay 后执行，不与 interval 叠加
+                    delay = max(0.0, float(initial_delay))
+                    first_pending = False
+                else:
+                    cfg = self._log_maintenance_settings()
+                    delay = max(60.0, float(cfg['cleanup_interval_hours']) * 3600.0)
+                if stop_event.wait(delay):
                     return
                 if not self._log_maintenance_settings()['auto_log_cleanup']:
                     continue
@@ -3327,6 +3467,7 @@ install_path: ""
 
     def clear_logs(self, log_type='system'):
         """Clear logs from SQLite"""
+        conn = None
         try:
             conn = sqlite3.connect(self.sqlite_path)
             cursor = conn.cursor()
@@ -3340,6 +3481,10 @@ install_path: ""
         except Exception as e:
             logger.error(f"Failed to clear logs: {e}")
             return False
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
 
     def add_system_log(self, level, message, module="System", device_id=None, sync_status='pending'):
         conn = None
@@ -3384,7 +3529,7 @@ install_path: ""
             if self.config_manager.get_sync_interval() == 0:
                 self.sync_data_now()
         except Exception as e:
-            logger.error(f"Immediate sync after admin log failed: {e}")
+            logger.error(f"Immediate sync after admin log failed: {e}", extra={'skip_db_log': True})
 
         return True
 
@@ -4036,6 +4181,7 @@ install_path: ""
 
     def load_admins_from_db(self):
         admins = set()
+        conn = None
         try:
             conn = sqlite3.connect(self.sqlite_path)
             cursor = conn.cursor()
@@ -4045,6 +4191,10 @@ install_path: ""
             admins = {row[0] for row in rows}
         except Exception as e:
             logger.error(f"Failed to load admins from DB: {e}")
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
             
         # Migrate admins
         admin_pkl = self.database_path.replace(".pkl", "_admin.pkl")
@@ -4312,6 +4462,7 @@ install_path: ""
         self._write_executor.submit(self.reconcile_faces_from_cloud)
 
     def set_admin_db(self, name):
+        conn = None
         try:
             conn = sqlite3.connect(self.sqlite_path)
             cursor = conn.cursor()
@@ -4322,8 +4473,13 @@ install_path: ""
         except Exception as e:
             logger.error(f"Failed to set admin in DB: {e}")
             return False
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
 
     def remove_admin_db(self, name):
+        conn = None
         try:
             conn = sqlite3.connect(self.sqlite_path)
             cursor = conn.cursor()
@@ -4334,6 +4490,10 @@ install_path: ""
         except Exception as e:
             logger.error(f"Failed to remove admin from DB: {e}")
             return False
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
 
 class SyncDatabaseManager(DatabaseManagerBase):
     def __init__(self, database_path="./dd/face_database.pkl", sqlite_path="./dd/records.db", face_store=None):
@@ -4645,9 +4805,7 @@ class AsyncDatabaseManager(DatabaseManagerBase):
     async def add_face_async(self, name, embedding, groups='all', list_type='white', metadata=None, device_id=None):
         if device_id is None:
             device_id = getattr(self, 'device_id', 'admin')
-        loop = asyncio.get_event_loop()
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            await loop.run_in_executor(executor, self._add_face_sync, name, embedding, groups, list_type, metadata, device_id)
+        await asyncio.to_thread(self._add_face_sync, name, embedding, groups, list_type, metadata, device_id)
 
     def _add_face_sync(self, name, embedding, groups='all', list_type='white', metadata=None, device_id=None, sync_status='pending'):
         if device_id is None:
