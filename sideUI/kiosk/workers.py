@@ -293,12 +293,31 @@ class InferenceWorker(QThread):
             except queue.Full:
                 pass
 
+    def _infer_det_size(self) -> tuple:
+        """视频流检测分辨率：默认 416（相比 640 检测算力省约 57%），0/640 回退标准 640。
+
+        _process 本来就丢弃短边 < 画面短边 12% 的小脸（720p 下 <86px），
+        用面向 20px 证件照的 640 检测网格去算全部被丢弃的小脸纯属浪费 CPU。
+        """
+        try:
+            raw = self.config.get('Kiosk', 'infer_det_size', 416)
+            if raw is None or raw == '':
+                raw = 416
+            size = int(float(raw))
+        except Exception:
+            size = 416
+        if size <= 0:
+            size = 640
+        size = max(128, min(size, 1024))
+        return (size, size)
+
     def _load_model(self) -> None:
         if self._model is not None:
             return
         try:
             from biometrics.engines.face import FaceEngine
-            self._model = FaceEngine().get_face_app()
+            det_size = self._infer_det_size()
+            self._model = FaceEngine(det_size=det_size).get_face_app()
             self.statusChanged.emit('人脸识别引擎已加载', True)
         except Exception as exc:
             self._model_error = str(exc)

@@ -216,3 +216,32 @@ def test_active_infer_fps_limits_worker_execution_rate():
     assert len(starts) >= 3
     for a, b in zip(starts, starts[1:]):
         assert (b - a) >= 0.032, f'活跃期工作线程未按 infer_fps 限速：间隔 {b - a:.4f}s'
+
+
+def test_inference_worker_uses_configurable_infer_det_size(monkeypatch):
+    from biometrics.engines import face as face_mod
+    seen = []
+
+    class _FakeFE:
+        def __init__(self, det_size=(640, 640)):
+            seen.append(det_size)
+
+        def get_face_app(self):
+            return object()
+
+    monkeypatch.setattr(face_mod, 'FaceEngine', _FakeFE)
+    # 默认 416
+    w1 = InferenceWorker(_StubRepo(), _StubConfig({}))
+    w1._load_model()
+    # 显式配 640 恢复原行为；配 0 也回退 640；非法值兜底 416
+    w2 = InferenceWorker(_StubRepo(), _StubConfig({'Kiosk.infer_det_size': 640}))
+    w2._load_model()
+    w3 = InferenceWorker(_StubRepo(), _StubConfig({'Kiosk.infer_det_size': 0}))
+    w3._load_model()
+    w4 = InferenceWorker(_StubRepo(), _StubConfig({'Kiosk.infer_det_size': 384}))
+    w4._load_model()
+    assert seen == [(416, 416), (640, 640), (640, 640), (384, 384)], seen
+    # FaceEngine 自身默认 det_size 不受视频流配置影响（录入/登录仍 640）
+    import inspect
+    sig = inspect.signature(face_mod.FaceEngine.__init__)
+    assert sig.parameters['det_size'].default == (640, 640)
