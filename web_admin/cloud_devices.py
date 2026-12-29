@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -25,7 +26,11 @@ SILENT_SECONDS = 24 * 3600
 
 def _registry_path() -> Path:
     root = Path(__file__).resolve().parent.parent
-    path = root / 'sideUI' / 'dd' / 'cloud_devices.json'
+    override = (os.environ.get('CAOS_CLOUD_DEVICES_FILE') or '').strip()
+    if override:
+        path = Path(override).expanduser().resolve()
+    else:
+        path = root / 'sideUI' / 'dd' / 'cloud_devices.json'
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -114,7 +119,8 @@ def touch(device_id: str, uid: str = '', pubkey: str = '',
             data[key] = item
         else:
             item['last_seen'] = _stamp(now)
-            if device_id:
+            # 未显式传新标签时（device_id 回落成 uid），绝不把已绑定的标签覆盖成 uid 串
+            if device_id and not (uid and device_id == uid and item.get('device_id') and item['device_id'] != uid):
                 item['device_id'] = device_id
             if uid:
                 item['uid'] = uid

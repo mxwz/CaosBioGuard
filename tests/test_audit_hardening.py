@@ -479,17 +479,33 @@ def test_hmac_secret_key_alignment_and_wire_signature(monkeypatch):
     assert web_app._sync_hmac_secret() == 'paired-secret-xyz', '服务端 _sync_hmac_secret 未读取 Sync.secret'
     assert web_app._expected_token('sync') == 'sync-bearer-1'
 
-    # 服务端 _valid_sync_signature 行为：无签名拒绝、过期时间戳拒绝、合法签名通过
-    import hashlib
-    import hmac as hmac_mod
-    ts = str(int(time.time()))
+    # 服务端 _valid_sync_signature 行为：无签名拒绝、过期时间戳拒绝、合法 V2 签名通过
+    from biometrics.sync import build_v2_signature, sync_auth_headers
     body = b'{"hello":"world"}'
-    sig = hmac_mod.new(b'paired-secret-xyz', ts.encode() + b'.' + body, hashlib.sha256).hexdigest()
+    ts = str(int(time.time()))
     with web_app.app.test_request_context(
             '/api/face/sync/push', method='POST', data=body,
-            headers={'Content-Type': 'application/json', 'X-Sync-Timestamp': ts,
-                     'X-Sync-Signature': sig}):
+            headers={'Content-Type': 'application/json',
+                     **sync_auth_headers('paired-secret-xyz', 'POST', '/api/face/sync/push', body)}):
         assert web_app._valid_sync_signature() is True
+    # 篡改 body 或缺签名必须拒绝
+    with web_app.app.test_request_context(
+            '/api/face/sync/push', method='POST', data=b'{"hello":"evil"}',
+            headers={'Content-Type': 'application/json',
+                     **sync_auth_headers('paired-secret-xyz', 'POST', '/api/face/sync/push', body)}):
+        assert web_app._valid_sync_signature() is False
+    stale_ts = str(int(time.time()) - 3600)
+    stale_headers = {
+        'X-Sync-Version': '2',
+        'X-Sync-Nonce': 'stale_nonce_123456',
+        'X-Sync-Timestamp': stale_ts,
+        'X-Sync-Signature': build_v2_signature('paired-secret-xyz', 'POST',
+                                               '/api/face/sync/push', stale_ts, body),
+    }
+    with web_app.app.test_request_context(
+            '/api/face/sync/push', method='POST', data=body,
+            headers={'Content-Type': 'application/json', **stale_headers}):
+        assert web_app._valid_sync_signature() is False, '过期时间戳签名仍通过'
     with web_app.app.test_request_context(
             '/api/face/sync/push', method='POST', data=body, headers={'Content-Type': 'application/json'}):
         assert web_app._valid_sync_signature() is False, '未带签名的请求在配置密钥后仍通过验签'
@@ -992,15 +1008,13 @@ def test_edge_auth_authorized_aligns_sync_secret_hmac(monkeypatch, web_app_modul
         def get_web_admin_config(self):
             return {'token': 'web-tok'}
 
-    import hashlib
-    import hmac as hmac_mod
+    from biometrics.sync import sync_auth_headers
 
-    ts = str(int(time.time()))
     body = b'{"camera":1}'
-    sig = hmac_mod.new(b'edge-pair-secret', ts.encode() + b'.' + body, hashlib.sha256).hexdigest()
+    v2_headers = sync_auth_headers('edge-pair-secret', 'POST', '/api/edge/cameras/apply', body)
     with web_app_module.app.test_request_context(
             '/api/edge/cameras/apply', method='POST', data=body,
-            headers={'X-Sync-Timestamp': ts, 'X-Sync-Signature': sig}):
+            headers=v2_headers):
         from flask import request
         assert authorized(FakeCM(), request) is True
     with web_app_module.app.test_request_context(

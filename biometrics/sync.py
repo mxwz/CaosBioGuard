@@ -18,14 +18,16 @@ import hmac
 import json
 import os
 import random
+import re
 import sqlite3
 from contextlib import contextmanager
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 
 def canonical_json(payload: Any) -> str:
@@ -42,6 +44,278 @@ def verify_signature(secret: str, timestamp: int, body: str, signature: str,
     if abs(int(time.time()) - int(timestamp)) > max_skew:
         return False
     return hmac.compare_digest(sign_payload(secret, timestamp, body), signature or '')
+
+
+# ---------------------------------------------------------------------------
+# V2 防重放请求签名：绑定 HTTP 方法 + 路径 + 规范化 query + body 哈希 + 一次性 nonce。
+# 旧 V1 只签 ``timestamp.body``，GET/DELETE 的 query/path（如 device_id、人脸姓名、命令 id）
+# 不在签名内，抓到一个签名可在 300s 窗口内篡改参数或跨接口重放；因此 V2 默认强制，
+# 仅当显式配置 allow_legacy_signature=true 时才临时接受 V1（默认关闭，防降级）。
+# ---------------------------------------------------------------------------
+
+_NONCE_RE = re.compile(r'^[A-Za-z0-9_-]{8,128}$')
+_NONCE_DB_READY: set = set()
+_NONCE_DB_LOCK = threading.Lock()
+
+
+def canonical_request_target(url_or_path: str, path_decoded: bool = False) -> str:
+    """返回规范化 ``path?query``：路径百分号编码、query 按 (键,值) 排序并统一编码。
+
+    ``path_decoded=True`` 用于服务端传入已解码的 ``request.path``（直接 quote）；
+    ``False`` 用于客户端传入已编码的完整 URL（先 unquote 再 quote，二者结果字节级一致）。
+    """
+    raw = str(url_or_path or '').strip()
+    parts = urllib.parse.urlsplit(raw)
+    raw_path = parts.path or '/'
+    if not raw_path.startswith('/'):
+        raw_path = '/' + raw_path
+    decoded_path = raw_path if path_decoded else urllib.parse.unquote(raw_path)
+    path = urllib.parse.quote(decoded_path, safe='/')
+    if parts.query:
+        pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        pairs.sort(key=lambda kv: (kv[0], kv[1]))
+        encoded = urllib.parse.urlencode(pairs)
+        if encoded:
+            return f'{path}?{encoded}'
+    return path
+
+
+def _to_body_bytes(body: Any) -> bytes:
+    if body is None:
+        return b''
+    if isinstance(body, bytes):
+        return body
+    if isinstance(body, bytearray):
+        return bytes(body)
+    if isinstance(body, str):
+        return body.encode('utf-8')
+    return bytes(body)
+
+
+def build_v2_signature(secret: str, method: str, url_or_path: str,
+                       timestamp: Any, body: Any, *, path_decoded: bool = False) -> str:
+    """计算 V2 HMAC-SHA256（十六进制字符串）。"""
+    ts_str = str(int(float(timestamp)))
+    body_sha = hashlib.sha256(_to_body_bytes(body)).hexdigest()
+    target = canonical_request_target(url_or_path, path_decoded=path_decoded)
+    material = '\n'.join(('CAOS-SYNC-V2', str(method or 'GET').upper(),
+                          target, ts_str, body_sha))
+    return hmac.new(str(secret or '').encode('utf-8'),
+                    material.encode('utf-8'), hashlib.sha256).hexdigest()
+
+
+def sync_auth_headers(secret: str, method: str, url_or_path: str, body: Any = b'',
+                      *, style: str = 'sync', timestamp: Any = None,
+                      nonce: Optional[str] = None) -> Dict[str, str]:
+    """构造 V2 签名头；``style='sync'`` 用 X-Sync-*，``style='caos'`` 用 X-Caos-*。"""
+    ts = str(int(time.time())) if timestamp is None else str(int(float(timestamp)))
+    nonce = nonce or uuid.uuid4().hex
+    sig = build_v2_signature(secret, method, url_or_path, ts, body)
+    if style == 'caos':
+        return {
+            'X-Caos-Timestamp': ts,
+            'X-Caos-Signature': sig,
+            'X-Caos-Version': '2',
+            'X-Sync-Nonce': nonce,
+            'X-Caos-Nonce': nonce,
+        }
+    return {
+        'X-Sync-Timestamp': ts,
+        'X-Sync-Signature': sig,
+        'X-Sync-Version': '2',
+        'X-Sync-Nonce': nonce,
+    }
+
+
+def default_nonce_db_path() -> str:
+    explicit = os.environ.get('CAOS_NONCE_DB', '').strip()
+    if explicit:
+        return explicit
+    env_dir = os.environ.get('CAOS_DATA_DIR', '').strip()
+    if env_dir:
+        return os.path.join(env_dir, 'sync_nonces.db')
+    from biometrics.paths import data_dir
+    return os.path.join(str(data_dir()), 'sync_nonces.db')
+
+
+class NonceStore:
+    """基于 SQLite 的一次性 nonce 占用表：跨线程、跨进程、重启后窗口内均不可重放。"""
+
+    def __init__(self, db_path: Optional[str] = None) -> None:
+        self.db_path = db_path or default_nonce_db_path()
+
+    def _ensure(self) -> None:
+        parent = os.path.dirname(os.path.abspath(self.db_path)) or '.'
+        os.makedirs(parent, exist_ok=True)
+        if self.db_path in _NONCE_DB_READY:
+            return
+        with _NONCE_DB_LOCK:
+            if self.db_path in _NONCE_DB_READY:
+                return
+            conn = sqlite3.connect(self.db_path, timeout=10)
+            try:
+                conn.execute('PRAGMA journal_mode=WAL')
+                conn.execute(
+                    'CREATE TABLE IF NOT EXISTS sync_nonces ('
+                    ' nonce TEXT PRIMARY KEY, expires_at REAL NOT NULL)'
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            _NONCE_DB_READY.add(self.db_path)
+
+    def claim(self, nonce: str, ttl: float = 360.0) -> bool:
+        """原子占用一个 nonce；若该 nonce 在有效期内已使用过则返回 False。"""
+        nonce = str(nonce or '').strip()
+        if not _NONCE_RE.match(nonce):
+            return False
+        self._ensure()
+        now = time.time()
+        conn = sqlite3.connect(self.db_path, timeout=10)
+        try:
+            with conn:
+                conn.execute('DELETE FROM sync_nonces WHERE expires_at<?', (now,))
+                try:
+                    conn.execute(
+                        'INSERT INTO sync_nonces(nonce, expires_at) VALUES(?,?)',
+                        (nonce, now + max(60.0, float(ttl))),
+                    )
+                except sqlite3.IntegrityError:
+                    return False
+            return True
+        except sqlite3.Error:
+            # 数据库异常时 fail-closed（拒绝无法证明唯一性的请求），绝不静默放行重放
+            return False
+        finally:
+            conn.close()
+
+
+def allow_legacy_signature(config_manager: Any = None) -> bool:
+    """默认 False（只接受 V2）；显式设置环境变量或 ``[Sync] allow_legacy_signature`` 才临时兼容旧客户端。"""
+    env = os.environ.get('CAOS_SYNC_ALLOW_LEGACY', '').strip().lower()
+    if env in ('1', 'true', 'yes', 'on'):
+        return True
+    if env in ('0', 'false', 'no', 'off'):
+        return False
+    if config_manager is not None:
+        try:
+            raw = str((config_manager.get_section('Sync') or {}).get(
+                'allow_legacy_signature', '') or '').strip().lower()
+            if raw in ('1', 'true', 'yes', 'on'):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _candidate_secret_list(secret_or_list: Any) -> List[str]:
+    if isinstance(secret_or_list, (list, tuple, set)):
+        raw_items = list(secret_or_list)
+    else:
+        raw_items = [secret_or_list]
+    out: List[str] = []
+    for item in raw_items:
+        val = str(item or '').strip()
+        if val and val not in out:
+            out.append(val)
+    return out
+
+
+def verify_request_signature(secret_or_list: Any, method: str, url_or_path: str,
+                             body: Any, headers: Any, *,
+                             allow_legacy: bool = False,
+                             nonce_store: Optional[NonceStore] = None,
+                             max_skew: int = 300,
+                             path_decoded: bool = False) -> Tuple[bool, str]:
+    """统一校验 X-Sync-* 或 X-Caos-* 请求签名（默认强制 V2 + nonce 防重放）。
+
+    安全性细节：nonce 只有在 HMAC 与时间窗校验通过后才写入占用表，
+    外部伪造请求无法抢先烧掉合法客户端即将使用的 nonce。
+    """
+    if secret_or_list is None or (
+            isinstance(secret_or_list, str) and not secret_or_list.strip()):
+        return False, '服务端未配置同步密钥'
+    candidates = _candidate_secret_list(secret_or_list)
+    if not candidates:
+        return False, '服务端未配置同步密钥'
+
+    sync_sig = headers.get('X-Sync-Signature') or ''
+    caos_sig = headers.get('X-Caos-Signature') or ''
+    if sync_sig:
+        prefix = 'X-Sync'
+        signature = sync_sig
+    elif caos_sig:
+        prefix = 'X-Caos'
+        signature = caos_sig
+    else:
+        return False, '缺少签名头'
+
+    ts_raw = str(headers.get(f'{prefix}-Timestamp') or '').strip()
+    ver = str(headers.get(f'{prefix}-Version') or '').strip()
+    if prefix == 'X-Caos' and not ver:
+        ver = str(headers.get('X-Sync-Version') or '').strip()
+    nonce = str(headers.get('X-Sync-Nonce') or headers.get('X-Caos-Nonce') or '').strip()
+
+    try:
+        ts_val = float(ts_raw)
+    except (TypeError, ValueError):
+        return False, '时间戳格式非法'
+
+    is_v2 = (ver == '2') or bool(nonce) or (not ver and not allow_legacy)
+    if ver and ver != '2':
+        return False, f'不支持的签名版本: {ver}'
+
+    if is_v2:
+        if abs(time.time() - ts_val) > max_skew:
+            return False, '时间戳超出允许窗口'
+        if not _NONCE_RE.match(nonce):
+            return False, '缺少合法 nonce 或 nonce 格式非法'
+        matched_secret = None
+        for sec in candidates:
+            expected = build_v2_signature(sec, method, url_or_path, ts_raw, body,
+                                          path_decoded=path_decoded)
+            if hmac.compare_digest(expected, signature):
+                matched_secret = sec
+                break
+        if matched_secret is None:
+            return False, '签名不匹配（V2）'
+        ns = nonce_store or NonceStore()
+        if not ns.claim(nonce, ttl=max_skew + 60.0):
+            return False, '重放请求已拒绝（nonce 已被使用或不可用）'
+        return True, 'ok'
+
+    # legacy V1：默认不进入此处（allow_legacy=True 才放开）
+    if abs(time.time() - ts_val) > max_skew:
+        return False, '时间戳超出允许窗口'
+    body_bytes = _to_body_bytes(body)
+    legacy_payload = ts_raw.encode('utf-8') + b'.' + body_bytes
+    for sec in candidates:
+        expected = hmac.new(sec.encode('utf-8'), legacy_payload, hashlib.sha256).hexdigest()
+        if hmac.compare_digest(expected, signature):
+            return True, 'legacy-ok'
+    return False, '签名不匹配（legacy）'
+
+
+def verify_device_signature_headers(headers: Any, max_skew: int = 300) -> Tuple[bool, str]:
+    """校验请求上的 Ed25519 设备签名头（证明持有该 X-Device-UID 对应私钥）。"""
+    uid = str(headers.get('X-Device-UID') or '').strip()
+    pubkey = str(headers.get('X-Device-PubKey') or '').strip()
+    ts = str(headers.get('X-Device-Timestamp') or '').strip()
+    sig = str(headers.get('X-Device-Signature') or '').strip()
+    if not uid or not pubkey or not ts or not sig:
+        return False, '设备签名头不完整'
+    try:
+        if abs(time.time() - float(ts)) > max_skew:
+            return False, '设备签名时间戳过期'
+        import base64
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        raw_key = base64.b64decode(pubkey, validate=True)
+        public = Ed25519PublicKey.from_public_bytes(raw_key)
+        public.verify(base64.b64decode(sig, validate=True),
+                      f'{uid}.{ts}.'.encode('utf-8'))
+        return True, 'ok'
+    except Exception:
+        return False, '设备签名校验失败'
 
 
 @dataclass
@@ -207,12 +481,11 @@ class SyncClient:
         envelope = {'device_id': self.config.device_id, 'events': events,
                     'sent_at': time.time()}
         body = canonical_json(envelope)
-        timestamp = int(time.time())
         headers = {
             'Content-Type': 'application/json; charset=utf-8',
             'X-Caos-Device': self.config.device_id,
-            'X-Caos-Timestamp': str(timestamp),
-            'X-Caos-Signature': sign_payload(self.config.secret, timestamp, body),
+            **sync_auth_headers(self.config.secret, 'POST', self.config.endpoint,
+                                body.encode('utf-8'), style='caos'),
         }
         try:
             result = self.transport(self.config.endpoint, body, headers, self.config.timeout)

@@ -29,27 +29,39 @@ def sync_secret(config_manager) -> str:
 
 
 def sync_token(config_manager) -> str:
+    # 与 web_admin.app._expected_token('sync')、managers._sync_bearer 保持完全一致的优先级
     return (os.environ.get('CAOS_SYNC_TOKEN')
             or str((config_manager.get_section('Security') or {}).get('sync_token') or '')
+            or str((config_manager.get_section('Sync') or {}).get('token') or '')
             or str(config_manager.get_web_admin_config().get('token') or ''))
 
 
 def authorized(config_manager, request: Request) -> bool:
-    """HMAC 优先（配了 secret 就必须带签名），否则看 Bearer token。"""
-    secret = sync_secret(config_manager)
-    if secret:
-        ts = request.headers.get('X-Sync-Timestamp', '')
-        sig = request.headers.get('X-Sync-Signature', '')
-        if not ts or not sig:
-            return False
+    """HMAC V2 优先（绑定 method + path/query + body + nonce，配了 secret 就必须带 V2 签名），否则看 Bearer token。
+
+    仅当显式设置 ``CAOS_SYNC_ALLOW_LEGACY=1`` 或 ``[Sync] allow_legacy_signature=true`` 时才兼容旧 V1。
+    """
+    try:
+        from web_admin.device_guard import secret_candidates
+        secrets_list = secret_candidates(config_manager)
+    except Exception:
+        secrets_list = []
+    if not secrets_list:
+        single = sync_secret(config_manager)
+        if single:
+            secrets_list = [single]
+    if secrets_list:
+        from biometrics.sync import allow_legacy_signature, verify_request_signature
         try:
-            if abs(time.time() - float(ts)) > 300:
-                return False
-            payload = ts.encode('utf-8') + b'.' + request.get_data(cache=True)
-            expect = hmac.new(secret.encode('utf-8'), payload, hashlib.sha256).hexdigest()
-            return hmac.compare_digest(sig, expect)
-        except (TypeError, ValueError):
-            return False
+            allow_legacy = allow_legacy_signature(config_manager)
+        except Exception:
+            allow_legacy = allow_legacy_signature(None)
+        raw_q = request.query_string.decode('utf-8', errors='replace') if request.query_string else ''
+        target = request.path + (f'?{raw_q}' if raw_q else '')
+        ok, _reason = verify_request_signature(
+            secrets_list, request.method, target, request.get_data(cache=True),
+            request.headers, allow_legacy=allow_legacy, path_decoded=True)
+        return bool(ok)
     token = sync_token(config_manager)
     if not token:
         return False

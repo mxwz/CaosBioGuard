@@ -711,3 +711,59 @@ def test_probe_all_and_bundle_default_non_invasive_camera(monkeypatch):
     b_open = hw.edge_hardware_capability_bundle(include_camera_open_probe=True)
     assert spy_calls == [None, None]
     assert b_open['hardware']['camera']['ok'] is True
+
+
+def test_record_microphone_no_hardware_never_falls_for_pipewire_silence(monkeypatch):
+    """无物理麦克风但 PipeWire/ALSA default 有静音源时，禁止把全零 WAV 当录音返回。"""
+    import types
+    import biometrics.hardware as hw
+
+    monkeypatch.setitem(sys.modules, 'sounddevice', None)
+    monkeypatch.setattr(hw.shutil, 'which', lambda name: '/usr/bin/arecord' if name == 'arecord' else None)
+    calls = []
+
+    def fake_run(args, **kw):
+        calls.append(list(args))
+        if list(args[:2]) == ['arecord', '-l']:
+            return types.SimpleNamespace(returncode=0, stdout='**** List of CAPTURE Hardware Devices ****\n', stderr='')
+        with open(args[-1], 'wb') as fh:
+            fh.write(b'RIFF' + b'\x00' * 2048)
+        return types.SimpleNamespace(returncode=0, stdout='', stderr='')
+
+    monkeypatch.setattr(hw.subprocess, 'run', fake_run)
+    assert hw.record_microphone(seconds=1.0) is None
+    assert any(c[:2] == ['arecord', '-l'] for c in calls)
+    assert not any('-d' in c for c in calls)
+
+
+def test_record_microphone_arecord_checks_returncode_and_writes_valid_wav(monkeypatch):
+    import types
+    import wave
+    import biometrics.hardware as hw
+
+    monkeypatch.setitem(sys.modules, 'sounddevice', None)
+    monkeypatch.setattr(hw.shutil, 'which', lambda name: '/usr/bin/arecord' if name == 'arecord' else None)
+
+    def make_run(rc):
+        def fake_run(args, **kw):
+            if list(args[:2]) == ['arecord', '-l']:
+                return types.SimpleNamespace(
+                    returncode=0, stdout='card 1: Device [USB Microphone], device 0: USB Audio [USB Audio]\n', stderr='')
+            if rc == 0:
+                with wave.open(args[-1], 'wb') as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(16000)
+                    wf.writeframes(b'\x01\x02' * 16000)
+            else:
+                with open(args[-1], 'wb') as fh:
+                    fh.write(b'RIFF' + b'\x00' * 100)
+            return types.SimpleNamespace(returncode=rc, stdout='', stderr='Device or resource busy')
+        return fake_run
+
+    monkeypatch.setattr(hw.subprocess, 'run', make_run(0))
+    ok = hw.record_microphone(seconds=1.0)
+    assert ok and ok[:4] == b'RIFF' and len(ok) > 16000
+
+    monkeypatch.setattr(hw.subprocess, 'run', make_run(1))
+    assert hw.record_microphone(seconds=1.0) is None

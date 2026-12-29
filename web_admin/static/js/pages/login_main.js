@@ -355,13 +355,6 @@
                 sub: '保持正脸、摘下口罩，光线均匀时识别最快。',
                 steps: ['开启摄像头', '正对取景框', '点击识别']
             },
-            voiceprint: {
-                icon: 'fa-wave-square',
-                eyebrow: '声纹核验',
-                title: '朗读一句口令<br><em>声纹即钥匙</em>',
-                sub: '按提示朗读五个数字，系统会在 8 秒内完成声纹特征比对。',
-                steps: ['开始录音', '朗读口令', '自动提交']
-            },
             signature: {
                 icon: 'fa-signature',
                 eyebrow: '签名核验',
@@ -403,27 +396,23 @@
         }
 
         var currentMode = null;
-        var hardware = { face: null, voiceprint: null, signature: null };
+        var hardware = { face: null, signature: null };
         var readyCount = 0;
 
         function probeHardware() {
             var found = {
                 face: false,
-                voiceprint: false,
                 signature: true
             };
             if (!navigator.mediaDevices) return Promise.resolve(found);
             if (!navigator.mediaDevices.enumerateDevices) {
                 found.face = !!navigator.mediaDevices.getUserMedia;
-                found.voiceprint = !!(window.AudioContext || window.webkitAudioContext);
                 return Promise.resolve(found);
             }
             return navigator.mediaDevices.enumerateDevices().then(function (devices) {
                 found.face = !!navigator.mediaDevices.getUserMedia && devices.some(function (d) {
                     return d.kind === 'videoinput';
                 });
-                found.voiceprint = devices.some(function (d) { return d.kind === 'audioinput'; })
-                    && !!(window.AudioContext || window.webkitAudioContext);
                 return found;
             }).catch(function () { return found; });
         }
@@ -465,11 +454,11 @@
                         return b.dataset.enrolled === '1';
                     });
                     if (!window.isSecureContext && anyEnrolled) {
-                        setStatus(bioHint, '当前以 HTTP 访问，浏览器不允许调用摄像头 / 麦克风；改用 HTTPS 或本机 localhost 后即可用。');
+                        setStatus(bioHint, '当前以 HTTP 访问，浏览器不允许调用摄像头；改用 HTTPS 或本机 localhost 后即可用。');
                     } else if (!anyEnrolled) {
-                        setStatus(bioHint, '尚未录入生物特征，可先在「生物特征」页注册后启用。');
+                        setStatus(bioHint, '尚未录入可登录的生物特征（人脸/签名），可先在「生物特征」页注册后启用。');
                     } else if (anyEnrolled) {
-                        setStatus(bioHint, '本机缺少所需硬件（摄像头 / 麦克风），可改用密码或签名登录。');
+                        setStatus(bioHint, '本机未检测到摄像头，可改用密码或签名登录。');
                     }
                 }
             }
@@ -528,9 +517,8 @@
             probeHardware().then(function (hw) {
                 hardware = hw;
                 paintModes();
-                // ?mode=face / voiceprint / signature 深链，落到对应子模态
+                // ?mode=face / signature 深链，落到对应子模态
                 var wanted = new URLSearchParams(location.search).get('mode');
-                if (wanted === 'voice') wanted = 'voiceprint';
                 var target = wanted && modeButtons.filter(function (b) {
                     return b.getAttribute('data-mode') === wanted;
                 })[0];

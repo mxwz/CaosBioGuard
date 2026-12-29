@@ -187,30 +187,39 @@ class CloudSyncClient:
             body = bytes(body)
         secret = self.secret() if secret_override is None else secret_override
         if secret:
-            timestamp = str(time.time())
-            signature = hmac.new(
-                secret.encode('utf-8'),
-                timestamp.encode('utf-8') + b'.' + body,
-                hashlib.sha256,
-            ).hexdigest()
-            prepared.headers['X-Sync-Timestamp'] = timestamp
-            prepared.headers['X-Sync-Signature'] = signature
+            from biometrics.sync import sync_auth_headers
+            for k, v in sync_auth_headers(secret, method, prepared.url, body,
+                                          style='sync').items():
+                prepared.headers[k] = v
 
         # 设备身份签名：UID + 公钥 + 机器指纹 + 私钥签名，四者一起证明“同一台设备”。
-        identity = self.identity()
-        uid = self.uid()
-        device_timestamp = str(time.time())
-        device_signature = identity.sign_b64(
-            f'{uid}.{device_timestamp}.'.encode('utf-8'))
-        prepared.headers['X-Device-UID'] = uid
-        prepared.headers['X-Device-PubKey'] = identity.public_key_b64()
-        prepared.headers['X-Device-Hardware'] = identity.hardware_fingerprint()
-        board_hash = identity.board_serial_hash()
-        if board_hash:
-            prepared.headers['X-Device-Board'] = board_hash
-        prepared.headers['X-Device-Timestamp'] = device_timestamp
-        prepared.headers['X-Device-Signature'] = device_signature
+        for k, v in self.device_auth_headers().items():
+            prepared.headers[k] = v
         return requests.Session().send(prepared, timeout=timeout)
+
+    def device_auth_headers(self) -> dict:
+        """生成当前设备的 Ed25519 身份签名头（供命令拉取/确认等请求复用）。
+
+        静态部分（uid、公钥、机器/主板指纹）每次客户端实例只算一次，避免轮询时每 10s 调用 wmic 等子进程。
+        """
+        static = getattr(self, '_dev_static_headers', None)
+        if static is None:
+            identity = self.identity()
+            static = {
+                'X-Device-UID': self.uid(),
+                'X-Device-PubKey': identity.public_key_b64(),
+                'X-Device-Hardware': identity.hardware_fingerprint(),
+            }
+            board_hash = identity.board_serial_hash()
+            if board_hash:
+                static['X-Device-Board'] = board_hash
+            self._dev_static_headers = static
+        headers = dict(static)
+        device_timestamp = str(time.time())
+        headers['X-Device-Timestamp'] = device_timestamp
+        headers['X-Device-Signature'] = self.identity().sign_b64(
+            f"{headers['X-Device-UID']}.{device_timestamp}.".encode('utf-8'))
+        return headers
 
     def probe(self, parts: Optional[EndpointParts] = None,
               timeout: int = 6, enabled: Optional[bool] = None,

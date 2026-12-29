@@ -8,7 +8,7 @@ import unittest
 
 from flask import Flask
 
-from biometrics.sync import canonical_json, sign_payload
+from biometrics.sync import canonical_json, sync_auth_headers
 from biometrics.sync_server import SyncInbox, init_sync_receiver
 
 
@@ -26,7 +26,17 @@ class FakeConfig:
 
 class SyncReceiverTest(unittest.TestCase):
     def setUp(self):
+        from unittest.mock import patch
         self.tmp = tempfile.mkdtemp()
+        self._env_patcher = patch.dict(os.environ, {
+            'CAOS_CLOUD_DEVICES_FILE': os.path.join(self.tmp, 'cloud_devices.json'),
+            'CAOS_NONCE_DB': os.path.join(self.tmp, 'nonces.db'),
+            'CAOS_SYNC_HMAC_SECRET': '',
+            'CAOS_HMAC_SECRET': '',
+            'CAOS_SYNC_SECRET': '',
+            'CAOS_SYNC_ALLOW_LEGACY': '0',
+        }, clear=False)
+        self._env_patcher.start()
         self.cfg = FakeConfig({'secret': 's3cret', 'endpoint': 'http://127.0.0.1:6100/api/sync/events',
                                'device_id': 'edge-1'})
         self.app = Flask(__name__)
@@ -36,25 +46,35 @@ class SyncReceiverTest(unittest.TestCase):
 
     def tearDown(self):
         import shutil
+        self._env_patcher.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _post(self, events, secret='s3cret', ts=None):
+    def _post(self, events, secret='s3cret', ts=None, nonce=None):
         envelope = {'device_id': 'edge-1', 'events': events, 'sent_at': time.time()}
         body = canonical_json(envelope)
         ts = int(ts if ts is not None else time.time())
         headers = {'Content-Type': 'application/json',
                    'X-Caos-Device': 'edge-1',
-                   'X-Caos-Timestamp': str(ts),
-                   'X-Caos-Signature': sign_payload(secret, ts, body)}
+                   **sync_auth_headers(secret, 'POST', '/api/sync/events',
+                                       body.encode('utf-8'), style='caos',
+                                       timestamp=ts, nonce=nonce)}
         return self.client.post('/api/sync/events', data=body.encode('utf-8'), headers=headers)
 
+    def _login_admin(self):
+        with self.client.session_transaction() as sess:
+            sess['user'] = 'admin'
+            sess['logged_in'] = True
+
     def test_accept_then_duplicate(self):
+        from unittest.mock import patch
         events = [{'idempotency_key': 'k1', 'type': 'access',
                    'payload': {'subject': '张三', 'passed': True}, 'created_at': 1.0}]
-        first = self._post(events)
+        with patch.dict(os.environ, {'CAOS_NONCE_DB': os.path.join(self.tmp, 'nonces.db')}):
+            first = self._post(events)
+            second = self._post(events)  # 新 nonce 重发同一业务事件 → 业务幂等去重
         self.assertEqual(first.status_code, 200)
         self.assertEqual(first.get_json()['accepted'], ['k1'])
-        second = self._post(events)
+        self.assertEqual(second.status_code, 200)
         self.assertEqual(second.get_json()['duplicates'], ['k1'])
         self.assertEqual(self.inbox.stats()['total'], 1)
 
@@ -68,20 +88,35 @@ class SyncReceiverTest(unittest.TestCase):
                           ts=time.time() - 3600)
         self.assertEqual(resp.status_code, 401)
 
+    def test_reject_replayed_nonce(self):
+        from unittest.mock import patch
+        ev = [{'idempotency_key': 'nonce-replay-k1', 'type': 'access', 'payload': {}}]
+        with patch.dict(os.environ, {'CAOS_NONCE_DB': os.path.join(self.tmp, 'nonces.db')}):
+            first = self._post(ev, nonce='fixed_test_nonce_0001')
+            second = self._post(ev, nonce='fixed_test_nonce_0001')
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 401)
+
     def test_missing_secret_returns_503(self):
+        from unittest.mock import patch
         self.cfg.section['secret'] = ''
-        resp = self._post([{'idempotency_key': 'k4', 'type': 'access', 'payload': {}}], secret='')
+        with patch.dict(os.environ, {'CAOS_SYNC_HMAC_SECRET': '', 'CAOS_HMAC_SECRET': '',
+                                     'CAOS_SYNC_SECRET': ''}):
+            resp = self._post([{'idempotency_key': 'k4', 'type': 'access', 'payload': {}}], secret='')
         self.assertEqual(resp.status_code, 503)
 
     def test_settings_roundtrip_and_generate_secret(self):
+        self._login_admin()
         resp = self.client.post('/api/sync/settings', json={'endpoint': 'http://127.0.0.1:6100/api/sync/events',
                                                             'generate_secret': True})
+        self.assertEqual(resp.status_code, 200)
         data = resp.get_json()
         self.assertTrue(data['has_secret'])
         self.assertEqual(data['endpoint'], 'http://127.0.0.1:6100/api/sync/events')
         self.assertTrue(self.cfg.section['secret'])
 
     def test_settings_defaults_to_localhost_6100(self):
+        self._login_admin()
         self.cfg.section['endpoint'] = ''
         data = self.client.get('/api/sync/settings').get_json()
         self.assertEqual(data['host'], 'localhost')
@@ -90,22 +125,51 @@ class SyncReceiverTest(unittest.TestCase):
         self.assertEqual(data['endpoint'], 'http://localhost:6100/api/sync/events')
 
     def test_settings_host_port_roundtrip(self):
+        self._login_admin()
         resp = self.client.post('/api/sync/settings', json={
             'scheme': 'https', 'host': 'cloud.example.com', 'port': 443,
             'device_id': 'edge-2',
         })
+        self.assertEqual(resp.status_code, 200)
         data = resp.get_json()
         self.assertEqual(data['endpoint'], 'https://cloud.example.com:443/api/sync/events')
         self.assertEqual(data['host'], 'cloud.example.com')
         self.assertEqual(data['port'], 443)
         self.assertEqual(self.cfg.section['device_id'], 'edge-2')
 
+    def test_settings_and_resolve_reject_non_admin_staff(self):
+        # 普通员工（非管理员角色）：读 settings、改 settings、列冲突、裁决冲突一律拒绝
+        with self.client.session_transaction() as sess:
+            sess['user'] = '普通员工张三'
+            sess['logged_in'] = True
+        self.assertEqual(self.client.get('/api/sync/settings').status_code, 403)
+        self.assertEqual(self.client.post('/api/sync/settings',
+                                          json={'endpoint': 'http://evil:6100/api/sync/events'}).status_code, 403)
+        self.assertEqual(self.client.get('/api/sync/conflicts').status_code, 403)
+        self.assertEqual(self.client.post('/api/sync/conflicts/1/resolve',
+                                          json={'resolution': 'keep_local'}).status_code, 403)
+        # 匿名一律 401
+        with self.client.session_transaction() as sess:
+            sess.clear()
+        self.assertEqual(self.client.get('/api/sync/settings').status_code, 401)
+        self.assertEqual(self.client.post('/api/sync/settings', json={}).status_code, 401)
+
+    def test_ack_enforces_device_ownership(self):
+        # 命令发给 edge-1；用 edge-2 归属确认不得关闭命令，也不得把关联冲突标 resolved
+        cid = self.inbox.record_conflict('张三\x00edge-1', 'both_modified', {}, {},
+                                         device_id='edge-1')
+        cmd_id = self.inbox.enqueue_command('edge-1', 'face_conflict_resolve', {'conflict_id': cid})
+        self.assertFalse(self.inbox.ack_command(cmd_id, True, 'ok', device_id=['edge-2']))
+        self.assertEqual(self.inbox.get_conflict(cid)['status'], 'pending')
+        self.assertTrue(self.inbox.ack_command(cmd_id, True, 'ok', device_id=['edge-1']))
+        self.assertEqual(self.inbox.get_conflict(cid)['status'], 'resolved')
+
     def _post_conflict(self, payload, secret='s3cret', ts=None):
         body = canonical_json(payload)
         ts = int(ts if ts is not None else time.time())
         headers = {'Content-Type': 'application/json',
-                   'X-Caos-Timestamp': str(ts),
-                   'X-Caos-Signature': sign_payload(secret, ts, body)}
+                   **sync_auth_headers(secret, 'POST', '/api/sync/conflicts',
+                                       body.encode('utf-8'), style='caos', timestamp=ts)}
         return self.client.post('/api/sync/conflicts', data=body.encode('utf-8'), headers=headers)
 
     def test_conflict_record_is_deduped(self):

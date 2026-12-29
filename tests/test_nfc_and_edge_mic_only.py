@@ -285,10 +285,18 @@ def test_mfa_policy_enrolled_and_nfc_factor_combinations(env):
     assert ps.effective('未绑卡用户')['factors'] == ['nfc', 'face']
 
     assert _bind(store, env['cap_repo'], '张三', UID_A, '门禁卡A')['ok']
-    saved = ps.save('张三', ['nfc'], rule='all', enforce_enrolled=True)
-    assert saved['factors'] == ['nfc']
+    # 安全铁律：NFC 只能作辅助因子，禁止单 NFC 或 any+NFC 持久化策略
     with pytest.raises(ValueError):
-        ps.save('张三', ['nfc', 'signature'], rule='all', enforce_enrolled=True)
+        ps.save('张三', ['nfc'], rule='all', enforce_enrolled=True)
+    with pytest.raises(ValueError):
+        ps.save('张三', ['nfc'], rule='any', enforce_enrolled=False)
+    with pytest.raises(ValueError):
+        ps.save('张三', ['nfc', 'signature'], rule='any', enforce_enrolled=False)
+    with pytest.raises(ValueError):
+        # 未录签名，enforce_enrolled=False 时 NFC 规则本身也须合法（all + NFC + 签名合法）
+        ps.save('张三', ['nfc', 'signature'], rule='any', enforce_enrolled=False, enforce_live_drivers=False)
+    saved_pair = ps.save('张三', ['nfc', 'face'], rule='all', enforce_enrolled=False)
+    assert saved_pair['factors'] == ['nfc', 'face']
 
     pol_all = {'factors': ['nfc', 'signature'], 'rule': 'all', 'enabled': True}
     # 第一步只刷 NFC 卡：nfc pass，signature missing，整体未完成
@@ -302,12 +310,16 @@ def test_mfa_policy_enrolled_and_nfc_factor_combinations(env):
     out2 = mfa_mod.evaluate_factors(None, store, '张三', {}, policy=pol_all, pre_results=pre_all)
     assert out2['passed'] is True and out2['done'] is True
 
-    # any 规则：刷对卡即过，刷错卡且其它未过则不过
+    # any + NFC 非联调策略：即使刷对本人卡也必须 fail-closed 拒绝
     pol_any = {'factors': ['nfc', 'signature'], 'rule': 'any', 'enabled': True}
     any_ok = mfa_mod.evaluate_factors(None, store, '张三', {'nfc': {'uid': UID_A}}, policy=pol_any)
     any_bad = mfa_mod.evaluate_factors(None, store, '张三', {'nfc': {'uid': UID_B}}, policy=pol_any)
-    assert any_ok['passed'] is True
+    assert any_ok['passed'] is False and any_ok['done'] is True
     assert any_bad['passed'] is False
+    # 单 NFC 策略同样非联调一律拒绝
+    pol_solo = {'factors': ['nfc'], 'rule': 'all', 'enabled': True}
+    solo = mfa_mod.evaluate_factors(None, store, '张三', {'nfc': {'uid': UID_A}}, policy=pol_solo)
+    assert solo['passed'] is False and solo['done'] is True
 
 
 def test_sample_parser_never_opens_local_path(env):
@@ -741,12 +753,22 @@ def test_mfa_session_dialog_nfc_swipe_auto_verify_and_latch(qapp, env, monkeypat
         host.deleteLater()
         _flush_qt_deletes(qapp)
 
-    # any 规则纯 NFC 单因子：模拟外接读卡器后台感应回调直接触发核验通过（注意卡归属唯一，用未占用的卡号）
+    # 纯 NFC 单因子策略已被安全策略禁止保存
+    with pytest.raises(ValueError):
+        ps.save('纯刷卡王五', ['nfc'], rule='any', enforce_enrolled=True)
+    with pytest.raises(ValueError):
+        ps.save('纯刷卡王五', ['nfc'], rule='all', enforce_enrolled=True)
+
+    # 外接读卡器后台感应回调在合法 all 组合（face 已锁存 + nfc）下自动完成核验
     UID_W = '04CAFE2026'
-    assert _bind(store, cap_repo, '纯刷卡王五', UID_W, '王五卡')['ok']
-    ps.save('纯刷卡王五', ['nfc'], rule='any', enforce_enrolled=True)
+    assert _bind(store, cap_repo, '刷卡王五2', UID_W, '王五卡')['ok']
+    ps.save('刷卡王五2', ['nfc', 'face'], rule='all', enforce_enrolled=False)
     host3 = QWidget()
-    dlg3 = mw.MfaSessionDialog(host3, '纯刷卡王五', env['service'], store, env['cm'], timeout_sec=30.0)
+    dlg3 = mw.MfaSessionDialog(
+        host3, '刷卡王五2', env['service'], store, env['cm'],
+        pre_results={'face': {'factor': 'face', 'label': '人脸', 'state': 'pass',
+                              'passed': True, 'score': 0.98, 'reason': '人脸已通过'}},
+        timeout_sec=30.0)
     try:
         dlg3.show()
         qapp.processEvents()

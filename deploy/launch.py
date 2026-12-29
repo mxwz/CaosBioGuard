@@ -102,11 +102,27 @@ def _ensure_dirs() -> None:
         (ROOT / rel).mkdir(parents=True, exist_ok=True)
 
 
-def start_web_admin(port: int) -> subprocess.Popen | None:
+_EFFECTIVE_SERVICES = ''
+
+
+def _node_services_label() -> str:
+    config = _read_config()
+    raw_services = _value(config, 'Deployment', 'services', '').strip()
+    if raw_services:
+        services = {s.strip().lower() for s in raw_services.split(',') if s.strip()}
+    else:
+        services = {'cloud', 'edge'}
+    return ','.join(sorted(s for s in services if s in ('cloud', 'edge')))
+
+
+def start_web_admin(port: int, effective_services: str = '') -> subprocess.Popen | None:
     """后台已在跑就不重复拉；返回子进程句柄，用于退出时回收。"""
     if _port_open(port):
         print(f'[launch] Web 后台已在 {port} 端口运行，跳过启动')
         return None
+    global _EFFECTIVE_SERVICES
+    services_label = (effective_services or _EFFECTIVE_SERVICES or _node_services_label()).strip()
+    _EFFECTIVE_SERVICES = services_label
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log = open(LOG_DIR / 'web_admin.log', 'a', encoding='utf-8', buffering=1)
     env = dict(os.environ)
@@ -118,8 +134,14 @@ def start_web_admin(port: int) -> subprocess.Popen | None:
     env['FLASK_ENV'] = 'development' if debug_mode else 'production'
     env['FLASK_PORT'] = str(port)
     env['PYTHONUNBUFFERED'] = '1'
-    from config_paths import cloud_config_path
+    from config_paths import cloud_config_path, edge_config_path
     env['CAOS_CONFIG_PATH'] = str(cloud_config_path())
+    # 明确告知 Web 子进程本机实际角色与 edge.ini 位置（否则纯边缘 Web 会把 cloud.ini 默认角色当成云端）
+    if services_label:
+        env['CAOS_NODE_SERVICES'] = services_label
+    env['CAOS_RUNTIME_SPLIT_INI'] = '1'
+    if edge_config_path().exists():
+        env['CAOS_EDGE_CONFIG'] = str(edge_config_path())
     proc = subprocess.Popen([sys.executable, '-m', 'web_admin.app'], cwd=str(ROOT),
                             env=env, stdout=log, stderr=subprocess.STDOUT,
                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -313,6 +335,13 @@ def main() -> int:
         return 2
     if not has_edge:
         kind = 'web'
+    eff_services = set()
+    if has_cloud:
+        eff_services.add('cloud')
+    if has_edge:
+        eff_services.add('edge')
+    os.environ['CAOS_NODE_SERVICES'] = ','.join(sorted(eff_services))
+    os.environ['CAOS_RUNTIME_SPLIT_INI'] = '1'
     try:
         port = int(_value(_read_cloud_config(), 'WebAdmin', 'port', '6100'))
     except ValueError:
@@ -332,7 +361,8 @@ def main() -> int:
 
     # 云端服务需要后台；边缘服务需要本地后台（除非明确 --no-web）。
     need_web = has_cloud or (has_edge and not args.no_web)
-    web_proc = start_web_admin(port) if need_web else None
+    os.environ['CAOS_NODE_SERVICES'] = ','.join(sorted(eff_services))
+    web_proc = start_web_admin(port, ','.join(sorted(eff_services))) if need_web else None
     if has_edge and web_proc is not None:
         _ensure_edge_sync_token()
     holder = {'proc': web_proc}

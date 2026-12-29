@@ -49,10 +49,10 @@ FACTOR_DEFS: List[Dict[str, Any]] = [
      'hint': '鼠标、触摸板或触屏手写签名笔迹核验，无需专用硬件'},
     {'key': 'nfc', 'modality': 'nfc', 'label': 'NFC 门禁卡',
      'kind': 'nfc', 'group': 'credential',
-     'hint': 'NFC/IC 门禁卡刷卡核验（免驱键盘读卡器或 PC/SC/PN532 读卡器，支持一人多卡）；普通卡号可被复制，建议与其他因子组成 all 多因子'},
+     'hint': 'NFC/IC 门禁卡刷卡核验（仅作辅助因子：须与人脸/签名/声纹数字口令组成全部通过 all，禁止单独放行或用于 any）'},
     {'key': 'voiceprint', 'modality': 'voiceprint', 'label': '声纹·自由朗读',
      'kind': 'audio', 'group': 'builtin', 'challenge': False,
-     'hint': '朗读任意内容比对说话人声纹（无口令内容限制，安静室内或后台使用）'},
+     'hint': '已禁止用于认证（不可作为核验/登录因子）；录入声纹模板仅作为「声纹·数字口令挑战」的说话人底库'},
     {'key': 'fingerprint', 'modality': 'fingerprint', 'label': '指纹',
      'kind': 'image', 'group': 'vendor', 'hint': '需指纹采集仪（外接模组可用时开启）'},
     {'key': 'palmprint', 'modality': 'palmprint', 'label': '掌纹',
@@ -233,13 +233,25 @@ class PolicyStore:
         if not clean:
             errors.append('至少选择一个认证因子（如仅人脸可删除策略恢复默认）')
         if enforce_live_drivers:
-            unwired = [f for f in clean if FACTOR_MAP[f]['modality'] in UNWIRED_VENDOR_MODALITIES]
+            unwired = [f for f in clean if f in FACTOR_MAP and FACTOR_MAP[f]['modality'] in UNWIRED_VENDOR_MODALITIES]
             if unwired:
                 names = '、'.join(f'{FACTOR_MAP[f]["label"]}({f})' for f in unwired)
                 errors.append(
                     f'{names} 尚未接入边缘端实时核验采集驱动与现场核验控件，启用后现场无法完成该因子核验'
                     '（「全部通过」规则会锁死门禁）；当前仅支持导入采集器文件做模板联调，暂不开放为门禁策略因子'
                 )
+        # 安全铁律（不受 enforce_live_drivers 影响，任何环境一律强制）：
+        # 1) 禁止自由朗读声纹作为认证因子（无口令内容校验，录音可重放/模仿）；
+        # 2) NFC 卡号可被复制卡/手机模拟，只能作辅助因子，不能单独放行或放进 any 规则。
+        if 'voiceprint' in clean:
+            errors.append(
+                '安全策略禁止「声纹·自由朗读」用于认证，请改用「声纹·数字口令挑战」(voice_challenge)；'
+                '声纹模板仍可录入用于数字口令的说话人比对'
+            )
+        if set(clean) == {'nfc'}:
+            errors.append('NFC 仅作辅助因子，不能作为唯一认证因子（请与人脸、签名或声纹数字口令组成全部通过 all）')
+        if rule == 'any' and 'nfc' in clean:
+            errors.append('NFC 卡号可被复制，不允许用于「任一通过 (any)」规则（请改用「全部通过 (all)」搭配生物特征因子）')
         if 'voice_challenge' in clean and 'voiceprint' in clean:
             errors.append('「声纹·数字口令挑战」与「声纹·自由朗读」共用声纹特征，不能同时勾选，请二选一')
         if check_enrolled_for:
@@ -385,6 +397,13 @@ def factor_catalog(store: Any, subject: Optional[str] = None, *,
             )
         item = dict(fdef)
         nfc_cards = nfc_mod.list_nfc_cards(store, subject) if (subject and k == 'nfc') else []
+        policy_selectable = True
+        policy_block_note = ''
+        if k == 'voiceprint':
+            policy_selectable = False
+            policy_block_note = '（已禁止作为认证因子，仅可录入声纹模板供数字口令比对）'
+        elif k == 'nfc':
+            policy_block_note = '（仅作辅助因子：须与人脸/签名/声纹数字口令组成全部通过 all）'
         item.update({
             'enrolled': enrolled_cache[k]['enrolled'],
             'legacy_voice_only': legacy_voice if fdef['modality'] == 'voiceprint' else False,
@@ -394,8 +413,9 @@ def factor_catalog(store: Any, subject: Optional[str] = None, *,
             'live_verify_supported': bool(live_ver_supported),
             'hardware_detail': hw_reason,
             'selectable': bool(selectable),
+            'policy_selectable': bool(policy_selectable),
             'enrollable_here': bool(enrollable_local),
-            'note': note,
+            'note': (note + policy_block_note) if policy_block_note and policy_block_note not in note else note,
             'mic_probe': mic if fdef['modality'] == 'voiceprint' else None,
             'nfc_reader': nfc_hw if k == 'nfc' else None,
             'nfc_cards': nfc_cards,
@@ -502,6 +522,29 @@ def evaluate_factors(
     if not required:
         return {'subject': subject, 'configured': False, 'passed': False, 'done': False,
                 'missing': [], 'results': {}, 'reason': '策略中没有受支持的认证因子，走默认人脸核验'}
+
+    # 运行时纵深防御（防数据库被手工塞入脏策略、防旧会话残留因子、防联调接口误放行自由朗读）：
+    # 1) 自由朗读声纹 voiceprint 一律拒绝（包括 pre_results 里残留的已通过结果）；
+    # 2) 非联调策略下，NFC 单因子或 any 含 NFC 一律 fail-closed。
+    #    注：pol['override']=True 只由 Web 超管测试台 override_policy 分支内部打上（持久化策略表无此列），
+    #    供超管单卡硬件联调用；该联调接口不签发会话、不开门禁锁。
+    blocked_reason = ''
+    if 'voiceprint' in required:
+        blocked_reason = '安全策略已禁用「声纹·自由朗读」认证：认证必须朗读数字口令（voice_challenge）'
+    elif not bool(pol.get('override')) and (set(required) == {'nfc'} or (rule == 'any' and 'nfc' in required)):
+        blocked_reason = '安全策略拦截：NFC 仅作辅助因子，须与生物特征/声纹数字口令组成「全部通过 (all)」，禁止单独放行或用于任一通过规则'
+    if blocked_reason:
+        blocked_results = {
+            f: {'factor': f, 'label': FACTOR_MAP[f]['label'], 'state': 'fail',
+                'passed': False, 'score': 0.0, 'reason': blocked_reason}
+            for f in required
+        }
+        return {
+            'subject': subject, 'configured': True, 'rule': rule, 'factors': required,
+            'passed': False, 'done': True, 'missing': [],
+            'results': blocked_results, 'reason': blocked_reason,
+            'challenge_digits': None,
+        }
     vset = voice_settings(config_manager)
     sig_th = float(signature_threshold) if signature_threshold is not None else float(
         signature_calibration_settings(config_manager)['threshold'])

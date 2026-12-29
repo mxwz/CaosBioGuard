@@ -315,36 +315,36 @@ def test_policy_validation_and_legacy_default(env):
 
 
 def test_signature_plus_voice_all_and_any_rules(env):
+    """声纹模板可正常录入供数字口令使用，但自由朗读 voiceprint 严禁作为认证因子（all/any/脏库均拒绝）。"""
+    import json as _json
     _enroll_sig(env, '李四', seed=1)
     _enroll_voice(env, '李四', speaker=2)
     ps = PolicyStore(env['store'])
     a_ok, _ = synthetic.signature_strokes(1)
-    a_bad, _ = synthetic.signature_strokes(9)
-    v_ok = _voice_sample(22, speaker=2)
-    v_bad = _voice_sample(33, speaker=7)
 
-    # rule=all：两者都对才过
-    ps.save('李四', ['signature', 'voiceprint'], rule='all')
-    r_good = evaluate_factors(env['service'], env['store'], '李四', {
-        'signature': BioSample.strokes(a_ok), 'voiceprint': v_ok,
-    }, config_manager=env['cm'])
-    assert r_good['passed'] is True and r_good['done'] is True, r_good
-    r_bad_voice = evaluate_factors(env['service'], env['store'], '李四', {
-        'signature': BioSample.strokes(a_ok), 'voiceprint': v_bad,
-    }, config_manager=env['cm'])
-    assert r_bad_voice['passed'] is False
-    # 分步核验：只交了签名 -> missing 包含 voiceprint
-    r_step = evaluate_factors(env['service'], env['store'], '李四', {
+    # 持久化保存一律拒绝自由朗读声纹（不受 enforce_enrolled / enforce_live_drivers 影响）
+    for rule in ('all', 'any'):
+        with pytest.raises(ValueError):
+            ps.save('李四', ['signature', 'voiceprint'], rule=rule)
+        with pytest.raises(ValueError):
+            ps.save('李四', ['voiceprint'], rule=rule, enforce_enrolled=False, enforce_live_drivers=False)
+
+    # 模拟数据库被手工塞入旧版自由朗读策略：评估层也 fail-closed，连 pre_results 已通过也不放行
+    dirty_pol = {'subject': '李四', 'configured': True, 'enabled': True,
+                 'rule': 'all', 'factors': ['signature', 'voiceprint']}
+    r_dirty = evaluate_factors(env['service'], env['store'], '李四', {
         'signature': BioSample.strokes(a_ok),
-    }, config_manager=env['cm'])
-    assert r_step['passed'] is False and r_step['missing'] == ['voiceprint']
+    }, policy=dirty_pol, config_manager=env['cm'],
+        pre_results={
+            'signature': {'factor': 'signature', 'passed': True, 'score': 0.95},
+            'voiceprint': {'factor': 'voiceprint', 'passed': True, 'score': 0.99},
+        })
+    assert r_dirty['passed'] is False and r_dirty['done'] is True
+    assert '数字口令' in r_dirty['reason']
 
-    # rule=any：任一通过即可
-    ps.save('李四', ['signature', 'voiceprint'], rule='any')
-    r_any1 = evaluate_factors(env['service'], env['store'], '李四', {
-        'signature': BioSample.strokes(a_bad), 'voiceprint': v_ok,
-    }, config_manager=env['cm'])
-    assert r_any1['passed'] is True
+    # 正例：数字口令声纹 voice_challenge 与签名组合策略允许保存（不触发自由朗读禁用）
+    saved_vc = ps.save('李四', ['signature', 'voice_challenge'], rule='all')
+    assert saved_vc['factors'] == ['signature', 'voice_challenge']
 
 
 def test_voice_challenge_content_model_and_binding(env, monkeypatch):

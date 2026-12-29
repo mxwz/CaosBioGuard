@@ -1055,7 +1055,7 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         edge_hw = {}
         try:
             from biometrics.hardware import edge_hardware_capability_bundle
-            eb = edge_hardware_capability_bundle(config_manager, registry)
+            eb = edge_hardware_capability_bundle(config_manager, registry, light=True)
             ehw = eb.get('hardware') or {}
             edge_cat = mfa_mod.factor_catalog(store, subject, context='edge',
                                               registry=registry, config_manager=config_manager)
@@ -1296,7 +1296,8 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             if not of:
                 return _err('override_policy.factors 不能为空')
             pol = {'subject': subject, 'configured': True, 'enabled': True,
-                   'rule': orule if orule in ('all', 'any') else 'all', 'factors': of}
+                   'rule': orule if orule in ('all', 'any') else 'all', 'factors': of,
+                   'override': True}
         if not pol.get('configured'):
             return jsonify({'status': 'ok', 'data': {
                 'subject': subject, 'configured': False, 'passed': False, 'done': False,

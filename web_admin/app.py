@@ -192,21 +192,43 @@ def _edge_apply_conflict_command(command: dict) -> tuple[bool, str]:
     return False, f'未知裁决：{resolution}'
 
 
+def _edge_sync_section() -> tuple[dict, object]:
+    """返回边缘同步应使用的 [Sync] 配置（含 edge 角色且由 launch.py 运行时注入时读 edge.ini）。
+
+    每次从磁盘重读 ini，确保后台修改 endpoint / device_id / secret 后无需重启即可生效。
+    """
+    import configparser as _cp
+    from managers import edge_sync_config_manager
+    cm = edge_sync_config_manager(config_manager)
+    path = str(getattr(cm, 'config_path', '') or '')
+    if path and os.path.exists(path):
+        try:
+            parser = _cp.ConfigParser()
+            parser.read(path, encoding='utf-8')
+            return dict(parser.items('Sync')) if parser.has_section('Sync') else {}, cm
+        except Exception:
+            pass
+    return dict(config_manager.get_section('Sync') or {}), cm
+
+
 def _edge_command_loop() -> None:
-    """边缘轮询云端命令；每轮重读 [Sync] endpoint，后台改地址无需重启。"""
-    from managers import send_signed_request
+    """边缘轮询云端命令；从 edge.ini（或本进程 [Sync]）读 endpoint，并携带设备私钥签名与归属 device_id。"""
+    from managers import send_signed_request, local_edge_device_headers
     import time as _time
     while True:
-        section = config_manager.get_section('Sync') or {}
+        section, cm_for_sign = _edge_sync_section()
         endpoint = str(section.get('endpoint') or '').strip()
-        device_id = str(section.get('device_id') or 'caos-terminal')
+        device_id = str(section.get('device_id') or '').strip()
         if not endpoint:
             _time.sleep(10)
             continue
+        cmd_params = {'device_id': device_id} if device_id else {}
         base = endpoint.split('/api/sync/')[0].rstrip('/')
         try:
-            resp = send_signed_request('GET', f'{base}/api/sync/commands',
-                                       config_manager, params={'device_id': device_id}, timeout=10)
+            dev_headers = local_edge_device_headers(cm_for_sign)
+            resp = send_signed_request(
+                'GET', f'{base}/api/sync/commands', cm_for_sign,
+                params=cmd_params, timeout=10, extra_headers=dev_headers)
             if resp.status_code != 200:
                 _time.sleep(10)
                 continue
@@ -215,14 +237,27 @@ def _edge_command_loop() -> None:
                     ok, message = _edge_apply_conflict_command(cmd)
                 except Exception as exc:  # noqa: BLE001
                     ok, message = False, f'执行异常：{exc}'
-                send_signed_request('POST', f"{base}/api/sync/commands/{cmd['id']}/ack",
-                                    config_manager, json={'ok': ok, 'message': message}, timeout=10)
+                ack_body = {'ok': ok, 'message': message}
+                if device_id:
+                    ack_body['device_id'] = device_id
+                send_signed_request(
+                    'POST', f"{base}/api/sync/commands/{cmd['id']}/ack", cm_for_sign,
+                    json=ack_body, params=cmd_params,
+                    extra_headers=local_edge_device_headers(cm_for_sign) or dev_headers, timeout=10)
         except Exception:
             pass
         _time.sleep(10)
 
 
-if config_manager.get_cloud_enabled() and not use_cloud_store:
+def _should_start_edge_command_loop() -> bool:
+    env_services = str(os.environ.get('CAOS_NODE_SERVICES') or '').strip()
+    if env_services:
+        roles = {s.strip().lower() for s in env_services.split(',') if s.strip()}
+        return 'edge' in roles
+    return bool(config_manager.get_cloud_enabled() and not use_cloud_store)
+
+
+if _should_start_edge_command_loop():
     import threading as _threading
     _threading.Thread(target=_edge_command_loop, name='sync-commands', daemon=True).start()
 
@@ -409,6 +444,7 @@ def _expected_token(kind: str) -> str:
                 or str(config_manager.get_web_admin_config().get('token') or ''))
     return (os.environ.get('CAOS_SYNC_TOKEN')
             or str((config_manager.get_section('Security') or {}).get('sync_token') or '')
+            or str((config_manager.get_section('Sync') or {}).get('token') or '')
             or str(config_manager.get_web_admin_config().get('token') or ''))
 
 
@@ -420,22 +456,16 @@ def _sync_hmac_secret() -> str:
             or str((config_manager.get_section('Sync') or {}).get('secret') or ''))
 
 
+def _sync_hmac_secrets() -> list[str]:
+    """所有合法候选同步密钥（含 env 与 ini 各密钥字段，供统一 V2 验签）。"""
+    from web_admin.device_guard import secret_candidates
+    return secret_candidates(config_manager)
+
+
 def _valid_sync_signature() -> bool:
-    secret = _sync_hmac_secret()
-    if not secret:
-        return True
-    timestamp = request.headers.get('X-Sync-Timestamp', '')
-    signature = request.headers.get('X-Sync-Signature', '')
-    if not timestamp or not signature:
-        return False
-    try:
-        if abs(time.time() - float(timestamp)) > 300:
-            return False
-        payload = timestamp.encode('utf-8') + b'.' + request.get_data(cache=True)
-        expected = hmac.new(secret.encode('utf-8'), payload, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(signature, expected)
-    except (TypeError, ValueError):
-        return False
+    from web_admin.device_guard import verify_flask_request_signature
+    ok, _reason = verify_flask_request_signature(config_manager, request)
+    return bool(ok)
 
 
 def _valid_device_signature(uid: str, pubkey: str, timestamp: str,
@@ -450,54 +480,38 @@ def _valid_device_signature(uid: str, pubkey: str, timestamp: str,
         payload = f'{uid}.{timestamp}.'.encode('utf-8')
         public.verify(base64.b64decode(signature, validate=True), payload)
         return True
-    except (InvalidSignature, ValueError, TypeError):
+    except Exception:
         return False
 
 
 def _device_access() -> tuple[str, bool, str]:
     """校验设备身份，返回 (状态, 是否可信, 原因)。
 
-    pending 阶段只要能把 UID/公钥/机器指纹登记上来；approved 阶段必须
-    同时满足：公钥未变、机器指纹未变、请求签名有效。
+    统一委托给 ``device_guard.evaluate_device_access``：先验 Ed25519 私钥签名再登记，
+    并做 device_id 标签碰撞防冒用检查。
     """
-    uid = (request.headers.get('X-Device-UID') or '').strip()
-    if not uid:
-        return 'legacy', True, 'legacy'
-    device_id = (request.args.get('device_id') or request.form.get('device_id')
-                 or request.headers.get('X-Device-ID') or '').strip()
-    pubkey = (request.headers.get('X-Device-PubKey') or '').strip()
-    hardware = (request.headers.get('X-Device-Hardware') or '').strip()
-    board = (request.headers.get('X-Device-Board') or '').strip()
-    state = cloud_devices.touch(device_id or uid, uid=uid,
-                                pubkey=pubkey, hardware=hardware, board=board)
-    record = cloud_devices.get(uid)
-    if state != 'approved':
-        return state, True, state
-    if not record.get('pubkey') or record.get('pubkey') != pubkey:
-        return state, False, 'device public key mismatch'
-    if not record.get('hardware') or record.get('hardware') != hardware:
-        return state, False, 'device hardware mismatch'
-    if record.get('board') and record.get('board') != board:
-        return state, False, 'device board mismatch'
-    timestamp = (request.headers.get('X-Device-Timestamp') or '').strip()
-    signature = (request.headers.get('X-Device-Signature') or '').strip()
-    if not _valid_device_signature(uid, pubkey, timestamp, signature):
-        return state, False, 'invalid device signature'
-    # 老记录没有主板哈希：首次验签通过后补记，之后按同一主板校验。
-    if board and not record.get('board'):
-        cloud_devices.set_board(uid, board)
-    return state, True, 'ok'
+    from web_admin.device_guard import evaluate_device_access
+    state, trusted, reason, _info = evaluate_device_access(request)
+    return state, trusted, reason
 
 
 def require_bearer(kind: str = 'sync'):
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
+            if kind == 'sync':
+                # V2 HMAC 绑定 method + path/query + body + nonce（防篡改防重放），且下方每个 sync 路由
+                # 均执行 check_sync_operation 校验设备审批状态与 device_id 归属。
+                # 跨机部署时边缘本地 WebAdmin.token 与云端 WebAdmin.token 可能不同，故 V2 通过即放行；
+                # 配置了 HMAC 密钥但 V2 无效时直接拒绝（禁止降级为静态 Bearer 重放）。
+                if _valid_sync_signature():
+                    return fn(*args, **kwargs)
+                from biometrics.sync import allow_legacy_signature
+                if _sync_hmac_secret() and not allow_legacy_signature(config_manager):
+                    return jsonify({'message': 'invalid or expired sync signature'}), 401
             expected = _expected_token(kind)
             if not expected or not _bearer_token() or not hmac.compare_digest(_bearer_token(), expected):
                 return jsonify({'message': 'invalid or missing bearer token'}), 401
-            if kind == 'sync' and not _valid_sync_signature():
-                return jsonify({'message': 'invalid or expired sync signature'}), 401
             return fn(*args, **kwargs)
         return wrapper
     return decorator
@@ -540,6 +554,9 @@ _MOBILE_CORS_ORIGINS = frozenset({
 _CORS_METHODS = 'GET, POST, PUT, PATCH, DELETE, OPTIONS'
 _CORS_ALLOW_HEADERS = (
     'Content-Type, Authorization, X-Sync-Timestamp, X-Sync-Signature, '
+    'X-Sync-Version, X-Sync-Nonce, X-Caos-Timestamp, X-Caos-Signature, '
+    'X-Caos-Version, X-Caos-Nonce, X-Caos-Device, X-Device-UID, X-Device-PubKey, '
+    'X-Device-Hardware, X-Device-Board, X-Device-Timestamp, X-Device-Signature, '
     'X-Auth-Token, X-Mobile-Subject'
 )
 
@@ -1128,7 +1145,7 @@ def _admin_bio_modalities() -> List[dict]:
     allowed = set(_available_admin_login_modalities())
     subjects: dict = {m: set() for m in DEFAULT_ADMIN_MODALITIES}
 
-    # 人脸登录走人脸库（/faces 录入），声纹 / 签名走生物特征模板库
+    # 人脸登录走人脸库（/faces 录入），签名走生物特征模板库
     subjects['face'].update((db_manager.database or {}).keys())
 
     db_path = os.path.join(BASE_DIR, 'dd', 'biometrics.db')
@@ -1136,8 +1153,9 @@ def _admin_bio_modalities() -> List[dict]:
         try:
             from biometrics.store import BioTemplateStore
             store = BioTemplateStore(db_path, config_manager=config_manager)
-            for modality in ('voiceprint', 'signature'):
-                subjects[modality].update(store.subjects(modality))
+            for modality in DEFAULT_ADMIN_MODALITIES:
+                if modality in subjects:
+                    subjects[modality].update(store.subjects(modality))
         except Exception as exc:  # 模板库异常不应该阻断登录页
             logger.warning(f'读取后台登录模板失败: {exc}')
 
@@ -1214,6 +1232,16 @@ def login():
             return render_template('login.html', login_modalities=_available_admin_login_modalities(),
                                    bio_modalities=_admin_bio_modalities()), 429
         login_type = request.form.get('login_type')
+
+        # 安全铁律：后台登录一律禁止自由朗读声纹（无随机口令内容校验，录音可重放），
+        # 声纹仅允许现场「声纹·数字口令挑战」；此处直接拒绝并计入登录失败限流。
+        if login_type == 'voiceprint':
+            db_manager.add_admin_log('unknown', 'login_failed', 'web_admin',
+                                     'Voiceprint free-speech login rejected (disabled by security policy)',
+                                     'high')
+            _record_failed_login(rate_key)
+            flash('安全策略已禁止自由朗读声纹登录后台，请使用密码、人脸或签名登录；现场声纹请使用数字口令核验', 'error')
+            return redirect(url_for('login'))
 
         if login_type == 'password':
             password = request.form.get('password') or ''
@@ -1315,47 +1343,28 @@ def login():
                     flash('登录验证未通过，请重试或使用密码登录', 'error')
                     logger.error(f"Login error: {e}")
 
-        elif login_type in ('voiceprint', 'signature'):
+        elif login_type == 'signature':
             sample_data = request.form.get('sample_data') or request.form.get('image_data') or ''
             strokes_raw = request.form.get('strokes') or ''
-            if login_type == 'signature' and not strokes_raw and not sample_data:
+            if not strokes_raw and not sample_data:
                 flash('请先在签名框内手写签名再提交', 'error')
-            elif login_type == 'voiceprint' and not sample_data:
-                flash('未接收到验证样本', 'error')
             else:
                 try:
-                    if login_type == 'voiceprint':
-                        raw_b64 = sample_data.split(',', 1)[1] if ',' in sample_data else sample_data
-                        raw = base64.b64decode(raw_b64)
-                        wav = _read_wav(raw)
-                        if wav is None:
-                            flash('无法解析录音，请重新录制 WAV', 'error')
-                            _record_failed_login(rate_key)
-                            return redirect(url_for('login'))
-                        sample = BioSample.audio(*wav)
-                        result = match_login_modality(config_manager, BASE_DIR, login_type,
-                                                      sample, threshold=None)
-                    else:
-                        result = verify_signature_login(
-                            config_manager, BASE_DIR,
-                            strokes_raw=strokes_raw or None,
-                            image_data=sample_data or None,
-                            input_type=request.form.get('input_type'),
-                            t_unit=request.form.get('t_unit') or 's',
-                        )
+                    result = verify_signature_login(
+                        config_manager, BASE_DIR,
+                        strokes_raw=strokes_raw or None,
+                        image_data=sample_data or None,
+                        input_type=request.form.get('input_type'),
+                        t_unit=request.form.get('t_unit') or 's',
+                    )
                     role = _admin_role_for_login(result.subject) if result.passed else None
                     if result.passed and role and login_type in (role.get('login_modalities') or []):
                         _clear_login_attempts(rate_key)
                         return _complete_feature_login(result.subject, login_type)
                     db_manager.add_admin_log(result.subject or 'unknown', 'login_failed', 'web_admin',
                                              f'{login_type} login failed: score={result.score:.3f}', 'medium')
-                    # 公开登录页不泄露参考用户身份或参考笔迹
-                    if login_type == 'signature':
-                        flash('签名验证未通过，请按平时习惯完整书写后再试' if not result.passed
-                              else '该签名未启用后台登录权限', 'error')
-                    else:
-                        flash('声纹验证未通过，请重新录制后再试' if not result.passed
-                              else '该声纹未启用后台登录权限', 'error')
+                    flash('签名验证未通过，请按平时习惯完整书写后再试' if not result.passed
+                          else '该签名未启用后台登录权限', 'error')
                 except Exception as e:
                     flash('登录验证出现异常，请重试', 'error')
                     logger.error(f"{login_type} login error: {e}")
@@ -1873,15 +1882,15 @@ def _local_edge_url(path: str) -> str:
     return f'http://127.0.0.1:{port}{path}'
 
 
-def _edge_headers(body=b''):
-    """云边同一套 HMAC：边缘端 edge_camera 蓝图按 X-Sync-* 校验。"""
-    ts = str(int(time.time()))
-    headers = {'X-Sync-Timestamp': ts}
+def _edge_headers(body=b'', method: str = 'GET', url: str = ''):
+    """云边同一套 HMAC V2：绑定 method + path/query + body + nonce，边缘端 edge_camera 按 V2 校验。"""
+    from biometrics.sync import sync_auth_headers
+    target = url or request.path
+    body_bytes = body if isinstance(body, bytes) else str(body or '').encode('utf-8')
+    headers = {}
     secret = _sync_hmac_secret()
     if secret:
-        payload = ts.encode('utf-8') + b'.' + body
-        headers['X-Sync-Signature'] = hmac.new(
-            secret.encode('utf-8'), payload, hashlib.sha256).hexdigest()
+        headers.update(sync_auth_headers(secret, method, target, body_bytes, style='sync'))
     else:
         token = _expected_token('sync')
         if token:
@@ -1900,7 +1909,7 @@ def api_local_camera_apply():
     import urllib.error
     import urllib.request
     body = request.get_data() or b'{}'
-    headers = _edge_headers(body)
+    headers = _edge_headers(body, method='POST', url='/api/edge/cameras/apply')
     headers['Content-Type'] = 'application/json'
     req = urllib.request.Request(_local_edge_url('/api/edge/cameras/apply'),
                                  data=body, headers=headers, method='POST')
@@ -1926,7 +1935,7 @@ def api_local_pin_reset():
     import urllib.error
     import urllib.request
     body = b'{"confirm": true}'
-    headers = _edge_headers(body)
+    headers = _edge_headers(body, method='POST', url='/api/edge/security/pin-reset')
     headers['Content-Type'] = 'application/json'
     req = urllib.request.Request(_local_edge_url('/api/edge/security/pin-reset'),
                                  data=body, headers=headers, method='POST')
@@ -1953,7 +1962,7 @@ def api_local_cameras():
     if request.args.get('refresh'):
         url += '?refresh=1'
     try:
-        req = urllib.request.Request(url, headers=_edge_headers())
+        req = urllib.request.Request(url, headers=_edge_headers(method='GET', url=url))
         with urllib.request.urlopen(req, timeout=20) as resp:
             return Response(resp.read(), status=200, mimetype='application/json')
     except Exception as exc:
@@ -1970,7 +1979,7 @@ def api_device_cameras(device_id):
         url = _edge_base_url(device_id) + '/api/edge/cameras'
         if request.args.get('refresh'):
             url += '?refresh=1'
-        req = urllib.request.Request(url, headers=_edge_headers())
+        req = urllib.request.Request(url, headers=_edge_headers(method='GET', url=url))
         with urllib.request.urlopen(req, timeout=20) as resp:
             payload = resp.read()
         return Response(payload, status=200, mimetype='application/json')
@@ -2004,7 +2013,7 @@ def api_device_camera_snapshot(device_id):
     try:
         url = (_edge_base_url(device_id) + '/api/edge/cameras/snapshot?key='
                + urllib.parse.quote(key, safe=':'))
-        req = urllib.request.Request(url, headers=_edge_headers())
+        req = urllib.request.Request(url, headers=_edge_headers(method='GET', url=url))
         with urllib.request.urlopen(req, timeout=5) as resp:
             payload = resp.read()
         with _CAM_SNAPSHOT_LOCK:
@@ -2040,7 +2049,7 @@ def api_device_camera_apply(device_id):
                         'width': payload.get('width'),
                         'height': payload.get('height')}).encode('utf-8')
     try:
-        headers = _edge_headers(body)
+        headers = _edge_headers(body, method='POST', url='/api/edge/cameras/apply')
         headers['Content-Type'] = 'application/json'
         req = urllib.request.Request(_edge_base_url(device_id) + '/api/edge/cameras/apply',
                                      data=body, headers=headers)
@@ -3405,20 +3414,28 @@ def settings():
 @app.route('/api/sync_config')
 @require_bearer('sync')
 def sync_config():
-    """API to sync configuration to clients"""
+    """API to sync configuration to clients（按设备归属保护配置读写与 MySQL 凭据）"""
+    from web_admin.device_guard import check_sync_operation
     try:
         device_id = request.args.get('device_id')
         client_mode = request.args.get('client_mode')
         client_start_mode = request.args.get('client_start_mode')
         client_updated_at = request.args.get('client_updated_at')
+        dev_info: dict = {}
 
         # Global config
         mode = config_manager.get_mode()
         start_mode = config_manager.get_start_mode()
-        mysql_config = config_manager.get_mysql_config()
-        
+        mysql_config = {}
+
         if device_id:
-            # Check device config
+            ok_dev, http_st, dev_msg, dev_info = check_sync_operation(
+                request, purpose='config', device_id_param=device_id)
+            if not ok_dev:
+                return jsonify({'success': False, 'message': dev_msg, 'error': dev_msg}), http_st
+            device_id = str(dev_info.get('effective_device_id') or device_id)
+            if not dev_info.get('legacy'):
+                mysql_config = config_manager.get_mysql_config()
             device_details = db_manager.get_device_details(device_id)
             if device_details:
                 server_mode = device_details.get('business_mode')
@@ -3479,11 +3496,13 @@ def api_face_sync_push():
         if not name:
             logger.error('Missing name')
             return jsonify({'message': 'Missing name'}), 400
-        access_key = device_uid or device_id
-        access_status, trusted, reason = _device_access()
-        if (not access_key or access_status != 'approved' or not trusted):
-            return jsonify({'message': reason if access_status == 'approved'
-                            else 'device not approved'}), 403
+        from web_admin.device_guard import check_sync_operation
+        ok_dev, http_st, dev_msg, dev_info = check_sync_operation(
+            request, purpose='push_face', device_id_param=device_id)
+        if not ok_dev:
+            return jsonify({'message': dev_msg}), http_st
+        if dev_info.get('effective_device_id'):
+            device_id = str(dev_info['effective_device_id'])
             
         import json
         try:
@@ -3592,16 +3611,30 @@ def api_face_sync_push():
 @require_bearer('sync')
 def api_face_delete(name):
     """
-    Proxy API to receive face deletion from client and update server DB.
+    接收边缘端人脸删除同步到服务端 DB。
+    安全：要求设备私钥签名 + 绑定 device_id；proxy=False 本地落库，绝不向外部云端转发删除（防自代理死锁）。
     """
+    from web_admin.device_guard import check_sync_operation
     try:
         device_id = request.args.get('device_id')
-        
+        ok_dev, http_st, dev_msg, dev_info = check_sync_operation(
+            request, purpose='delete_face', device_id_param=device_id)
+        if not ok_dev:
+            return jsonify({'message': dev_msg}), http_st
+        if dev_info.get('effective_device_id'):
+            device_id = str(dev_info['effective_device_id'])
+        if not device_id:
+            return jsonify({'message': 'device_id 不能为空'}), 400
+
         # Check if the user exists
         if not db_manager.name_exists(name):
             return jsonify({'message': 'User not found'}), 404
-            
-        if db_manager.delete_face(name, device_id):
+
+        try:
+            deleted = db_manager.delete_face(name, device_id, proxy=False)
+        except TypeError:
+            deleted = db_manager.delete_face(name, device_id)
+        if deleted:
             return jsonify({'message': f'User {name} deleted successfully'})
         else:
             return jsonify({'message': 'Failed to delete user'}), 500
@@ -3616,14 +3649,20 @@ def api_face_sync_all():
     API to provide faces to clients (Pull).
     支持 device_id 精准下发：传入 device_id 时，仅返回属于该设备的人脸（含 'admin' 全局人脸）。
     """
+    from web_admin.device_guard import check_sync_operation
     try:
         request_device_id = request.args.get('device_id')
+        ok_dev, http_st, dev_msg, dev_info = check_sync_operation(
+            request, purpose='pull_all', device_id_param=request_device_id)
+        if not ok_dev:
+            return jsonify({'message': dev_msg}), http_st
+        request_device_id = str(dev_info.get('effective_device_id') or '').strip()
         users = []
 
         def _face_for_device(face_device_id):
             """判断某条人脸是否属于请求设备（逗号分隔多设备 / 全局 admin）"""
             if not request_device_id:
-                return True
+                return False
             if face_device_id == 'admin':
                 return True
             device_ids = [d.strip() for d in str(face_device_id).split(',')]
@@ -3687,16 +3726,22 @@ def api_face_sync_meta():
     返回人脸元数据清单（不含 embedding / 图片），用于边缘端对账 diff。
     返回：[{name, device_id, updated_at}]
     """
+    from web_admin.device_guard import check_sync_operation
     try:
         request_device_id = request.args.get('device_id')
         request_uid = (request.args.get('uid') or '').strip()
-        access_status, trusted, reason = _device_access()
-        if access_status == 'approved' and not trusted:
-            return jsonify({'message': reason}), 401
-        meta = db_manager.get_face_meta(request_device_id)
+        ok_dev, http_st, dev_msg, dev_info = check_sync_operation(
+            request, purpose='pull_meta', device_id_param=request_device_id)
+        if not ok_dev:
+            return jsonify({'message': dev_msg}), http_st
+        status_tag = str(dev_info.get('meta_status') or 'pending')
+        meta = []
+        if dev_info.get('reveal_meta'):
+            scope_dev = str(dev_info.get('effective_device_id') or request_device_id or '').strip()
+            meta = db_manager.get_face_meta(scope_dev or None)
         resp = jsonify(meta)
-        resp.headers['X-Device-Status'] = access_status
-        resp.headers['X-Device-Bound'] = '1' if access_status == 'approved' else '0'
+        resp.headers['X-Device-Status'] = status_tag
+        resp.headers['X-Device-Bound'] = '1' if status_tag == 'approved' else '0'
         if request_uid:
             resp.headers['X-Device-UID'] = request_uid
         return resp
@@ -3712,11 +3757,19 @@ def api_face_sync_one():
     参数：name, device_id
     返回与 /api/face/sync/all 中单条一致的 JSON。
     """
+    from web_admin.device_guard import check_sync_operation
     try:
         name = request.args.get('name')
         device_id = request.args.get('device_id')
         if not name:
             return jsonify({'message': 'Missing name'}), 400
+        ok_dev, http_st, dev_msg, dev_info = check_sync_operation(
+            request, purpose='pull_one', device_id_param=device_id)
+        if not ok_dev:
+            return jsonify({'message': dev_msg}), http_st
+        scope_dev = str(dev_info.get('effective_device_id') or '').strip()
+        if not scope_dev:
+            return jsonify({'message': 'device_id 不能为空'}), 400
 
         face_list = db_manager.database.get(name)
         if not isinstance(face_list, list):
@@ -3725,7 +3778,7 @@ def api_face_sync_one():
         target = None
         for face_data in face_list:
             fd = face_data.get('device_id', 'admin')
-            if not device_id or fd == device_id:
+            if fd == scope_dev or fd == 'admin':
                 target = face_data
                 break
 

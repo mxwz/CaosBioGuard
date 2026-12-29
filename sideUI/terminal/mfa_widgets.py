@@ -949,6 +949,8 @@ class PolicyConfigPanel(_BaseModalPanel):
 
         self.force_hw_check = QCheckBox('允许勾选当前硬件未就绪因子（如外接麦克风稍后接上，谨慎使用）')
         self.force_hw_check.toggled.connect(self._apply_enabled_states)
+        self.rule_all.toggled.connect(self._apply_enabled_states)
+        self.rule_any.toggled.connect(self._apply_enabled_states)
         body.addWidget(self.force_hw_check)
 
         self._factor_rows: List[Dict[str, Any]] = []
@@ -1017,7 +1019,12 @@ class PolicyConfigPanel(_BaseModalPanel):
             else:
                 state_txt = '已录入' if f.get('enrolled') else '未录入'
             cb = QCheckBox(f"{f['label']}   [{state_txt}]")
-            cb.setChecked(f['key'] in pol_factors)
+            policy_selectable = bool(f.get('policy_selectable', True))
+            if not policy_selectable:
+                state_txt = '不可用于认证策略'
+            initial_checked = (f['key'] in pol_factors and policy_selectable
+                               and not (f['key'] == 'nfc' and (pol_rule == 'any' or list(pol_factors) == ['nfc'])))
+            cb.setChecked(initial_checked)
             cb.setProperty('factor_key', f['key'])
             vb.addWidget(cb)
             note = f.get('note') or ''
@@ -1034,14 +1041,21 @@ class PolicyConfigPanel(_BaseModalPanel):
             self._factors_container.addWidget(card)
             self._factor_rows.append({
                 'key': f['key'], 'selectable': bool(f.get('selectable')), 'cb': cb,
+                'policy_selectable': policy_selectable,
                 'live_verify_supported': bool(f.get('live_verify_supported', True)),
             })
         self._apply_enabled_states()
 
     def _apply_enabled_states(self) -> None:
         force = self.force_hw_check.isChecked()
+        any_rule = self.rule_any.isChecked()
         for r in self._factor_rows:
-            # force_hw_check 只跳过「硬件是否暂时接入」检查；代码未接实时采集控件的因子即便 force 也不放开（防锁死门禁）
+            # 安全策略硬约束不受「允许勾选硬件未就绪因子」覆盖：
+            # 自由朗读声纹不可作为策略因子；NFC 仅作辅助因子，不可单选也不能在 any 下勾选。
+            if not r.get('policy_selectable', True) or (r['key'] == 'nfc' and any_rule):
+                r['cb'].setChecked(False)
+                r['cb'].setEnabled(False)
+                continue
             r['cb'].setEnabled(bool((r['selectable'] or force) and r.get('live_verify_supported', True)))
 
     def _save(self) -> None:
@@ -1100,7 +1114,8 @@ class MfaSessionDialog(QDialog):
         self._policy_factors = [str(k) for k in (self.policy.get('factors') or []) if str(k) in FACTOR_MAP]
         self._passed: Dict[str, Dict[str, Any]] = {
             k: dict(v) for k, v in (pre_results or {}).items()
-            if k in self._policy_factors and isinstance(v, dict) and v.get('passed')
+            if k in self._policy_factors and k != 'voiceprint'
+            and isinstance(v, dict) and v.get('passed')
         }
         self._last_results: Dict[str, Dict[str, Any]] = {}
         self._challenge_digits = ''
@@ -1162,6 +1177,15 @@ class MfaSessionDialog(QDialog):
         self.msg_label = QLabel('请开始核验')
         self.msg_label.setWordWrap(True)
         self.msg_label.setStyleSheet('font-size:14px; color:#9fb0d0;')
+        rule_val = self.policy.get('rule') if self.policy.get('rule') in ('all', 'any') else 'all'
+        self._policy_struct_errors = PolicyStore(self.store).validate(
+            list(self._policy_factors), rule=rule_val, enforce_live_drivers=False)
+        if self._policy_struct_errors:
+            self.msg_label.setText(
+                '当前认证策略包含已禁用组合，系统已按安全底线拒绝执行：'
+                + '；'.join(self._policy_struct_errors)
+                + '。请联系管理员在「认证因子配置」中重新保存策略。')
+            self.msg_label.setStyleSheet('font-size:14px; color:#ff6b6b; font-weight:600;')
         outer.addWidget(self.msg_label)
 
         foot = QHBoxLayout()
@@ -1188,7 +1212,11 @@ class MfaSessionDialog(QDialog):
             return False
         if not self._policy_factors:
             return False
+        # 预通过结果走捷径前必须先过策略结构校验：自由声纹、单 NFC、any+NFC 脏策略一律不自动放行
         rule = self.policy.get('rule') if self.policy.get('rule') in ('all', 'any') else 'all'
+        if PolicyStore(self.store).validate(
+                list(self._policy_factors), rule=rule, enforce_live_drivers=False):
+            return False
         if rule == 'any':
             return any(k in self._passed and self._passed[k].get('passed') for k in self._policy_factors)
         return all(k in self._passed and self._passed[k].get('passed') for k in self._policy_factors)
@@ -1287,21 +1315,13 @@ class MfaSessionDialog(QDialog):
                 ref['voice_panel'] = vc
                 ref['submit_btns'] = [b_submit]
             elif key == 'voiceprint':
-                hint = QLabel('请对着本机麦克风自由朗读一段自然语音（建议 3~8 秒，与录入人一致）；边缘端仅支持麦克风实采。')
+                # 纵深防御：即使历史脏策略里残留 voiceprint，核验界面也不提供自由朗读采集入口
+                hint = QLabel('自由朗读声纹已禁止用于认证，仅支持「声纹·数字口令挑战」（voice_challenge）。'
+                              '请联系管理员在认证因子配置中移除并重新保存策略。')
                 hint.setWordWrap(True)
-                hint.setStyleSheet('color:#9fb0d0; font-size:12px;')
+                hint.setStyleSheet('color:#ff6b6b; font-size:12px; font-weight:600;')
                 av.addWidget(hint)
-                vc = VoiceCapturePanel(area, default_seconds=5)
-                av.addWidget(vc)
-                row = QHBoxLayout()
-                row.addStretch(1)
-                b_submit = QPushButton('提交声纹核验')
-                b_submit.setObjectName('PrimaryMfaBtn')
-                b_submit.clicked.connect(lambda _=False, k=key, p=vc: self._submit_voice(k, p))
-                row.addWidget(b_submit)
-                av.addLayout(row)
-                ref['voice_panel'] = vc
-                ref['submit_btns'] = [b_submit]
+                ref['submit_btns'] = []
             elif key == 'face':
                 hint = QLabel('点击下方按钮采集当前主摄像头画面进行人脸 1:1 核验（正常主屏刷脸进入时已自动通过本项）。')
                 hint.setWordWrap(True)

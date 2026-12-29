@@ -49,9 +49,13 @@ class SyncTests(unittest.TestCase):
         out = SyncClient(cfg, self.outbox, transport).flush()
         self.assertEqual(out['acked'], 1)
         self.assertEqual(self.outbox.stats().get('acked'), 1)
-        ts = int(captured['headers']['X-Caos-Timestamp'])
-        self.assertTrue(verify_signature('s3cret', ts, captured['body'],
-                                         captured['headers']['X-Caos-Signature']))
+        ts = captured['headers']['X-Caos-Timestamp']
+        from biometrics.sync import build_v2_signature
+        self.assertEqual(captured['headers'].get('X-Caos-Version'), '2')
+        self.assertEqual(
+            build_v2_signature('s3cret', 'POST', captured['url'], ts, captured['body']),
+            captured['headers']['X-Caos-Signature'])
+        self.assertTrue(captured['headers'].get('X-Sync-Nonce'))
 
     def test_failure_schedules_retry(self):
         self.outbox.enqueue('attendance', {'user': '李四'}, key='k-2')

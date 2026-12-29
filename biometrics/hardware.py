@@ -38,22 +38,39 @@ EDGE_LIVE_ENROLL_MODALITIES = frozenset({'face', 'signature', 'voiceprint'})
 UNWIRED_VENDOR_MODALITIES = frozenset({'fingerprint', 'palmprint', 'vein', 'iris', 'retina', 'gait'})
 
 _CACHE: Dict[str, tuple] = {}
+_CACHE_LOCKS: Dict[str, threading.RLock] = {}
+_CACHE_LOCKS_GUARD = threading.Lock()
 _SPK_PLAY_LOCK = threading.Lock()
 
 
 def clear_probe_cache() -> None:
     """清空硬件探测缓存（供「重新检测硬件」与测试使用）。"""
-    _CACHE.clear()
+    with _CACHE_LOCKS_GUARD:
+        _CACHE.clear()
 
 
 def _cached(key: str, ttl: float, factory):
-    hit = _CACHE.get(key)
+    """带按 key 单飞锁的探测缓存：并发缓存未命中只跑一趟子进程探测，避免多请求同时拉起 PowerShell 惊群。
+
+    工厂函数只调用纯子进程/系统接口，不嵌套进入其它 ``_cached`` key，因此按 key 加锁无交叉死锁。
+    """
     now = time.time()
+    hit = _CACHE.get(key)
     if hit and now - hit[0] < ttl:
         return hit[1]
-    value = factory()
-    _CACHE[key] = (now, value)
-    return value
+    with _CACHE_LOCKS_GUARD:
+        lock = _CACHE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _CACHE_LOCKS[key] = lock
+    with lock:
+        hit = _CACHE.get(key)
+        now = time.time()
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+        value = factory()
+        _CACHE[key] = (time.time(), value)
+        return value
 
 
 def _run(cmd: List[str], timeout: float = 8.0) -> str:
@@ -497,9 +514,18 @@ def probe_microphone() -> Dict[str, Any]:
 
 
 def record_microphone(seconds: float = 2.0, samplerate: int = 16000) -> Optional[bytes]:
-    """录一小段 WAV 用于“测试录音”；失败返回 None。"""
+    """录一小段 WAV 用于“测试录音”；失败返回 None。
+
+    前置硬件门禁：未探测到物理录音设备时直接返回 None。Linux 桌面 PipeWire/PulseAudio 在无任何
+    麦克风时也会给 ALSA ``default`` 提供静音源，``arecord`` 不查硬件会录回一段全零静音 WAV 冒充成功录音。
+    """
     import io
     import wave
+    try:
+        if not probe_microphone().get('ok'):
+            return None
+    except Exception:
+        return None
     try:
         import numpy as np  # noqa: F401
         import sounddevice as sd  # type: ignore
@@ -516,22 +542,29 @@ def record_microphone(seconds: float = 2.0, samplerate: int = 16000) -> Optional
     except Exception:
         pass
     if shutil.which('arecord'):
-        tmp = f'/tmp/caos_mic_test_{int(time.time())}.wav'
+        import tempfile
+        fd, tmp = tempfile.mkstemp(prefix='caos_mic_test_', suffix='.wav')
         try:
-            subprocess.run(
-                ['arecord', '-q', '-d', str(int(max(1, seconds))), '-f', 'S16_LE',
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            res = subprocess.run(
+                ['arecord', '-q', '-y', '-d', str(int(max(1, seconds))), '-f', 'S16_LE',
                  '-r', str(samplerate), '-c', '1', tmp],
                 capture_output=True, timeout=float(seconds) + 4,
             )
-            if os.path.exists(tmp) and os.path.getsize(tmp) > 44:
+            if getattr(res, 'returncode', 1) == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 44:
                 with open(tmp, 'rb') as fh:
-                    return fh.read()
+                    blob = fh.read()
+                if blob[:4] == b'RIFF' and len(blob) > 44:
+                    return blob
         except Exception:
             pass
         finally:
             try:
                 os.unlink(tmp)
-            except Exception:
+            except OSError:
                 pass
     return None
 
@@ -1451,11 +1484,15 @@ def edge_hardware_capability_bundle(
     *,
     camera_ok: Optional[bool] = None,
     include_camera_open_probe: bool = False,
+    light: bool = False,
 ) -> Dict[str, Any]:
     """供 Web API 与边缘 Qt 界面共用的「本机硬件 + 模态实时录入/核验能力」完整报告。
 
     默认 ``include_camera_open_probe=False``：全程只用设备节点/声卡枚举，绝不打开摄像头，
     因此高频刷新也不会抢占或干扰边缘端正在运行的人脸识别摄像头画面。
+    ``light=True`` 供高频策略页使用：跳过仅供「硬件详情」展示的重资产库存（磁盘/USB 串口/序列号
+    ``system_profile()`` 与重复的 ``modality_capability_report``），保留 ``hardware``、``modalities``、
+    ``host_info`` 与 ``platform.system``，避免策略接口单次冷启动数十秒。
     """
     if include_camera_open_probe:
         probe = probe_all(config_manager, open_camera=True)
@@ -1501,12 +1538,22 @@ def edge_hardware_capability_bundle(
             'ok': bool(hardware['nfc'].get('ok')), 'device': hardware['nfc'].get('device', ''),
             'detail': hardware['nfc'].get('detail', ''), 'devices': hardware['nfc'].get('devices', []),
         }
-        probe = {'hardware': hardware, 'modalities': modalities, 'pointer_inputs': pi, 'platform': system_profile()}
+        if light:
+            sys_name = {'Windows': 'Windows', 'Darwin': 'macOS', 'Linux': 'Linux'}.get(
+                platform.system(), platform.system() or '未知')
+            platform_info = {'system': sys_name}
+        else:
+            platform_info = system_profile()
+        probe = {'hardware': hardware, 'modalities': modalities, 'pointer_inputs': pi,
+                 'platform': platform_info}
     cam_from_probe = bool((probe.get('hardware', {}).get('camera') or {}).get('ok'))
-    caps = modality_capability_report(
-        config_manager, registry, camera_ok=cam_from_probe,
-        include_camera_open_probe=False,
-    )
+    if not light:
+        caps = modality_capability_report(
+            config_manager, registry, camera_ok=cam_from_probe,
+            include_camera_open_probe=False,
+        )
+    else:
+        caps = []
     mi = _machine_info() or {}
     host_info = {
         'hostname': platform.node() or '',

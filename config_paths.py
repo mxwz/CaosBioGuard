@@ -125,29 +125,103 @@ def _read_secret(path: Path) -> str:
     return str(parser.get('Sync', 'secret', fallback='')).strip()
 
 
-def ensure_runtime_configs() -> None:
-    """保证 edge.ini / cloud.ini 存在；首次运行直接生成，不读 config.ini。
+def _read_value(path: Path, section: str, key: str) -> str:
+    if not path.exists():
+        return ''
+    parser = configparser.ConfigParser()
+    parser.read(path, encoding='utf-8')
+    return str(parser.get(section, key, fallback='') or '').strip()
 
-    旧现场要迁移时，先显式执行 deploy/split_config.py；运行期不会自动回退。
+
+def _update_atomic(path: Path, updates: Dict[str, Dict[str, str]]) -> bool:
+    """保留原有所有节/键，原子更新指定键；无变化不写盘。"""
+    if not path.exists():
+        return False
+    parser = configparser.ConfigParser()
+    parser.read(path, encoding='utf-8')
+    changed = False
+    for section, pairs in updates.items():
+        for key, value in pairs.items():
+            value = str(value or '')
+            if not value:
+                continue
+            cur = parser.get(section, key, fallback=None) if section in parser else None
+            if cur != value:
+                if section not in parser:
+                    parser.add_section(section)
+                parser.set(section, key, value)
+                changed = True
+    if not changed:
+        return False
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        parser.write(fh)
+    tmp.replace(path)
+    try:
+        os.chmod(path, 0o600)
+    except Exception:
+        pass
+    return True
+
+
+def ensure_runtime_configs() -> None:
+    """保证 edge.ini / cloud.ini 存在且同机密钥一致；首次运行直接生成，不读 config.ini。
+
+    关键安全约束：Qt 终端读 ``edge.ini``，本机 Web 子进程读 ``cloud.ini``，两者共用
+    ``biometrics.db``。因此 ``encryptionkey`` 绝不能各生成一把随机密钥（否则 Qt 写的加密
+    模板在 Web 端无法解密），必须沿用已有文件密钥并在同机节点上对齐为同一把钥匙。
     """
     edge = edge_config_path()
     cloud = cloud_config_path()
-    if edge.exists() and cloud.exists():
-        return
+    # 仅当两份 ini 在同一目录（同机配对配置）时才互相继承/收敛，避免把两个无关节点配置混绑
+    paired = (edge.resolve().parent == cloud.resolve().parent)
 
     secret = _read_secret(edge) or _read_secret(cloud) or secrets.token_hex(24)
+    inherited_enc = (
+        (_read_value(edge, 'Security', 'encryptionkey') or
+         _read_value(cloud, 'Security', 'encryptionkey')) if paired else ''
+    )
     encryption_key = (
-        base64.b64encode(secrets.token_bytes(32)).decode('ascii'))
+        inherited_enc or base64.b64encode(secrets.token_bytes(32)).decode('ascii'))
 
     if not edge.exists():
         sections = {name: dict(values) for name, values in EDGE_SECTIONS.items()}
         sections.setdefault('Security', {})['encryptionkey'] = encryption_key
         sections.setdefault('Sync', {})['secret'] = secret
+        cloud_token = _read_value(cloud, 'WebAdmin', 'token') if paired else ''
+        if cloud_token:
+            sections['Sync']['token'] = cloud_token
         _write(edge, sections)
 
     if not cloud.exists():
         sections = {name: dict(values) for name, values in CLOUD_SECTIONS.items()}
         sections.setdefault('Security', {})['encryptionkey'] = encryption_key
-        sections['Security']['flask_secret_key'] = secrets.token_hex(32)
+        sections['Security']['flask_secret_key'] = (
+            _read_value(edge, 'Security', 'flask_secret_key')
+            or secrets.token_hex(32))
         sections.setdefault('Sync', {})['secret'] = secret
+        # 若本机是纯 edge 节点，本地 Web 也是边缘本地后台而非全局云权威，角色跟随 edge.ini
+        if paired:
+            edge_services = _read_value(edge, 'Deployment', 'services')
+            if edge_services:
+                sections.setdefault('Deployment', {})['services'] = edge_services
         _write(cloud, sections)
+
+    if not paired or not (edge.exists() and cloud.exists()):
+        return
+
+    # 两文件均已存在：含 edge 角色的同机节点，以 edge.ini 的 encryptionkey 为准对齐 Web 端；
+    # 空缺 token 互补（仅填空缺，绝不覆盖非空自定义 token）。
+    edge_services = _read_value(edge, 'Deployment', 'services') or 'cloud,edge'
+    has_edge = 'edge' in {s.strip().lower() for s in edge_services.split(',') if s.strip()}
+    edge_enc = _read_value(edge, 'Security', 'encryptionkey')
+    cloud_enc = _read_value(cloud, 'Security', 'encryptionkey')
+    if has_edge and edge_enc and cloud_enc and edge_enc != cloud_enc:
+        _update_atomic(cloud, {'Security': {'encryptionkey': edge_enc}})
+
+    edge_token = _read_value(edge, 'Sync', 'token')
+    cloud_token = _read_value(cloud, 'WebAdmin', 'token')
+    if cloud_token and not edge_token:
+        _update_atomic(edge, {'Sync': {'token': cloud_token}})
+    elif edge_token and not cloud_token:
+        _update_atomic(cloud, {'WebAdmin': {'token': edge_token}})

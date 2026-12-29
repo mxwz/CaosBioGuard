@@ -353,7 +353,7 @@ def test_mfa_dialog_pre_results_any_auto_pass_all_waits(qapp, env):
     from sideUI.terminal import mfa_widgets as mw
 
     store, cm = env['store'], env['cm']
-    mfa_mod.PolicyStore(store).save('u_any', ['face', 'nfc'], rule='any', enforce_enrolled=False)
+    mfa_mod.PolicyStore(store).save('u_any', ['face', 'signature'], rule='any', enforce_enrolled=False)
     host = QWidget()
     dlg = mw.MfaSessionDialog(
         host, 'u_any', env['service'], store, cm,

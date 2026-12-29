@@ -268,6 +268,30 @@
             : { text: '边缘可用', cls: 'text-bg-success', ok: true };
     }
 
+    function applyPolicyRuleLocks(showNotice) {
+        var ruleEl = document.querySelector('input[name="mfaRule"]:checked');
+        var isAny = (ruleEl ? ruleEl.value : 'all') === 'any';
+        var nfcCb = $('mfaCb_nfc');
+        var vpCb = $('mfaCb_voiceprint');
+        if (vpCb) {
+            vpCb.checked = false;
+            vpCb.disabled = true;
+        }
+        if (nfcCb) {
+            if (isAny) {
+                if (nfcCb.checked && showNotice) {
+                    setMsg($('mfaPolicyMsg'), '已自动取消 NFC：安全策略规定 NFC 只能作为辅助因子与人脸/签名/数字口令声纹组成「全部通过 (all)」，不能放入「任一通过」。', 'warn');
+                }
+                nfcCb.checked = false;
+                nfcCb.disabled = true;
+                nfcCb.title = 'NFC 仅作辅助因子：请用「全部通过 (all)」搭配生物特征因子';
+            } else {
+                nfcCb.disabled = false;
+                nfcCb.title = 'NFC 须搭配至少一种生物特征因子并选择「全部通过 (all)」';
+            }
+        }
+    }
+
     function renderCatalog() {
         var box = $('mfaFactorList');
         box.textContent = '';
@@ -299,6 +323,12 @@
         }
         state.policy = state.policy || null;
         var enabledFactors = state.policy && state.policy.enabled ? (state.policy.factors || []) : [];
+        // 回显历史脏策略时不允许直接沿用 voiceprint 因子
+        state.catalog.forEach(function (f) {
+            if (f.policy_selectable === false) {
+                enabledFactors = enabledFactors.filter(function (k) { return k !== f.key; });
+            }
+        });
         state.catalog.forEach(function (f) {
             var col = el('div', 'col-md-6 col-xl-4');
             var card = el('div', 'border rounded p-2 h-100');
@@ -309,8 +339,8 @@
             cb.className = 'form-check-input mfa-factor-cb';
             cb.value = f.key;
             cb.id = 'mfaCb_' + f.key;
-            cb.disabled = !f.selectable;
-            cb.checked = enabledFactors.indexOf(f.key) >= 0;
+            cb.disabled = !f.selectable || f.policy_selectable === false;
+            cb.checked = !cb.disabled && enabledFactors.indexOf(f.key) >= 0;
             var lab = document.createElement('label');
             lab.className = 'form-check-label fw-semibold small';
             lab.htmlFor = cb.id;
@@ -323,13 +353,15 @@
                 top.appendChild(f.enrolled ? badge('已录入', 'text-bg-success') : badge('未录入', 'text-bg-secondary'));
             }
             if (!f.selectable) top.appendChild(badge('当前不可勾选（见下方说明）', 'text-bg-secondary'));
+            if (f.policy_selectable === false) top.appendChild(badge('禁止作为认证因子', 'text-bg-danger'));
             var hwb = edgeHwBadgeFor(f.key);
             top.appendChild(badge(hwb.text, hwb.cls));
             card.appendChild(top);
             var noteText = f.note || '';
             if (f.key === 'face') noteText = '人脸模板请在上方特征列表/人脸管理或边缘端录入；此处决定是否把人脸纳入组合。';
-            if (f.key === 'nfc') noteText = '绑定/解卡请切到下方「NFC 卡管理」页签。' + (f.hardware_detail ? ' 读卡环境：' + f.hardware_detail : '');
-            if (f.legacy_voice_only) noteText = '存在旧版声纹模板（区分度不足），请在本页重新录入新版声纹后再勾选。';
+            if (f.key === 'nfc') noteText = 'NFC 仅作辅助因子：须与人脸/签名/声纹数字口令组成「全部通过 (all)」，不能单独放行或放入 any。绑定/解卡请切到「NFC 卡管理」页签。';
+            if (f.key === 'voiceprint') noteText = '自由朗读声纹无随机口令内容校验，禁止用于任何认证策略与后台登录；声纹核验请使用「声纹·数字口令」。下方声纹模板仍可用于数字口令比对。';
+            if (f.legacy_voice_only) noteText = '存在旧版声纹模板（区分度不足），请在本页重新录入新版声纹后再用于数字口令核验。';
             card.appendChild(el('div', 'small text-muted', noteText));
             if (f.hardware_detail) {
                 card.appendChild(el('div', 'small text-muted mt-1', '检测详情：' + f.hardware_detail));
@@ -337,6 +369,7 @@
             col.appendChild(card);
             box.appendChild(col);
         });
+        applyPolicyRuleLocks(false);
         if ($('mfaNfcBoundList')) {
             var nfcItem = null;
             state.catalog.forEach(function (f) { if (f.key === 'nfc') nfcItem = f; });
@@ -506,6 +539,10 @@
                 state.edgeHardware = d.edge_hardware || {};
                 refreshVoiceSettingsFields(d.voice_settings);
                 renderCatalog();
+                var polRule = (state.policy && state.policy.rule === 'any') ? 'any' : 'all';
+                if ($('mfaRuleAll')) $('mfaRuleAll').checked = (polRule === 'all');
+                if ($('mfaRuleAny')) $('mfaRuleAny').checked = (polRule === 'any');
+                applyPolicyRuleLocks(false);
                 updatePolicyStatus(d);
                 var ruleTxt = (state.policy && state.policy.enabled && state.policy.factors && state.policy.factors.length)
                     ? ('当前策略：' + (state.policy.rule === 'all' ? '全部通过' : '任一通过') + '，因子：' + state.policy.factors.join(' + '))
@@ -762,17 +799,30 @@
         });
         $('mfaLoadPersonBtn').addEventListener('click', function () { loadSubject(activeSubject()); });
 
-        // 声纹挑战与自由声纹互斥提示（后端也会强校验，这里提前给用户友好提示）
+        // 安全策略强约束（前端直接拦截，后端同样强校验）：
+        // 1) 禁止 voiceprint（自由朗读声纹）作为认证因子；
+        // 2) NFC 只能作辅助因子（all 且搭配至少一个生物特征），禁止单 NFC 或 any+NFC。
         $('mfaFactorList').addEventListener('change', function (ev) {
             var t = ev.target;
             if (!t || !t.classList.contains('mfa-factor-cb')) return;
-            if (t.checked && t.value === 'voice_challenge') {
-                var vp = $('mfaCb_voiceprint');
-                if (vp && vp.checked) { vp.checked = false; setMsg($('mfaPolicyMsg'), '「数字口令声纹」与「自由朗读声纹」共用声纹特征，已自动取消后者。', 'warn'); }
-            } else if (t.checked && t.value === 'voiceprint') {
-                var vc = $('mfaCb_voice_challenge');
-                if (vc && vc.checked) { vc.checked = false; setMsg($('mfaPolicyMsg'), '「自由朗读声纹」与「数字口令声纹」共用声纹特征，已自动取消后者。', 'warn'); }
+            if (t.checked && t.value === 'voiceprint') {
+                t.checked = false;
+                t.disabled = true;
+                setMsg($('mfaPolicyMsg'), '安全策略禁止「声纹·自由朗读」用于认证，请改用「声纹·数字口令挑战」。', 'error');
+                return;
             }
+            applyPolicyRuleLocks(true);
+            var ruleEl = document.querySelector('input[name="mfaRule"]:checked');
+            if (ruleEl && ruleEl.value === 'all') {
+                var checked = Array.prototype.slice.call(document.querySelectorAll('.mfa-factor-cb'))
+                    .filter(function (cb) { return cb.checked && !cb.disabled; }).map(function (cb) { return cb.value; });
+                if (checked.length === 1 && checked[0] === 'nfc') {
+                    setMsg($('mfaPolicyMsg'), '提示：NFC 不能单独放行（卡号可被复制/模拟），请再勾选人脸、签名或声纹数字口令。', 'warn');
+                }
+            }
+        });
+        document.querySelectorAll('input[name="mfaRule"]').forEach(function (r) {
+            r.addEventListener('change', function () { applyPolicyRuleLocks(true); });
         });
 
         $('mfaSavePolicyBtn').addEventListener('click', function () {
@@ -789,7 +839,7 @@
             // 门禁策略作用于边缘现场：所选因子若边缘本机缺实采硬件，明确列出并二次确认，防误配锁门
             var eh = state.edgeHardware || {};
             var es = eh.edge_selectable || {};
-            var labelsMap = {face: '人脸', signature: '手写签名', voice_challenge: '声纹·数字口令', voiceprint: '声纹·自由朗读', nfc: 'NFC 门禁卡'};
+            var labelsMap = {face: '人脸', signature: '手写签名', voice_challenge: '声纹·数字口令', nfc: 'NFC 门禁卡'};
             var lacking = factors.filter(function (k) { return es[k] === false && k !== 'face'; });
             if (lacking.length) {
                 var names = lacking.map(function (k) { return labelsMap[k] || k; }).join('、');
@@ -807,14 +857,22 @@
                 enabled: true,
                 enforce_enrolled: $('mfaEnforceEnrolled').checked
             };
+            if (factors.indexOf('voiceprint') !== -1) {
+                setMsg($('mfaPolicyMsg'), '保存被拦截：安全策略禁止「声纹·自由朗读」作为认证因子，请使用「声纹·数字口令挑战」。', 'error');
+                return;
+            }
+            if (factors.length === 1 && factors[0] === 'nfc') {
+                setMsg($('mfaPolicyMsg'), '保存被拦截：NFC 卡号可被复制/模拟，不能作为唯一因子单独放行；请与人脸、签名或声纹数字口令组成「全部通过 (all)」。', 'error');
+                return;
+            }
             if (body.rule === 'any' && factors.indexOf('nfc') !== -1) {
-                if (!window.confirm('安全提示：当前选择了「任一通过」且包含 NFC 门禁卡。\n普通 NFC 卡的 UID 可被复制卡/手机模拟，单独刷卡即可放行存在被复制风险。\n\n确定仍按「任一通过（含 NFC 单因子）」保存吗？')) {
-                    return;
-                }
+                setMsg($('mfaPolicyMsg'), '保存被拦截：NFC 不能用于「任一通过 (any)」规则（否则单刷一张可复制卡即可通过），请改用「全部通过 (all)」并搭配生物特征因子。', 'error');
+                return;
             }
             post('/api/biometrics/policy', body).then(function () {
-                setMsg($('mfaPolicyMsg'), '已为「' + s + '」保存策略：' + (body.rule === 'all' ? '全部通过' : '任一通过') + ' [' + factors.join(', ') + ']', 'ok');
-                return loadSubject(s).then(function () { return loadPeople(true); });
+                return loadSubject(s).then(function () { return loadPeople(true); }).then(function () {
+                    setMsg($('mfaPolicyMsg'), '保存成功：已为「' + s + '」应用策略：' + (body.rule === 'all' ? '全部通过' : '任一通过') + ' [' + factors.join(', ') + ']', 'ok');
+                });
             }).catch(function (e) {
                 setMsg($('mfaPolicyMsg'), '保存失败：' + errText(e) + (e.status === 403 ? '（该操作仅管理员可用）' : ''), 'error');
             });
@@ -943,7 +1001,7 @@
                 audio_base64: urls[0], audio_list: urls
             }).then(function (r) {
                 var issues = (r && r.issues) ? r.issues.join('；') : '';
-                setMsg($('mfaVoiceMsg'), '新版声纹模板录入成功！' + issues + '（之后可在上方勾选「声纹·数字口令挑战」或「声纹·自由朗读」）', 'ok');
+                setMsg($('mfaVoiceMsg'), '声纹模板录入成功！' + issues + '（可在上方勾选「声纹·数字口令挑战」因子使用；自由朗读声纹不可作为认证因子）', 'ok');
                 state.voiceClips = [];
                 renderClips();
                 loadSubject(s);

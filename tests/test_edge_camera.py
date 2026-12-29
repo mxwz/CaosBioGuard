@@ -45,10 +45,10 @@ def _make_app(base_dir: Path, camera: dict) -> Flask:
     return app
 
 
-def _sign(secret: str, body: bytes = b''):
-    ts = str(int(time.time()))
-    digest = hmac.new(secret.encode(), ts.encode() + b'.' + body, hashlib.sha256).hexdigest()
-    return {'X-Sync-Timestamp': ts, 'X-Sync-Signature': digest}
+def _sign(secret: str, body: bytes = b'', method: str = 'GET',
+          target: str = '/api/edge/cameras'):
+    from biometrics.sync import sync_auth_headers
+    return sync_auth_headers(secret, method, target, body)
 
 
 class EdgeCameraTests(unittest.TestCase):
@@ -89,7 +89,8 @@ class EdgeCameraTests(unittest.TestCase):
         ]
         with self._auth_env(), patch(
                 'sideUI.terminal.camera.probe_camera_options', return_value=options):
-            resp = self.client.get('/api/edge/cameras?refresh=1', headers=_sign(self.secret))
+            resp = self.client.get('/api/edge/cameras?refresh=1',
+                                   headers=_sign(self.secret, target='/api/edge/cameras?refresh=1'))
         data = resp.get_json()
         self.assertEqual(len(data['cameras']), 2)
         self.assertFalse(data['cameras'][0]['active'])
@@ -103,7 +104,7 @@ class EdgeCameraTests(unittest.TestCase):
                                                      'ts': time.time()}), encoding='utf-8')
         with self._auth_env():
             resp = self.client.get('/api/edge/cameras/snapshot?key=usb:1',
-                                   headers=_sign(self.secret))
+                                   headers=_sign(self.secret, target='/api/edge/cameras/snapshot?key=usb:1'))
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.mimetype, 'image/jpeg')
         self.assertEqual(resp.headers.get('X-Camera-Source'), 'live')
@@ -112,7 +113,7 @@ class EdgeCameraTests(unittest.TestCase):
     def test_snapshot_503_when_terminal_not_publishing(self):
         with self._auth_env():
             resp = self.client.get('/api/edge/cameras/snapshot?key=usb:1',
-                                   headers=_sign(self.secret))
+                                   headers=_sign(self.secret, target='/api/edge/cameras/snapshot?key=usb:1'))
         self.assertEqual(resp.status_code, 503)
         self.assertEqual(resp.get_json()['ok'], False)
 
@@ -127,7 +128,7 @@ class EdgeCameraTests(unittest.TestCase):
                 'sideUI.terminal.camera.probe_camera_options', return_value=[]):
             resp = self.client.get('/api/edge/cameras', headers=_sign(self.secret))
             shot = self.client.get('/api/edge/cameras/snapshot?key=demo:0',
-                                   headers=_sign(self.secret))
+                                   headers=_sign(self.secret, target='/api/edge/cameras/snapshot?key=demo:0'))
         data = resp.get_json()
         self.assertEqual(data['mode'], 'demo')
         self.assertTrue(data['demo'])
@@ -140,7 +141,8 @@ class EdgeCameraTests(unittest.TestCase):
         body = json.dumps(payload).encode('utf-8')
         return self.client.post('/api/edge/cameras/apply', data=body,
                                 content_type='application/json',
-                                headers=_sign(secret or self.secret, body))
+                                headers=_sign(secret or self.secret, body,
+                                              method='POST', target='/api/edge/cameras/apply'))
 
     def test_apply_same_camera_is_idempotent(self):
         with self._auth_env():

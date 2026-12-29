@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import sqlite3
@@ -26,6 +27,8 @@ from urllib.parse import urlparse
 from flask import jsonify, request
 
 from biometrics.sync import verify_signature
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_SYNC_HOST = 'localhost'
 DEFAULT_SYNC_PORT = 6100
@@ -269,12 +272,25 @@ class SyncInbox:
                  'pending', time.time()))
             return int(cur.lastrowid)
 
-    def take_commands(self, device_id: str, limit: int = 20) -> List[Dict[str, Any]]:
+    def take_commands(self, device_id: Any, limit: int = 20) -> List[Dict[str, Any]]:
         now = time.time()
+        if isinstance(device_id, (list, tuple, set)):
+            labels = []
+            for d in device_id:
+                s = str(d or '').strip()
+                if s and s not in labels:
+                    labels.append(s)
+        else:
+            s = str(device_id or '').strip()
+            labels = [s] if s else []
+        if not labels:
+            return []
+        placeholders = ','.join('?' for _ in labels)
         with self._lock, self._conn() as conn:
             rows = conn.execute(
-                "SELECT * FROM sync_commands WHERE device_id=? AND status IN ('pending','delivered')"
-                ' ORDER BY id ASC LIMIT ?', (device_id, int(limit))).fetchall()
+                f"SELECT * FROM sync_commands WHERE device_id IN ({placeholders})"
+                " AND status IN ('pending','delivered') ORDER BY id ASC LIMIT ?",
+                (*labels, int(limit))).fetchall()
             ids = [r['id'] for r in rows]
             if ids:
                 conn.executemany(
@@ -291,16 +307,38 @@ class SyncInbox:
             out.append(item)
         return out
 
-    def ack_command(self, command_id: int, ok: bool, message: str = '') -> bool:
+    def ack_command(self, command_id: int, ok: bool, message: str = '',
+                    device_id: Any = None) -> bool:
+        """确认命令执行结果。
+
+        ``device_id`` 传入 str 或标签集合时，强制校验该命令确实属于这些标签：
+        非本设备命令直接返回 False，绝不更新命令状态，也绝不把其关联冲突标为 resolved。
+        """
+        allowed = None
+        if device_id is not None:
+            raw_list = device_id if isinstance(device_id, (list, tuple, set)) else [device_id]
+            allowed = [str(d).strip() for d in raw_list if str(d or '').strip()]
+            if not allowed:
+                return False
         with self._lock, self._conn() as conn:
             row = conn.execute('SELECT * FROM sync_commands WHERE id=?',
                                (int(command_id),)).fetchone()
             if not row:
                 return False
+            if allowed is not None and str(row['device_id'] or '') not in allowed:
+                return False
             status = 'acked' if ok else 'failed'
-            conn.execute(
-                'UPDATE sync_commands SET status=?, result=?, acked_at=? WHERE id=?',
-                (status, message[:2000], time.time(), int(command_id)))
+            if allowed is None:
+                cur = conn.execute(
+                    'UPDATE sync_commands SET status=?, result=?, acked_at=? WHERE id=?',
+                    (status, message[:2000], time.time(), int(command_id)))
+            else:
+                placeholders = ','.join('?' for _ in allowed)
+                cur = conn.execute(
+                    f'UPDATE sync_commands SET status=?, result=?, acked_at=? WHERE id=? AND device_id IN ({placeholders})',
+                    (status, message[:2000], time.time(), int(command_id), *allowed))
+            if not cur.rowcount:
+                return False
             if ok:
                 try:
                     payload = json.loads(row['payload'] or '{}')
@@ -325,41 +363,79 @@ def _server_secret(config_manager: Any) -> str:
         return ''
 
 
-def _signed_ok(config_manager: Any, raw: str) -> bool:
-    """兼容两套签名：事件用 X-Caos + 整数时间戳，业务请求用 X-Sync + 浮点时间戳。"""
-    secret = _server_secret(config_manager)
-    if not secret:
-        return False
-    candidates = [secret]
+def _project_root() -> str:
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _admin_session_ok() -> tuple[bool, int]:
+    from flask import session
+    from web_admin.device_guard import is_admin_session
+    if not session.get('logged_in') and 'user' not in session:
+        return False, 401
+    if not is_admin_session(session, _project_root()):
+        return False, 403
+    return True, 200
+
+
+def _verify_sync_signature(config_manager: Any) -> tuple[bool, str]:
+    from biometrics.sync import allow_legacy_signature, verify_request_signature
+    from web_admin.device_guard import secret_candidates
+    raw_body = request.get_data(cache=True)
+    raw_q = request.query_string.decode('utf-8', errors='replace') if request.query_string else ''
+    target = request.path + (f'?{raw_q}' if raw_q else '')
+    return verify_request_signature(
+        secret_candidates(config_manager), request.method, target, raw_body,
+        request.headers, allow_legacy=allow_legacy_signature(config_manager),
+        path_decoded=True)
+
+
+def _has_any_secret(config_manager: Any) -> bool:
+    from web_admin.device_guard import secret_candidates
+    return bool(secret_candidates(config_manager))
+
+
+def _edge_split_ini_target(config_manager: Any) -> Optional[str]:
+    """返回需要同步写回的 ``edge.ini`` 路径（仅当真实分体运行、含 edge 角色且与 config_manager 不同文件）。"""
+    if str(os.environ.get('CAOS_RUNTIME_SPLIT_INI') or '').strip() != '1':
+        return None
+    services = str(os.environ.get('CAOS_NODE_SERVICES') or '').strip()
+    roles = {s.strip().lower() for s in services.split(',') if s.strip()}
+    if roles and 'edge' not in roles:
+        return None
     try:
-        alt = str((config_manager.get_section('Sync') or {}).get('hmac_secret') or '')
-        if alt and alt not in candidates:
-            candidates.append(alt)
+        from config_paths import edge_config_path
+        ep = os.path.realpath(str(edge_config_path()))
+        cp = os.path.realpath(str(getattr(config_manager, 'config_path', '') or ''))
+        if os.path.exists(ep) and ep != cp:
+            return ep
     except Exception:
         pass
+    return None
 
-    sync_sig = request.headers.get('X-Sync-Signature')
-    if sync_sig:
-        ts_raw = request.headers.get('X-Sync-Timestamp') or ''
-        try:
-            if abs(time.time() - float(ts_raw)) > 300:
-                return False
-        except ValueError:
-            return False
-        for s in candidates:
-            expected = hmac.new(
-                s.encode('utf-8'), ts_raw.encode('utf-8') + b'.' + raw.encode('utf-8'),
-                hashlib.sha256).hexdigest()
-            if hmac.compare_digest(expected, sync_sig):
-                return True
-        return False
 
+def _write_edge_ini_sync(edge_ini: str, values: Dict[str, Any]) -> None:
+    """原子更新 edge.ini 的 [Sync] 指定键，保留其他所有节和键。"""
+    import configparser
+    parser = configparser.ConfigParser()
+    parser.read(edge_ini, encoding='utf-8')
+    if not parser.has_section('Sync'):
+        parser.add_section('Sync')
+    for k, v in values.items():
+        parser.set('Sync', k, str(v))
+    tmp = edge_ini + '.sync_tmp'
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        parser.write(fh)
     try:
-        ts = int(request.headers.get('X-Caos-Timestamp') or 0)
-    except ValueError:
-        ts = 0
-    return any(verify_signature(s, ts, raw, request.headers.get('X-Caos-Signature') or '')
-               for s in candidates)
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, edge_ini)
+
+
+def _signed_ok(config_manager: Any, raw: str = '') -> bool:
+    """统一 V2 验签（兼容 X-Sync-* 与 X-Caos-*，绑定方法、路径/query、body、nonce）。"""
+    ok, _reason = _verify_sync_signature(config_manager)
+    return bool(ok)
 
 
 def init_sync_receiver(app, config_manager, db_path: str,
@@ -370,17 +446,12 @@ def init_sync_receiver(app, config_manager, db_path: str,
     @app.route('/api/sync/events', methods=['POST'])
     def api_sync_events():
         raw = request.get_data(as_text=True)
-        try:
-            timestamp = int(request.headers.get('X-Caos-Timestamp') or 0)
-        except ValueError:
-            timestamp = 0
-        signature = request.headers.get('X-Caos-Signature') or ''
-        secret = _server_secret(config_manager)
-        if not secret:
+        if not _has_any_secret(config_manager):
             # 没配密钥就拒绝，避免“谁都能往库里写”
             return jsonify({'message': '服务端未配置 [Sync] secret'}), 503
-        if not verify_signature(secret, timestamp, raw, signature):
-            return jsonify({'message': '签名校验失败'}), 401
+        ok_sig, sig_reason = _verify_sync_signature(config_manager)
+        if not ok_sig:
+            return jsonify({'message': f'签名校验失败：{sig_reason}'}), 401
         try:
             body = json.loads(raw) if raw else {}
         except json.JSONDecodeError:
@@ -388,7 +459,19 @@ def init_sync_receiver(app, config_manager, db_path: str,
         events = body.get('events') or []
         if not isinstance(events, list):
             return jsonify({'message': 'events 必须是数组'}), 400
-        device_id = str(body.get('device_id') or request.headers.get('X-Caos-Device') or '')
+        body_dev = str(body.get('device_id') or '').strip()
+        hdr_dev = str(request.headers.get('X-Caos-Device') or '').strip()
+        if body_dev and hdr_dev and body_dev != hdr_dev:
+            return jsonify({'message': 'body.device_id 与 X-Caos-Device 不一致'}), 400
+        device_id = body_dev or hdr_dev
+        if not device_id:
+            return jsonify({'message': 'device_id 不能为空'}), 400
+        from web_admin.device_guard import check_sync_operation
+        ok_dev, st, msg, info = check_sync_operation(
+            request, purpose='events', device_id_param=device_id)
+        if not ok_dev:
+            return jsonify({'message': msg}), st
+        device_id = str(info.get('effective_device_id') or device_id)
         result = store.accept(device_id, events)
         return jsonify(result)
 
@@ -403,33 +486,47 @@ def init_sync_receiver(app, config_manager, db_path: str,
     def api_sync_conflicts():
         """POST：端侧上报一条冲突（签名）；GET：后台查看待裁决列表（需登录）。"""
         if request.method == 'GET':
-            from flask import session
-            if 'user' not in session:
-                return jsonify({'message': 'Unauthorized'}), 401
+            ok_admin, admin_st = _admin_session_ok()
+            if not ok_admin:
+                return jsonify({'message': '需要管理员权限' if admin_st == 403 else 'Unauthorized'}), admin_st
             status = str(request.args.get('status') or 'pending')
             rows = store.list_conflicts(status=status,
                                         limit=int(request.args.get('limit') or 100))
             return jsonify({'status': 'ok', 'data': rows})
 
         raw = request.get_data(as_text=True)
-        if not _server_secret(config_manager):
+        if not _has_any_secret(config_manager):
             return jsonify({'message': '服务端未配置 [Sync] secret'}), 503
         if not _signed_ok(config_manager, raw):
             return jsonify({'message': '签名校验失败'}), 401
-        body = json.loads(raw or '{}')
+        try:
+            body = json.loads(raw or '{}')
+        except json.JSONDecodeError:
+            return jsonify({'message': '请求体不是合法 JSON'}), 400
+        if not isinstance(body, dict):
+            return jsonify({'message': '请求体必须是 JSON 对象'}), 400
         key = str(body.get('object_key') or '').strip()
         if not key:
             return jsonify({'message': 'object_key 不能为空'}), 400
+        conflict_dev = str(body.get('device_id') or '').strip()
+        if not conflict_dev:
+            return jsonify({'message': 'device_id 不能为空'}), 400
+        from web_admin.device_guard import check_sync_operation
+        ok_dev, st, msg, info = check_sync_operation(
+            request, purpose='conflict', device_id_param=conflict_dev)
+        if not ok_dev:
+            return jsonify({'message': msg}), st
+        conflict_dev = str(info.get('effective_device_id') or conflict_dev)
         cid = store.record_conflict(
             key, str(body.get('kind') or ''), body.get('local'), body.get('remote'),
-            body.get('base'), str(body.get('device_id') or ''))
+            body.get('base'), conflict_dev)
         return jsonify({'status': 'ok', 'id': cid})
 
     @app.route('/api/sync/conflicts/<int:conflict_id>/resolve', methods=['POST'])
     def api_sync_conflict_resolve(conflict_id: int):
-        from flask import session
-        if 'user' not in session:
-            return jsonify({'message': 'Unauthorized'}), 401
+        ok_admin, admin_st = _admin_session_ok()
+        if not ok_admin:
+            return jsonify({'message': '需要管理员权限（普通员工不能下发人脸删除/裁决命令）' if admin_st == 403 else 'Unauthorized'}), admin_st
         data = request.get_json(silent=True) or {}
         resolution = str(data.get('resolution') or '')
         row = store.get_conflict(conflict_id)
@@ -447,32 +544,53 @@ def init_sync_receiver(app, config_manager, db_path: str,
 
     @app.route('/api/sync/commands', methods=['GET'])
     def api_sync_commands():
-        """边缘轮询待执行命令（签名）。"""
+        """边缘轮询待执行命令（HMAC V2 + 已审批设备 Ed25519 私钥签名 + 归属校验）。"""
         raw = request.get_data(as_text=True)
-        if not _server_secret(config_manager):
+        if not _has_any_secret(config_manager):
             return jsonify({'message': '服务端未配置 [Sync] secret'}), 503
         if not _signed_ok(config_manager, raw):
             return jsonify({'message': '签名校验失败'}), 401
-        device_id = str(request.args.get('device_id') or '').strip()
-        if not device_id:
+        from web_admin.device_guard import check_sync_operation
+        ok_dev, st, msg, info = check_sync_operation(
+            request, purpose='commands', device_id_param=request.args.get('device_id'))
+        if not ok_dev:
+            return jsonify({'message': msg}), st
+        device_id = str(info.get('effective_device_id') or '').strip()
+        allowed = info.get('allowed_device_ids') or ([device_id] if device_id else [])
+        if not allowed:
             return jsonify({'message': 'device_id 不能为空'}), 400
-        return jsonify({'status': 'ok', 'data': store.take_commands(device_id)})
+        return jsonify({'status': 'ok', 'data': store.take_commands(allowed)})
 
     @app.route('/api/sync/commands/<int:command_id>/ack', methods=['POST'])
     def api_sync_command_ack(command_id: int):
         raw = request.get_data(as_text=True)
-        if not _server_secret(config_manager):
+        if not _has_any_secret(config_manager):
             return jsonify({'message': '服务端未配置 [Sync] secret'}), 503
         if not _signed_ok(config_manager, raw):
             return jsonify({'message': '签名校验失败'}), 401
-        body = json.loads(raw or '{}')
+        try:
+            body = json.loads(raw or '{}')
+        except json.JSONDecodeError:
+            return jsonify({'message': '请求体不是合法 JSON'}), 400
+        if not isinstance(body, dict):
+            return jsonify({'message': '请求体必须是 JSON 对象'}), 400
+        from web_admin.device_guard import check_sync_operation
+        ok_dev, st, msg, info = check_sync_operation(
+            request, purpose='ack', device_id_param=(request.args.get('device_id') or body.get('device_id')))
+        if not ok_dev:
+            return jsonify({'message': msg}), st
         ok = store.ack_command(command_id, bool(body.get('ok')),
-                               str(body.get('message') or ''))
+                               str(body.get('message') or ''),
+                               device_id=info.get('allowed_device_ids'))
         return jsonify({'status': 'ok' if ok else 'not_found'})
 
     @app.route('/api/sync/settings', methods=['GET', 'POST'])
     def api_sync_settings():
-        """首次登录后的云边配置：读写 config.ini [Sync]，密钥只回显是否已配置。"""
+        """云边同步配置读写：仅管理员可读改（普通员工/匿名一律拒绝，防篡改 endpoint/secret/device_id）。"""
+        ok_admin, admin_st = _admin_session_ok()
+        if not ok_admin:
+            return jsonify({'message': '需要管理员权限' if admin_st == 403 else 'Unauthorized'}), admin_st
+        edge_ini = _edge_split_ini_target(config_manager)
         if request.method == 'POST':
             data = request.get_json(silent=True) or {}
             values = {}
@@ -497,7 +615,25 @@ def init_sync_receiver(app, config_manager, db_path: str,
                 values['secret'] = str(data['secret'])
             if values:
                 config_manager.set_section('Sync', values)
+                if edge_ini:
+                    try:
+                        _write_edge_ini_sync(edge_ini, values)
+                    except Exception as exc:
+                        return jsonify({'message': f'写入 edge.ini 失败：{exc}'}), 500
+
         section = config_manager.get_section('Sync') or {}
+        if edge_ini:
+            # 纯边缘节点 Qt 读 edge.ini：后台展示以 edge.ini 当前生效配置为准
+            try:
+                import configparser
+                parser = configparser.ConfigParser()
+                parser.read(edge_ini, encoding='utf-8')
+                edge_sec = dict(parser.items('Sync')) if parser.has_section('Sync') else {}
+                merged = dict(section)
+                merged.update(edge_sec)
+                section = merged
+            except Exception:
+                pass
         secret = str(section.get('secret') or '')
         endpoint = str(section.get('endpoint') or '').strip()
         parts = _sync_endpoint_parts(endpoint)

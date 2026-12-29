@@ -336,7 +336,7 @@
                             <button type="button" class="btn btn-success btn-sm" id="mfaVoiceSubmitBtn" disabled>提交声纹录入</button>
                             <button type="button" class="btn btn-outline-secondary btn-sm" id="mfaVoiceClearBtn">清空待提交音频</button>
                         </div>
-                        <div id="mfaVoiceMsg" class="small text-muted mt-2">未配置声纹因子的普通人员也可预录声纹，之后随时可勾选启用。</div>
+                        <div id="mfaVoiceMsg" class="small text-muted mt-2">此处录入的是说话人声纹模板（仅 Web 云端支持麦克风或上传 WAV）。模板供「数字口令声纹（voice_challenge）」因子比对使用；自由朗读声纹不可作为认证因子勾选或用于后台登录。</div>
                     </div>
                 </div>
             </div>
@@ -583,13 +583,12 @@
 
                 <div id="adminKeyPanel" class="border rounded p-2 mb-3 d-none">
                     <div class="fw-semibold mb-1"><i class="fas fa-key me-1"></i>后台登录钥匙</div>
-                    <div class="text-muted small mb-2">只允许不依赖专用硬件的模态；云端/手机/电脑浏览器都能采集。</div>
+                    <div class="text-muted small mb-2">只允许人脸 / 签名作为后台登录钥匙；声纹仅在边缘现场通过「数字口令」核验，不用于后台登录。</div>
                     <div class="d-flex flex-wrap gap-3">
                         <label class="form-check"><input class="form-check-input admin-key-check" type="checkbox" value="face" checked> <span class="form-check-label">人脸</span></label>
-                        <label class="form-check"><input class="form-check-input admin-key-check" type="checkbox" value="voiceprint"> <span class="form-check-label">声纹</span></label>
                         <label class="form-check"><input class="form-check-input admin-key-check" type="checkbox" value="signature"> <span class="form-check-label">签名</span></label>
                     </div>
-                    <div class="form-text">指纹、虹膜、掌纹、静脉、视网膜、步态不允许作为后台登录钥匙。可只选其中一部分。</div>
+                    <div class="form-text">声纹（自由朗读）、指纹、虹膜、掌纹、静脉、视网膜、步态不允许作为后台登录钥匙。可只选其中一部分。</div>
                 </div>
 
                 <label class="form-label">选择特征 <span class="text-danger">*</span></label>

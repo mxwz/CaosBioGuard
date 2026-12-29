@@ -1,7 +1,8 @@
 """云端管理员角色与登录特征钥匙。
 
 超级管理员固定为内置账号 ``admin``；其他管理员只是角色文件里的一条记录。
-这样即使一个人只有声纹、没有录入人脸，也仍然能成为管理员并用声纹登录后台。
+安全口径（用户拍板）：认证必须朗读数字口令，禁止自由朗读声纹——因此后台登录
+钥匙只支持「人脸」与「签名」（声纹仅以数字口令因子 ``voice_challenge`` 参与现场核验）。
 """
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-DEFAULT_ADMIN_MODALITIES = ('face', 'voiceprint', 'signature')
+DEFAULT_ADMIN_MODALITIES = ('face', 'signature')
 _LOCK = threading.RLock()
 
 

@@ -842,22 +842,44 @@ class KioskWindow(QMainWindow):
         now = time.time()
         key = result.name or result.reason or 'unknown'
         cooldown = self.config.get_float('Kiosk', 'cooldown', 3.0)
+        # 防旁路：Kiosk 演示端没有多因子核验弹窗，若人员配置了非纯人脸策略，绝不能仅凭刷脸直接开门。
+        effective_passed = bool(result.passed)
+        effective_reason = result.reason or ''
+        if result.passed and result.name and not self._test_mode:
+            try:
+                from biometrics.mfa import PolicyStore
+                ps = getattr(self, '_mfa_policy_store', None)
+                if ps is None:
+                    ps = PolicyStore(self.repo.bio_store)
+                    self._mfa_policy_store = ps
+                pol = ps.effective(result.name) or {}
+                factors = list(pol.get('factors') or [])
+                if pol.get('configured') and pol.get('enabled') and factors and set(factors) != {'face'}:
+                    effective_passed = False
+                    effective_reason = (
+                        f'该人员已配置多因子策略（{pol.get("rule", "all")}: {"+".join(factors)}），'
+                        'Kiosk 演示端不支持多因子核验放行，请到主终端（terminal）完成核验'
+                    )
+            except Exception as exc:  # noqa: BLE001
+                # fail-closed：策略库读取异常时不贸然放行门禁
+                effective_passed = False
+                effective_reason = f'多因子策略状态读取异常，拒绝仅凭人脸开门（{exc}）'
         shown = False
         if now - self._last_emit.get(key, 0) >= cooldown:
             self._last_emit[key] = now
             shown = True
-        self.recognize.set_result(result.name, result.passed, result.score,
-                                  result.liveness, result.latency_ms, result.reason,
+        self.recognize.set_result(result.name, effective_passed, result.score,
+                                  result.liveness, result.latency_ms, effective_reason,
                                   test=self._test_mode)
         # 测试模式只验证“录没录上、像不像”，不写通行库、不触发开门
-        if not self._test_mode and shown and (result.passed or result.name or result.liveness < 0.55):
+        if not self._test_mode and shown and (effective_passed or result.name or result.liveness < 0.55):
             self.events.add(EdgeEvent(
                 ts=now, subject=result.name or '未注册人员', modality='face',
-                score=result.score, liveness=result.liveness, passed=result.passed,
+                score=result.score, liveness=result.liveness, passed=effective_passed,
                 device_id=self.config.get('Kiosk', 'device_id', ''),
-                detail=result.reason or ('活体 %.2f' % result.liveness)))
+                detail=effective_reason or ('活体 %.2f' % result.liveness)))
             self._refresh_stats()
-            if result.passed and self.hardware is not None:
+            if effective_passed and self.hardware is not None:
                 self.hardware.unlock()
         self._result_clear_timer.start(2600)
 

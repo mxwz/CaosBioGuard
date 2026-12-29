@@ -1295,6 +1295,19 @@ class TerminalWindow(QMainWindow):
         pol = self._effective_policy(subject)
         if not pol or not pol.get('configured'):
             return False
+        # 结构安全底线：自由声纹 / 单 NFC / any+NFC 脏策略在预通过直放与弹窗之前统一拒绝
+        try:
+            rule_val = pol.get('rule') if pol.get('rule') in ('all', 'any') else 'all'
+            struct_errs = self._policy_store_obj().validate(
+                list(pol.get('factors') or []), rule=rule_val, enforce_live_drivers=False)
+        except Exception as exc:
+            struct_errs = [str(exc)]
+        if struct_errs:
+            if self.view is not None:
+                self.view.set_result(subject, False, 0.0, 1.0, 0,
+                                     '认证策略包含已禁用组合，请联系管理员重新配置')
+            self.toast_message('认证策略含禁用项，已拒绝放行：' + '；'.join(struct_errs), 'error')
+            return False
         # any 规则下主屏人脸已通过即已满足策略，无需再弹窗让用户多刷一次卡
         from biometrics.mfa import FACTOR_MAP
         factors = [f for f in (pol.get('factors') or []) if f in FACTOR_MAP]

@@ -51,9 +51,17 @@ def test_standby_texts_have_no_hardware_hints():
 # 2. 屏保渲染、低亮底色、定时器幂等不重启、动画开关与唤醒拦截
 # ---------------------------------------------------------------------------
 def test_standby_overlay_visual_and_idempotent_timer(qapp, monkeypatch):
+    import datetime as _dt
+    import types as _types
     from PySide6.QtCore import QEvent, QPointF, Qt
     from PySide6.QtGui import QColor, QImage, QKeyEvent, QMouseEvent, QPointingDevice
+    from sideUI.terminal import standby as _sb_mod
     from sideUI.terminal.standby import StandbyOverlay
+
+    # 固定秒相位为 30 秒（进度弧跨 180°），避免真实时钟恰好落在整点后 <0.83s
+    # 导致 5° 间隔采样只命中 12 点圆头的偶发失败（产品绘制逻辑不变）
+    fixed_now = _dt.datetime(2026, 12, 29, 15, 30, 30)
+    monkeypatch.setattr(_sb_mod, 'datetime', _types.SimpleNamespace(now=lambda tz=None: fixed_now))
 
     ov = StandbyOverlay(None, anim_enabled=True, anim_fps=10.0)  # 10 fps -> 100 ms
     try:

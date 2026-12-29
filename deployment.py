@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any, Dict, List
 
@@ -108,6 +109,11 @@ class DeploymentProfile:
 
         legacy_topology = _value(deployment, 'topology', '').lower()
         services = _parse_services(deployment, cloud_enabled, legacy_topology)
+        env_services = str(os.environ.get('CAOS_NODE_SERVICES') or '').strip()
+        if env_services:
+            env_roles = [s.strip().lower() for s in env_services.split(',') if s.strip()]
+            if set(env_roles) & SERVICES:
+                services = [r for r in env_roles if r in SERVICES]
         if not services:
             errors.append('[Deployment] services 不能为空，可选 cloud / edge / cloud,edge')
         unknown = set(services) - SERVICES
@@ -122,11 +128,52 @@ class DeploymentProfile:
         else:
             topology = ''
 
+        # 纯边缘节点的边缘同步参数写在 edge.ini 中（Web 子进程读 cloud.ini）
+        sync_eff = dict(sync)
+        if 'edge' in services and 'cloud' not in services:
+            try:
+                from managers import edge_sync_config_manager
+                ecm = edge_sync_config_manager(config_manager)
+                if ecm is not config_manager:
+                    for k, v in (ecm.get_section('Sync') or {}).items():
+                        if str(v or '').strip():
+                            sync_eff[str(k)] = str(v)
+                    if 'enabled' in (ecm.get_section('Cloud') or {}):
+                        cloud_enabled = _as_bool(
+                            (ecm.get_section('Cloud') or {}).get('enabled'))
+            except Exception:
+                pass
+
         public_base_url = _value(deployment, 'public_base_url') or _value(web, 'public_base_url')
-        sync_endpoint = _value(sync, 'endpoint')
+        sync_endpoint = _value(sync_eff, 'endpoint')
         protocol = _value(web, 'protocol', 'http').lower()
         token = _value(web, 'token')
         cors_origins = _value(web, 'cors_origins')
+
+        # 跨拓扑安全体检提示（只告警不阻断启动）
+        try:
+            from urllib.parse import urlsplit
+            ep_host = (urlsplit(sync_endpoint).hostname or '').strip().lower() if sync_endpoint else ''
+            is_loopback_ep = ep_host in ('127.0.0.1', 'localhost', '0.0.0.0', '::1', '')
+            if 'cloud' in services and sync_endpoint and not is_loopback_ep:
+                warnings.append(
+                    '本机含 cloud 角色但 [Sync] endpoint 指向外部非回环地址：全局只支持单一云端权威，'
+                    '请勿与另一台云端互相配置 endpoint 形成交叉双主同步（多主并发写无全局仲裁，风险极高）'
+                )
+            if 'edge' in services and 'cloud' not in services and sync_endpoint and not is_loopback_ep:
+                dev_id = _value(sync_eff, 'device_id')
+                if not dev_id or dev_id in ('caos-terminal-01', 'EDGE-KIOSK-01'):
+                    warnings.append(
+                        f'多边缘接入同一云端时 [Sync] device_id 必须各机唯一（当前为 "{dev_id or "未配置"}"，'
+                        '默认设备号会导致多边缘互相覆盖配置、拉错命令队列）'
+                    )
+                if sync_endpoint.startswith('http://'):
+                    warnings.append(
+                        '跨机同步使用明文 http://：虽然 V2 签名已防篡改与重放，但报文载荷与 Bearer 头仍可能被链路窃听，'
+                        '建议在云端前置 HTTPS 反代并将边缘 Sync.endpoint 配为 https://'
+                    )
+        except Exception:
+            pass
 
         if operation_mode == 'offline' and network_scope == 'public':
             errors.append('离线模式不能同时声明为公网模式；公网访问需要在线服务')
@@ -148,7 +195,7 @@ class DeploymentProfile:
         if 'edge' in services and cloud_enabled:
             if not sync_endpoint:
                 errors.append('边缘服务启用云端同步时需要配置 [Sync] endpoint')
-            if not _value(sync, 'secret'):
+            if not _value(sync_eff, 'secret'):
                 errors.append('边缘服务启用云端同步时需要配置 [Sync] secret 用于 HMAC 签名')
             if network_scope == 'public' and sync_endpoint.startswith('http://'):
                 errors.append('公网同步的 Sync.endpoint 必须使用 HTTPS')

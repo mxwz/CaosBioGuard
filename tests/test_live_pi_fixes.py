@@ -137,8 +137,7 @@ def test_edge_cameras_endpoint_never_reopens_active_csi(tmp_path):
     }), encoding='utf-8')
 
     secret = 'edge-secret'
-    ts = str(int(time.time()))
-    sig = hmac.new(secret.encode(), ts.encode() + b'.', hashlib.sha256).hexdigest()
+    from biometrics.sync import sync_auth_headers
 
     from sideUI.kiosk import camera as cam_mod
     app = _make_edge_app(tmp_path, {'backend': 'auto', 'index': '0'})
@@ -146,7 +145,7 @@ def test_edge_cameras_endpoint_never_reopens_active_csi(tmp_path):
          patch.object(cam_mod, 'probe_cameras', return_value=[]) as inner_probe:
         resp = app.test_client().get(
             '/api/edge/cameras?refresh=1',
-            headers={'X-Sync-Timestamp': ts, 'X-Sync-Signature': sig},
+            headers=sync_auth_headers(secret, 'GET', '/api/edge/cameras?refresh=1', b''),
         )
     assert resp.status_code == 200
     data = resp.get_json()

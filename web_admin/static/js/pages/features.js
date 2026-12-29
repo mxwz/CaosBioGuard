@@ -14,7 +14,7 @@ const SAMPLE_HINT = {
 const SAMPLE_ACCEPT = {
     voiceprint: 'audio/wav,audio/x-wav', gait: 'video/mp4,video/*', signature: 'image/*,.json'
 };
-const ADMIN_KEY_LABELS = {face: '人脸', voiceprint: '声纹', signature: '签名'};
+const ADMIN_KEY_LABELS = {face: '人脸', signature: '签名'};
 const IS_SUPER = (__J_31269337('p4') === 'true');
 const MOD_LABELS = {face: '人脸', voiceprint: '声纹', fingerprint: '指纹', palmprint: '掌纹',
                     vein: '指静脉', iris: '虹膜', retina: '视网膜', gait: '步态', signature: '签名'};
@@ -1018,7 +1018,7 @@ function syncAdminKeyAvailability() {
     });
     const checkedKeys = keyBoxes.filter(cb => cb.checked).map(cb => cb.value);
     if (!checkedKeys.length || checkedKeys.every(k => !enrolled.has(k))) {
-        const preferred = ['face', 'voiceprint', 'signature'].find(k => enrolled.has(k));
+        const preferred = ['face', 'signature'].find(k => enrolled.has(k));
         if (preferred) keyBoxes.forEach(cb => { cb.checked = cb.value === preferred; });
     }
 }

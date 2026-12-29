@@ -20,6 +20,16 @@ if not os.environ.get('CAOS_ENCRYPTION_KEY'):
     os.environ['CAOS_ENCRYPTION_KEY'] = Fernet.generate_key().decode()
 
 
+# 测试隔离：绝不把设备名单或防重放 nonce 写入仓库真实 dd / sideUI/dd 目录
+import tempfile as _tempfile
+
+_TEST_RUNTIME_DIR = _tempfile.mkdtemp(prefix='caos_test_runtime_')
+os.environ.setdefault('CAOS_CLOUD_DEVICES_FILE',
+                      os.path.join(_TEST_RUNTIME_DIR, 'cloud_devices.json'))
+os.environ.setdefault('CAOS_NONCE_DB',
+                      os.path.join(_TEST_RUNTIME_DIR, 'sync_nonces.db'))
+
+
 def pytest_sessionfinish(session, exitstatus):
     """测试会话结束时收口 Qt 对象生命周期，避免解释器退出阶段纯虚调用崩溃。
 

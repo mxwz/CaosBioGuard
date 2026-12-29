@@ -528,9 +528,70 @@ class ConfigManager:
         self._write_config_atomic()
 
 
+def local_edge_device_headers(ecm=None, force: bool = False) -> dict:
+    """本机边缘设备私钥签名头（与 Qt ``CloudSyncClient`` 共用同一 ``edge_key.pem`` 与 ``Identity.uid``）。
+
+    默认仅在真实分体运行环境（``CAOS_RUNTIME_SPLIT_INI=1``，由 launch.py 注入）启用，
+    防止单元测试把 ``Identity.uid`` 写进仓库根真实 ``edge.ini``；单测可用 ``force=True`` 配合
+    ``CAOS_EDGE_CONFIG`` 指向临时 ini 使用。
+    """
+    if not force and str(os.environ.get('CAOS_RUNTIME_SPLIT_INI') or '').strip() != '1':
+        # 兼容非 launch.py 直接启动但显式用 CAOS_EDGE_CONFIG 指向自有 edge.ini（非仓库默认文件）的场景
+        explicit_edge = str(os.environ.get('CAOS_EDGE_CONFIG') or '').strip()
+        if not explicit_edge:
+            return {}
+        try:
+            from config_paths import ROOT as _cfg_root
+            if Path(explicit_edge).resolve() == (Path(_cfg_root) / 'edge.ini').resolve():
+                return {}
+        except Exception:
+            return {}
+    try:
+        from config_paths import edge_config_path
+        p = Path(str(edge_config_path())).resolve()
+        if not p.exists():
+            return {}
+        cache = getattr(local_edge_device_headers, '_clients', {})
+        mtime = p.stat().st_mtime_ns
+        entry = cache.get(str(p))
+        if entry is None or entry[0] != mtime:
+            from sideUI.cloud_sync import CloudSyncClient
+
+            class _View:
+                def __init__(self, path_str):
+                    self.path = str(path_str)
+                    self._parser = configparser.ConfigParser()
+                    self._parser.read(self.path, encoding='utf-8')
+
+                def get(self, section, key, fallback=''):
+                    return self._parser.get(section, key, fallback=fallback)
+
+                def set(self, section, key, value):
+                    cp = configparser.ConfigParser()
+                    cp.read(self.path, encoding='utf-8')
+                    if section not in cp:
+                        cp.add_section(section)
+                    cp.set(section, key, str(value))
+                    tmp = self.path + '.uid_tmp'
+                    with open(tmp, 'w', encoding='utf-8') as fh:
+                        cp.write(fh)
+                    os.replace(tmp, self.path)
+                    self._parser = cp
+
+            client = CloudSyncClient(_View(str(p)))
+            entry = (mtime, client)
+            cache[str(p)] = entry
+            local_edge_device_headers._clients = cache
+        return entry[1].device_auth_headers()
+    except Exception as exc:
+        logger.debug('生成边缘设备身份头失败: %s', exc)
+        return {}
+
+
 def _sync_bearer(cm):
     return (os.environ.get('CAOS_SYNC_TOKEN')
             or str((cm.get_section('Security') or {}).get('sync_token') or '')
+            or str((cm.get_section('Sync') or {}).get('token') or '')
             or str(cm.get_web_admin_config().get('token') or ''))
 
 
@@ -543,8 +604,89 @@ def _sync_hmac(cm):
             or str((cm.get_section('Sync') or {}).get('secret') or ''))
 
 
+def edge_sync_config_manager(cm):
+    """当本机含 edge 角色且由 ``launch.py`` 显式注入 ``CAOS_NODE_SERVICES`` 时，
+    边缘的同步地址/密钥/设备号在 ``edge.ini``（不在 ``cloud.ini``），返回对应的 ``ConfigManager``；
+    其余情况（含未经过 launch.py 的单测/脚本）原样返回传入的 ``cm``。
+    """
+    try:
+        services = {s.strip().lower() for s in
+                    str(os.environ.get('CAOS_NODE_SERVICES') or '').split(',') if s.strip()}
+        if 'edge' not in services:
+            return cm
+        from config_paths import edge_config_path
+        p = edge_config_path()
+        if p.exists() and Path(str(getattr(cm, 'config_path', '') or '')).resolve() != p.resolve():
+            key = (str(p.resolve()), p.stat().st_mtime_ns)
+            cache = getattr(edge_sync_config_manager, '_cache', None)
+            if cache and cache[0] == key:
+                return cache[1]
+            ecm = ConfigManager(str(p))
+            edge_sync_config_manager._cache = (key, ecm)
+            return ecm
+    except Exception:
+        pass
+    return cm
+
+
+def endpoint_points_to_local_web(endpoint: str, cm) -> bool:
+    """判断同步/云端地址是否指向本机回环/本机主机且端口就是本机 Web 端口（自指）。"""
+    try:
+        from urllib.parse import urlsplit
+        u = urlsplit(str(endpoint or '').strip())
+        host = (u.hostname or '').strip().lower()
+        if not host:
+            return False
+        scheme = (u.scheme or 'http').lower()
+        port = u.port or (443 if scheme == 'https' else 80)
+        local_port = None
+        try:
+            local_port = int(getattr(cm, 'config').get('WebAdmin', 'port', fallback=''))
+        except Exception:
+            pass
+        if local_port is None:
+            try:
+                local_web = cm.get_web_admin_config() or {}
+                local_port = int(local_web.get('port') or local_web.get('Port') or 6100)
+            except Exception:
+                local_port = 6100
+        if port != local_port:
+            return False
+        if host in ('127.0.0.1', 'localhost', '0.0.0.0', '::1', '::'):
+            return True
+        # 本机网卡 IP / 机器名指向本机同端口同样算自指
+        import socket
+        try:
+            if host == socket.gethostname().lower():
+                return True
+            local_ips = {'127.0.0.1'}
+            try:
+                local_ips.add(socket.gethostbyname(socket.gethostname()))
+            except Exception:
+                pass
+            resolved = socket.gethostbyname(host)
+            if resolved in local_ips and host not in ('localhost',):
+                # 若解析到本机非回环网卡地址，确认本机确实监听该地址段（同机自指）
+                return resolved == host or host == socket.gethostname()
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return False
+
+
 def send_signed_request(method: str, url: str, cm, **kwargs):
+    """带 Bearer + HMAC V2（绑定方法、路径、规范化 query、body、nonce）与边缘设备身份头的请求。"""
+    from biometrics.sync import sync_auth_headers
+    extra_headers = dict(kwargs.pop('extra_headers', None) or {})
+    if not any(str(k).lower() == 'x-device-uid' for k in extra_headers):
+        dev_headers = local_edge_device_headers(cm)
+        if dev_headers:
+            extra_headers = {**dev_headers, **extra_headers}
     headers = dict(kwargs.pop('headers', None) or {})
+    for k, v in extra_headers.items():
+        if v is not None:
+            headers[k] = str(v)
     timeout = kwargs.pop('timeout', 15)
     token = _sync_bearer(cm)
     if token:
@@ -561,14 +703,8 @@ def send_signed_request(method: str, url: str, cm, **kwargs):
             body = b''
         elif not isinstance(body, bytes):
             body = bytes(body)
-        timestamp = str(time.time())
-        signature = hmac.new(
-            secret.encode('utf-8'),
-            timestamp.encode('utf-8') + b'.' + body,
-            hashlib.sha256,
-        ).hexdigest()
-        prepared.headers['X-Sync-Timestamp'] = timestamp
-        prepared.headers['X-Sync-Signature'] = signature
+        for k, v in sync_auth_headers(secret, method, prepared.url, body, style='sync').items():
+            prepared.headers[k] = v
     try:
         return session.send(prepared, timeout=timeout)
     finally:
@@ -3078,29 +3214,31 @@ install_path: ""
                             self.config_manager.set_start_mode(server_start_mode)
                         self.config_manager.set_config_updated_at(server_updated_at)
             
-            # Sync Faces to Remote Server (Client -> Server)
-            # This requires WebAdmin config to be set
+            # Sync Faces to Remote Server (Client -> Server)：仅在纯边缘需要代理到远端云时执行，
+            # 且远端地址取 [Sync] endpoint（而非本机 WebAdmin 监听地址 0.0.0.0），杜绝云边同机自推。
             web_config = self.config_manager.get_web_admin_config()
-            if web_config.get('host'):
-                # We also need to sync deletions. 
-                # If a face has sync_status='pending_delete', we should call the remote delete API
-                sqlite_cursor.execute("SELECT user_name, device_id FROM faces WHERE sync_status='pending_delete'")
-                deleted_rows = sqlite_cursor.fetchall()
-                if deleted_rows:
-                    for row in deleted_rows:
-                        del_name, del_device_id = row
-                        url = f"{web_config.get('protocol', 'http')}://{web_config['host']}:{web_config['port']}/api/face/{del_name}?device_id={del_device_id}"
-                        try:
-                            logger.info(f"Syncing deletion for {del_name} ({del_device_id}) to {url}")
-                            resp = send_signed_request('DELETE', url, self.config_manager, timeout=10)
-                            if resp.status_code == 200 or resp.status_code == 404:
-                                # Successfully deleted on remote or already gone
-                                # Now we can safely physically delete it from local SQLite
-                                self.delete_face_from_db(del_name, del_device_id)
-                            else:
-                                logger.error(f"Failed to sync deletion for {del_name}: HTTP {resp.status_code} - {resp.text}")
-                        except Exception as ex:
-                            logger.error(f"Error syncing deletion for {del_name}: {ex}")
+            if self._should_proxy_to_cloud():
+                import urllib.parse as _up
+                _cloud_base = self._cloud_endpoint()
+                if _cloud_base:
+                    # If a face has sync_status='pending_delete', we should call the remote delete API
+                    sqlite_cursor.execute("SELECT user_name, device_id FROM faces WHERE sync_status='pending_delete'")
+                    deleted_rows = sqlite_cursor.fetchall()
+                    if deleted_rows:
+                        for row in deleted_rows:
+                            del_name, del_device_id = row
+                            url = f"{_cloud_base}/api/face/{_up.quote(str(del_name), safe='')}"
+                            try:
+                                logger.info(f"Syncing deletion for {del_name} ({del_device_id}) to {url}")
+                                resp = send_signed_request('DELETE', url, self._proxy_cm(),
+                                                           params={'device_id': del_device_id}, timeout=10)
+                                if resp.status_code == 200 or resp.status_code == 404:
+                                    # Successfully deleted on remote or already gone
+                                    self.delete_face_from_db(del_name, del_device_id)
+                                else:
+                                    logger.error(f"Failed to sync deletion for {del_name}: HTTP {resp.status_code} - {resp.text}")
+                            except Exception as ex:
+                                logger.error(f"Error syncing deletion for {del_name}: {ex}")
 
                 # Sync new or updated faces
                 sqlite_cursor.execute("SELECT user_name, groups, list_type, metadata, embedding, device_id FROM faces WHERE sync_status='pending'")
@@ -3140,12 +3278,10 @@ install_path: ""
                                 # The current API requires a file. So we skip.
                                 continue
                                 
-                            url = f"{web_config.get('protocol', 'http')}://{web_config['host']}:{web_config['port']}/api/face/sync/push"
+                            url = f"{_cloud_base}/api/face/sync/push"
                             
-                            # Add auth headers if token exists
+                            # Add auth headers if token exists（send_signed_request 内部会按 _proxy_cm 注入 Bearer 与 V2）
                             headers = {}
-                            if web_config.get('token'):
-                                headers['Authorization'] = f"Bearer {web_config['token']}"
                             
                             # Check for full image
                             full_image_path = os.path.join(self.face_images_dir, "full", f"{hashlib.md5(name.encode()).hexdigest()}.jpg")
@@ -3220,7 +3356,7 @@ install_path: ""
                     ).decode('utf-8')
                 
                 resp = send_signed_request(
-                    'POST', url, self.config_manager,
+                    'POST', url, self._proxy_cm(),
                     files=files, data=data, headers=headers, timeout=30
                 )
                 if resp.status_code == 200:
@@ -4247,12 +4383,45 @@ install_path: ""
 
     # ---------- 云边协同：写代理与对账 ----------
 
+    def _proxy_cm(self):
+        """写代理使用的配置（纯边缘节点读 ``edge.ini`` 的云端/同步设置）。"""
+        return edge_sync_config_manager(self.config_manager)
+
     def _should_proxy_to_cloud(self):
-        """是否作为边缘瘦客户端将写操作代理到云端（云边分离模式 + 本地缓存后端）"""
-        return self.cloud_enabled and not isinstance(self.face_store, CloudFaceStore)
+        """是否作为边缘瘦客户端把写操作代理到远端云（云边分离 + 本地缓存后端）。
+
+        防自代理死锁：本机角色显式含 cloud（纯云或云边一体）时本地库即权威，绝不向外代理；
+        推导出的远端地址若指向本机同端口 Web 同样拒绝代理（避免自调用递归耗尽服务线程）。
+        """
+        if isinstance(self.face_store, CloudFaceStore):
+            return False
+        cm = self._proxy_cm()
+        enabled = bool(cm.get_cloud_enabled()) if cm is not self.config_manager else bool(self.cloud_enabled)
+        if not enabled:
+            return False
+        env_services = str(os.environ.get('CAOS_NODE_SERVICES') or '').strip()
+        ini_services = ''
+        try:
+            ini_services = str((cm.get_section('Deployment') or {}).get('services') or '').strip()
+        except Exception:
+            pass
+        roles_raw = env_services or ini_services
+        if roles_raw:
+            roles = {s.strip().lower() for s in roles_raw.split(',') if s.strip()}
+            if 'cloud' in roles:
+                return False
+        try:
+            if endpoint_points_to_local_web(self._cloud_endpoint(), self.config_manager):
+                if not getattr(self, '_proxy_self_warned', False):
+                    logger.warning('检测到 Sync/Cloud 目标地址指向本机 Web，已禁止自代理写以防死循环')
+                    self._proxy_self_warned = True
+                return False
+        except Exception:
+            pass
+        return True
 
     def _cloud_endpoint(self):
-        return self.config_manager.get_cloud_endpoint()
+        return self._proxy_cm().get_cloud_endpoint()
 
     def _cloud_reachable(self, timeout=3):
         """连通性检测：轻量探测云端 meta 接口"""
@@ -4260,7 +4429,7 @@ install_path: ""
             resp = send_signed_request(
                 'GET',
                 f"{self._cloud_endpoint()}/api/face/sync/meta",
-                self.config_manager,
+                self._proxy_cm(),
                 params={'device_id': getattr(self, 'device_id', None)},
                 timeout=timeout,
             )
@@ -4287,7 +4456,7 @@ install_path: ""
             if ok:
                 files['file'] = ('face.jpg', buf.tobytes(), 'image/jpeg')
         resp = send_signed_request(
-            'POST', url, self.config_manager, data=data, files=files, timeout=15
+            'POST', url, self._proxy_cm(), data=data, files=files, timeout=15
         )
         if resp.status_code != 200:
             raise RuntimeError(f"云端写入失败 (HTTP {resp.status_code})")
@@ -4297,7 +4466,7 @@ install_path: ""
         url = f"{self._cloud_endpoint()}/api/face/{name}"
         params = {'device_id': device_id} if device_id else None
         resp = send_signed_request(
-            'DELETE', url, self.config_manager, params=params, timeout=15
+            'DELETE', url, self._proxy_cm(), params=params, timeout=15
         )
         if resp.status_code not in (200, 404):
             raise RuntimeError(f"云端删除失败 (HTTP {resp.status_code})")
@@ -4530,15 +4699,41 @@ class SyncDatabaseManager(DatabaseManagerBase):
         self.add_face_to_db(name, embedding, groups, list_type, metadata, device_id, sync_status=sync_status)
         self.add_system_log("INFO", f"Added face for user: {name}", "FaceManager")
 
-    def delete_face(self, name, device_id=None, sync_status='pending_delete'):
+    def delete_face(self, name, device_id=None, sync_status='pending_delete', proxy=True):
         # 云边分离模式（边缘端）：离线拒绝，在线则先删云端，成功后直删本地缓存
-        if self._should_proxy_to_cloud():
+        # proxy=False 用于接收同步请求时本地落库，绝不再向外转发删除（防回声/自代理递归）
+        if proxy and self._should_proxy_to_cloud():
             if not self._cloud_reachable():
                 raise RuntimeError("未连接云端，人脸库只读，无法删除")
             self._delete_face_on_cloud(name, device_id)
             self._delete_face_local_cache(name, device_id)
             self.add_system_log("INFO", f"Deleted face for user: {name}", "FaceManager")
             return True
+
+        if not proxy:
+            # 接收端/本地权威落库：直接物理删除，不生成 pending_delete 墓碑，避免向云端回声重发删除。
+            if name in self.database:
+                if device_id:
+                    self.database[name] = [f for f in self.database[name] if f['device_id'] != device_id]
+                    self.delete_face_image(name, device_id)
+                    self.delete_face_from_db(name, device_id)
+                    if not self.database[name]:
+                        del self.database[name]
+                        if name in self.admin_users:
+                            self.admin_users.remove(name)
+                            self.remove_admin_db(name)
+                    self.add_system_log("INFO", f"Deleted face locally (no proxy) for user: {name}", "FaceManager")
+                    return True
+                for f in self.database[name]:
+                    self.delete_face_image(name, f['device_id'])
+                self.delete_face_from_db(name)
+                del self.database[name]
+                if name in self.admin_users:
+                    self.admin_users.remove(name)
+                    self.remove_admin_db(name)
+                self.add_system_log("INFO", f"Deleted all local faces (no proxy) for user: {name}", "FaceManager")
+                return True
+            return False
 
         if name in self.database:
             if device_id:
@@ -4835,9 +5030,9 @@ class AsyncDatabaseManager(DatabaseManagerBase):
         with concurrent.futures.ThreadPoolExecutor() as executor:
             return await loop.run_in_executor(executor, self._delete_face_sync, name, device_id)
 
-    def _delete_face_sync(self, name, device_id=None):
+    def _delete_face_sync(self, name, device_id=None, proxy=True):
         # 云边分离模式（边缘端）：离线拒绝，在线则先删云端，成功后直删本地缓存
-        if self._should_proxy_to_cloud():
+        if proxy and self._should_proxy_to_cloud():
             if not self._cloud_reachable():
                 raise RuntimeError("未连接云端，人脸库只读，无法删除")
             self._delete_face_on_cloud(name, device_id)
@@ -4869,8 +5064,8 @@ class AsyncDatabaseManager(DatabaseManagerBase):
                 return True
         return False
 
-    def delete_face(self, name, device_id=None):
-        return self._delete_face_sync(name, device_id)
+    def delete_face(self, name, device_id=None, proxy=True):
+        return self._delete_face_sync(name, device_id, proxy=proxy)
 
     def get_all_names(self):
         return list(self.database.keys())
