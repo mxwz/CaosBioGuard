@@ -7,9 +7,10 @@ One Pi runs both the **edge production UI** (`sideUI.terminal`, the default) and
 ## One-command deployment
 
 ```bash
-git clone <repo> ~/venvs && cd ~/venvs
-bash deploy/install.sh --deps       # create venv + apt deps + pip deps + self-check
-bash deploy/install.sh --autostart  # also install autostart on boot
+# Models use Git LFS: run `git lfs install` first. Gitee free repos do NOT support LFS downloads — fetch models from GitHub LFS or copy models/ from a deployed host (see README "Quick start").
+git clone https://github.com/mxwz/CaosBioGuard.git ~/venvs && cd ~/venvs
+bash deploy/install.sh --deps       # create venv (--system-site-packages on aarch64) + apt + pip deps + self-check
+bash deploy/install.sh --autostart  # optional: enable official autostart.py on boot
 ```
 
 Equivalent commands on Windows:
@@ -19,7 +20,7 @@ deploy\install.cmd --deps
 deploy\install.cmd --autostart
 ```
 
-`deploy/install.py` does four things and can be run repeatedly: create runtime directories, fill missing `config.ini` sections (`[UI]/[Camera]/[Startup]/[WebAdmin]/[Security]`), check dependencies and models, and write the autostart entry on request. PySide6 has no pip wheel on aarch64, so the venv must use `--system-site-packages` plus `apt python3-pyside6.qtwidgets`.
+`deploy/install.py` does four things and can be run repeatedly: create runtime directories, generate/complete `edge.ini` and `cloud.ini` (**never creates or edits the deprecated `config.ini`**), check dependencies and models (detects ~131-byte Git LFS pointer files and exits non-zero; pure `services=cloud` does not require `PySide6`), and write the autostart entry on request. PySide6 has no pip wheel on aarch64, so first-time install must pass `--deps` so the venv uses `--system-site-packages` with `apt python3-pyside6.qtwidgets`. If CSI cameras are used and `python3-picamera2` is not preinstalled, run `sudo apt install -y python3-picamera2` first.
 
 ## Start / stop
 
@@ -36,7 +37,15 @@ You can also call the unified launcher directly (identical on all three platform
 .venv/bin/python deploy/launch.py --ui web     # backend only
 ```
 
-Admin console: `http://<device-ip>:6100/` (the server always binds `0.0.0.0`; `[WebAdmin] host` only affects display).
+Admin console: `http://<device-ip>:6100/` (`web_admin.app` binds `0.0.0.0` via Waitress; port comes from `cloud.ini` `[WebAdmin] port`, default 6100). For face/voice login from another machine over LAN, browsers require a secure context (HTTPS or localhost): place `dd/tls/cert.pem` and `key.pem` and `deploy/https_proxy.py` serves `https://<device-ip>:8443` (automatically included in labwc autostart when present).
+
+### Edge connected to a remote cloud (one cloud, many edges)
+
+In `edge.ini` set `[Deployment] services = edge`, `[Cloud] enabled = true`, `[Sync] endpoint = https://<cloud-host>/api/sync/events`, `secret` (identical to cloud `Sync.secret`), and a unique `device_id` (never keep the default `caos-terminal-01` on multiple edges). Keep `services` consistent in `cloud.ini` on the same machine. After startup, approve the device in Web console **Device Management** (`/device_management`); command pull/ack require approved-device Ed25519 signature headers.
+
+### Biometric security invariants
+
+Voice authentication requires reading a random numeric challenge (`voice_challenge`); free-reading voiceprint is forbidden as an auth factor. Edge voice enrollment and verification accept **live microphone capture only — WAV file import is forbidden on the edge** (WAV import is allowed only for Web cloud enrollment). NFC may only be an auxiliary factor in an `all` policy (never standalone or in `any`). Before a physical microphone/speaker is attached, hardware probing reports it unavailable truthfully; do not bypass this with file imports.
 
 ## Autostart on boot
 

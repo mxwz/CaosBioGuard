@@ -117,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("restore", help="把迁移包恢复到当前仓库")
     p.add_argument("archive")
-    p.add_argument("--no-config", action="store_true", help="不覆盖目标机 config.ini")
+    p.add_argument("--no-config", action="store_true", help="不覆盖目标机 edge.ini / cloud.ini（旧包则指 config.ini）")
     p.add_argument("--force", action="store_true", help="目标机检测到运行中实例也强制恢复")
     p.add_argument("--no-rollback", action="store_true", help="不先给目标机做 rollback 包")
     p.add_argument("--yes", action="store_true", help="不交互确认")
@@ -129,7 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--apply", action="store_true", help="传到目标机后立即执行 restore")
     p.add_argument("--stop-remote", action="store_true", help="恢复前先执行目标机 stop_all.sh")
     p.add_argument("--remote-python", default="python3", help="目标机 Python，Windows 可传 python")
-    p.add_argument("--no-config", action="store_true", help="恢复时不覆盖目标机 config.ini")
+    p.add_argument("--no-config", action="store_true", help="恢复时不覆盖目标机 edge.ini / cloud.ini（旧包则指 config.ini）")
     p.add_argument("--include-logs", action="store_true")
     p.add_argument("--output", help="本机输出目录")
     p.set_defaults(func=cmd_push)

@@ -209,12 +209,20 @@ git fetch --prune               # 下载并清理已删除的远端分支
 列出「不想被 Git 追踪」的文件/目录，一行一个：
 
 ```
-config.ini          # 忽略指定文件
+edge.ini            # 忽略指定文件（本项目 edge.ini/cloud.ini 已默认忽略）
 sideUI/dd/          # 忽略整个目录
 *.db                # 通配符忽略某类文件
 ```
 
 > 注意：`.gitignore` 只对**尚未被追踪**的文件生效；已追踪的文件要先 `git rm --cached` 移出（见第十一部分）。
+>
+> **本仓库 `docs/` 的特殊白名单规则（极易踩坑）**：`.gitignore` 里采用了 `docs/*` 先忽略全部、再用 `!docs/xxx.md` / `!docs/screenshots/` 逐个放行的白名单模式。**如果新增了正式文档或 README 引用的图片到 `docs/` 下，却没有在 `.gitignore` 补对应的 `!` 放行规则**：新文件 `git add` 会被静默跳过；而已跟踪的旧文件在 `git add docs/` 或 `git commit -a` 更新时也会被静默漏掉！
+>
+> 每次改完文档/提交前，跑这条命令自查（输出**必须为 0 行**）：
+> ```bash
+> git ls-files -ci --exclude-standard
+> ```
+> 若列出了问题文件：给需要入库的正式文件在 `.gitignore` 补 `!docs/你的文件.md`（不要图省事 `git add -f` 留下隐患）；确认不该入库的本地产物才加进忽略区或移出仓库。
 
 ---
 
@@ -585,7 +593,7 @@ git check-ignore -v config.ini
 
 ---
 
-## 12. 远程与协作
+## 十二、远程与协作
 
 ### 12.1 查看 / 管理远程
 
@@ -701,7 +709,7 @@ git gc --prune=now --aggressive        # 垃圾回收，物理删除无引用的
    git config user.email "you@example.com"   # 必须与 GPG UID 一致，GitHub 才显示 Verified
    ```
 
-4. **敏感文件绝不能提交**：`config.ini`、`web_admin/.env` 含密钥/密码，已在 `.gitignore` 中。
+4. **敏感文件绝不能提交**：`edge.ini`、`cloud.ini`（含 `encryptionkey`、同步 `secret`、数据库密码）和 `web_admin/.env` 已在 `.gitignore` 中。提交前跑 `git status` 核对。
    提交前务必 `git status` 确认没有误加敏感文件。
 
 ---

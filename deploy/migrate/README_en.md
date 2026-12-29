@@ -17,7 +17,7 @@ python -m deploy.migrate backup
 # Inspect a package summary
 python -m deploy.migrate inspect migrations/caos-migrate-xxx.tar.gz
 
-# Restore locally (overwrites dd/, face images and uploads; restores config.ini by default)
+# Restore locally (overwrites dd/, face images and uploads; restores edge.ini / cloud.ini by default; legacy config.ini in old packages still restored with a hint)
 python -m deploy.migrate restore migrations/caos-migrate-xxx.tar.gz --yes
 
 # Push to a target machine and restore remotely (the target needs the same code and deploy/migrate)
@@ -37,7 +37,8 @@ Even if SSH/SCP fails, `push` first generates `migrations/*.tar.gz` locally and 
 ```text
 manifest.json                  # source host, role, version, per-file sha256
 payload/
-  config.ini                   # contains secrets; package mode is set to 600 where possible
+  edge.ini / cloud.ini         # contains secrets; included if present, mode set to 600 where possible
+                             # (legacy config.ini is packed only when neither split ini exists)
   data/dd/                     # records.db, sync_*.db, admin_face.npz etc.
   data/sideUI/dd/
   data/sideUI/face_images/
@@ -59,7 +60,7 @@ SQLite databases are copied consistently with `sqlite3.Connection.backup()` firs
 2. Takes a `migrations/caos-rollback-*.tar.gz` snapshot of the target first by default;
 3. Verifies the sha256 of every file in the package;
 4. Replaces `dd/`, `sideUI/dd/`, `sideUI/face_images/` and `web_admin/uploads/`;
-5. Restores `config.ini` by default; add `--no-config` to keep the target's own identity;
+5. Restores `edge.ini` / `cloud.ini` by default. If the target has a stale ini at root that is absent from the package (e.g. a cloud-only package restored onto a former edge), that stale file is **moved into `migrations/retired-config-*/`** instead of deleted so it cannot override `node_config_path()` (`edge.ini` takes precedence). Add `--no-config` to leave all target ini files untouched;
 6. Deletes the restored lock files and breaker markers.
 
 Restore never starts the service. Run a preflight after restoring:
@@ -88,7 +89,7 @@ Fixed order: **stop writes/back up → new cloud → update endpoint/secret per 
 
 ## Notes
 
-- `config.ini` contains `[Security] encryptionkey`, the sync secret and database passwords. Treat migration packages as sensitive: never post them in chats or commit them to Git.
+- `edge.ini` / `cloud.ini` contain `[Security] encryptionkey`, the sync secret and database passwords. Treat migration packages as sensitive: never post them in chats or commit them to Git.
 - `[Security] encryptionkey` must match the old data, otherwise encrypted fields in the old database cannot be decrypted.
 - Never overwrite cloud MySQL with an edge's `dd/records.db`.
 - When migrating across Windows/Linux or x86_64/arm64, source and data can move but `.venv` must be rebuilt on the new machine.

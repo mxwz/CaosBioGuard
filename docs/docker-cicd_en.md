@@ -1,10 +1,28 @@
-# Docker and CI/CD
+# Docker and CI/CD (status: unverified · not recommended · retained for reference)
 
 [**简体中文**](docker-cicd.md) | [**English**](docker-cicd_en.md)
 
+> ## ⚠️ Status notice (as of v0.10.39-dev)
+>
+> **Source deployment is the recommended and only supported deployment path.** Docker / Compose has not been kept in sync with the codebase and cannot be verified in an environment here; it is **explicitly not recommended for deployment**.
+>
+> Read this page only to understand the Dockerfile / Compose / workflow files still kept in the repository:
+>
+> 1. **Use source deployment instead**: [README Quick start](../README_en.md#quick-start-source-deployment-recommended), the [Beginner guide](beginner-deployment-and-usage-guide_en.md), or the [Agent deployment manual](agent-deployment_en.md).
+> 2. **Container configuration has drifted from the code**:
+>    - `deploy/docker_entrypoint.py` defaults `CAOS_CONFIG_PATH` to `/data/cloud.ini` (older revisions of this page wrongly said `/data/cloud.ini`), generates a single ini and does not follow the current split `edge.ini` + `cloud.ini` + `launch.py` (`CAOS_NODE_SERVICES`) coordination;
+>    - `docker-compose.yml` injects `CAOS_SERVICES` / `CAOS_CLOUD_ENABLED`, whereas `deployment.py` and `launch.py` now read `CAOS_NODE_SERVICES` and ini `[Deployment] services`;
+>    - `deploy/Dockerfile.edge` defaults to `CMD ["python", "-m", "sideUI.kiosk.app"]` (legacy demo UI) rather than production `sideUI.terminal`.
+> 3. **CI green ≠ Docker works**: the `docker` job in `.github/workflows/ci.yml` still runs and **successfully builds and pushes** `ghcr.io/<owner>/<repo>/caos-web:latest` on every push to `main` (recent GitHub Actions runs are `success`). However, the CI `test` job only runs three lightweight unit-test files (`test_docker_entrypoint.py`, `test_migration.py`, `test_runtime_lock.py`) and **never boots a container to verify functionality**. Do **not** pull `caos-web:latest` for production and do **not** manually trigger the `Deploy Cloud` workflow (`workflow_dispatch` only; never runs on push).
+> 4. **Do not containerise edge terminals**: cameras, serial locks and X11/Wayland sessions do not fit Docker Desktop pass-through. Deploy edges from source with `bash deploy/install.sh --deps` and `bash deploy/pi/run_all.sh` (or `python deploy/start.py`).
+
+---
+
+## Appendix: historical Docker / CI text (for understanding only; do not use in production)
+
 ## 1. Scope first
 
-Containerising the **cloud web backend** is the recommended starting point:
+(Historical design intent — no longer recommended) Containerising the **cloud web backend** was originally intended as a starting point:
 
 - Pure cloud `services=cloud`;
 - The web part of a same-host `services=cloud,edge` can also run in a container;
@@ -43,12 +61,12 @@ docker compose logs web | grep "WEB ADMIN INITIAL PASSWORD" | tail -1
 # or logs/web_admin.log on the host
 ```
 
-On first start `deploy/docker_entrypoint.py` generates `/data/config.ini` in the `caos_config` volume; recreating the container does not reset the admin password, database configuration or sync secret.
+On first start `deploy/docker_entrypoint.py` generates `/data/cloud.ini` in the `caos_config` volume; recreating the container does not reset the admin password, database configuration or sync secret.
 
 ### Configuration and secrets
 
-- `config.ini` is no longer mounted from the host; its in-container path is `/data/config.ini`;
-- `CAOS_CONFIG_PATH` controls that path (default `/data/config.ini`);
+- Historically the config was not bind-mounted from the host; its in-container path is `/data/cloud.ini` (single ini, not aligned with the current split `edge.ini`/`cloud.ini` setup);
+- `CAOS_CONFIG_PATH` controls that path (default `/data/cloud.ini`);
 - Common MySQL, S3, WebAdmin and Sync entries are written from `.env` when the config is first generated;
 - An existing config volume is never overwritten by environment variables, so a restart cannot change live configuration;
 - `CAOS_ENCRYPTION_KEY`, `CAOS_FLASK_SECRET_KEY` and tokens are still injected as environment variables and never baked into the image.
@@ -56,7 +74,7 @@ On first start `deploy/docker_entrypoint.py` generates `/data/config.ini` in the
 To inspect the generated configuration:
 
 ```bash
-docker compose exec web sed -n '1,120p' /data/config.ini
+docker compose exec web sed -n '1,120p' /data/cloud.ini
 ```
 
 Do not paste this file into chat groups — it contains the database password and sync secret.
@@ -85,7 +103,7 @@ Prerequisites:
 - The cloud `web` is running and the edge's `CAOS_SYNC_ENDPOINT` points at cloud port 6100;
 - The edge web port defaults to 6101 to avoid clashing with cloud 6100.
 
-Docker Desktop on Windows/macOS cannot pass cameras and desktop sessions through, so never use this path for a production edge. Production access terminals should use the native PyInstaller package or `deploy/pi/run_all.sh`.
+Docker Desktop on Windows/macOS cannot pass cameras and desktop sessions through, so never use this path for a production edge. Production access terminals should use source deployment (`bash deploy/install.sh --deps` + `bash deploy/pi/run_all.sh` or `python deploy/start.py`). PyInstaller packages are only an optional offline-packaging path.
 
 ## 4. CI: GitHub Actions
 
@@ -135,7 +153,7 @@ GitHub repository secrets:
 | `DEPLOY_PATH` | Repository directory, e.g. `/opt/CaosBioGuard` |
 | `DEPLOY_SSH_KEY` | Deployment private key |
 
-Run **Deploy Cloud** manually in Actions and choose `web` or `edge`. It executes `deploy/docker-update.sh`:
+(**Not recommended** — historical behaviour only) Previously you would run **Deploy Cloud** manually in Actions and choose `web` or `edge`. It executes `deploy/docker-update.sh`:
 
 ```bash
 docker compose pull web

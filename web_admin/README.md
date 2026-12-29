@@ -54,13 +54,13 @@
 ## 🚀 部署指南
 
 ### 1. 数据库准备
-请确保您的服务器已安装 MySQL 5.7 或以上版本。
+**默认不需要 MySQL**：不配 `[MySQL]` 密码时系统开箱即用本地 SQLite，即可保存人脸库、考勤与权限数据。只有当多台云端需要共享集中数据库时才需安装 MySQL 5.7+：
 ```sql
 CREATE DATABASE face_recognition DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 ```
 
 ### 2. 环境配置
-在项目根目录（即 `../config.ini`）中配置 `[MySQL]` 节点信息：
+在项目根目录的 **`cloud.ini`**（不是已废弃的 `config.ini`）中确认 `[Deployment] services`（纯云端写 `services = cloud`，且根目录不要残留 `edge.ini`），需要 MySQL 时再配置 `[MySQL]`：
 ```ini
 [MySQL]
 host = 127.0.0.1
@@ -72,11 +72,14 @@ database = face_recognition
 
 ### 3. 启动服务
 ```bash
-# 回到项目根目录执行
+# 回到项目根目录执行 —— 推荐统一入口（含预检、单实例锁、按角色拉起进程树）
 cd ..
-python web_admin/app.py
+python deploy/start.py
+
+# 仅调试单独 Web 进程时（不走 launch.py 协调，勿与 6100 已有实例同跑）：
+python -m web_admin.app
 ```
-> 🎉 **提示**：首次成功连接数据库后，系统会自动创建所需的所有数据表，并在控制台打印初始的超级管理员账号与密码！
+> 🎉 **提示**：首次启动会自动创建所需数据表；当初始密码未设置时，24 位随机初始管理员密码只打印一次到 `logs/web_admin.log`（查找 `WEB ADMIN INITIAL PASSWORD`），控制台/日志中的明文请妥善保管并登录后立即修改。不要单独依赖直接运行 `python web_admin/app.py`（直接路径执行可能使 `sys.path` 落在 `web_admin/` 而找不到根目录模块，请用 `-m web_admin.app` 或 `deploy/start.py`）。Docker 部署未验证、不推荐。
 
 ---
 

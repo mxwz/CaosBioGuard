@@ -56,7 +56,7 @@ plugins/available/x2000_face_palm/
 
 ## 3. Configuration
 
-A new `[X2000]` section in `config.ini`:
+Add a `[X2000]` section to the active edge config `edge.ini` (legacy `config.ini` is never read):
 
 | Key | Default | Description |
 |---|---|---|

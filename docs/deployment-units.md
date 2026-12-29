@@ -32,7 +32,7 @@ DISPLAY=:0 XAUTHORITY=/home/pi/.Xauthority \
 - 定位：早期树莓派门禁 Demo，带 PIN 解锁、布局选择、多模态工作台交互。
 - 摄像头：**默认 `[Kiosk] camera_mode = demo`**，即开机直接播内置动画、不打开任何真实设备；
   参数页可点「检测机位」枚举真实机位，但下拉第一项固定是「演示（内置动画）」且默认选中。
-  另一个「切换（仅本次运行）」按钮只重启本进程采集线程、**不写 config.ini**。
+  另一个「切换（仅本次运行）」按钮只重启本进程采集线程、**不写 `edge.ini`/`cloud.ini`**。
   云端「应用机位」下发真实机位时会把 `camera_mode` 置 `live` 并立即切换（持久意图）。
 - 对外通道与 `terminal` 相同：启动后也发 `dd/live/active.jpg`（云端只读预览）并起
   `dd/live/ipc.json` 的本机 IPC。所以云端「应用机位」对两版都生效、都有确定回执；
@@ -46,7 +46,7 @@ DISPLAY=:0 XAUTHORITY=/home/pi/.Xauthority \
 python deploy/launch.py --ui kiosk
 ```
 
-或在 `config.ini` 中改：
+或在 `edge.ini` 中改（若 `node_config_path()` 只读 `edge.ini` 时以此为准；同机如保留 `cloud.ini` 请勿制造角色混乱）：
 
 ```ini
 [UI]

@@ -132,7 +132,7 @@ CaosBioGuard/
 ├─ requirements/             dependency lists
 ├─ dd/                       runtime data: unique per machine
 ├─ logs/                     runtime logs: unique per machine
-├─ config.ini                runtime config: unique per machine
+├─ edge.ini / cloud.ini       runtime config: unique per machine (no edge.ini on pure cloud)
 └─ docs/ tests/              optional per deployment
 ```
 
@@ -153,7 +153,7 @@ Only trim the tree when building container images and size is a hard constraint;
 
 - `dd/`: per-machine database, outbox and cache.
 - `logs/`: each machine writes its own.
-- `config.ini`: per-machine role, endpoint, secrets and device ID.
+- `edge.ini` and `cloud.ini`: per-machine role, endpoint, secrets and device ID (keep `edge.ini` out of a pure cloud directory so `node_config_path()` reads `cloud.ini`).
 - `models/`: copying the same version is fine, but never load them from a network share.
 
 ---
@@ -174,7 +174,7 @@ python deploy/launch.py --no-web
 ### 3.1 Confirming what this machine is actually running
 
 ```bash
-# 1. Static config: read [Deployment] services from config.ini
+# 1. Static config: read [Deployment] services from node_config_path() (edge.ini if present, else cloud.ini)
 python deployment.py
 
 # 2. Runtime: the backend reports its services

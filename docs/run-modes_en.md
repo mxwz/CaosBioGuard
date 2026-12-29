@@ -230,7 +230,7 @@ cp .env.example .env
 docker compose up -d --build web
 ```
 
-On first start the container generates `/data/config.ini` in the `caos_config` volume, so no manual template copy is needed; the MySQL, S3, WebAdmin and Sync settings in `.env` are written into the first generated config. Docker suits the central web service; real locks and cameras are usually still attached natively at the edge terminals.
+> **Docker is unverified and NOT recommended (since v0.10.39-dev)**: use **source deployment** for every role including the central web server (see [Beginner Guide](beginner-deployment-and-usage-guide_en.md) and [Agent Deployment](agent-deployment_en.md)). The legacy container entrypoint generates a single ini at `/data/cloud.ini` (not `/data/config.ini`) and has not been aligned with the current split-ini + `CAOS_NODE_SERVICES` mechanism; CI's pushed `caos-web:latest` is not a verified deployable artifact. Keep the Docker paragraphs below as historical reference only.
 
 Full commands, CI/CD and troubleshooting are in [docker-cicd_en.md](docker-cicd_en.md).
 

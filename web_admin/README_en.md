@@ -54,13 +54,13 @@ This server adopts a classic **MVC** layered architecture to ensure high cohesio
 ## 🚀 Deployment Guide
 
 ### 1. Database Preparation
-Ensure your server has MySQL 5.7 or above installed.
+**MySQL is not required by default**: when `[MySQL]` password is empty, the system uses local SQLite out of the box. Install MySQL 5.7+ only if multiple cloud instances must share one central database:
 ```sql
 CREATE DATABASE face_recognition DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 ```
 
 ### 2. Environment Configuration
-Configure the `[MySQL]` node in the `config.ini` located in the project root:
+In **`cloud.ini`** at the project root (never deprecated `config.ini`) set `[Deployment] services` (use `services = cloud` on pure cloud and make sure there is no leftover `edge.ini` in that directory); configure `[MySQL]` only when using MySQL:
 ```ini
 [MySQL]
 host = 127.0.0.1
@@ -72,11 +72,14 @@ database = face_recognition
 
 ### 3. Start the Service
 ```bash
-# Execute from the project root directory
+# Run from the project root — recommended unified entry (preflight, single-instance lock, role tree)
 cd ..
-python web_admin/app.py
+python deploy/start.py
+
+# Only for debugging the web process alone (bypasses launch.py coordination; never run alongside an existing port 6100):
+python -m web_admin.app
 ```
-> 🎉 **Tip**: Upon successful initial database connection, the system will automatically create all required tables and print the initial super admin credentials in the console!
+> 🎉 **Tip**: Tables are created automatically on first start. When password hashes are initially empty, a random 24-character initial admin password is printed **once** to `logs/web_admin.log` (`WEB ADMIN INITIAL PASSWORD`) — save it immediately and change it after logging in. Avoid `python web_admin/app.py` (running by script path puts `web_admin/` on `sys.path` so root modules can fail to import; always use `deploy/start.py` or `python -m web_admin.app`). Docker deployment is unverified and not recommended.
 
 ---
 

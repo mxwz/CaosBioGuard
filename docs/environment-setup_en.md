@@ -79,7 +79,7 @@ pip install -r requirements/requirements-edge.txt
 
 ## 3. Secrets and sensitive configuration
 
-Never put real passwords, tokens, HMAC secrets or cloud-storage keys into code or template files. Prefer environment variables, or a local `config.ini` that is not committed.
+Never put real passwords, tokens, HMAC secrets or cloud-storage keys into code or template files. Use local uncommitted `edge.ini` / `cloud.ini` (`chmod 600`) or the environment variables below (all verified to be read by the code and taking precedence over ini values):
 
 ### Main environment variables
 
@@ -89,6 +89,9 @@ Never put real passwords, tokens, HMAC secrets or cloud-storage keys into code o
 | `CAOS_SYNC_TOKEN` | Cloud-edge sync bearer token |
 | `CAOS_AGENT_TOKEN` | Agent API bearer token |
 | `CAOS_HMAC_SECRET` | HMAC signing key for sync requests |
+| `CAOS_SYNC_HMAC_SECRET` | Sync HMAC secret alias (highest ini-independent env priority with `CAOS_HMAC_SECRET`) |
+| `CAOS_NODE_SERVICES` | Node `services` role override (injected to children by `launch.py`) |
+| `CAOS_NODE_CONFIG` / `CAOS_EDGE_CONFIG` / `CAOS_CONFIG_PATH` | Override paths of launcher node ini, `edge.ini` and `cloud.ini` respectively |
 | `CAOS_ENCRYPTION_KEY` | Encryption key for biometric templates and raw captured samples |
 
 Generating a Fernet key:
@@ -156,7 +159,7 @@ docker compose up -d --build web
 
 In Docker mode MySQL does not publish 3306 to the host, and web binds `127.0.0.1:6100` by default. For LAN access, change `WEB_BIND_ADDRESS` in `.env` to `0.0.0.0` and confirm your firewall policy.
 
-On first start the container generates `/data/config.ini` in the `caos_config` volume; the initial admin password is in `docker compose logs web | grep "WEB ADMIN INITIAL PASSWORD"`. See [docker-cicd_en.md](docker-cicd_en.md) for the full explanation and CI/CD.
+> **Docker is unverified and NOT recommended (since v0.10.39-dev)** — kept as historical reference only. `deploy/docker_entrypoint.py` generates a single ini at `/data/cloud.ini` by default (not `/data/config.ini` as older docs claimed) and does not coordinate split `edge.ini` + `cloud.ini`. CI pushes `caos-web:latest` on every build — that proves packaging only, **not deployability**. See [docker-cicd_en.md](docker-cicd_en.md) for historical details; use source deployment per the [Beginner Guide](beginner-deployment-and-usage-guide_en.md).
 
 ## 6. HTTPS and reverse proxies
 

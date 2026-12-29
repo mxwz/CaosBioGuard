@@ -30,7 +30,7 @@ python -m PyInstaller packaging/edge_terminal.spec --noconfirm --clean
 python -m PyInstaller packaging/edge_terminal_pure.spec --noconfirm --clean
 ```
 
-两个版本共用同一套 `sideUI.terminal` 源码和同一份 `config.ini` 结构，升级时一起升版本号；区别只在能力，不在屏幕尺寸。
+两个版本共用同一套 `sideUI.terminal` 源码和同一份 `edge.ini` 结构，升级时一起升版本号；区别只在能力，不在屏幕尺寸。
 
 > 运行时 `CAOS_TERMINAL_EDITION=pure` 也是硬闸门：即使有人把 `exposure` 改成
 > `hidden`、或命令行传 `--exposure hidden`，窗口仍按 `pure` 创建，不会实例化
@@ -39,7 +39,7 @@ python -m PyInstaller packaging/edge_terminal_pure.spec --noconfirm --clean
 ## 2. 首次部署：没有管理后台，怎么找到设备
 
 > 本节是部署模式的产品约定，**当前构建尚未内置向导**。现在落地时先用
-> 预置 `config.ini` + 操作系统静态 IP，或由部署脚本写 U 盘；向导和 `:8080/setup`
+> 预置 `edge.ini`（生产 `services=edge`、`[UI] app=terminal`）+ 操作系统静态 IP，或由部署脚本写 U 盘；向导和 `:8080/setup`
 > 按本节字段实现后，现场步骤不变。
 
 纯识别版没有管理台，所以**首次配置不能依赖管理台**。设备需要一个一次性的“部署模式”，它和管理后台是两件事：
@@ -293,7 +293,7 @@ purpose = attendance
 5. 服务端下发新布局：15 秒内 ACK，重启后仍保持；下发非法布局被拒绝且端侧不变。
 6. 服务端断网：设备保持最后布局，重启不阻塞；恢复后补拉策略。
 7. 改 IP：90 秒内可确认；不确认能自动回滚；回滚后服务端能看到旧地址恢复。
-8. 纯识别版：改 `config.ini` 的 `exposure=hidden`、加 `--exposure hidden` 都进不了后台。
+8. 纯识别版：改 `edge.ini` 的 `exposure=hidden`、加 `--exposure hidden` 都进不了后台。
 9. 断电重启 3 次：不出现黑屏；异常时能进 `minimal` 安全模式。
 10. 部署码使用一次后失效；`:8080/setup` 在部署完成后关闭。
 

@@ -79,7 +79,7 @@ pip install -r requirements/requirements-edge.txt
 
 ## 3. 密钥与敏感配置
 
-禁止把真实密码、Token、HMAC Secret、云存储密钥写入代码或模板文件。优先使用环境变量，也可使用本机未入库的 `config.ini`。
+禁止把真实密码、Token、HMAC Secret、云存储密钥写入代码或模板文件。使用本机未入库的 `edge.ini` / `cloud.ini`（保持 `chmod 600`）或下列环境变量（代码中实际读取的变量如下，优先于对应 ini 值）：
 
 ### 主要环境变量
 
@@ -88,7 +88,9 @@ pip install -r requirements/requirements-edge.txt
 | `CAOS_FLASK_SECRET_KEY` | Flask 会话签名密钥 |
 | `CAOS_SYNC_TOKEN` | 云边同步 Bearer Token |
 | `CAOS_AGENT_TOKEN` | Agent 接口 Bearer Token |
-| `CAOS_HMAC_SECRET` | 同步请求 HMAC 签名密钥 |
+| `CAOS_HMAC_SECRET` / `CAOS_SYNC_HMAC_SECRET` | 同步请求 HMAC 签名密钥（高于 `Sync.secret` 等 ini 项） |
+| `CAOS_NODE_SERVICES` | 本机角色 `services` 覆盖（`launch.py` 会自动注入给子进程） |
+| `CAOS_NODE_CONFIG` / `CAOS_EDGE_CONFIG` / `CAOS_CONFIG_PATH` | 分别覆盖启动器节点 ini、`edge.ini`、`cloud.ini` 的文件路径（默认根目录对应文件） |
 | `CAOS_ENCRYPTION_KEY` | 生物模板和原始采集样本加密密钥 |
 
 生成 Fernet 密钥：
@@ -156,7 +158,7 @@ docker compose up -d --build web
 
 Docker 模式下 MySQL 不向宿主机发布 3306，Web 默认只绑定 `127.0.0.1:6100`。需要局域网访问时，将 `.env` 中的 `WEB_BIND_ADDRESS` 改为 `0.0.0.0`，并确认防火墙策略。
 
-容器首次启动会在 `caos_config` 卷生成 `/data/config.ini`；管理员初始密码用 `docker compose logs web | grep "WEB ADMIN INITIAL PASSWORD"` 查。完整说明和 CI/CD 见 [docker-cicd.md](docker-cicd.md)。
+> **Docker 未验证、不推荐（v0.10.39-dev 起）**：以下容器说明仅作历史参考。`deploy/docker_entrypoint.py` 在 `caos_config` 卷生成的默认单 ini 实际是 `/data/cloud.ini`（不是旧文档写的 `/data/config.ini`），且未适配当前 `edge.ini` + `cloud.ini` 双 ini 机制；CI 自动推送的 `caos-web:latest` 只证明能打包，**不要据此部署生产**。完整历史说明与 CI/CD 见 [docker-cicd.md](docker-cicd.md)（推荐只看源码部署 [小白指南](小白部署与使用指南.md)）。
 
 ## 6. HTTPS 与反向代理
 

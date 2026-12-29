@@ -46,6 +46,10 @@ EXCLUDE_NAMES = {
 SQLITE_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
 SQLITE_SIDE_SUFFIXES = {".db-wal", ".db-shm", ".db-journal", ".sqlite-wal", ".sqlite-shm"}
 
+# 现行配置为拆分的 edge.ini / cloud.ini；config.ini 仅兼容未迁移的旧现场与旧迁移包。
+SPLIT_CONFIG_NAMES: Tuple[str, ...] = ("edge.ini", "cloud.ini")
+LEGACY_CONFIG_NAME = "config.ini"
+
 
 class MigrationError(RuntimeError):
     pass
@@ -81,10 +85,18 @@ def _sha256(path: Path) -> str:
 
 
 def _read_config_info(root: Path) -> Dict[str, str]:
-    """只读取迁移需要的非敏感字段，绝不把 secret/password 写进 manifest。"""
+    """只读取迁移需要的非敏感字段，绝不把 secret/password 写进 manifest。
+
+    与 config_paths.node_config_path() 一致：优先 edge.ini，其次 cloud.ini，最后旧 config.ini。
+    """
     info = {"services": "", "cloud_id": "", "device_id": ""}
-    path = root / "config.ini"
-    if not path.exists():
+    path = None
+    for name in (*SPLIT_CONFIG_NAMES, LEGACY_CONFIG_NAME):
+        candidate = root / name
+        if candidate.exists():
+            path = candidate
+            break
+    if path is None:
         return info
     parser = configparser.ConfigParser(interpolation=None)
     parser.optionxform = str
@@ -94,8 +106,10 @@ def _read_config_info(root: Path) -> Dict[str, str]:
             info["services"] = parser.get("Deployment", "services", fallback="").strip()
             info["cloud_id"] = parser.get("Deployment", "cloud_id", fallback="").strip()
         if not info["services"]:
-            # 与 managers.get_services / deploy/launch.py 一致：旧配置缺省视为同机双服务。
-            info["services"] = "cloud,edge"
+            # 与 deployment._parse_services / deploy/launch.py 一致：旧配置缺省按旧开关推断。
+            cloud_enabled = parser.get("Cloud", "enabled", fallback="false").strip().lower() in {"1", "true", "yes", "on"}
+            topology = parser.get("Deployment", "topology", fallback="").strip().lower()
+            info["services"] = "edge" if (topology == "separated" or cloud_enabled) else "cloud,edge"
         if parser.has_section("Sync"):
             info["device_id"] = parser.get("Sync", "device_id", fallback="").strip()
         if not info["device_id"] and parser.has_section("Kiosk"):
@@ -166,17 +180,23 @@ def _stage_dir(src: Path, dst: Path, warnings: List[str]) -> None:
             warnings.append(f"{path}: {exc}")
 
 
-def _copy_config(root: Path, payload: Path) -> bool:
-    src = root / "config.ini"
-    if not src.exists():
-        return False
-    dst = payload / "config.ini"
-    shutil.copy2(src, dst)
-    try:
-        os.chmod(dst, 0o600)
-    except Exception:
-        pass
-    return True
+def _copy_config(root: Path, payload: Path) -> List[str]:
+    """复制现行拆分配置 edge.ini / cloud.ini（都不存在时才回退复制旧 config.ini）。"""
+    copied: List[str] = []
+    names = [name for name in SPLIT_CONFIG_NAMES if (root / name).exists()]
+    if not names and (root / LEGACY_CONFIG_NAME).exists():
+        names = [LEGACY_CONFIG_NAME]
+    for name in names:
+        src = root / name
+        dst = payload / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        try:
+            os.chmod(dst, 0o600)
+        except OSError:
+            pass
+        copied.append(name)
+    return copied
 
 
 def _file_entries(payload: Path) -> List[Dict]:
@@ -205,7 +225,7 @@ def create_backup(
     payload = staging / "payload"
     payload.mkdir(parents=True, exist_ok=True)
     try:
-        config_copied = _copy_config(root, payload)
+        config_files = _copy_config(root, payload)
         for archive_rel, source_rel in DATA_DIRS:
             _stage_dir(root / source_rel, payload / "data" / archive_rel, warnings)
         if include_logs:
@@ -224,7 +244,8 @@ def create_backup(
                 "repo": str(root),
                 "version": _read_version(root),
                 **info,
-                "config_included": config_copied,
+                "config_included": bool(config_files),
+                "config_files": list(config_files),
             },
             "options": {"include_logs": bool(include_logs)},
             "files": _file_entries(payload),
@@ -358,7 +379,7 @@ def restore_backup(
     rollback: bool = True,
     yes: bool = False,
 ) -> Dict:
-    """把迁移包恢复到 root；默认恢复 config.ini，先做目标 rollback 包。"""
+    """把迁移包恢复到 root；默认恢复 edge.ini / cloud.ini（旧包兼容 config.ini），先做目标 rollback 包。"""
     root = Path(root).resolve()
     archive = Path(archive).resolve()
     if not archive.exists():
@@ -393,11 +414,51 @@ def restore_backup(
             shutil.copytree(src, dst)
             restored.append(target_rel)
 
+        warnings_out = list(manifest.get("warnings", []))
+        retired: List[str] = []
+        retired_dir: Optional[Path] = None
+
         if with_config:
-            src_config = payload / "config.ini"
-            if src_config.exists():
-                shutil.copy2(src_config, root / "config.ini")
-                restored.append("config.ini")
+            has_split_in_pkg = any((payload / name).exists() for name in SPLIT_CONFIG_NAMES)
+            if has_split_in_pkg:
+                for name in SPLIT_CONFIG_NAMES:
+                    src_cfg = payload / name
+                    dst_cfg = root / name
+                    if src_cfg.exists():
+                        shutil.copy2(src_cfg, dst_cfg)
+                        try:
+                            os.chmod(dst_cfg, 0o600)
+                        except OSError:
+                            pass
+                        restored.append(name)
+                    elif dst_cfg.exists():
+                        # 目标机多出的 ini（例如纯云端包恢复到曾跑过边缘的旧机器）若留在原地，
+                        # 会因 node_config_path() 优先 edge.ini 而抢占角色，移入备份目录退休。
+                        if retired_dir is None:
+                            retired_dir = root / "migrations" / f"retired-config-{_now_tag()}"
+                            retired_dir.mkdir(parents=True, exist_ok=True)
+                        target_path = retired_dir / name
+                        seq = 1
+                        while target_path.exists():
+                            target_path = retired_dir / f"{name}.{seq}.bak"
+                            seq += 1
+                        shutil.move(str(dst_cfg), str(target_path))
+                        retired.append(name)
+                if retired and retired_dir is not None:
+                    warnings_out.append(
+                        "目标机原有配置未包含在迁移包内，已移出根目录备份到 "
+                        f"{retired_dir}（不再参与运行）：{', '.join(retired)}"
+                    )
+            # 旧格式包（包内只有 config.ini）保持原有恢复行为，兼容历史备份。
+            src_legacy = payload / LEGACY_CONFIG_NAME
+            if src_legacy.exists():
+                shutil.copy2(src_legacy, root / LEGACY_CONFIG_NAME)
+                restored.append(LEGACY_CONFIG_NAME)
+            if not has_split_in_pkg and (root / LEGACY_CONFIG_NAME).exists() and LEGACY_CONFIG_NAME in restored:
+                warnings_out.append(
+                    "该迁移包为旧格式（仅含 config.ini）；现行程序默认读取 edge.ini / cloud.ini，"
+                    "请恢复后执行 python deploy/split_config.py 拆分生成。"
+                )
 
         # 恢复出来的锁/熔断标记不能带走。
         for rel in ("dd/instance.lock", "dd/instance.json", "dd/launcher_blocked.json"):
@@ -410,8 +471,9 @@ def restore_backup(
             "ok": True,
             "archive": str(archive),
             "restored": restored,
+            "retired_configs": retired,
             "source": manifest.get("source", {}),
-            "warnings": manifest.get("warnings", []),
+            "warnings": warnings_out,
         }
     finally:
         shutil.rmtree(staging, ignore_errors=True)

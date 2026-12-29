@@ -13,7 +13,7 @@
 Agent 可以做：
 
 - 检查环境、读配置、校验部署组合；
-- 按用户确认的角色生成/修改 `config.ini`；
+- 按用户确认的角色生成/修改 `edge.ini` 和/或 `cloud.ini`（绝不新建或修改废弃的 `config.ini`）；
 - 安装依赖、启动/停止/重启、看日志、做健康检查；
 - 诊断同步、单实例、多云端、端口、模型、相机问题；
 - 在用户明确要求时提交代码/文档。
@@ -25,7 +25,9 @@ Agent 不可以擅自做：
 - 同时启动两个 `services=cloud` 的实例；
 - 把 `6100` 直接暴露公网；
 - 把密钥、密码、Token 写进 Git、日志正文或最终回答；
-- 在没确认角色前，凭“看起来像”就改 `services`。
+- 在没确认角色前，凭“看起来像”就改 `services`；
+- 用 Docker / Compose 部署生产、拉 `caos-web:latest` 用于生产或触发 `Deploy Cloud` workflow；
+- 绕过应用层策略校验直接写 SQLite/MySQL 篡改认证策略（如往 `bio_auth_policies` 插 `voiceprint` 或单 `nfc`）。
 
 遇到“需要用户决定”的岔路，先问，不要猜：
 
@@ -46,7 +48,15 @@ Agent 不可以擅自做：
 | 一台机器一个边缘 | 不要在同一台机器上跑两个边缘；多边缘用多台机器/虚拟机 |
 | `device_id` 唯一 | 每台边缘的 `[Sync] device_id` 必须不同 |
 | secret 一致 | 云端与所有边缘的 `[Sync] secret` 必须完全相同 |
-| 数据不共享 | `dd/`、`logs/`、`config.ini` 每台独立，不能用网络盘共享 |
+| 数据不共享 | `dd/`、`logs/`、`edge.ini`、`cloud.ini` 每台独立，不能用网络盘共享 |
+| 配置读取规则 | `node_config_path()`（供 `deployment.py`/`launch.py`/`start.py`）在 `edge.ini` 存在时优先读 `edge.ini`，否则读 `cloud.ini`；同机两份 ini 的 `services` 必须一致 |
+| 模板密钥区分场景 | **同机**共用本地库的 `edge.ini`/`cloud.ini` 必须同一 `Security.encryptionkey`（`ensure_runtime_configs` 自动对齐）；**跨机在线同步**两端 `encryptionkey` 可不同（发送方解密后 base64 传、接收方重加密入库）；**整库文件搬迁**必须保留原 `encryptionkey` |
+| 同步防重放（V2 默认） | HMAC V2 绑定方法/规范化路径+排序 query/时间戳/body sha256 + 一次性 nonce（SQLite 原子占用，TTL 360s，先验签再占 nonce）+ ±300s 窗口；**默认拒 V1**（仅 `CAOS_SYNC_ALLOW_LEGACY`/`allow_legacy_signature` 显式开启限隔离内网临时迁移） |
+| 设备审批与签名头 | 边缘首次连云端需在「设备管理」（`/device_management`）审批；拉取/ack 命令要求 approved+trusted Ed25519 私钥签名头（`X-Device-UID` 为身份 uid），纯 HMAC 返回 403 |
+| 声纹仅数字口令 | 认证因子只允许 `voice_challenge`；`voiceprint` 模板只可录入，禁止作为认证因子、登录方式或测试预置通过 |
+| 边缘禁导 WAV | 边缘声纹录入/核验只能物理麦克风实采，严禁导入 WAV；无麦克风时探测 `ok=False` 属正常，不可绕过（WAV 导入仅 Web 云端录入开放） |
+| NFC 仅辅助因子 | 禁止单独 NFC 认证、禁止 `any` 含 NFC，只能与生物因子组成 `all`（后端强校验） |
+| 硬件先探后录 | 实时录入前先探测物理硬件；未接实时驱动的厂商模组（指纹/虹膜/掌静脉等）不得写进现场门禁策略 |
 | 云端不碰边缘文件 | 跨端动作走 `sync_commands`，边缘执行后 ack |
 | 公网必须 HTTPS | `network_scope=public` 时 `protocol=https` 且 `public_base_url` 为 `https://` |
 
@@ -103,7 +113,7 @@ curl -s http://127.0.0.1:6100/api/health
 {"ok":true,"service":"caos-web-admin","services":["cloud","edge"],"cloud_id":"caos-main-01"}
 ```
 
-`services` 是**实际进程**自报，不是配置文件。两者不一致 = 改了配置没重启。
+`services` 是**实际进程**自报，不是配置文件。两者不一致 = 改了配置没重启。注意：返回里的 `version` 取自环境变量 `CAOS_VERSION`——源码启动未注入时它是 `""`，**属正常**（镜像构建时才注入），角色核对看 `services` 与 `cloud_id`。`/api/health` 免登录；`/api/sync/stats` 与 `/api/biometrics/factors` 需登录 session，裸 curl 401 是正常拦截。
 
 ### 2.3 读单实例锁
 
@@ -130,7 +140,7 @@ cat dd/instance.lock    # 仅用于确认字节锁；Windows 下被锁时读不�
 | 摄像头 | `[Camera] backend=auto` 探测 `picamera2` 和真实 V4L2 节点；CSI → USB → CSI 回退 |
 | 显示 | 有 `DISPLAY` 才起 Qt；无头服务器只跑后台 |
 | 依赖 | aarch64 可能用系统 PySide6；x86_64 用 pip |
-| 启动包装 | 树莓派用 `deploy/pi/`；普通 Linux/Windows 用 `deploy/start.py` |
+| 启动包装 | 统一推荐 `deploy/start.py`（先预检再调 `launch.py`）；树莓派图形桌面也可用 `deploy/pi/run_all.sh` |
 
 业务层（`web_admin/`、`managers.py`、`biometrics/`、同步协议）完全共用。`services` 决定角色，与操作系统无关。
 
@@ -150,7 +160,7 @@ cat dd/instance.lock    # 仅用于确认字节锁；Windows 下被锁时读不�
 │  ├─ 主机器：services = cloud,edge
 │  └─ 每台门口机：services = edge, [Cloud] enabled=true
 └─ 只是演示界面
-   └─ services = edge + kiosk，或 terminal --preview
+   └─ UI 演示调试时可用 `python deploy/launch.py --ui kiosk`（生产 UI 仍为 `terminal`；不要盲用未经核实的参数）
 ```
 
 Agent 必须把选择结果复述给用户确认，尤其是“主机器兼任边缘”和“额外边缘”的区别。
@@ -164,7 +174,8 @@ Agent 必须把选择结果复述给用户确认，尤其是“主机器兼任�
 ```bash
 pwd
 python --version
-python -c "import flask, cv2, PySide6; print('deps ok')"
+python -c "import flask, cv2, cryptography, onnxruntime; print('core deps ok')"
+# 仅当本机 services 包含 edge（要起 Qt 终端 UI）时再检查：python -c "import PySide6; print('ui deps ok')"
 ```
 
 缺依赖时不要静默安装到系统 Python；先确认虚拟环境：
@@ -191,70 +202,117 @@ python3 -m venv .venv
 
 ### Step 2：预检
 
-```bash
-python deploy/start.py --check
-```
-
-或者：
+源码部署第一步先跑自检（会创建/补齐 `edge.ini` 与 `cloud.ini`，不碰废弃 `config.ini`）：
 
 ```bash
-python deployment.py
+python deploy/install.py
+# 若报告缺少依赖或 LFS 指针模型，会打印 [!!] 并以退出码 1 结束（已修复旧版“指针文件也算模型就绪”的假绿灯）
 ```
 
-有 `errors` 就停，按错误修配置。不要用 `--force` 绕过（没有这个参数）。
+配置与角色预检：
+
+```bash
+python deployment.py            # 退出码 0=ok，1=存在阻断 errors；只读 node_config_path() 指向的 ini，不生成文件
+python deploy/start.py --check  # 退出码 0=通过，2=阻断错误；若 ini 不存在会先调用 ensure_runtime_configs 生成初始 ini 再只预检不启动
+```
+
+**注意（避免误判）**：`deployment.py` 与 `start.py --check` **只校验配置一致性**（`services` 合法值、`Cloud.enabled=true` 且含 `edge` 时的 `Sync.endpoint`/`Sync.secret`、`operation_mode=public` 时的 HTTPS 与非默认 token、`cloud_id` 等），**不会检查端口是否被占用**。端口占用必须另查：
+
+```bash
+# Linux / 树莓派
+ss -lntp | grep -E ':(6100|443|8443)\b'
+# Windows PowerShell
+netstat -ano | findstr ":6100"
+```
+
+判断标准：
+- `deployment.py` 的 `ok=false` 或 `start.py --check` 退出码非 0：先修 `errors`，不要硬启动；
+- 有 `warnings`：打印给用户确认（如纯边缘仍用默认 `device_id=caos-terminal-01`、跨机 `http://` 明文 endpoint 等），不要盲目忽略。
 
 ### Step 3：改配置（只在用户确认后）
 
-只改这些段：
+只改项目根目录的 **`edge.ini`** 和/或 **`cloud.ini`**：
 
-```ini
-[Deployment]
-services = cloud,edge
-cloud_id = caos-main-01
+- 同机 `cloud,edge`：两份 ini 里的 `[Deployment] services` 保持一致；`[Sync]` 同时存在于两份 ini，Qt 终端与后台读各自那份，建议把 `[Sync]`（`endpoint`、`secret`、`device_id`）在两份 ini 写成一致。`[Security] encryptionkey` 由 `ensure_runtime_configs` 在同机配对时自动对齐，不要手改成两个不同值。
+- 纯云端：改 `cloud.ini`（`services = cloud`），且**必须确保项目根目录不存在 `edge.ini`**！因为首次运行 `install.py`/`start.py` 会自动生成 `edge.ini` 且默认 `services = cloud,edge`，而 `node_config_path()` 在 `edge.ini` 存在时优先读它——残留 `edge.ini` 会把纯云端拉成边缘/混合角色（把 `edge.ini` 备份移走或删除，不要留在根目录）。
+- 纯边缘 / 接远端云的边缘：主改 `edge.ini`；若同目录有 `cloud.ini`（`launch.py` 起本地后台用），同步把 `cloud.ini` 的 `[Deployment] services` 改为 `edge`，避免角色撕裂。
 
-[Cloud]
-enabled = false
-FaceStore = auto
+各参数应写在哪份 ini：
 
-[Sync]
-endpoint = http://127.0.0.1:6100/api/sync/events
-device_id = caos-main-01
-secret = <长随机字符串>
+| 参数 | 写入文件 | 说明 |
+|---|---|---|
+| `[Deployment] services`、`cloud_id`、`operation_mode`、`network_scope` | 角色对应的 `edge.ini`（含 edge 时必有）和 `cloud.ini`（含 cloud 或有本地后台时同步） | `services` 仅允许 `cloud`、`edge`、`cloud,edge`；环境变量 `CAOS_NODE_SERVICES` 可覆盖（由 `launch.py` 自动注入给子进程） |
+| `[Cloud] enabled`、`FaceStore` | `edge.ini`（边缘连远端云设 `true`，离线/本机即云设 `false`） | `enabled=true` 只表示"连接远端云"，不等于切 MySQL；切 MySQL 看 `[MySQL] Password` 或 `[Cloud] FaceStore` |
+| `[Sync] endpoint`、`secret`、`device_id` | `edge.ini`（同时把 `[Kiosk] device_id` 改成同一值）与本地 `cloud.ini`（云端接收方在 `cloud.ini` 配同一个 `secret` 验签） | `endpoint` 是完整事件地址如 `https://cloud.example.com/api/sync/events`；`secret` 与云端完全一致；`device_id` 每台边缘全网唯一，**`[Kiosk]` 和 `[Sync]` 两处一起改**（Qt 读 `Kiosk`，同步读 `Sync`） |
+| `[Camera] backend`、`index`、`width`、`height` | `edge.ini` | `backend = auto` 自动探测 `picamera2`/CSI → V4L2/USB |
+| `[UI] app` | `edge.ini` | 生产固定 `terminal`；`kiosk` 仅为冻结的演示界面 |
+| `[WebAdmin] port`、`token` | `cloud.ini` | Web 后台经 Waitress 监听 `0.0.0.0:6100`（`launch.py` 从 `cloud.ini` 读 port 注入 `FLASK_PORT`） |
 
-[WebAdmin]
-host = 0.0.0.0
-port = 6100
-protocol = http
+Agent 改 ini 的安全写法（先备份、用 `configparser` 保留其他键、不在终端回显 `secret`）：
+
+```python
+# 示例：修改 edge.ini 的角色与同步（在仓库根目录用 python - 运行；输出只打印非敏感键）
+import configparser, shutil, time
+from pathlib import Path
+p = Path('edge.ini')
+shutil.copy2(p, p.with_suffix(f'.ini.bak.{time.strftime("%Y%m%d%H%M%S")}'))  # 注意 .ini.bak.* 已被 gitignore 或属本地备份
+cp = configparser.ConfigParser(interpolation=None)
+cp.read(p, encoding='utf-8')
+for sec in ('Deployment', 'Cloud', 'Sync'):
+    if not cp.has_section(sec):
+        cp.add_section(sec)
+cp.set('Deployment', 'services', 'edge')
+cp.set('Cloud', 'enabled', 'true')
+cp.set('Sync', 'endpoint', 'https://cloud.example.com/api/sync/events')
+for sec in ('Kiosk', 'Sync'):
+    cp.set(sec, 'device_id', 'caos-edge-gate-01')  # Qt 读 [Kiosk]、同步读 [Sync]，两处必须一致
+# secret 用用户提供的真实值设置：cp.set('Sync', 'secret', user_secret)
+with open(p, 'w', encoding='utf-8') as f:
+    cp.write(f)
+print('updated services=', cp.get('Deployment', 'services'), 'device_id=', cp.get('Sync', 'device_id'))
 ```
 
-改完必须重新跑 `deployment.py`。不要改 `dd/` 里的数据库来“修配置”。
+改完必须重跑 `python deployment.py` 与 `python deploy/start.py --check`。**绝不要直接改 `dd/` 下的数据库来"修配置"。**
 
-**运行中不能热切 `services`。** 边缘/云端后台没有角色切换接口；后台“云边同步”只能改 endpoint/device_id/secret，且同步客户端通常要重启才生效。切换 `cloud`/`edge`/`cloud,edge` 必须改配置并重启进程，再核对 `/api/health` 的 `services`。
+### Step 4：启动与开机自启（源码方式）
 
-### Step 4：启动
-
-单机/边缘：
+临时/前台启动（所有平台通用，推荐先预检）：
 
 ```bash
-python deploy/start.py
+python deploy/start.py           # 自动先预检，再按 services 拉起后台与终端 UI
 ```
 
-纯云端前台：
+树莓派脚本：
 
 ```bash
-python deploy/start.py
+bash deploy/pi/run_all.sh     # 幂等检查已有实例（已跑则复用，不重复起）后启动
+bash deploy/pi/stop_all.sh    # 只停止本仓库 launch 进程（含强杀保护）
+bash deploy/pi/wake.sh       # 熔断后清除熔断标记并重启
 ```
 
-Linux 长期运行：
+开机自启 / 后台常驻（**项目官方机制，无需 sudo，不需要手写 `caos-cloud.service`**）：
 
 ```bash
-sudo systemctl start caos-cloud
+python autostart.py enable     # 开启自启，输出 JSON（如 {"ok": true, "method": "...", "path": "..."}）
+python autostart.py status     # 查看自启状态
+python autostart.py disable    # 关闭并移除自启项
 ```
 
-树莓派：
+**重要注意事项（Agent 必读）**：
+1. `autostart.py` **没有 argparse**，不要传 `--help`（传 `--help` 会落入默认分支执行 `status`）。只看这三个子命令：`enable` / `disable` / `status`（不带参数也等于 `status`）。
+2. 自动按环境选择机制（只动当前用户目录，不碰系统 `/etc`，一般不需要 sudo）：
+   - Windows：`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\CaosBioGuard.cmd`（调用 `pythonw.exe` 运行 `deploy/launch.py --autostart`）；
+   - Linux 桌面（labwc）：`~/.config/labwc/autostart` 中的 `# >>> Caos BioGuard autostart >>>` 标记块（树莓派默认走这里，保持开启，不要删改标记块外他人配置）；
+   - Linux 其他图形桌面（XDG）：`~/.config/autostart/caos-bioguard.desktop`；
+   - 无桌面纯服务器（无 `labwc` / 桌面 session）：自动注册 **`systemctl --user` 用户服务 `caos-bioguard.service`** 并执行 `loginctl enable-linger`（系统级操作失败时会在 JSON 中如实返回）。
+3. **关于 `caos-cloud.service`**：仓库**不会自动安装** `/etc/systemd/system/caos-cloud.service`。只有用户明确按文档手写过该系统 unit 时，`sudo systemctl start caos-cloud` 才存在；不要默认去执行它（在无 sudo 密码环境会卡死或报错）。用户手写系统服务时单元名建议 `caos-bioguard.service` 或与项目自启协调好，**确保不要和 `autostart.py` 管理的实例重复启动**（单实例锁会拦下重复进程，但会造成日志混乱）。
+4. 停止当前运行实例（非关闭自启）：树莓派用 `bash deploy/pi/stop_all.sh`；其他平台先读 `dd/instance.json` 拿 PID，确认该 PID 的命令行属于本仓库 `deploy/launch.py` 后再定向结束（不要按模糊名称 `killall python` 乱杀）。
+
+首次启动初始管理员密码（`Token`/`Salt` 为空时生成 24 位随机密码，只打印一次）：
 
 ```bash
-bash deploy/pi/run_all.sh
+grep "WEB ADMIN INITIAL PASSWORD" logs/web_admin.log | tail -1
+# Windows PowerShell: Select-String -Path logs\web_admin.log -Pattern "WEB ADMIN INITIAL PASSWORD" | Select-Object -Last 1
 ```
 
 ### Step 5：验收
@@ -293,7 +351,7 @@ grep -n "WEB ADMIN INITIAL PASSWORD" logs/web_admin.log | tail -1
 
 ### 5.1 仅云端
 
-配置：
+配置（写入 **`cloud.ini`**；若根目录有残留 `edge.ini` 先备份移走或删除，确保 `node_config_path()` 读的是 `cloud.ini`）：
 
 ```ini
 [Deployment]
@@ -322,7 +380,9 @@ curl -s http://127.0.0.1:6100/api/health
 - 期待本地相机；
 - 同时再起第二个 `services=cloud`。
 
-### 5.2 仅边缘
+### 5.2 仅边缘（完全离线、不连远端云）
+
+写入 **`edge.ini`**；若同目录存在 `cloud.ini`（本地后台读取），将其 `[Deployment] services` 也改为 `edge`：
 
 ```ini
 [Deployment]
@@ -344,9 +404,11 @@ curl -s http://127.0.0.1:6100/api/health
 # ["edge"]
 ```
 
-必须确认本地 6100 能登录、能加人、断网还能识别。
+必须确认本地 6100 能登录、能加人、断网还能识别。若这台边缘**需要接远端云**，则 `[Cloud] enabled` 设 `true`、`[Sync] endpoint` 填云端 `/api/sync/events`、`secret` 与云端一致、`device_id` 全网唯一，并在云端「设备管理」审批通过（见 5.4）。
 
 ### 5.3 同机
+
+`edge.ini` 与 `cloud.ini` **两份都写**（至少保证 `services` 与 `[Sync]` 一致）：
 
 ```ini
 [Deployment]
@@ -373,7 +435,7 @@ grep '\[launch\]' logs/launcher.log | tail -1
 
 ### 5.4 混合
 
-主机器：
+主机器（写 `edge.ini` 与 `cloud.ini` 两份，保持一致）：
 
 ```ini
 [Deployment]
@@ -389,7 +451,7 @@ device_id = caos-main-01
 secret = <S>
 ```
 
-额外边缘：
+额外边缘（写 `edge.ini`；同目录有 `cloud.ini` 时同步 `services = edge`；公网/跨不可信网络应把 `http://` 换成 `https://`）：
 
 ```ini
 [Deployment]
@@ -405,7 +467,7 @@ device_id = caos-edge-02
 secret = <S>
 ```
 
-顺序：先云端，后边缘。每台边缘 `device_id` 唯一，`secret` 完全相同。
+顺序：先云端，后边缘。每台边缘 `device_id` 唯一，`secret` 完全相同；`[Sync] encryptionkey` 不在 `[Sync]` 段（在 `[Security]`），跨机在线同步时各机可有自己的 `encryptionkey`。**设备首次上报后，必须在云端 Web 后台「设备管理」（`/device_management`）审批该设备为 approved**，否则边缘拉取命令会被拒绝（403）。
 
 验证：
 
@@ -427,44 +489,46 @@ tail -50 logs/web_admin.log
 ### 6.1 推荐入口
 
 ```bash
-python deploy/start.py --check   # 只看角色和错误
-python deploy/start.py           # 预检 + 启动
+python deploy/start.py --check   # 只看配置角色、警告和阻断错误（退出码 0 通过 / 2 阻断；不检查端口占用）
+python deploy/start.py           # 预检 + 按 services 启动
 ```
 
 它做三件事：
 
-1. 读配置、校验 `services`；
-2. 打印角色、警告、错误；
-3. 无阻断错误时调用 `deploy/launch.py`。
+1. 调用 `ensure_runtime_configs()`（ini 缺失时按模板生成 `edge.ini`/`cloud.ini` 并 `chmod 0o600`，已有非空 token/密钥绝不覆盖）并构造 `DeploymentProfile` 校验 `services`；
+2. 打印角色、`[warn]` 警告和 `[error]` 阻断错误；
+3. 没有阻断错误且非 `--check` 时，调用 `deploy/launch.py` 拉起进程（`launch.py` 通过环境变量 `CAOS_NODE_SERVICES` 把 `services` 传给子进程）。
 
-它**不做**：
+它不做：
 
-- 不自动 `pip install`；
-- 不自动改 `config.ini`；
-- 不自动删数据库；
-- 不绕过单实例锁。
+- 自动 `pip install`；
+- 自动修改 `edge.ini` / `cloud.ini` 的业务值（只补缺生成初始文件）；
+- 自动删除数据库；
+- 绕过单实例锁；
+- 检查 6100 等端口是否已被其它非本项目进程占用（请另用 `ss`/`netstat`）。
 
-### 6.2 平台入口
+### 6.2 平台入口与启停/自启对照
 
-| 平台 | 一键启动 | 停止 |
+| 场景 | 启动 | 停止 / 自启管理 |
 |---|---|---|
-| Windows 开发/单机 | `python deploy\start.py` | 关窗口 / `stop_all` |
-| Linux 通用（Ubuntu/Debian 等） | `python deploy/start.py` | `Ctrl+C` 或结束 `launch.py` |
-| Linux 云端长期运行 | `sudo systemctl start caos-cloud` | `sudo systemctl stop caos-cloud` |
-| 树莓派边缘 | `bash deploy/pi/run_all.sh` | `bash deploy/pi/stop_all.sh` |
+| Windows 开发或单机（含 `edge`） | `python deploy\start.py`（后台无 UI 用 `python deploy\start.py` 配置 `services=cloud` 即可） | 前台 `Ctrl+C`；关闭当前自启进程树后，自启用 `python autostart.py enable\|status\|disable` |
+| 普通 Linux（Ubuntu/Debian 等，无桌面云） | `python deploy/start.py`（`services=cloud`） | 前台 `Ctrl+C`；常驻自启用 `.venv/bin/python autostart.py enable`（自动走 `systemctl --user` + linger，免 sudo） |
+| 树莓派边缘 / 同机 | `bash deploy/pi/run_all.sh` 或 `python deploy/start.py` | `bash deploy/pi/stop_all.sh`；自启检查 `.venv/bin/python autostart.py status`（labwc 自启应保持启用） |
+| 用户已手写创建的系统 systemd 服务 | `sudo systemctl start <用户自定义unit>`（例如用户明确建过 `caos-https.service` 或自建的 `caos-cloud.service`） | `sudo systemctl stop <unit>`；**`caos-cloud.service` 不是项目自动安装的，未手写创建前不要调用** |
+| Docker / Compose | **禁用（未验证、未同步维护，不推荐）** | **不要执行 `docker compose up` 或触发 `Deploy Cloud` workflow** |
 
-Linux 通用部署不要照抄树莓派路径：树莓派只是 Linux 的一个特例，`run_all.sh` 额外处理了 `DISPLAY`、fcitx 和 libcamera；普通服务器/小主机直接用 `deploy/start.py` 或 systemd。
+不要把树莓派的 `deploy/pi/` 路径生搬到普通 x86 Linux 服务器：树莓派只是 Linux 的一种部署目标，`run_all.sh` 会额外处理 `DISPLAY`、输入法与 libcamera 环境；普通服务器用 `deploy/start.py` 与 `autostart.py`。
 
 ### 6.3 不建议的“一键”
 
-不建议做一个“安装依赖 + 改配置 + 启动 + 自动迁移数据”的黑盒脚本：
+不要造一个“装依赖 + 改配置 + 启动 + 自动迁移数据”全包的黑盒脚本：
 
-- 安装失败会被掩盖；
-- 配置被自动改写，现场无法审计；
+- 安装失败会被隐藏；
+- 配置被静默改写，现场无法审计；
 - 数据迁移不可逆；
-- Agent 无法向用户解释哪一步做了什么。
+- Agent 无法向用户解释每一步做了什么。
 
-一键只应该覆盖“预检 + 启动 + 单实例锁”，安装和配置必须可审计。
+一键只做「预检 + 启动 + 单实例锁」（`deploy/start.py` 已经满足）。安装（`deploy/install.py`）和配置修改（编辑 `edge.ini` / `cloud.ini`）保持可审计。
 
 ---
 
@@ -513,7 +577,8 @@ Agent 应输出一张表：
    ```bash
    bash deploy/pi/stop_all.sh
    # 或
-   sudo systemctl stop caos-cloud
+   # 按该机器实际的启动方式停止（例：树莓派 bash deploy/pi/stop_all.sh；前台启动 Ctrl+C；自启管理的 launch 进程确认 PID 属于本仓库后定向结束）
+   bash deploy/pi/stop_all.sh
    ```
 
 3. **不要删它的数据**：保留 `dd/` 作为证据/待合并数据。
@@ -609,68 +674,74 @@ Windows：
 
 ## 9. 同步、冲突与相机
 
-### 9.1 事件同步
+### 9.1 事件同步（默认 V2 签名）
 
-- 边缘事件写本地库 + `dd/sync_outbox.db`；
-- 后台线程约 10 秒 flush 一次；
-- 云端 `POST /api/sync/events` 按 `idempotency_key` 幂等入库；
-- 断网时留在 outbox，恢复后补传。
+- 边缘事件写入本地业务库并进入 `dd/sync_outbox.db`；后台线程定期批量推送（失败指数退避 + 抖动，超限转死信可重放）；
+- 云端 `POST /api/sync/events` 验签后按 `idempotency_key` 幂等入库（返回 `accepted` / `duplicates`）；
+- 签名默认 **HMAC V2**：`CAOS-SYNC-V2` 材料绑定大写方法、规范化 path（保留 `/` percent-encode）+ 排序 query、整数时间戳、body 的 sha256；请求头兼容 `X-Caos-*`（含 `X-Caos-Version: 2`、`X-Caos-Nonce`/`X-Sync-Nonce`）与 `X-Sync-*`（`X-Sync-Timestamp`、`X-Sync-Version: 2`、`X-Sync-Nonce`、`X-Sync-Signature`）两种风格，等效识别；
+- 时间窗默认 ±300 秒；nonce 存 SQLite（TTL 360s）原子占用，**先验签名和时间窗再占 nonce**（伪造请求烧不掉合法请求的 nonce，nonce 库异常 fail-closed）；**默认拒绝 V1**（仅配置 `CAOS_SYNC_ALLOW_LEGACY` 或 ini `allow_legacy_signature` 显式开启才临时兼容）；
+- 断网时事件留在 outbox，恢复后自动补传，不阻塞本地门禁判定。
 
-验收：
+验收（只读、无副作用）：
 
 ```bash
-tail -50 logs/web_admin.log
-curl -s http://127.0.0.1:6100/api/sync/stats
+# 1) 看本机与云端日志中的 [sync] 统计（如 [sync] {'sent': 1, 'acked': 1, 'failed': 0, 'duplicates': 0}）
+tail -n 100 logs/web_admin.log | grep "\[sync\]"
+
+# 2) 查看待同步积压（只读 sqlite 查询，不改库）
+python -c "import sqlite3; c=sqlite3.connect('file:dd/sync_outbox.db?mode=ro', uri=True); print(c.execute('select status, count(*) from sync_outbox group by status').fetchall())" 2>/dev/null || true
+
+# 3) 匿名调用受保护接口验证鉴权未被绕过（预期 401 或重定向）
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:6100/api/sync/stats        # 预期 401（需登录 session，不是同步坏了）
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:6100/api/biometrics/factors # 预期 401（需登录 session）
 ```
 
-### 9.2 冲突命令
+### 9.2 冲突命令与设备签名头
 
-- 云端冲突页选 `keep_local` / `use_remote`；
-- 云端入队 `sync_commands`；
-- 边缘每 10 秒 `GET /api/sync/commands?device_id=`；
-- 执行后 `POST /api/sync/commands/<id>/ack`；
-- ack 成功，云端才把冲突标 `resolved`。
+- 云端冲突页选择 `keep_local` / `use_remote` 后写入 `sync_commands`；边缘轮询拉取、执行后 `ack`，云端收到成功 `ack` 后才将冲突标记 `resolved`；
+- **设备私钥签名强制要求**：`/api/sync/commands`（拉取与 `ack`）以及受保护同步路由经过 `web_admin/device_guard.py` 守卫——拉取/回执必须携带**已审批（approved）且受信任设备的 Ed25519 私钥签名头**（`X-Device-UID` 用的是身份的 `uid` 而非 `Sync.device_id`）；只有 HMAC 没有合法设备签名的拉取/ack 返回 **403**；
+- **命令归属隔离**：设备只能拉到发给本人的命令（按名单允许的 `device_id` 标签过滤），B 对发给 C 的命令做 ack 会返回 `status: 'not_found'` 且不改变命令/冲突状态。
 
-前提：边缘 `[Cloud] enabled=true`，且能访问云端，secret/时间正确。
+**Agent 绝对禁止的操作**：
+- **不要用 curl 去拉 `GET /api/sync/commands`**：① 它没有设备 Ed25519 私钥签名头，正常会返回 403；② 即便你用合法凭证调用成功，服务端 `take_commands()` 会**把 pending 命令消费成 delivered（有副作用）**，可能导致边缘真正轮询时漏拿指令！查命令状态只读查询数据库/后台页面。
+- 不要在未经用户确认时对真实生产 `device_id` 做写操作测试（POST `/api/sync/events` 会真的写入事件库！）。只读健康检查用 `/api/health`。
+
+前置条件：边缘 `Cloud.enabled=true`、能连通云端、`Sync.secret` 一致、系统时钟与云端偏差在 ±300 秒内、设备已在云端名单审批通过且本机 `dd/identity/edge_key.pem` 与登记公钥匹配。
 
 ### 9.3 相机
 
-- 边缘终端管理台是机位唯一写入口；
-- 云端相机页只代理边缘 `/api/edge/cameras/*`；
-- 云端必须能路由到边缘 6100；
-- 跨 NAT/公网通常不可用，需要 VPN/专线或命令队列方案。
+- 边缘终端控制台（本机 Qt）是改机位的唯一写入口；云端相机页只代理边缘的 `/api/edge/cameras/*`；
+- 云端必须能路由到边缘 6100 端口（若边缘 Web 有 token/鉴权或跨 NAT，直连代理会失败，走 VPN/专线或命令队列）；
+- 摄像头枚举/硬件探测不要把 OpenCV `import cv2` 成功当作「模组已接入」；只用能拿到真实帧/VID-PID 的探测结果，厂商未接实时驱动的模组只标为联调可用。
 
-### 9.4 迁移
+### 9.4 迁移与备份（`deploy/migrate/` 已适配双 ini）
 
-源码不是数据。迁移按三层做：
+源码不是数据，分三层迁移：
 
-1. 源码：新机 `git clone` + `git lfs pull`，不复制 `.venv`（OS/架构不通用）；
-2. 配置：复制 `config.ini` 后改 `services`/`cloud_id`/`device_id`/endpoint，保留 `[Security] encryptionkey`；
-3. 数据：停机后整体迁 `dd/`、`sideUI/face_images/`、`web_admin/uploads/`；不能停机用 `sqlite3 .backup`，不要只拷主 `.db`。
+1. 源码：新机器 `git clone` + `git lfs pull`（若从 Gitee 拉代码，Gitee 免费版不支持 LFS，需按 README「快速开始」从 GitHub 拉 LFS 或直接拷贝 `models/` 目录）；**绝不跨系统/架构复制 `.venv`**（目标机用 `deploy/install.sh --deps` 或重建 venv 安装）。
+2. 配置：`deploy/migrate` 现已自动打包与恢复 **`edge.ini` 和 `cloud.ini`**（源机只有旧 `config.ini` 时才回退打包它并在恢复时给出 `split_config.py` 拆分提示）。若手动拷贝：
+   - 迁移的是同一套本地 SQLite 数据（连同 `dd/` 一起搬）：必须连同 `edge.ini` / `cloud.ini` 一起复制，**保持 `[Security] encryptionkey` 不变**（否则本地库里的 Fernet 加密模板解不开）；
+   - 全新空库接入已有云：只需配 `services` / `cloud_id` / `device_id` / `Sync.endpoint` / `Sync.secret`，本地模板由云端同步下发（云端重新用接收方密钥加密，此时两端 `encryptionkey` 不必相同）；
+   - 旧现场只有 `config.ini` 时：备份后执行 `python deploy/split_config.py`（参数 `--source` / `--edge` / `--cloud` / `--force`）拆分成 `edge.ini` 与 `cloud.ini`，核对角色后再启动。
+3. 数据：停机后整体迁移 `dd/`、`sideUI/dd/`、`sideUI/face_images/`、`web_admin/uploads/`；不能停机的数据库用 SQLite 在线 `.backup` API（`deploy/migrate` 内部即用 `sqlite3.Connection.backup()`），绝不只复制主 `.db` 而漏掉 `-wal`。
 
-云端：备份 `dd/` + MySQL（`mysqldump --single-transaction`）+ R2/S3；新云端 `services=cloud`、唯一 `cloud_id`、沿用 secret；所有边缘改 endpoint 后再下线旧云端。
-
-边缘：换硬件保留身份就沿用 `device_id`，并先清空/迁移 `sync_outbox.db`；新身份就换 `device_id`。同一 `device_id` 不要两台同时在线。
-
-不要迁 `dd/instance.lock`、`dd/instance.json`、`dd/launcher_blocked.json`。不要用边缘的 `dd/records.db` 覆盖云端 MySQL。
-
-仓库提供 `deploy/migrate/` 一键工具，优先使用它，不要临时手写拷贝脚本：
+官方迁移命令（优于手写拷贝脚本）：
 
 ```bash
 python -m deploy.migrate backup
-python -m deploy.migrate inspect <包>
-python -m deploy.migrate restore <包> --yes
+python -m deploy.migrate inspect <package>
+python -m deploy.migrate restore <package> --yes
+python -m deploy.migrate restore <package> --yes --no-config     # 保留目标机自己的 edge.ini / cloud.ini
 python -m deploy.migrate push user@host --apply --target-dir /home/user/CaosBioGuard
 ```
 
-约束：
+行为约束（与 `deploy/migrate/core.py` 当前实现一致）：
 
-- `push` 先本地打包再 scp；SSH/SCP 失败时包仍保留在 `migrations/`，应把包路径和手动恢复命令返回给用户；
-- 恢复前检查目标机 `dd/instance.json`，有活 PID 默认拒绝，需先停服务；`--force` 只用于用户明确确认覆盖；
-- 默认先做目标机 rollback 包；默认恢复 `config.ini`，新设备新身份用 `--no-config`；
-- `config.ini` 含密钥，禁止把包内容或 secret 打进聊天/日志；
-- 目标机必须已有同版本 `deploy/migrate/`，否则先更新代码或让用户手动运行包内恢复流程；
-- MySQL 用 `mysqldump --single-transaction`、R2/S3 单独同步，本工具不替代它们。
+- `push` 先在本机打包成 `migrations/*.tar.gz` 再 scp；SSH/SCP 失败时包仍留在本机 `migrations/`，必须把包路径和手动恢复命令返回给用户；
+- 恢复前检查目标机 `dd/instance.json`，PID 仍存活默认拒绝覆盖（先停服务）；恢复前默认生成目标机 `caos-rollback-*.tar.gz` 回滚包；
+- 默认恢复包内 `edge.ini` / `cloud.ini`；**若目标机根目录存在包里没有的另一份 ini**（如纯云包恢复到曾跑过边缘的机器），工具会把它移到 `migrations/retired-config-*/` 备份目录（不物理删除），防止残留的 `edge.ini` 抢占 `node_config_path()`；加 `--no-config` 则完全不动目标机 ini；
+- `edge.ini` / `cloud.ini` 含密钥，迁移包按敏感文件保管，绝不把包内容或 secret 打印到聊天或公开日志；
+- 目标机须先部署同版本源码（含最新 `deploy/migrate/`）；MySQL 仍需 `mysqldump --single-transaction` 单独备份、R2/S3 单独同步，本工具不替代。
 
 ---
 
@@ -718,7 +789,10 @@ python -m deploy.migrate push user@host --apply --target-dir /home/user/CaosBioG
 | 冲突一直 pending | 边缘命令轮询 | `enabled=true`、能访问云端、看 ack |
 | 相机页 502 | 边缘 IP/端口/网络 | 云端能访问边缘 6100 |
 | 后台崩溃循环 | `logs/web_admin.log` 最后报错 | 修根因；`wake.sh` 清熔断 |
-| 升级后缺模块 | 只替换了部分文件 | 整仓库/整包部署 |
+| 升级后缺模块 | 只替换了部分文件 | 全量部署源码仓库（`git merge --ff-only`），不要只覆盖几个 py |
+| `install.py` 报「模型仍是 Git LFS 指针」或模型一百多字节 | `.onnx` 开头是否为 `version https://git-lfs` | 未装 LFS 或 origin 为 Gitee 免费仓库（不支持 LFS）：`git lfs pull https://github.com/mxwz/CaosBioGuard.git main` 或从已部署机器拷 `models/` |
+| `/api/sync/stats` / `factors` 401 或 curl `commands` 403 | 缺登录 session / 缺设备 Ed25519 签名头 | 均为正常安全拦截；**不要 curl `commands`**（成功会消费 pending 命令） |
+| 边缘声纹不可用 `ok=False` | 物理麦克风是否接入、`arecord -l` 采集设备 | HDMI（`vc4hdmi*`）是播放设备不是麦克风；边缘禁止导 WAV 绕过，须接真实麦克风 |
 
 ---
 
@@ -733,6 +807,9 @@ python -m deploy.migrate push user@host --apply --target-dir /home/user/CaosBioG
 | 混合 | 云端唯一；每台边缘 `device_id` 唯一；secret 一致；断网补传；冲突 ack |
 | 重复启动 | 第二个实例退出码 3，且不产生第二个 UI/相机占用 |
 | 多云端 | 只剩一个 `services` 含 `cloud`；所有边缘 endpoint 指向它 |
+| 同步与签名安全 | 合法 V2 返回 200；同 nonce 重放 401；篡改 query/body 401；默认 V1 401；匿名 `stats`/`factors` 401；纯 HMAC 拉 commands 403 |
+| 声纹/NFC 策略底线 | 保存 `voiceprint`、单 `nfc`、`any`+`nfc` 均被拒（400/非空错误列表）；`voice_challenge` 组合生物因子 `all` 可通过 |
+| 边缘声纹实采边界 | 边缘 UI/API 无 WAV 导入；无物理麦时实采明确不可用而非录出静音假样本 |
 
 ---
 
@@ -767,27 +844,35 @@ python -m deploy.migrate push user@host --apply --target-dir /home/user/CaosBioG
 
 ---
 
-## 14. 命令速查
+## 14. 命令速查（源码部署专用）
 
 ```bash
-# 预检
+# 模型与依赖自检（识别 LFS 指针；纯云不强制 PySide6）
+python deploy/install.py
+
+# 预检（0 通过；deployment.py 1 有错、start.py --check 2 阻断错误；均不查端口占用）
 python deployment.py
 python deploy/start.py --check
 
-# 启动/停止
+# 启动 / 停止（源码）
 python deploy/start.py
-bash deploy/pi/run_all.sh
-bash deploy/pi/stop_all.sh
-bash deploy/pi/wake.sh
-sudo systemctl start|stop|restart caos-cloud
+bash deploy/pi/run_all.sh        # 树莓派
+bash deploy/pi/stop_all.sh       # 树莓派停止
+bash deploy/pi/wake.sh           # 树莓派熔断恢复
 
-# 状态
+# 官方开机自启（免 sudo，用户级；不要传 --help）
+python autostart.py enable
+python autostart.py status
+python autostart.py disable
+# （不要默认执行 sudo systemctl start caos-cloud —— 项目不自动安装该 unit；也不要用 docker compose）
+
+# 只读状态（health 免登录；stats 需登录 session，裸 curl 401 正常）
 curl -s http://127.0.0.1:6100/api/health
-cat dd/instance.lock
+cat dd/instance.json             # instance.lock 只是锁文件，判断存活先看 instance.json 的 PID
 pgrep -af "[d]eploy/launch.py"
 ss -lntp | grep 6100
 
 # 日志
-tail -50 logs/web_admin.log
-grep '\[launch\]' logs/launcher.log | tail -5
+tail -n 50 logs/web_admin.log
+grep "\[launch\]" logs/launcher.log | tail -5
 ```

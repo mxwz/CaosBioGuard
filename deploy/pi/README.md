@@ -9,9 +9,10 @@
 ## 一键部署
 
 ```bash
-git clone <repo> ~/venvs && cd ~/venvs
-bash deploy/install.sh --deps       # 建 venv + apt 依赖 + pip 依赖 + 自检
-bash deploy/install.sh --autostart  # 顺带写入开机自启
+# 注意：模型走 Git LFS，先 git lfs install。若从 Gitee 免费仓库拉代码，LFS 拉模型会报 denied，需另从 GitHub LFS 拉或拷贝 models/ 目录（见主 README「快速开始」）
+git clone https://github.com/mxwz/CaosBioGuard.git ~/venvs && cd ~/venvs
+bash deploy/install.sh --deps       # 建 venv（aarch64 自动 --system-site-packages）+ apt 依赖 + pip 依赖 + 自检
+bash deploy/install.sh --autostart  # 可选：用官方 autostart.py 开启开机自启
 ```
 
 Windows 上等价命令：
@@ -21,9 +22,8 @@ deploy\install.cmd --deps
 deploy\install.cmd --autostart
 ```
 
-`deploy/install.py` 做四件事，可反复执行：建运行期目录、补 `config.ini` 缺失段
-（`[UI]/[Camera]/[Startup]/[WebAdmin]/[Security]`）、检查依赖与模型、按需写自启项。
-PySide6 在 aarch64 没有 pip 轮子，所以 venv 必须 `--system-site-packages` + `apt python3-pyside6.qtwidgets`。
+`deploy/install.py` 做四件事，可反复执行：建运行期目录、生成/补齐 `edge.ini` 与 `cloud.ini`（**不创建也不读已废弃的 `config.ini`**）、检查依赖与模型（能识别 131 字节 Git LFS 指针并报失败；纯云端 `services=cloud` 不强求 `PySide6`）、按需写自启项。
+PySide6 在 aarch64 没有 pip 轮子，所以首次必须带 `--deps` 让脚本以 `--system-site-packages` 建 venv 并安装 `python3-pyside6.qtwidgets`；若使用 CSI 摄像头而系统未预装 `python3-picamera2`，先执行 `sudo apt install -y python3-picamera2`。
 
 ## 启动 / 停止
 
@@ -32,15 +32,25 @@ bash deploy/pi/run_all.sh     # 有图形会话自动 xcb 上屏，无屏则 off
 bash deploy/pi/stop_all.sh
 ```
 
-也可以直接调统一启动器（三平台一致）：
+也可以直接调统一启动器（三平台一致，日常推荐 `start.py` 先预检再启动）：
 
 ```bash
-.venv/bin/python deploy/launch.py              # 按 [UI] app 起 UI + 后台
+.venv/bin/python deploy/start.py --check      # 配置预检（校验角色与配置一致性，不检查端口占用）
+.venv/bin/python deploy/start.py              # 预检通过后按 services 启动（推荐）
+.venv/bin/python deploy/launch.py              # 按 [Deployment] services 与 [UI] app 起 UI + 后台
 .venv/bin/python deploy/launch.py --ui kiosk   # 临时切回演示工作台
 .venv/bin/python deploy/launch.py --ui web     # 只起后台
 ```
 
-管理后台：`http://<设备IP>:6100/`（服务端固定绑 `0.0.0.0`，`[WebAdmin] host` 只影响展示）。
+管理后台：`http://<设备IP>:6100/`（`web_admin.app` 通过 Waitress 固定监听 `0.0.0.0`；端口由 `cloud.ini` 的 `[WebAdmin] port` 决定、默认 6100）。局域网内其它电脑用浏览器做人脸/声纹登录时需安全上下文（HTTPS 或本机 localhost）：存在 `dd/tls/cert.pem` 与 `key.pem` 时可用 `deploy/https_proxy.py` 走 `https://<设备IP>:8443`（开启 labwc 自启时会自动一并拉起）。
+
+### 纯边缘接入远程云端（一云多边）
+
+在 `edge.ini` 中配置：`[Deployment] services = edge`、`[Cloud] enabled = true`、`[Sync] endpoint = https://<云端地址>/api/sync/events`、`secret = <与云端完全一致的 Sync.secret>`、`device_id = <全网唯一设备号，勿用默认 caos-terminal-01>`，并把 `[Deployment] services` 同步写进 `cloud.ini`（同机两份 ini 的 `services` 保持一致）。启动后到云端后台「设备管理」（`/device_management`）审批该设备；下发命令拉取/回执要求已审批设备 Ed25519 私钥签名。
+
+### 生物特征安全底线（与源码同步强制）
+
+声纹认证必须朗读随机数字口令（`voice_challenge`），禁止自由朗读声纹作为认证因子；边缘端声纹录入与核验只接受麦克风实采，**严禁导入 WAV 文件**（WAV 导入仅 Web 云端录入可用）；NFC 只能作为 `all` 组合中的辅助因子，不能单独放行或放进 `any`。麦克风/扬声器尚未接入时，声纹硬件探测如实返回不可用，不可用软件导入绕过。
 
 ## 开机自启
 

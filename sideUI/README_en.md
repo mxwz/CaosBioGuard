@@ -53,7 +53,7 @@ Detailed docs: [terminal-ui.md](../docs/terminal-ui_en.md), [terminal-ui-selecti
 ## ⚠️ Important runtime notice (avoiding stutter)
 
 > **First-run warning**:
-> Before starting the edge UI with cloud sync enabled, **make sure the server's MySQL database is configured and running**. If the edge cannot reach the cloud to pull configuration and sync data, repeated retries in the background sync thread cause **noticeable stuttering** of the UI and camera feed. For a fully offline site, leave `[Cloud] enabled=false` and `[Sync] endpoint` empty instead.
+> **Offline-first with local SQLite — MySQL is NOT required for an edge to run**: the edge recognises faces and stores records locally even if the cloud is offline. When enabling cloud sync (`[Cloud] enabled=true`), set `Sync.endpoint` in `edge.ini` to the reachable cloud `/api/sync/events` with a matching `Sync.secret` and approve the device on the cloud. Sync uploads asynchronously from the outbox queue with backoff: if the network or cloud is unreachable, events stay queued locally and backfill after recovery without blocking recognition. For a fully offline site keep `[Cloud] enabled=false` (and `endpoint` empty).
 
 ### How to start
 

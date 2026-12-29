@@ -12,10 +12,9 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Flask](https://img.shields.io/badge/Flask-3.x-000000?logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
 [![PySide6](https://img.shields.io/badge/PySide6-6.6%2B-41CD52?logo=qt&logoColor=white)](https://doc.qt.io/qtforpython/)
-[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/compose/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-[**简体中文**](README.md) · [**English**](README_en.md) · [**Gitee mirror (China)**](https://gitee.com/hundunait/CaosBioGuard) · [Deployment guide](docs/beginner-deployment-and-usage-guide_en.md) · [Architecture](docs/architecture_en.md)
+[**简体中文**](README.md) · [**English**](README_en.md) · [**Gitee mirror (China)**](https://gitee.com/hundunait/CaosBioGuard) · [Beginner deployment guide](docs/beginner-deployment-and-usage-guide_en.md) · [Agent deployment manual](docs/agent-deployment_en.md) · [Architecture](docs/architecture_en.md)
 
 </div>
 
@@ -27,7 +26,9 @@ The project uses a **single codebase with role-based runtime configuration**. Th
 
 > **Project scope**: an engineering and self-hosted deployment project released under Apache License 2.0. The default configuration targets controlled networks and does not claim enterprise-grade hardening. Before using it in a real business, complete a security review, a privacy impact assessment, and on-site acceptance. See the [disclaimer](DISCLAIMER_en.md).
 >
-> **China mirror**: if GitHub is slow or unreachable, use the Gitee mirror at [gitee.com/hundunait/CaosBioGuard](https://gitee.com/hundunait/CaosBioGuard). GitHub is the primary repository and the Gitee mirror is updated on push; the web console login page and sidebar footer also provide both links.
+> **Deployment path**: **Source deployment is the recommended and only supported path.** Docker / Compose is not kept in sync with the codebase and has not been verified in an environment; it is **not recommended for deployment**.
+>
+> **China mirror and Git LFS warning**: you can pull source code from the Gitee mirror at [gitee.com/hundunait/CaosBioGuard](https://gitee.com/hundunait/CaosBioGuard). However, **Gitee free repositories do not support Git LFS downloads**: cloning directly from Gitee leaves the 6 ONNX models as ~131-byte pointer text files (verified error: `LFS only supported repository in paid or trial enterprise`). After cloning from Gitee you must fetch the models from GitHub LFS or copy `models/` from an already-deployed machine — see "Get the code" below.
 
 ## Highlights
 
@@ -36,7 +37,7 @@ The project uses a **single codebase with role-based runtime configuration**. Th
 - **Cloud-edge consistency**: the cloud owns the global view and cross-device coordination while the edge keeps local decisions. Same-field conflicts go to an audit table instead of overwriting live data.
 - **Multi-client management**: web console, PWA, WeChat mini program, Android APK, and MCP agents share the same service APIs.
 - **Modern web console**: an Amber Guard visual system drawn from the brand logo (orange cat + shield), with "Amber · Day / Ink Night" themes; amber and deep pine brand colors on an oat-paper canvas with fine grid lines and shield watermarks, a collapsible grouped sidebar (Overview / Biometrics / Operations / Intelligence / System), and a unified header and status bar; whitespace, hairline dividers, and tabular figures keep the console readable for long shifts. The login page uses a deep-teal stage with a paper-feel sign-in card and low-key GitHub and Gitee mirror links in the footer.
-- **Multimodal login**: the web console supports password, face, voiceprint, and signature login. Face and voiceprint are probed against the current browser and local hardware; signature login needs neither a digitizer nor a touchscreen and works directly in a rice-grid (米字格) box with mouse, trackpad, touch, or stylus. Unenrolled or disabled modalities are greyed out with a reason.
+- **Multimodal login and factor policies**: the web console supports password, face, voice-number-challenge (`voice_challenge`), and signature login. Voice authentication **only allows reading a random numeric challenge (`voice_challenge`)**: free-reading voiceprint templates (`voiceprint`) may be enrolled, but are **forbidden as a login or access-control factor**. NFC can only be an auxiliary possession factor in an `all` policy (never standalone or inside `any`). Signature login needs neither a digitizer nor a touchscreen and works in a rice-grid (米字格) box with separate channels for mouse, trackpad, touch, and stylus.
 - **Built-in AI assistant**: the console includes a chat interface wired to system tools, skills, MCP, and web search; it can inspect data and, after confirmation, change configuration, faces, or sync settings. Model providers, external services, web search, and Dify instances are configured by the deployer under the dedicated Model Services menu; no keys ship with the repository. It supports session search and context management, stop / interrupt, and resuming from an interrupted message, with a carousel thumb navigation rail for long conversations.
 - **Agent Hub (multi-agent)**: the main agent can split a task into subtasks and aggregate results, while general sub-agents support multi-turn reasoning and consecutive tool calls. Turn counts, call limits, timeouts, context budgets, split limits, concurrency, and conversation length are defined and persisted by administrators under runtime settings. Heartbeats are written during tool execution, and agents can wait with `wait_for` and inspect progress with `tool_logs`. Runs are asynchronous and can be stopped / interrupted at any time. Inspection, log analysis, device, face library, configuration, and operations sub-agents have dedicated roles; inspection reports can be scheduled and pushed, logs can be analyzed in one click, and every run is recorded.
 - **Inspection reports**: daily summaries across device online status, access anomalies, attendance, and runtime logs, grouped by severity and category (such as unregistered visitors at access points, late attendance, or offline devices) with conclusions, reasons, and suggested actions. Supports scheduled push and a structured historical report view.
@@ -50,7 +51,7 @@ The project uses a **single codebase with role-based runtime configuration**. Th
 - [Biometric modalities](#biometric-modalities)
 - [Architecture](#architecture)
 - [Deployment topologies](#deployment-topologies)
-- [Quick start](#quick-start)
+- [Quick start (source deployment recommended)](#quick-start-source-deployment-recommended)
 - [Configuration](#configuration)
 - [Project layout](#project-layout)
 - [Hardware and terminal](#hardware-and-terminal)
@@ -102,7 +103,7 @@ The terminal UI is built with PySide6 and adapts to both landscape displays and 
 | Access control | White / black / group / time-window / multi-factor rules; relay unlock or Wiegand26 controller output on match; event and rejection reasons recorded |
 | Attendance | Check-in, check-out, late/early rules, worked hours, and shifts; decided on the edge, so a backend outage does not block clock-in |
 | Devices and edge | Enrollment approval, white / black / silent lists, device aliases, per-device modality configuration, remote settings, and online status |
-| Cloud-edge sync | Transactional outbox, HMAC-SHA256 signatures, idempotency keys, exponential backoff, dead-letter replay, and a separate encrypted template channel |
+| Cloud-edge sync | Transactional outbox, HMAC-SHA256 V2 signatures (nonce replay protection, V1 rejected by default) with approved-device Ed25519 headers, idempotency keys, exponential backoff, dead-letter replay, and a separate encrypted template channel |
 | AI assistant and model services | Built-in chat wired to system tools, skills, MCP, and web search; session and context management, stop / resume; Model Services centralizes providers, external services, web search, Dify, and the capability list |
 | Agent Hub and inspection reports | Main-agent dispatch and multi-turn tool loops for sub-agents with persisted runtime settings and asynchronous stop / interrupt; inspection reports rendered by severity and category (access, attendance, devices, logs) with scheduled push |
 | Run statistics | Read-only Token usage and tool-call pages grouped by day / provider / model / tool, retaining latency, status, heartbeat, and events per call |
@@ -114,12 +115,12 @@ A pass is organized into five stages: capture, recognition, decision, action, an
 
 ## Biometric modalities
 
-All nine modalities share one template store, quality assessment, comparison interface, and sync path. They differ in capture method, feature extractor, and suitable scene. Face is the default path; the others can be enabled per terminal or combined into a multi-factor policy such as face + fingerprint or face + voiceprint.
+All nine modalities share one template store, quality assessment, comparison interface, and sync path. Face is the default path; the others can be enabled per terminal or combined into a multi-factor policy such as face + fingerprint or face + voice-challenge. **Policy invariants** (enforced server-side, frontend bypasses rejected): voice authentication requires `voice_challenge` (numeric challenge), never standalone `voiceprint`; NFC cannot be a standalone factor or appear in an `any` rule and must be combined in `all`; edge voice enrollment/verification must use live microphone capture and **cannot import WAV files** (WAV import is allowed only on Web cloud enrollment).
 
 | Modality | Features / engine | Capture input | Typical use | Status |
 |---|---|---|---|---|
 | Face `face` | InsightFace 512-d embedding, quality adaptation + multi-frame aggregation | UVC camera | Primary access and attendance | Production path |
-| Voiceprint `voiceprint` | MFCC statistics pooling, optional ECAPA-TDNN embeddings | WAV / microphone | Intercom and phone re-verification | Software path ready |
+| Voice template `voiceprint` (template store only) | MFCC statistics pooling, optional ECAPA-TDNN embeddings | Microphone capture (Web enrollment may import WAV) | Speaker templates for numeric challenge `voice_challenge` | Template store only; not a standalone auth factor |
 | Fingerprint `fingerprint` | Orientation-field enhancement + minutiae matching, 500 dpi | Fingerprint reader image | Fingerprint access | Software path ready |
 | Iris `iris` | Daugman localization + Log-Gabor phase coding, rotation tolerant | NIR iris image | High-security areas | Software path ready |
 | Palmprint `palmprint` | Gabor competitive coding, ±4 px shift tolerant | Palmprint / palm-vein image | Contactless palm access | Software path ready |
@@ -155,7 +156,7 @@ A typical face access flow:
 Key cloud-edge mechanisms:
 
 - **Outbox**: the business write and event enqueue share one SQLite transaction; offline mode accumulates events without blocking the UI.
-- **Integrity**: requests carry `X-Caos-Device`, `X-Caos-Timestamp`, and an HMAC-SHA256 signature; the timestamp window is ±300 seconds.
+- **Integrity (V2, default since v0.10.38-dev)**: requests carry `X-Caos-Device` (or `X-Device-Id`), timestamp and version `2` headers (`X-Caos-*` or `X-Sync-*` styles), a one-time `Nonce`, and an HMAC-SHA256 `Signature` over a canonical 5-line material (`CAOS-SYNC-V2`, method, normalized path+sorted query, timestamp, body sha256). The timestamp window is ±300 seconds, nonces are atomically claimed in SQLite to prevent replay, V1 body-only signatures are rejected unless `allow_legacy` is explicitly enabled for migration, and command pull/ack additionally require approved Ed25519 device signatures. See [Cloud-Edge Sync Protocol](docs/cloud-edge-sync_en.md).
 - **Idempotency**: each event has an `idempotency_key` with a unique index in the cloud, so retries do not duplicate attendance.
 - **Backoff and dead letters**: exponential backoff with jitter; events beyond the retry limit are marked `dead` and kept for manual replay.
 - **Template boundary**: event payloads do not contain raw biometric templates; template sync uses a separate Fernet + device-public-key channel.
@@ -183,8 +184,8 @@ Common ports:
 | Port | Purpose |
 |---|---|
 | `6100` | Web console, `/api/health`, sync receiver, mobile API |
-| `6101` | Local backend inside an edge container (containerized edge only) |
-| `3306` | MySQL, exposed only on the Compose internal network by default |
+| `6101` | Only referenced by the legacy Compose edge mapping (Docker unverified / not recommended) |
+| `3306` | MySQL (only when MySQL is enabled on the cloud; keep it on loopback/LAN, never public) |
 
 Validate the configuration before starting:
 
@@ -194,36 +195,52 @@ python deployment.py
 
 The output reports `services`, `cloud_enabled`, `sync_endpoint`, and the enabled capability set. Cross-check the running process with `GET /api/health`.
 
-## Quick start
+## Quick start (source deployment recommended)
 
-### Get the code
+> **Deployment principle**: **Use source deployment.** Docker / Compose has not been updated alongside the codebase and cannot be verified in an environment here, so it is **not recommended**. Beginner step-by-step instructions are in the [From-scratch Deployment and Usage Guide](docs/beginner-deployment-and-usage-guide_en.md); when delegating deployment to an AI Agent, give it [Agent Deployment and Operations Manual](docs/agent-deployment_en.md).
+
+### 0. Prerequisites
+
+- **Git and Git LFS (required)**: face models are ~333 MB in Git LFS. Install [Git](https://git-scm.com/) and [Git LFS](https://git-lfs.com/) first (Debian/Ubuntu/RPi: `sudo apt install -y git git-lfs`). Without LFS you get ~131-byte pointer text files instead of models and face recognition will fail.
+- Python 3.10+ (3.11–3.13 recommended, 64-bit); Windows 10/11, Linux x86_64, or ARM64 boards (Raspberry Pi 5).
+- Edge: 4 cores / 4 GB minimum, 8 GB recommended for face + terminal UI + local backend. Needs a UVC camera or Pi CSI camera for production terminal UI. Pure cloud: 2 cores / 4 GB to start, 4 cores / 8 GB for multiple edges/users.
+- Edge voice verification requires a physical microphone; speaker is optional for challenge prompts on screen. Microphones and speakers are external accessories — verify them on your target hardware before relying on voice factors.
+
+### 1. Get the code (mind the Gitee LFS limitation)
+
+**Option A: clone from GitHub (preferred, LFS pulls models directly)**
 
 ```bash
-# Primary repository on GitHub
+git lfs install
 git clone https://github.com/mxwz/CaosBioGuard.git
-# China mirror on Gitee
-git clone https://gitee.com/hundunait/CaosBioGuard.git
+cd CaosBioGuard
+git lfs pull
 ```
 
-### Requirements
+**Option B: clone code from the Gitee mirror (when GitHub is unreachable from China) — fetch models separately**
 
-- Python 3.10+, 64-bit; Windows 10/11, Linux x86_64, or ARM64 single-board computers.
-- Edge: 4 CPU cores and 4 GB RAM minimum; 8 GB recommended for real face recognition + terminal UI + local backend.
-- Cloud: 2 cores / 4 GB to start; 4 cores / 8 GB for multiple users or multiple edges.
-- Face inference runs on CPU by default; no discrete GPU is required. An edge needs a UVC camera and a display.
-- Optional: MySQL 8.0 for a larger cloud database, Docker + Compose, serial relay or Wiegand26 controller.
-
-### Option 1: Docker for the cloud
+Gitee free repositories **do not allow LFS downloads**. A plain Gitee clone leaves 131-byte pointers. Do this instead:
 
 ```bash
-cp .env.example .env
-# Set MySQL passwords, CAOS_* secrets, and the Fernet key in .env
-docker compose up -d --build web
+# 1) Clone source without smudging LFS pointers
+git lfs install
+GIT_LFS_SKIP_SMUDGE=1 git clone https://gitee.com/hundunait/CaosBioGuard.git CaosBioGuard
+# PowerShell: $env:GIT_LFS_SKIP_SMUDGE="1"; git clone ...; then Remove-Item Env:GIT_LFS_SKIP_SMUDGE
+cd CaosBioGuard
+
+# 2) Supply the models (choose ONE):
+#    A) With GitHub connectivity or a proxy (~333 MB from GitHub LFS):
+git lfs pull https://github.com/mxwz/CaosBioGuard.git main
+
+#    B) Most reliable on slow direct GitHub LFS links in China:
+#    Copy the entire models/ directory from an already-deployed machine, e.g.:
+#    scp -r hakan@<deployed-host>:/home/hakan/venvs/models ./models
+#    (Or copy models/ over USB / WinSCP.)
 ```
 
-The web service binds to `127.0.0.1:6100` by default. For LAN access, set `WEB_BIND_ADDRESS=0.0.0.0` in `.env` and add a firewall or reverse proxy. MySQL is not published to the host; the web container reaches it over the internal network.
+Model check (mandatory): `models/insightface/buffalo_l/` must contain 5 real `.onnx` files totalling ~333 MB, each larger than 1 MB. `deploy/install.py` verifies this automatically and fails (non-zero exit) on LFS pointers — it never reports false "models ready" for 131-byte pointers.
 
-### Option 2: Source install
+### 2. Install dependencies and run self-check
 
 Windows PowerShell:
 
@@ -232,41 +249,93 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python deploy\install.py --install-deps
-python deploy\start.py --check
-python deploy\start.py
+python deploy\install.py        # self-check: creates edge.ini/cloud.ini, checks deps & models
 ```
 
-Linux / Raspberry Pi:
+Linux desktop / server with `edge` role:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python deploy/install.py --install-deps
-python deploy/start.py --check
-python deploy/start.py
+bash deploy/install.sh --deps    # installs apt system libs (libgl1, etc.) + Python deps + self-check
+# Pure cloud headless server (services=cloud, no PySide6 required):
+# sudo apt-get update && sudo apt-get install -y python3-venv libgl1 libglib2.0-0
+# python3 -m venv .venv && .venv/bin/pip install -U pip
+# .venv/bin/pip install -r requirements/requirements-web.txt
 ```
 
-The first start creates `cloud.ini` and `edge.ini`, with `services=cloud,edge` by default. `install.py` installs dependencies, `start.py --check` validates configuration and ports, and `start.py` starts the roles selected by `services`.
+Raspberry Pi (Raspberry Pi OS 64-bit; aarch64 has no PySide6 pip wheel — `--deps` creates the venv with `--system-site-packages` and apt PySide6):
 
-### First login
+```bash
+# Optional if picamera2 is not preinstalled: sudo apt install -y python3-picamera2
+bash deploy/install.sh --deps
+bash deploy/install.sh --autostart   # optional: enable boot autostart via official autostart.py
+```
 
-On first start, when `[WebAdmin]` `Token` / `Salt` are empty, the system generates an administrator password and prints it to the log:
+What `deploy/install.py` actually does (matches source code):
+- Generates/completes `edge.ini` and `cloud.ini` (**never creates or reads legacy `config.ini`**).
+- Checks dependencies and models: pure `services=cloud` does not require `PySide6`; LFS pointer `.onnx` files cause a clear `[!!]` message and exit code 1.
+- Without `--autostart` it only prints autostart status. Official autostart control is `python autostart.py enable|status|disable` (writes current-user startup entries only, no sudo required).
+
+### 3. Configure roles
+
+Edit only `edge.ini` and/or `cloud.ini` in the repository root (**do not edit the deprecated `config.ini`**):
+
+- `cloud.ini`: cloud `services`, `[WebAdmin]` port, optional `[MySQL]` / `[S3]` (without a MySQL password it uses local SQLite out of the box).
+- `edge.ini`: edge `services`, `[UI] app = terminal` (production default), `[Camera]`, `[Sync]` endpoint/secret/device ID.
+- Role lookup (`deployment.py`, `launch.py`, `start.py` via `node_config_path()`): reads `edge.ini` if present, otherwise `cloud.ini`. On one machine keep `services` and `[Security] encryptionkey` aligned across both files (`ensure_runtime_configs` aligns `encryptionkey` and missing token on shared-host pairs and never overwrites non-empty tokens). **Important**: on first run `install.py`/`start.py` creates **both** `edge.ini` and `cloud.ini` with default `services = cloud,edge` — so on a **pure cloud host** set `cloud.ini` to `services = cloud` and **back up and remove the auto-generated `edge.ini`**, otherwise the launcher still starts the edge terminal UI. When changing an edge device ID, set **both `[Kiosk] device_id` and `[Sync] device_id`** in `edge.ini` to the same new value (Qt reads `Kiosk`, sync reads `Sync`).
+- Cross-machine: cloud and edges must share the exact same `Sync.secret`; every edge needs a unique `Sync.device_id`. **`Security.encryptionkey` may differ across machines** (templates are sent as base64 of locally-decrypted float32 embeddings over signed/HTTPS transport and re-encrypted by the receiver with its own key).
+
+Typical roles:
+
+| Scenario | `[Deployment] services` | Key settings | Start command |
+|---|---|---|---|
+| Cloud only (no camera) | `cloud` | `Cloud.enabled = false` if this is the global cloud | `python deploy/start.py` or `python deploy/launch.py --ui web` |
+| Cloud + edge on one host (default) | `cloud,edge` | Built-in cloud authority and terminal UI | `python deploy/start.py` (RPi: `bash deploy/pi/run_all.sh`) |
+| Offline edge (no remote cloud) | `edge` | `[Cloud] enabled = false` | `python deploy/start.py` or `python deploy/launch.py` |
+| Edge connected to a remote cloud | `edge` | `[Cloud] enabled = true`, `Sync.endpoint=https://<cloud>/api/sync/events`, matching `Sync.secret`, unique `Sync.device_id` | `python deploy/start.py` |
+
+> **Topology rule**: exactly **one global cloud authority** (`services` containing `cloud`) in the system. Cross-linked dual-cloud setups (A's cloud talks to B's edge while B also acts as a cloud talking to A's edge) are not supported and cause identity/template loops.
+
+Validate configuration and start:
+
+```bash
+python deploy/start.py --check   # config consistency check: exit 0 = ok, 2 = blocking error (does NOT probe ports)
+python deployment.py             # prints node profile JSON (exit 0 = ok, 1 = has errors)
+# Check port occupancy separately when needed:
+# Linux: ss -lntp | grep 6100     Windows: netstat -ano | findstr :6100
+
+python deploy/start.py           # preflight + launch per services (recommended unified entry)
+# Raspberry Pi scripts: bash deploy/pi/run_all.sh | bash deploy/pi/stop_all.sh
+
+python autostart.py enable       # official per-user boot autostart (no sudo)
+```
+
+Edge onboarding: after an edge first contacts the cloud, an administrator must approve it under **Device Management** (`/device_management`) in the Web console. Approved edges sign command pull/ack requests with their Ed25519 private key (`dd/identity/edge_key.pem`); unapproved devices cannot pull command queues.
+
+### First login and verification
+
+On first start with empty `[WebAdmin]` `Token` / `Salt`, a random 24-hex-character admin password is generated and logged once:
 
 ```text
 WEB ADMIN INITIAL PASSWORD: <generated-password>
 ```
 
-Only a hash is stored in the config; the plaintext cannot be read back from `cloud.ini`. When a machine is migrated, `Token` / `Salt` move with it and no new password is generated. Replace the default token, HMAC secret, and terminal admin PIN before production, and enable HTTPS for public access.
-
-### Verify
+Only a hash is stored; the plaintext cannot be read back from `cloud.ini`. Save it immediately and change default `Token`, HMAC `Sync.secret` and terminal admin PIN before production. Use HTTPS for public/cross-network access. When a machine is migrated, `Token` / `Salt` move with it and no new password is generated.
 
 ```bash
 curl http://127.0.0.1:6100/api/health
 python deployment.py
 ```
 
-`/api/health` reports the running service, version, and `services`; `deployment.py` only reads configuration. The two must agree before you treat the machine as running the intended role.
+`/api/health` is login-free and returns the live process `version`, `services` and `cloud_id`; `deployment.py` only reads configuration. Their `services` must match. See [Agent deployment manual](docs/agent-deployment_en.md) section 9 for full acceptance checks.
+
+### Docker / Compose (unverified · not recommended)
+
+Docker files (`docker-compose.yml`, `deploy/Dockerfile.*`, `deploy/docker_entrypoint.py`) are kept for historical reference only; **source deployment is the only recommended path**:
+
+- Container config and entrypoints have not kept pace with split `edge.ini`/`cloud.ini` and `launch.py` (`CAOS_NODE_SERVICES`); `Dockerfile.edge` still defaults to the legacy demo `sideUI.kiosk.app`.
+- CI (`.github/workflows/ci.yml`) still builds and pushes `ghcr.io/<owner>/<repo>/caos-web:latest` on every push to `main`. **A green build only proves the image compiles, not that it deploys or runs correctly.** Do not deploy `caos-web:latest` to production and do not trigger the manual `Deploy Cloud` workflow.
+
+Details in [Docker and CI status notes](docs/docker-cicd_en.md).
 
 ## Configuration
 
@@ -301,7 +370,7 @@ Optional `[Biometrics]` signature settings (all have defaults):
 
 Signature calibration models each input channel independently: `mouse` (mouse/trackpad), `touch` (touchscreen), and `pen` (digitizer/stylus) are collected and scored separately and never mixed into one exemplar pool. Calibrate every input method the device actually offers (targeting 3 samples each, while smart mode allows finishing with 1 high-quality or 2 consistent samples). Each channel keeps up to 3 exemplars selected by quality; verification and login prefer same-channel exemplars and only fall back to cross-channel reference comparison (flagged as cross-channel with a hint to enrol that input method) when the current input method has no dedicated template. On the Biometrics page, the logged-in **Signature Style Check (overlay)** panel overlays reference strokes (grey dashed lines reconstructed from the encrypted templates) and shows static, trajectory, and rhythm sub-scores plus improvement hints — it measures consistency with one's own enrolled signature, not OCR or calligraphy aesthetics, and is not forensic handwriting examination. Stroke liveness checks are heuristic plausibility checks (duration, pauses, velocity variation, non-mechanical paths), not hardware-grade anti-spoofing.
 
-Container deployments can inject secrets through environment variables; see [`.env.example`](.env.example) for the full key list and [`deploy/config.docker.ini.example`](deploy/config.docker.ini.example) for defaults and comments.
+Source deployments can also override sensitive keys through environment variables: `CAOS_ENCRYPTION_KEY`, `CAOS_SYNC_TOKEN` / `CAOS_HMAC_SECRET`, `CAOS_FLASK_SECRET_KEY`, and `CAOS_NODE_SERVICES` (role override injected by the launcher). Container-specific `.env.example` and `deploy/config.docker.ini.example` are kept only for unverified Docker reference.
 
 ## Project layout
 
@@ -376,7 +445,7 @@ Biometric data is sensitive personal information. The system follows a default o
 
 - **Template encryption**: `biometrics/store.py` requires encrypted writes and refuses plaintext when no Fernet key is configured. Capture samples are encrypted too, with current and previous versions retained.
 - **Transport integrity**: cloud-edge sync uses HMAC-SHA256, a timestamp window, and idempotency keys. Use HTTPS end to end in production; do not disable signatures just because traffic is on a LAN.
-- **Identity and permissions**: the console supports password login and multimodal biometric login (face / voiceprint / signature; the modality must be enrolled and enabled for the role; signature accepts mouse/touch/stylus with `[Biometrics] signature_threshold` as its default pass threshold), with per-modality role grants. The terminal has an admin PIN; the initial administrator password is random and only its hash is stored. Face and voiceprint entries are automatically disabled with a reason when local hardware, secure context, or enrollment is unavailable (not enrolled / unsupported hardware / HTTPS required); signature works in any browser with Canvas.
+- **Identity and permissions**: the console supports password login and multimodal biometric login (face / voice numeric challenge (`voice_challenge`) / signature; the modality must be enrolled and enabled for the role; signature accepts mouse/touch/stylus with `[Biometrics] signature_threshold` as its default pass threshold), with per-modality role grants. The terminal has an admin PIN; the initial administrator password is random and only its hash is stored. Face and voiceprint entries are automatically disabled with a reason when local hardware, secure context, or enrollment is unavailable (not enrolled / unsupported hardware / HTTPS required); signature works in any browser with Canvas.
 - **Device boundary**: edge enrollment requires approval, with white / black / silent lists. The cloud does not edit edge files directly; cross-device actions use `sync_commands` and wait for an ack.
 - **Consent and audit**: `biometrics/consent.py` records separate consent and withdrawal for biometric processing; operation logs, access records, and dead letters are traceable.
 - **Secret management**: `cloud.ini`, `edge.ini`, and `.env` must not be committed. Prefer environment variables, OS key stores, or container secrets in production.
@@ -403,8 +472,8 @@ Deployers are responsible for notice, separate consent, data minimization, reten
 | Deployment and usage | [Deployment guide](docs/beginner-deployment-and-usage-guide_en.md) · [Environment setup](docs/environment-setup_en.md) · [Requirements](docs/deployment-requirements_en.md) · [Deployment modes](docs/deployment-modes_en.md) |
 | Architecture and sync | [Architecture](docs/architecture_en.md) · [Cloud-edge sync](docs/cloud-edge-sync_en.md) · [Sync architecture](docs/sync-architecture_en.md) |
 | Edge and hardware | [Terminal UI](docs/terminal-ui_en.md) · [Terminal selection](docs/terminal-ui-selection_en.md) · [Terminal deployment](docs/terminal-deployment_en.md) · [Hardware design](docs/hardware-design_en.md) |
-| APIs and extensions | [Biometrics API](docs/biometrics-api_en.md) · [Agent deployment](docs/agent-deployment_en.md) · [Agent Center](docs/agent-center_en.md) · [Plugin SDK](docs/plugin-sdk_en.md) |
-| Operations and release | [Docker and CI](docs/docker-cicd_en.md) · [Release guide](docs/release-guide_en.md) · [Web service](web_admin/README_en.md) |
+| APIs and extensions | [Biometrics API](docs/biometrics-api_en.md) · [Agent deployment manual (for AI Agents)](docs/agent-deployment_en.md) · [Agent Center](docs/agent-center_en.md) · [Plugin SDK](docs/plugin-sdk_en.md) |
+| Operations and release | [Docker and CI (unverified, not recommended)](docs/docker-cicd_en.md) · [Release guide](docs/release-guide_en.md) · [Web service](web_admin/README_en.md) |
 | Security and compliance | [Consent and PIA](docs/consent-and-pia_en.md) · [Security policy](.github/SECURITY_en.md) · [Disclaimer](DISCLAIMER_en.md) |
 
 ## Contributing

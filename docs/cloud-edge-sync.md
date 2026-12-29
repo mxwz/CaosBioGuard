@@ -1,4 +1,4 @@
-# 云边同步协议（v1）
+# 云边同步协议（V2 签名）
 
 [**简体中文**](cloud-edge-sync.md) | [**English**](cloud-edge-sync_en.md)
 

@@ -28,13 +28,13 @@ python -m PyInstaller packaging/edge_terminal.spec --noconfirm --clean
 python -m PyInstaller packaging/edge_terminal_pure.spec --noconfirm --clean
 ```
 
-Both builds share the same `sideUI.terminal` sources and the same `config.ini` structure and are version-bumped together; the difference is capability, not screen size.
+Both builds share the same `sideUI.terminal` sources and the same `edge.ini` structure and are version-bumped together; the difference is capability, not screen size.
 
 > At runtime `CAOS_TERMINAL_EDITION=pure` is also a hard gate: even if someone sets `exposure` to `hidden` or passes `--exposure hidden`, the window is still created as `pure` and `AdminConsole` is never instantiated. This solves the "edit the config to escalate privileges on a pure recognition site" problem.
 
 ## 2. First deployment: finding the device without an admin backend
 
-> This section describes the product contract for deployment mode; **the current build does not yet include the wizard**. Today you ship a pre-set `config.ini` plus an OS-level static IP, or a deployment script that writes a USB stick; once the wizard and `:8080/setup` are implemented to these fields the on-site steps stay the same.
+> This section describes the product contract for deployment mode; **the current build does not yet include the wizard**. Today you ship a pre-set `edge.ini` (`services=edge`, `[UI] app=terminal`) plus an OS-level static IP, or a deployment script that writes a USB stick; once the wizard and `:8080/setup` are implemented to these fields the on-site steps stay the same.
 
 The pure build has no console, so **first-time configuration cannot depend on it**. The device needs a one-off "deployment mode", which is a different thing from the admin backend:
 
@@ -283,7 +283,7 @@ Only deployment mode is left: reset or a USB `provision.ini` to change the netwo
 5. Server pushes a new layout: ACK within 15 s and it survives a restart; an illegal layout is rejected and the device stays as it was.
 6. Server network down: the device keeps the last layout and a restart is not blocked; the policy is fetched again after recovery.
 7. IP change: confirmable within 90 s; without confirmation it rolls back automatically, and the server sees the old address restored.
-8. Pure build: setting `exposure=hidden` in `config.ini` or passing `--exposure hidden` never opens a backend.
+8. Pure build: setting `exposure=hidden` in `edge.ini` or passing `--exposure hidden` never opens a backend.
 9. Three power cycles: no black screen; on failure it reaches `minimal` safe mode.
 10. A deployment code fails after one use; `:8080/setup` closes once provisioning completes.
 

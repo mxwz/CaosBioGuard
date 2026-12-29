@@ -132,7 +132,7 @@ CaosBioGuard/
 ├─ requirements/             依赖清单
 ├─ dd/                       运行时数据：每台机器独立
 ├─ logs/                     运行时日志：每台机器独立
-├─ config.ini                运行时配置：每台机器独立
+├─ edge.ini / cloud.ini       运行时配置：每台机器独立（纯云端移走 edge.ini）
 └─ docs/ tests/              可按需不带
 ```
 
@@ -153,7 +153,7 @@ python deploy/start.py --check
 
 - `dd/`：每台机器独立的数据库、outbox、缓存。
 - `logs/`：各自写各自。
-- `config.ini`：每台机器自己的角色、endpoint、密钥、设备号。
+- `edge.ini` 与 `cloud.ini`：每台机器自己的角色、endpoint、密钥、设备号（纯云端目录里不要留 `edge.ini`，避免 `node_config_path()` 优先读到它）。
 - `models/`：可以同版本复制，但不要用网络盘共享加载。
 
 ---
@@ -174,7 +174,7 @@ python deploy/launch.py --no-web
 ### 3.1 怎么确认当前机器在跑什么
 
 ```bash
-# 1. 静态配置：读 config.ini 的 [Deployment] services
+# 1. 静态配置：读 node_config_path()（优先 edge.ini，否则 cloud.ini）的 [Deployment] services
 python deployment.py
 
 # 2. 运行态：后台自报 services

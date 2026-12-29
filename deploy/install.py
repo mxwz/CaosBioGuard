@@ -18,6 +18,8 @@
 from __future__ import annotations
 
 import argparse
+import configparser
+import os
 import platform
 import subprocess
 import sys
@@ -57,12 +59,42 @@ def ensure_config() -> None:
     print(f'[ok] 配置已就绪：{edge_config_path().name} / {cloud_config_path().name}')
 
 
-def check_deps() -> list:
+def _can_import(module_name: str) -> bool:
+    try:
+        __import__(module_name)
+        return True
+    except Exception:
+        return False
+
+
+def _local_ui_required() -> bool:
+    """本机是否包含 edge（终端 UI）角色：纯云端 services=cloud 不强制 PySide6。"""
+    env_services = (os.environ.get('CAOS_NODE_SERVICES') or '').strip()
+    raw_services = env_services
+    if not raw_services:
+        try:
+            from config_paths import node_config_path
+            parser = configparser.ConfigParser(interpolation=None)
+            cfg = node_config_path()
+            if cfg.exists():
+                parser.read(cfg, encoding='utf-8')
+            raw_services = parser.get('Deployment', 'services', fallback='').strip()
+        except Exception:
+            raw_services = ''
+    if not raw_services:
+        return True  # 未生成配置时按默认同机 cloud,edge 保守要求 UI 依赖
+    roles = {s.strip().lower() for s in raw_services.split(',') if s.strip()}
+    return 'edge' in roles
+
+
+def check_deps(require_ui: bool | None = None) -> list:
+    if require_ui is None:
+        require_ui = _local_ui_required()
     missing = []
     for module, package in MODULES:
-        try:
-            __import__(module)
-        except Exception:
+        if module == 'PySide6' and not require_ui:
+            continue
+        if not _can_import(module):
             missing.append(package)
     if missing:
         print(f'[!!] 缺少依赖：{", ".join(missing)}')
@@ -75,18 +107,53 @@ def check_deps() -> list:
             print('     PySide6 在 aarch64 上没有 pip 轮子：apt install -y python3-pyside6.qtwidgets，'
                   '且 venv 需带 --system-site-packages')
     else:
-        print('[ok] 依赖齐全')
+        print(f'[ok] 依赖齐全（角色要求：{"含终端 UI" if require_ui else "纯云端后台"}）')
     return missing
 
 
-def check_models() -> None:
-    model_dir = ROOT / 'models' / 'insightface' / 'buffalo_l'
-    files = list(model_dir.glob('*.onnx')) if model_dir.exists() else []
-    if len(files) >= 5:
+def _git_origin_url() -> str:
+    try:
+        proc = subprocess.run(
+            ['git', 'config', '--get', 'remote.origin.url'],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=5,
+        )
+        return (proc.stdout or '').strip()
+    except Exception:
+        return ''
+
+
+def check_models(model_dir: Path | None = None) -> bool:
+    """检查 buffalo_l 模型是否真实落盘（识别 131 字节 Git LFS 指针文件）。"""
+    model_dir = Path(model_dir) if model_dir is not None else (ROOT / 'models' / 'insightface' / 'buffalo_l')
+    files = sorted(model_dir.glob('*.onnx')) if model_dir.exists() else []
+    abnormal = []
+    for f in files:
+        try:
+            size = f.stat().st_size
+            with f.open('rb') as fh:
+                head = fh.read(64)
+        except OSError:
+            abnormal.append(f.name)
+            continue
+        # buffalo_l 最小的真实模型也超过 1MB；LFS 指针固定为百余字节文本。
+        if size < 100_000 or head.startswith(b'version https://git-lfs'):
+            abnormal.append(f.name)
+    if len(files) >= 5 and not abnormal:
         total = sum(f.stat().st_size for f in files) / 1024 / 1024
         print(f'[ok] 人脸模型就绪：{len(files)} 个文件 / {total:.0f}MB')
+        return True
+
+    if abnormal:
+        print(f'[!!] 人脸模型仍是 Git LFS 指针或文件损坏（异常 {len(abnormal)}/{len(files)} 个，如 {", ".join(abnormal[:3])}）')
+        if 'gitee.com' in _git_origin_url():
+            print('     注意：当前 origin 是 Gitee，Gitee 免费仓库不支持 Git LFS 模型下载（git lfs pull 会报 denied）！')
+            print('     方案 A（有 GitHub 网络/代理）：git lfs pull https://github.com/mxwz/CaosBioGuard.git main')
+            print('     方案 B（国内直连最稳）：从已部署好的机器直接拷贝整个 models/ 目录覆盖本仓库 models/')
+        else:
+            print('     修复：git lfs install && git lfs pull（模型约 333MB；国内直连慢时可从已部署机器拷贝 models/ 目录）')
     else:
-        print('[!!] 仓库内模型缺失，执行：git lfs install && git lfs pull')
+        print('[!!] 仓库内人脸模型缺失，执行：git lfs install && git lfs pull')
+    return False
 
 
 def install_deps() -> None:
@@ -111,7 +178,7 @@ def main() -> int:
     if args.install_deps:
         install_deps()
     missing = check_deps()
-    check_models()
+    models_ok = check_models()
 
     from autostart import disable, enable, status
     if args.autostart:
@@ -122,8 +189,8 @@ def main() -> int:
     else:
         print(f'[autostart] {status()}')
 
-    if missing:
-        print('[warn] 依赖未齐，UI 可能起不来')
+    if missing or not models_ok:
+        print('[warn] 依赖或人脸模型未就绪，请按上方提示补齐后再启动')
         return 1
     print('[done] 部署完成，启动：python deploy/launch.py')
     return 0

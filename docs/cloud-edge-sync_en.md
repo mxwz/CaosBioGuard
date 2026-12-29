@@ -1,4 +1,4 @@
-# Cloud-Edge Sync Protocol (v1)
+# Cloud-Edge Sync Protocol (V2 signing)
 
 [**简体中文**](cloud-edge-sync.md) | [**English**](cloud-edge-sync_en.md)
 

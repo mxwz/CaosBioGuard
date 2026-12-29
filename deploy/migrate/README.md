@@ -17,7 +17,7 @@ python -m deploy.migrate backup
 # 查看包摘要
 python -m deploy.migrate inspect migrations/caos-migrate-xxx.tar.gz
 
-# 在本机恢复（会覆盖 dd/、人脸、上传文件，默认也恢复 config.ini）
+# 在本机恢复（会覆盖 dd/、人脸、上传文件，默认也恢复 edge.ini / cloud.ini；旧包内 config.ini 兼容恢复但程序默认不读它）
 python -m deploy.migrate restore migrations/caos-migrate-xxx.tar.gz --yes
 
 # 直接推到目标机并远程恢复（目标机需已 clone 同一份代码、有 deploy/migrate）
@@ -37,7 +37,9 @@ python -m deploy.migrate push user@192.168.0.30 --apply --remote-python python -
 ```text
 manifest.json                  # 来源主机、角色、版本、逐文件 sha256
 payload/
-  config.ini                   # 含密钥，包权限尽量设为 600
+  edge.ini                     # 含密钥，存在才打包，包权限尽量设为 600
+  cloud.ini                    # 含密钥，存在才打包，包权限尽量设为 600
+  # （源机若只有旧 config.ini 而无拆分 ini，则回退打包 config.ini 兼容旧现场）
   data/dd/                     # records.db、sync_*.db、admin_face.npz 等
   data/sideUI/dd/
   data/sideUI/face_images/
@@ -59,7 +61,7 @@ SQLite 数据库优先用 `sqlite3.Connection.backup()` 生成一致性副本，
 2. 默认先给目标机做一份 `migrations/caos-rollback-*.tar.gz`；
 3. 校验包内每个文件的 sha256；
 4. 替换 `dd/`、`sideUI/dd/`、`sideUI/face_images/`、`web_admin/uploads/`；
-5. 默认恢复 `config.ini`；不想覆盖目标机身份时加 `--no-config`；
+5. 默认恢复源包的 `edge.ini` / `cloud.ini`。若目标机根目录存在包里**没有**的另一份 ini（例如纯云端包恢复到曾跑过边缘的旧机器），工具会把目标机多出的旧 ini **移入 `migrations/retired-config-*/` 备份目录**而非删除——避免残留的 `edge.ini` 抢占 `node_config_path()`（它优先于 `cloud.ini`）。不想覆盖目标机配置时加 `--no-config`（完全不碰目标机任何 ini）；
 6. 删除恢复出来的锁文件和熔断标记。
 
 恢复不会自动启动服务。恢复后先预检：
@@ -88,8 +90,8 @@ python deploy/start.py --check
 
 ## 注意事项
 
-- `config.ini` 含 `[Security] encryptionkey`、同步 secret、数据库密码。迁移包必须当敏感文件保管，不要发群、不要提交 Git。
-- `[Security] encryptionkey` 必须与旧数据一致，否则旧库加密字段无法解密。
+- `edge.ini` / `cloud.ini` 含 `[Security] encryptionkey`、同步 `secret`、数据库密码。迁移包必须当敏感文件保管，不要发群、不要提交 Git。
+- **迁移同一套本地数据库**（连 `dd/` 里的 SQLite 一起搬迁恢复）时，目标机恢复后的 `encryptionkey` 必须与旧数据一致，否则旧库加密字段无法解密（`deploy/migrate` 默认连 ini 一起恢复正是为了保证这一点；只有跨机「通过同步接口」下发模板时两端 `encryptionkey` 才可以不同）。
 - 不要把边缘的 `dd/records.db` 覆盖到云端 MySQL。
 - 跨 Windows/Linux 或 x86_64/arm64 迁移时，源码和数据可以搬，`.venv` 必须在新机重建。
 - 恢复前最好停服务；本工具会拒绝 PID 还活着的目标机，`--force` 只用于你确认可以覆盖的场景。

@@ -3,6 +3,10 @@
 > Readers: AI Agents, automation scripts, remote operations assistants.
 > Human deployments: see the [From-scratch Deployment and Usage Guide](beginner-deployment-and-usage-guide_en.md).
 > This manual covers only the decisions, commands, acceptance and prohibitions an Agent needs; it does not repeat how to click through the UI.
+>
+> **Only recommended deployment path (since v0.10.39-dev)**: **source deployment**. Docker / Compose has not been kept in sync with the codebase and has not been verified in an environment here. **Never deploy production with Docker, never deploy the `ghcr.io/.../caos-web:latest` image, and never trigger the `Deploy Cloud` GitHub Actions workflow.** Note that the CI `docker` job still builds and pushes `latest` on every push to `main` — that only proves an image builds, **not** that it deploys or runs.
+>
+> **Configuration source of truth**: runtime configuration lives in **`edge.ini`** and **`cloud.ini`** at the repository root (resolved by `config_paths.py`). **Legacy `config.ini` is deprecated and never read by the program.** Never create, overwrite or edit only `config.ini` expecting settings to take effect. If an old site only has `config.ini`, back it up first and run `python deploy/split_config.py` to split it into `edge.ini` + `cloud.ini`.
 
 [**简体中文**](agent-deployment.md) | [**English**](agent-deployment_en.md)
 
@@ -13,7 +17,7 @@
 An Agent may:
 
 - Check the environment, read configuration, validate the deployment combination;
-- Generate/modify `config.ini` for a role the user has confirmed;
+- Generate/modify `edge.ini` and/or `cloud.ini` for a role the user has confirmed (never create or edit deprecated `config.ini`);
 - Install dependencies, start/stop/restart, read logs, run health checks;
 - Diagnose sync, single-instance, multiple-cloud, port, model and camera problems;
 - Commit code/docs when the user explicitly asks.
@@ -25,7 +29,9 @@ An Agent must not do on its own:
 - Run two instances with `services=cloud` at the same time;
 - Expose `6100` directly to the public internet;
 - Write secrets, passwords or tokens into Git, log bodies or the final answer;
-- Change `services` based on "it looks like" before the role is confirmed.
+- Change `services` based on "it looks like" before the role is confirmed;
+- Deploy production via Docker / Compose, pull `caos-web:latest` for production, or trigger the `Deploy Cloud` workflow;
+- Bypass application policy validation by writing directly to SQLite/MySQL to alter auth policies (e.g. inserting `voiceprint` or standalone `nfc` into `bio_auth_policies`).
 
 When a fork needs a user decision, ask rather than guess:
 
@@ -46,7 +52,15 @@ When a fork needs a user decision, ask rather than guess:
 | One edge per machine | Do not run two edges on one machine; use several machines/VMs for several edges |
 | Unique `device_id` | Every edge's `[Sync] device_id` must differ |
 | Consistent secret | `[Sync] secret` must be identical on the cloud and all edges |
-| Data is not shared | `dd/`, `logs/`, `config.ini` are per machine; never on a network share |
+| Data is not shared | `dd/`, `logs/`, `edge.ini`, `cloud.ini` are per machine; never on a network share |
+| Config resolution | `node_config_path()` (used by `deployment.py`, `launch.py`, `start.py`) prefers `edge.ini` when present, otherwise `cloud.ini`; on one machine both files must agree on `services` |
+| Template encryption keys | On the **same machine** sharing a local SQLite store, `edge.ini` and `cloud.ini` must share one `Security.encryptionkey` (`ensure_runtime_configs` aligns them). For **cross-machine online sync**, the two machines' `encryptionkey` **may differ** (templates are decrypted locally, base64-sent, and re-encrypted by the receiver). For **whole-database file migration**, the original `encryptionkey` must be kept so stored Fernet blobs remain decryptable |
+| Sync replay protection (V2 default) | Sync requests enforce HMAC V2 signatures (method, normalized path+sorted query, timestamp, body sha256) + a one-time `nonce` (atomic SQLite claim; in-window replay -> 401) + ±300 s clock window. **V1 is rejected by default** (only temporary migration on an isolated LAN with explicit `allow_legacy_signature` / `CAOS_SYNC_ALLOW_LEGACY`) |
+| Device approval and headers | First-time edges must be approved in Web **Device Management** (`/device_management`). `commands` pull/ack require **approved, trusted Ed25519 device signature headers**; plain HMAC without device signature -> 403 |
+| Voice = numeric challenge only | The only voice auth factor is `voice_challenge` (read a random numeric challenge). Free-reading `voiceprint` templates may only be enrolled, **never used as an auth factor, web login method, or test pre-pass** (enforced at multiple fail-closed layers) |
+| No WAV import on edge | Edge voice enrollment and verification **must use live physical microphone capture; importing WAV/audio files is forbidden on the edge** (WAV import is allowed only for Web cloud enrollment). When no microphone is present, `ok=False` from probing is expected — never bypass it |
+| NFC auxiliary only | NFC is a possession factor, not a biometric: it may only join an `all` policy together with a biometric factor. **Standalone NFC auth and `any` rules containing NFC are forbidden** (server-side validation) |
+| Probe hardware before enrollment | Probe physical hardware (mic, camera, NFC reader, etc.) before live enrollment/verification (e.g. `/api/biometrics/factors`, requires session). Vendor modalities without live drivers must not be placed into site access policies |
 | Cloud never touches edge files | Cross-side actions go through `sync_commands`, acknowledged by the edge |
 | Public means HTTPS | With `network_scope=public`, `protocol=https` and `public_base_url` must use `https://` |
 
@@ -103,7 +117,7 @@ Returns:
 {"ok":true,"service":"caos-web-admin","services":["cloud","edge"],"cloud_id":"caos-main-01"}
 ```
 
-`services` is reported by the **live process**, not read from configuration. A mismatch means configuration changed without a restart.
+`services` is reported by the **live process**, not read from configuration. A mismatch means configuration changed without a restart. Note: `version` comes from the environment variable `CAOS_VERSION` — for a source launch that does not inject it, `version` is `""`, which **is normal** (image builds inject `CAOS_VERSION`); check `services` and `cloud_id` for role verification. `/api/health` is login-free, whereas `/api/sync/stats` and `/api/biometrics/factors` **require a login session** and return 401 to bare curl — that is expected security, not a fault.
 
 ### 2.3 Read the single-instance lock
 
@@ -130,7 +144,7 @@ Raspberry Pi is not a separate code branch; it is one deployment target of arm64
 | Camera | `[Camera] backend=auto` probes `picamera2` and real V4L2 nodes; CSI → USB → CSI fallback |
 | Display | Qt starts only with a `DISPLAY`; headless servers run backend only |
 | Dependencies | aarch64 may use the system PySide6; x86_64 uses pip |
-| Startup wrapper | Raspberry Pi uses `deploy/pi/`; other Linux/Windows use `deploy/start.py` |
+| Startup wrapper | Recommended everywhere: `deploy/start.py` (preflight then `launch.py`); Raspberry Pi desktop may also use `deploy/pi/run_all.sh` |
 
 The business layer (`web_admin/`, `managers.py`, `biometrics/`, the sync protocol) is fully shared. `services` decides the role, independent of the operating system.
 
@@ -150,7 +164,7 @@ What does the user want?
 │  ├─ main machine: services = cloud,edge
 │  └─ each door machine: services = edge, [Cloud] enabled=true
 └─ Just a UI demo
-   └─ services = edge + kiosk, or terminal --preview
+   └─ For UI demo debugging: `python deploy/launch.py --ui kiosk` (production UI stays `terminal`)
 ```
 
 An Agent must restate the chosen role to the user for confirmation, especially the difference between "main machine that also acts as an edge" and "extra edge".
@@ -164,7 +178,8 @@ An Agent must restate the chosen role to the user for confirmation, especially t
 ```bash
 pwd
 python --version
-python -c "import flask, cv2, PySide6; print('deps ok')"
+python -c "import flask, cv2, cryptography, onnxruntime; print('core deps ok')"
+# Only when services includes edge (Qt terminal UI): python -c "import PySide6; print('ui deps ok')"
 ```
 
 When dependencies are missing, do not silently install into the system Python; confirm the virtual environment first:
@@ -191,70 +206,118 @@ python3 -m venv .venv
 
 ### Step 2: preflight
 
-```bash
-python deploy/start.py --check
-```
-
-or:
+Run the self-check first (creates/completes `edge.ini` and `cloud.ini`, never touches legacy `config.ini`):
 
 ```bash
-python deployment.py
+python deploy/install.py
+# Reports missing dependencies or LFS-pointer models with [!!] and exits with code 1
+# (fixed the old false-positive where 131-byte pointer files were reported as models ready)
 ```
 
-Stop on any `errors` and fix configuration accordingly. Do not try to bypass with `--force`; the flag does not exist.
+Configuration and role preflight:
+
+```bash
+python deployment.py            # exit 0 = ok, 1 = blocking errors; read-only against node_config_path()
+python deploy/start.py --check  # exit 0 = pass, 2 = blocking error; if ini files are missing it calls ensure_runtime_configs() first, then only checks and does not start
+```
+
+**Important (avoid false assumptions)**: `deployment.py` and `start.py --check` **only check configuration consistency** (valid `services`, `Sync.endpoint`/`Sync.secret` when `Cloud.enabled=true` with `edge`, HTTPS and non-default token when `operation_mode=public`, etc.). **They do NOT probe whether ports are occupied.** Check port occupancy separately:
+
+```bash
+# Linux / Raspberry Pi
+ss -lntp | grep -E ':(6100|443|8443)\b'
+# Windows PowerShell
+netstat -ano | findstr ":6100"
+```
+
+Judgement rules:
+- `ok=false` from `deployment.py` or non-zero from `start.py --check`: fix `errors` before starting;
+- `warnings`: show them to the user for confirmation (e.g. a pure edge still using the default `device_id=caos-terminal-01`, plaintext `http://` endpoint across machines) rather than ignoring them blindly.
 
 ### Step 3: change configuration (only after user confirmation)
 
-Change only these sections:
+Edit only **`edge.ini`** and/or **`cloud.ini`** in the repository root:
 
-```ini
-[Deployment]
-services = cloud,edge
-cloud_id = caos-main-01
+- Same-host `cloud,edge`: keep `[Deployment] services` identical in both files. `[Sync]` (`endpoint`, `secret`, `device_id`) appears in both files (Qt terminal and web backend each read their own file), so keep them consistent. `ensure_runtime_configs` automatically aligns `[Security] encryptionkey` on a shared-host pair — never hand-edit them to two different keys on one host.
+- Pure cloud: edit `cloud.ini` (`services = cloud`) and **ensure there is no `edge.ini` in the repository root**! First run of `install.py`/`start.py` auto-creates `edge.ini` with default `services = cloud,edge`, and `node_config_path()` prefers `edge.ini` whenever it exists — a stray `edge.ini` turns a pure cloud into an edge/combined host (back up and move/delete `edge.ini`).
+- Pure edge / remote-cloud edge: edit `edge.ini` primarily; if `cloud.ini` is also present (read by the local web backend launched by `launch.py`), set `cloud.ini`'s `[Deployment] services = edge` as well so roles never diverge.
 
-[Cloud]
-enabled = false
-FaceStore = auto
+Where settings live:
 
-[Sync]
-endpoint = http://127.0.0.1:6100/api/sync/events
-device_id = caos-main-01
-secret = <long random string>
+| Setting | File | Notes |
+|---|---|---|
+| `[Deployment] services`, `cloud_id`, `operation_mode`, `network_scope` | `edge.ini` (when edge is present) and `cloud.ini` (keep consistent when cloud or local backend is present) | `services` must be `cloud`, `edge`, or `cloud,edge`; `CAOS_NODE_SERVICES` overrides (injected by `launch.py` to child processes) |
+| `[Cloud] enabled`, `FaceStore` | `edge.ini` (`true` to connect to a remote cloud; `false` for offline or when this host is the cloud authority) | `enabled=true` means "connect to remote cloud", not "switch to MySQL"; MySQL is chosen via `[MySQL] Password` or `[Cloud] FaceStore` |
+| `[Sync] endpoint`, `secret`, `device_id` | `edge.ini` (also set `[Kiosk] device_id` to the same value) and local `cloud.ini` (cloud receiver verifies `Sync.secret` from `cloud.ini`) | `endpoint` is the full URL such as `https://cloud.example.com/api/sync/events`; `secret` must equal cloud `Sync.secret`; `device_id` unique per edge, **set in both `[Kiosk]` and `[Sync]`** (Qt reads `Kiosk`, sync reads `Sync`) |
+| `[Camera] backend`, `index`, `width`, `height` | `edge.ini` | `backend = auto` probes `picamera2`/CSI then V4L2/USB |
+| `[UI] app` | `edge.ini` | `terminal` for production; `kiosk` is the frozen demo UI |
+| `[WebAdmin] port`, `token` | `cloud.ini` | Web admin listens on `0.0.0.0:6100` via Waitress (`launch.py` reads `port` and passes `FLASK_PORT`) |
 
-[WebAdmin]
-host = 0.0.0.0
-port = 6100
-protocol = http
+Safe Python snippet for an Agent to edit ini (backs up first, preserves other keys via `configparser`, never prints secrets):
+
+```python
+# Run from repo root with python - ; prints only non-sensitive keys
+import configparser, shutil, time
+from pathlib import Path
+p = Path('edge.ini')
+shutil.copy2(p, Path(str(p) + f'.bak.{time.strftime("%Y%m%d%H%M%S")}'))
+cp = configparser.ConfigParser(interpolation=None)
+cp.read(p, encoding='utf-8')
+for sec in ('Deployment', 'Cloud', 'Sync'):
+    if not cp.has_section(sec):
+        cp.add_section(sec)
+cp.set('Deployment', 'services', 'edge')
+cp.set('Cloud', 'enabled', 'true')
+cp.set('Sync', 'endpoint', 'https://cloud.example.com/api/sync/events')
+for sec in ('Kiosk', 'Sync'):
+    cp.set(sec, 'device_id', 'caos-edge-gate-01')  # keep [Kiosk] and [Sync] identical
+# Set secret from user input without echoing it: cp.set('Sync', 'secret', user_secret)
+with open(p, 'w', encoding='utf-8') as f:
+    cp.write(f)
+print('updated services=', cp.get('Deployment', 'services'), 'device_id=', cp.get('Sync', 'device_id'))
 ```
 
-Re-run `deployment.py` after any change. Never edit the databases in `dd/` to "fix configuration".
+After editing always re-run `python deployment.py` and `python deploy/start.py --check`. **Never edit databases under `dd/` to "fix configuration".**
 
-**`services` cannot be hot-switched while running.** Neither the edge nor the cloud backend has a role switch; the backend's "cloud-edge sync" page can only change endpoint/device_id/secret, and the sync client usually needs a restart to pick them up. Switching `cloud` / `edge` / `cloud,edge` requires editing configuration and restarting the process, then verifying `services` in `/api/health`.
+### Step 4: start and boot autostart (source only)
 
-### Step 4: start
-
-Single machine / edge:
+Foreground / temporary start (all platforms, runs preflight first):
 
 ```bash
 python deploy/start.py
 ```
 
-Pure cloud in the foreground:
+Raspberry Pi scripts:
 
 ```bash
-python deploy/start.py
+bash deploy/pi/run_all.sh     # reuses an already-running instance if present, then starts
+bash deploy/pi/stop_all.sh    # stops only this repo's launch processes
+bash deploy/pi/wake.sh        # clears crash-breaker flag and restarts
 ```
 
-Long-running on Linux:
+Boot autostart / background persistence (**official project mechanism, no sudo, no hand-written `caos-cloud.service` needed**):
 
 ```bash
-sudo systemctl start caos-cloud
+python autostart.py enable     # enable, prints JSON (e.g. {"ok": true, "method": "...", ...})
+python autostart.py status     # inspect status
+python autostart.py disable    # remove autostart entry
 ```
 
-Raspberry Pi:
+**Critical notes for Agents**:
+1. `autostart.py` has **no argparse**: do NOT pass `--help` (it falls into the default branch and runs `status`). Only use `enable` / `disable` / `status` (no argument defaults to `status`).
+2. Mechanism chosen automatically (touches only the current user's directory, normally no sudo):
+   - Windows: `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\CaosBioGuard.cmd` (runs `deploy/launch.py --autostart` via `pythonw.exe`);
+   - Linux labwc: marked block `# >>> Caos BioGuard autostart >>>` in `~/.config/labwc/autostart` (Raspberry Pi default — keep it enabled, do not disable or comment out CaosBioGuard autostart);
+   - Other Linux desktops (XDG): `~/.config/autostart/caos-bioguard.desktop`;
+   - Headless servers without desktop/labwc: `systemctl --user` user service **`caos-bioguard.service`** plus `loginctl enable-linger` (reports outcome truthfully in JSON).
+3. **About `caos-cloud.service`**: the project **never auto-installs** `/etc/systemd/system/caos-cloud.service`. Only run `sudo systemctl start caos-cloud` if the user explicitly created that system unit by hand; otherwise the command will hang on sudo password prompts or fail. Prefer `autostart.py` (user-level, no sudo).
+4. Stopping a running instance (distinct from disabling autostart): on Pi use `bash deploy/pi/stop_all.sh`; elsewhere read `dd/instance.json` for the PID, verify its command line belongs to this repo's `deploy/launch.py`, and terminate that PID (never `killall python`).
+
+Initial admin password on first start (generated when `Token`/`Salt` are empty, printed once):
 
 ```bash
-bash deploy/pi/run_all.sh
+grep "WEB ADMIN INITIAL PASSWORD" logs/web_admin.log | tail -1
+# Windows PowerShell: Select-String -Path logs\web_admin.log -Pattern "WEB ADMIN INITIAL PASSWORD" | Select-Object -Last 1
 ```
 
 ### Step 5: acceptance
@@ -293,7 +356,7 @@ Report using the template in section 10; never just say "done".
 
 ### 5.1 Cloud only
 
-Configuration:
+Configuration (write to **`cloud.ini`**; if a leftover `edge.ini` exists at root, back it up and move/remove it so `node_config_path()` reads `cloud.ini`):
 
 ```ini
 [Deployment]
@@ -322,7 +385,9 @@ Do not:
 - Expect a local camera;
 - Start a second `services=cloud`.
 
-### 5.2 Edge only
+### 5.2 Edge only (offline, no remote cloud)
+
+Write to **`edge.ini`**; if `cloud.ini` also exists in the same directory (read by the local backend), set its `[Deployment] services = edge` too:
 
 ```ini
 [Deployment]
@@ -344,9 +409,11 @@ curl -s http://127.0.0.1:6100/api/health
 # ["edge"]
 ```
 
-Confirm that local 6100 allows login, adding people works, and recognition still works with the network unplugged.
+Confirm that local 6100 allows login, adding people works, and recognition still works with the network unplugged. To connect this edge to a remote cloud instead, set `[Cloud] enabled = true`, `Sync.endpoint`, matching `Sync.secret`, a unique `device_id`, and approve the device in cloud **Device Management** (see 5.4).
 
 ### 5.3 Same host
+
+Write to **both `edge.ini` and `cloud.ini`** (at least `services` and `[Sync]` must match):
 
 ```ini
 [Deployment]
@@ -373,7 +440,7 @@ grep '\[launch\]' logs/launcher.log | tail -1
 
 ### 5.4 Mixed
 
-Main machine:
+Main machine (write to both `edge.ini` and `cloud.ini` consistently):
 
 ```ini
 [Deployment]
@@ -389,7 +456,7 @@ device_id = caos-main-01
 secret = <S>
 ```
 
-Extra edge:
+Extra edge (write to `edge.ini`; also set `services = edge` in `cloud.ini` if present; use `https://` instead of `http://` over untrusted networks):
 
 ```ini
 [Deployment]
@@ -405,7 +472,7 @@ device_id = caos-edge-02
 secret = <S>
 ```
 
-Order: cloud first, then edges. Every edge needs a unique `device_id` and an identical `secret`.
+Order: cloud first, then edges. Every edge needs a unique `device_id` and an identical `secret`. Across machines each host may keep its own `[Security] encryptionkey` for online sync. **After first contact, an administrator must approve the edge in Web **Device Management** (`/device_management`)**, otherwise command pull is rejected with 403.
 
 Verify:
 
@@ -427,44 +494,44 @@ tail -50 logs/web_admin.log
 ### 6.1 Recommended entry point
 
 ```bash
-python deploy/start.py --check   # only role and errors
-python deploy/start.py           # preflight + start
+python deploy/start.py --check   # config role, warnings and blocking errors only (exit 0 pass / 2 block; no port probing)
+python deploy/start.py           # preflight + launch by services
 ```
 
 It does three things:
 
-1. Reads configuration and validates `services`;
-2. Prints the role, warnings and errors;
-3. Calls `deploy/launch.py` when there are no blocking errors.
+1. Calls `ensure_runtime_configs()` (creates missing `edge.ini`/`cloud.ini` with `chmod 0o600`; never overwrites non-empty tokens/secrets) and builds `DeploymentProfile` to validate `services`;
+2. Prints role, `[warn]` warnings and `[error]` errors;
+3. When there are no blocking errors and `--check` is absent, calls `deploy/launch.py` (which injects `services` into children via `CAOS_NODE_SERVICES`).
 
 It does **not**:
-
 - Run `pip install` automatically;
-- Modify `config.ini` automatically;
+- Overwrite business values in `edge.ini` / `cloud.ini` (only creates missing initial files);
 - Delete databases automatically;
-- Bypass the single-instance lock.
+- Bypass the single-instance lock;
+- Check whether ports such as 6100 are occupied by other processes (use `ss`/`netstat` separately).
 
-### 6.2 Entry points per platform
+### 6.2 Entry points per platform and service management
 
-| Platform | One-click start | Stop |
+| Scenario | Start | Stop / autostart |
 |---|---|---|
-| Windows dev/single machine | `python deploy\start.py` | Close the window / `stop_all` |
-| Ordinary Linux (Ubuntu/Debian etc.) | `python deploy/start.py` | `Ctrl+C` or end `launch.py` |
-| Long-running Linux cloud | `sudo systemctl start caos-cloud` | `sudo systemctl stop caos-cloud` |
-| Raspberry Pi edge | `bash deploy/pi/run_all.sh` | `bash deploy/pi/stop_all.sh` |
+| Windows dev/single machine | `python deploy\start.py` | Foreground `Ctrl+C`; autostart via `python autostart.py enable\|status\|disable` |
+| Ordinary Linux (Ubuntu/Debian etc.) | `python deploy/start.py` | Foreground `Ctrl+C`; background persistence via `.venv/bin/python autostart.py enable` (auto `systemctl --user` + linger, no sudo) |
+| Raspberry Pi edge / combined | `bash deploy/pi/run_all.sh` or `python deploy/start.py` | `bash deploy/pi/stop_all.sh`; check autostart with `.venv/bin/python autostart.py status` (keep labwc autostart enabled) |
+| User-created custom system systemd unit | `sudo systemctl start <unit>` (only if the user really created it, e.g. `caos-https.service` via `https_service.py` or a hand-written `caos-cloud.service`) | `sudo systemctl stop <unit>`; **`caos-cloud.service` is NOT auto-installed by this repo — never call it by default** |
+| Docker / Compose | **Forbidden for deployment (unverified, unmaintained, not recommended)** | **Do not run `docker compose up` or trigger `Deploy Cloud`** |
 
-Do not copy Raspberry Pi paths into ordinary Linux deployments: Raspberry Pi is just one Linux case, where `run_all.sh` additionally handles `DISPLAY`, fcitx and libcamera; ordinary servers and mini PCs use `deploy/start.py` or systemd directly.
+Do not copy Raspberry Pi paths into ordinary x86 Linux servers: Pi is just one Linux target (`run_all.sh` handles `DISPLAY`, fcitx and libcamera); ordinary servers use `deploy/start.py` and `autostart.py`.
 
 ### 6.3 The kind of "one-click" to avoid
 
 Do not build a black-box script that "installs dependencies + changes configuration + starts + auto-migrates data":
-
-- Installation failures get hidden;
-- Configuration is rewritten automatically and cannot be audited on site;
+- Install failures get hidden;
+- Configuration is rewritten silently and cannot be audited on site;
 - Data migration is irreversible;
 - The Agent cannot explain to the user what each step did.
 
-One-click should cover only "preflight + start + single-instance lock"; installation and configuration must stay auditable.
+One-click covers only "preflight + start + single-instance lock" (`deploy/start.py` already provides this). Installation (`deploy/install.py`) and configuration (`edge.ini` / `cloud.ini`) stay auditable.
 
 ---
 
@@ -513,7 +580,7 @@ As soon as more than one machine contains `cloud`, start the handling flow.
    ```bash
    bash deploy/pi/stop_all.sh
    # or
-   sudo systemctl stop caos-cloud
+   # Stop according to how this host actually runs it (Pi: bash deploy/pi/stop_all.sh; foreground: Ctrl+C; verify PID from dd/instance.json belongs to this repo's launch.py before terminating)
    ```
 
 3. **Do not delete its data**: keep `dd/` as evidence / data to merge.
@@ -609,68 +676,73 @@ For more edges: several machines/VMs, each with `services=edge` and a distinct `
 
 ## 9. Sync, conflicts and cameras
 
-### 9.1 Event sync
+### 9.1 Event sync (HMAC V2 by default)
 
-- Edge events are written to the local database and to `dd/sync_outbox.db`;
-- A background thread flushes about every 10 seconds;
-- The cloud's `POST /api/sync/events` stores idempotently by `idempotency_key`;
-- When offline events stay in the outbox and are re-uploaded after recovery.
+- Edge events are written to the local database and to `dd/sync_outbox.db`; a background thread flushes with backoff + jitter and dead-letter retention;
+- The cloud's `POST /api/sync/events` verifies the signature and stores idempotently by `idempotency_key` (`accepted` / `duplicates`);
+- Signature defaults to **HMAC V2**: canonical 5-line material (`CAOS-SYNC-V2`, uppercase method, normalized path (percent-encoded keeping `/`) + sorted query, integer timestamp, body sha256). Both header styles are accepted equivalently: `X-Caos-*` (`X-Caos-Version: 2`, `X-Caos-Nonce`/`X-Sync-Nonce`) and `X-Sync-*` (`X-Sync-Timestamp`, `X-Sync-Version: 2`, `X-Sync-Nonce`, `X-Sync-Signature`);
+- Timestamp window is ±300 s; nonces are stored in SQLite (TTL 360 s) and claimed atomically **after** signature and timestamp verification (forged requests cannot burn a legitimate nonce; nonce-store errors fail closed); **V1 is rejected by default** (only with explicit `CAOS_SYNC_ALLOW_LEGACY` or ini `allow_legacy_signature` for temporary LAN migration);
+- Offline events remain in the outbox and backfill after recovery without blocking local access decisions.
 
-Acceptance:
+Acceptance (read-only, no side effects):
 
 ```bash
-tail -50 logs/web_admin.log
-curl -s http://127.0.0.1:6100/api/sync/stats
+# 1) [sync] stats lines in logs (e.g. [sync] {'sent': 1, 'acked': 1, 'failed': 0, 'duplicates': 0})
+tail -n 100 logs/web_admin.log | grep "\[sync\]"
+
+# 2) Read-only SQLite query of outbox backlog
+python -c "import sqlite3; c=sqlite3.connect('file:dd/sync_outbox.db?mode=ro', uri=True); print(c.execute('select status, count(*) from sync_outbox group by status').fetchall())" 2>/dev/null || true
+
+# 3) Verify auth guards reject anonymous access (expected 401)
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:6100/api/sync/stats        # expected 401 (needs login session — NOT a sync failure)
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:6100/api/biometrics/factors # expected 401 (needs login session)
 ```
 
-### 9.2 Conflict commands
+### 9.2 Conflict commands and device signature headers
 
-- The cloud conflict page chooses `keep_local` / `use_remote`;
-- The cloud enqueues into `sync_commands`;
-- The edge polls `GET /api/sync/commands?device_id=` every 10 seconds;
-- After executing it calls `POST /api/sync/commands/<id>/ack`;
-- Only after a successful ack does the cloud mark the conflict `resolved`.
+- The cloud conflict page enqueues into `sync_commands`; the edge polls, executes and calls `ack`; only a successful ack marks the conflict `resolved`;
+- **Ed25519 device signature required**: `/api/sync/commands` pull and ack (plus protected sync routes) pass through `web_admin/device_guard.py` — pull/ack must carry **approved, trusted Ed25519 private-key signature headers** (`X-Device-UID` is the identity `uid`, not `Sync.device_id`). Plain HMAC without valid device signature headers gets **403**;
+- **Command ownership isolation**: an edge only receives commands addressed to its allowed device labels; if device B acks a command for C, it gets `status: 'not_found'` without altering command/conflict state.
 
-Preconditions: the edge has `[Cloud] enabled=true`, can reach the cloud, and has the correct secret and clock.
+**Never do this as an Agent**:
+- **Never curl `GET /api/sync/commands`** to test connectivity: ① without the device Ed25519 signature headers it returns 403; ② even with valid credentials, `take_commands()` **consumes `pending` commands into `delivered` (side effect)**, potentially starving the real edge poller! Read command states from the database/console instead.
+- Do not send test `POST /api/sync/events` to a production cloud without user confirmation (it writes real events). Use `/api/health` for read-only liveness.
+
+Preconditions: edge `Cloud.enabled=true`, network reachability to cloud, identical `Sync.secret`, clock skew within ±300 s, and device approved in cloud registry matching local `dd/identity/edge_key.pem`.
 
 ### 9.3 Cameras
 
-- The edge terminal console is the only write path for camera position;
-- The cloud camera page only proxies the edge's `/api/edge/cameras/*`;
-- The cloud must be able to route to edge port 6100;
-- Across NAT/public networks this usually fails; a VPN/leased line or the command-queue design is needed.
+- The edge terminal console is the only write path for camera position; the cloud camera page only proxies the edge's `/api/edge/cameras/*`;
+- The cloud must be able to route to edge port 6100 (across NAT/untrusted networks use VPN/leased line or command queue);
+- Do not treat `import cv2` succeeding as "vendor biometric module connected". Rely on hardware probing with real VID/PID or frame evidence; vendor modalities without live drivers are lab-only and must not enter site access policies.
 
-### 9.4 Migration
+### 9.4 Migration and backup (`deploy/migrate/` supports split ini)
 
 Source is not data. Migrate in three layers:
 
-1. Source: `git clone` + `git lfs pull` on the new machine; never copy `.venv` (not portable across OS/architecture);
-2. Configuration: copy `config.ini`, then change `services` / `cloud_id` / `device_id` / endpoint while keeping `[Security] encryptionkey`;
-3. Data: after stopping, migrate `dd/`, `sideUI/face_images/` and `web_admin/uploads/` as a whole; if downtime is impossible use `sqlite3 .backup`, never copy the main `.db` alone.
+1. Source: `git clone` + `git lfs pull` on the new machine (for Gitee clones remember free Gitee has no LFS downloads — pull LFS from GitHub or copy `models/` from an existing host per README Quick start). **Never copy `.venv` across OS/architecture** (rebuild via `deploy/install.sh --deps`).
+2. Configuration: `deploy/migrate` now packs and restores **`edge.ini` and `cloud.ini`** (falling back to legacy `config.ini` only when neither split ini exists on source, with a restore-time hint to run `python deploy/split_config.py`). If copying by hand:
+   - Moving the **same local SQLite database files** (`dd/` included): keep `edge.ini` / `cloud.ini` together and **keep the original `[Security] encryptionkey`** so stored Fernet blobs decrypt;
+   - Joining an existing cloud with an **empty new local DB**: set `services`/`cloud_id`/`device_id`/`Sync.endpoint`/`Sync.secret` and let templates sync down (receiver re-encrypts with its own `encryptionkey` — cross-machine keys need not match in online sync);
+   - Legacy site with only `config.ini`: back it up and run `python deploy/split_config.py` (flags `--source` / `--edge` / `--cloud` / `--force`) to produce `edge.ini` and `cloud.ini`, then verify roles before starting.
+3. Data: migrate `dd/`, `sideUI/dd/`, `sideUI/face_images/` and `web_admin/uploads/` together with services stopped; for online databases use SQLite's `.backup` API (`deploy/migrate` uses `sqlite3.Connection.backup()`), never copy only the main `.db` while leaving `-wal`.
 
-Cloud: back up `dd/` + MySQL (`mysqldump --single-transaction`) + R2/S3; the new cloud gets `services=cloud`, a unique `cloud_id` and the same secret; retire the old cloud only after all edges point at the new one.
-
-Edge: keeping identity on new hardware means keeping `device_id` and clearing/migrating `sync_outbox.db` first; a new identity means a new `device_id`. Never have two machines with the same `device_id` online.
-
-Do not migrate `dd/instance.lock`, `dd/instance.json`, `dd/launcher_blocked.json`. Never overwrite cloud MySQL with an edge's `dd/records.db`.
-
-The repository provides the `deploy/migrate/` tool; use it rather than ad-hoc copy scripts:
+Official migration commands:
 
 ```bash
 python -m deploy.migrate backup
 python -m deploy.migrate inspect <package>
 python -m deploy.migrate restore <package> --yes
+python -m deploy.migrate restore <package> --yes --no-config
 python -m deploy.migrate push user@host --apply --target-dir /home/user/CaosBioGuard
 ```
 
-Constraints:
-
-- `push` packages locally first, then scp; if SSH/SCP fails the package stays in `migrations/`, and the package path plus manual restore command must be returned to the user;
-- Before restoring, check the target's `dd/instance.json`; a live PID is refused by default, so stop the service first; `--force` only when the user has explicitly confirmed overwriting;
-- A rollback package of the target is taken by default; `config.ini` is restored by default, and a new device with a new identity should use `--no-config`;
-- `config.ini` holds secrets, so never put package contents or the secret into chat or logs;
-- The target must already have the same version of `deploy/migrate/`; otherwise update the code first or let the user run the restore flow inside the package;
-- MySQL uses `mysqldump --single-transaction` and R2/S3 syncs separately; this tool does not replace them.
+Behaviour and constraints (matching `deploy/migrate/core.py`):
+- `push` packages locally into `migrations/*.tar.gz` first, then scp; if SSH/SCP fails the package stays in `migrations/` — return its path and the manual restore command to the user;
+- Before restoring, `dd/instance.json` with a live PID is refused by default (stop the service first); a target `caos-rollback-*.tar.gz` backup is taken by default;
+- Restores `edge.ini` / `cloud.ini` from the package by default; **if the target root has a stale ini that is absent from the package** (e.g. cloud-only package restored onto a former edge), it is **moved into `migrations/retired-config-*/`** (not deleted) so a leftover `edge.ini` cannot hijack `node_config_path()`. `--no-config` leaves all target ini files untouched;
+- `edge.ini` / `cloud.ini` hold secrets: treat packages as sensitive, never paste package contents or secrets into chat/logs;
+- The target must already run matching source code (`deploy/migrate/`). MySQL still needs `mysqldump --single-transaction` and R2/S3 separate sync.
 
 ---
 
@@ -718,7 +790,11 @@ Never output:
 | Conflict stays pending | edge command polling | `enabled=true`, cloud reachable, check ack |
 | Camera page 502 | edge IP/port/network | The cloud must reach edge port 6100 |
 | Backend crash loop | last error in `logs/web_admin.log` | Fix the root cause; `wake.sh` clears the breaker |
-| Missing module after upgrade | only some files replaced | Deploy the whole repository/package |
+| Missing module after upgrade | only some files replaced | Deploy the whole source repository (`git pull` / `git merge --ff-only`), never just a few `.py` files |
+| `install.py` reports LFS pointer models / models ~131 bytes | Whether `.onnx` starts with `version https://git-lfs` | Missing Git LFS, or origin is Gitee free tier (no LFS support): `git lfs pull https://github.com/mxwz/CaosBioGuard.git main` or copy `models/` from an existing host |
+| `/api/sync/stats` or `factors` returns 401 | Missing admin session | Expected security behaviour, not a sync/hardware failure; use logs, logged-in pages or `/api/health` |
+| Curl to `/api/sync/commands` returns 403 | Missing approved-device Ed25519 signature headers | Expected security guard; **stop curling commands** (would consume pending items on success) |
+| Edge voice unavailable / `probe_microphone` `ok=False` | Physical microphone present, `arecord -l` capture devices | HDMI outputs (`vc4hdmi*`) are playback-only, not microphones; never bypass by importing WAV on edge — attach a real USB mic |
 
 ---
 
@@ -733,6 +809,9 @@ Never output:
 | Mixed | One cloud only; unique `device_id` per edge; identical secret; offline catch-up; conflict ack |
 | Duplicate start | Second instance exits with code 3 and no second UI/camera grab |
 | Multiple clouds | Only one `services` contains `cloud`; all edges point at it |
+| Sync & signature security | Valid V2 -> 200; same nonce replay -> 401; tampered query/body -> 401; V1 default -> 401; anonymous `/api/sync/stats` & `/api/biometrics/factors` -> 401; HMAC-only commands pull without device signature -> 403 |
+| Voice / NFC policy floor | Saving `voiceprint`, standalone `nfc`, or `any`+`nfc` via `POST /api/biometrics/policy` (admin+CSRF) or `PolicyStore.validate` is rejected (400 / non-empty error list); `all` combining `voice_challenge` with face/signature/password is accepted |
+| Edge live-mic boundary | No WAV import entry in edge UI or API; without a physical mic live capture reports unavailable instead of recording silence |
 
 ---
 
@@ -767,27 +846,35 @@ do not stop any machine on your own and do not merge dd/.
 
 ---
 
-## 14. Command cheat sheet
+## 14. Command cheat sheet (source deployment only)
 
 ```bash
-# Preflight
+# Dependency and model self-check (detects LFS pointers; pure cloud skips PySide6)
+python deploy/install.py
+
+# Preflight (0 ok; deployment.py 1 errors, start.py --check 2 blocking errors; neither checks port usage)
 python deployment.py
 python deploy/start.py --check
 
-# Start / stop
+# Start / stop (source)
 python deploy/start.py
-bash deploy/pi/run_all.sh
+bash deploy/pi/run_all.sh        # Raspberry Pi
 bash deploy/pi/stop_all.sh
 bash deploy/pi/wake.sh
-sudo systemctl start|stop|restart caos-cloud
 
-# Status
+# Official boot autostart (no sudo, per-user; do NOT pass --help)
+python autostart.py enable
+python autostart.py status
+python autostart.py disable
+# (Do NOT run sudo systemctl start caos-cloud by default — the repo does not install that unit; do NOT use docker compose)
+
+# Read-only status (health is login-free; stats requires session, bare curl 401 is expected)
 curl -s http://127.0.0.1:6100/api/health
-cat dd/instance.lock
+cat dd/instance.json             # instance.lock is only the byte lock; check PID liveness via instance.json
 pgrep -af "[d]eploy/launch.py"
 ss -lntp | grep 6100
 
 # Logs
-tail -50 logs/web_admin.log
-grep '\[launch\]' logs/launcher.log | tail -5
+tail -n 50 logs/web_admin.log
+grep "\[launch\]" logs/launcher.log | tail -5
 ```

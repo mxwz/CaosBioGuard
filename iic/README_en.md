@@ -41,7 +41,7 @@ RGB face liveness detection model FLRGB.
 Detects whether the face in an image is a close-range, bare-photo live face captured on an enrolled device. It suits real-time face capture scenarios where the authenticity and security of face enrolment must be verified. A face must be present in the image before liveness can be judged.
 
 ## Model performance
-![FLRGB model results](result.png)
+> Running the script above writes a sample detection image `result.png` locally (generated output is not committed to git; refer to your local run).
 
 ## How to use the model and its scope
 The model judges whether the person in an image is real or a spoof; the higher the score, the more likely it is a spoof.

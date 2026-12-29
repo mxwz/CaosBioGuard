@@ -13,7 +13,7 @@ Output: `dist\CaosBioGuardKiosk\CaosBioGuardKiosk.exe`
 
 If the build machine has `~/.insightface/models/buffalo_l`, the spec bundles the models into `_internal/insightface/models/buffalo_l` so the target machine can run offline; a Windows one-directory bundle with models is about 800 MB today. Without bundled models, runtime falls back to `~/.insightface` on the target machine or attempts a download.
 
-Deployment still needs a separate `config.ini` (camera, thresholds, liveness mode, `[WebAdmin]`, `[Sync]`); never bake a configuration containing secrets into the installer. An old `dd/face_database.pkl` can optionally be mounted.
+Deployment still needs `edge.ini` and/or `cloud.ini` generated on the target machine (never legacy `config.ini`); never bake a configuration containing secrets into the installer. An old `dd/face_database.pkl` can optionally be mounted.
 
 ## Windows installer (Inno Setup)
 
@@ -54,4 +54,4 @@ PySide6 and PyInstaller cannot produce an APK directly. The mobile clients today
 
 - The build machine and target machine **must match in architecture/OS** (you cannot build a Linux package on Windows).
 - For offline deployment prefer the `buffalo_l` models bundled by the spec; if not bundled, copy `~/.insightface/models` to the target machine in advance.
-- Never package `config.ini` (it holds tokens/secrets).
+- Never package `edge.ini`, `cloud.ini` or legacy `config.ini` (they hold tokens/secrets); they are generated on first start. Source deployment remains the recommended primary method.

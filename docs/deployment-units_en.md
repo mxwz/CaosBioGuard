@@ -30,7 +30,7 @@ DISPLAY=:0 XAUTHORITY=/home/pi/.Xauthority \
 
 - Path: `sideUI/kiosk/`
 - Position: the early Raspberry Pi access demo, with PIN unlock, layout selection and a multi-modal workbench.
-- Camera: **defaults to `[Kiosk] camera_mode = demo`**, i.e. it plays the built-in animation at startup and opens no real device; the parameters page can enumerate real positions via "Detect positions", but the first dropdown item is always "Demo (built-in animation)" and is selected by default. The separate "Switch (this run only)" button restarts only this process's capture thread and **does not write config.ini**. When the cloud pushes "apply position" with a real position it sets `camera_mode` to `live` and switches immediately (a persistent intent).
+- Camera: **defaults to `[Kiosk] camera_mode = demo`**, i.e. it plays the built-in animation at startup and opens no real device; the parameters page can enumerate real positions via "Detect positions", but the first dropdown item is always "Demo (built-in animation)" and is selected by default. The separate "Switch (this run only)" button restarts only this process's capture thread and **does not write `edge.ini`/`cloud.ini`**. When the cloud pushes "apply position" with a real position it sets `camera_mode` to `live` and switches immediately (a persistent intent).
 - Outward channels match `terminal`: after startup it also publishes `dd/live/active.jpg` (cloud read-only preview) and runs the local IPC in `dd/live/ipc.json`. So the cloud's "apply position" works for both editions with a definite acknowledgement; demo mode only writes `mode: demo` into `active.json` and no image, so the cloud shows "demo" and never mistakes the animation for a live picture.
 - Status: **kept for compatibility, no new features**. New work goes into `terminal` only, so the two interfaces stop drifting further.
 
@@ -40,7 +40,7 @@ Start temporarily:
 python deploy/launch.py --ui kiosk
 ```
 
-Or change `config.ini`:
+Or change `edge.ini`:
 
 ```ini
 [UI]

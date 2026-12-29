@@ -1,6 +1,6 @@
 # Terminal UI Selection Guide
 
-This document answers only three questions: **does this device need a backend, which layout to use, and how to configure it on site**. Every screen comes from the same `sideUI/terminal` code and the same executable; only `exposure` and `layout` in `config.ini` differ. All screenshots are offscreen renders from 2026-12, with demo names.
+This document answers only three questions: **does this device need a backend, which layout to use, and how to configure it on site**. Every screen comes from the same `sideUI/terminal` code and the same executable; only `exposure` and `layout` in `edge.ini` (never deprecated `config.ini`) differ. All screenshots are offscreen renders from 2026-12, with demo names.
 
 [**简体中文**](terminal-ui-selection.md) | [**English**](terminal-ui-selection_en.md)
 

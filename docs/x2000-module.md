@@ -55,7 +55,7 @@ plugins/available/x2000_face_palm/
 
 ## 3. 配置
 
-`config.ini` 新增 `[X2000]` 段：
+在端侧实际生效的配置文件 `edge.ini`（纯边缘读 `edge.ini`；已废弃的 `config.ini` 不读）中新增 `[X2000]` 段：
 
 | 键 | 默认 | 说明 |
 |---|---|---|

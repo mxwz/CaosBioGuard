@@ -4,7 +4,7 @@
 
 这份文档只回答三个问题：**这台设备要不要后台、用哪种布局、现场怎么配**。
 所有界面来自同一套 `sideUI/terminal` 代码，打包也是同一个可执行文件，差别只在
-`config.ini` 的 `exposure` 与 `layout`。截图均为 2026-12 离屏渲染，姓名为演示数据。
+`edge.ini`（端侧终端读取的配置文件，非已废弃的 `config.ini`）里 `[Terminal]` / `[UI]` 段的 `exposure` 与 `layout`。截图均为 2026-12 离屏渲染，姓名为演示数据。
 
 > 首次上电怎么配静态 IP、纯识别版怎么进部署模式、服务端怎么切布局、断网
 > 怎么兜底，见 [`terminal-deployment.md`](terminal-deployment.md)。

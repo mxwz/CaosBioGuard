@@ -207,12 +207,18 @@ git fetch --prune               # download and clean up deleted remote branches
 List files/directories you do not want tracked, one per line:
 
 ```
-config.ini          # ignore a specific file
+edge.ini            # ignore a specific file (edge.ini/cloud.ini are ignored by default here)
 sideUI/dd/          # ignore a whole directory
 *.db                # wildcard to ignore a class of files
 ```
 
 > Note: `.gitignore` only affects **untracked** files. A tracked file must first be removed with `git rm --cached` (see part 11).
+>
+> **Special `docs/` whitelist rule in this repository (common pitfall)**: `.gitignore` ignores `docs/*` and then re-includes specific files via `!docs/...`. If you add a formal document or screenshot under `docs/` without adding its `!` rule to `.gitignore`, `git add` can **silently skip** both new files and updates to already-tracked files. Before committing, always run:
+> ```bash
+> git ls-files -ci --exclude-standard
+> ```
+> Expected output: **empty (0 lines)**. Add proper `!docs/...` entries for formal docs rather than relying on `git add -f`.
 
 ---
 
@@ -694,7 +700,7 @@ git gc --prune=now --aggressive        # garbage collect, physically deleting un
    git config user.email "you@example.com"   # must match the GPG UID for GitHub to show Verified
    ```
 
-4. **Never commit sensitive files**: `config.ini` and `web_admin/.env` contain keys/passwords and are already in `.gitignore`. Always run `git status` before committing to confirm no sensitive file slipped in.
+4. **Never commit sensitive files**: `edge.ini`, `cloud.ini` (holding `encryptionkey`, sync `secret`, DB passwords) and `web_admin/.env` are already in `.gitignore`. Always run `git status` before committing to confirm no sensitive file slipped in.
 
 ---
 

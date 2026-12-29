@@ -15,7 +15,7 @@
 `_internal/insightface/models/buffalo_l`，目标机可离线运行；当前 Windows 含模型单目录约 800MB。
 若未内置模型，运行时会回退到目标机 `~/.insightface` 或尝试下载。
 
-部署时仍需单独提供 `config.ini`（相机、阈值、活体模式、`[WebAdmin]`、`[Sync]`），
+部署时仍需在目标机单独生成/提供 `edge.ini` 和/或 `cloud.ini`（纯边缘用 `edge.ini`、纯云端用 `cloud.ini`、同机两份配齐，不打包已废弃的 `config.ini`），
 不要把含密钥的配置打进安装包；可选挂载旧 `dd/face_database.pkl`。
 
 ## Windows 安装包（Inno Setup）
@@ -57,4 +57,4 @@ PySide6 与 PyInstaller 不能直接生成 APK。当前手机端是 PWA 和微�
 
 - 打包机与目标机 **架构/系统必须一致**（Windows 上不能打 Linux 包）。
 - 离线部署优先使用 spec 自动内置的 `buffalo_l`；未内置时，请提前把 `~/.insightface/models` 复制到目标机。
-- 不要在 spec 中打包 `config.ini`（含 token/密钥）。
+- 不要在 spec 中打包 `edge.ini`、`cloud.ini` 或旧 `config.ini`（含 token/密钥）；首启由程序自动生成。源码部署仍是首选，PyInstaller 包同样以源码运行语义为准。

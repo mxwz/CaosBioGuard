@@ -1,10 +1,30 @@
-# Docker 与 CI/CD
+# Docker 与 CI/CD（状态：未验证 · 不推荐 · 仅保留历史文件）
 
 [**简体中文**](docker-cicd.md) | [**English**](docker-cicd_en.md)
 
-## 1. 先划清范围
+> ## ⚠️ 重要状态声明（截至 v0.10.39-dev）
+>
+> **本项目推荐且仅推荐源码部署。Docker / Compose 因长期未同步更新、且当前无环境验证有效性，明确不作为推荐部署方式。**
+>
+> 本文保留只是为了解释仓库里仍存在的 Dockerfile / Compose / workflow 文件，正文是历史配置说明，**不要照此部署生产**：
+>
+> 1. **推荐部署入口**：[README 快速开始（源码部署）](../README.md#快速开始推荐源码部署)、[小白部署指南](小白部署与使用指南.md) 或 [Agent 部署手册](agent-deployment.md)。
+> 2. **容器配置已与当前代码脱节**：
+>    - `deploy/docker_entrypoint.py` 默认 `CAOS_CONFIG_PATH` 是 `/data/cloud.ini`（历史正文曾混写 `/data/config.ini`，已按代码修正），只生成单份 ini，不按当前 `edge.ini` + `cloud.ini` + `launch.py`（`CAOS_NODE_SERVICES`）双 ini 机制协调角色；
+>    - `docker-compose.yml` 给服务传的是 `CAOS_SERVICES` / `CAOS_CLOUD_ENABLED` 等环境变量，而当前 `deployment.py` / `launch.py` 读取的是 `CAOS_NODE_SERVICES` 与 ini 里的 `[Deployment] services`；
+>    - `deploy/Dockerfile.edge` 默认启动命令是 `python -m sideUI.kiosk.app`（旧演示界面），不是当前默认的生产 `sideUI.terminal`。
+> 3. **CI 绿灯 ≠ Docker 可用**：`.github/workflows/ci.yml` 的 `docker` job 目前在每次 push 到 `main` 时仍会执行并**成功构建、推送** `ghcr.io/<owner>/<repo>/caos-web:latest`（实测 GitHub Actions 最近多次运行状态为 `success`）。但 CI 的 `test` job 只跑 3 个轻量测试文件（`test_docker_entrypoint.py`、`test_migration.py`、`test_runtime_lock.py`），**不做容器启动后的功能验证**。因此：
+>    - **严禁因为 GHCR 上 `:latest` 镜像在自动更新就以为 Docker 路径已维护可用**；
+>    - **请勿拉取 `ghcr.io/.../caos-web:latest` 部署生产，也不要在 GitHub Actions 页面手动触发 `Deploy Cloud` 工作流**（该 workflow 是 `workflow_dispatch` 手动触发，不会随 push 自动跑）。
+> 4. **边缘端更不应使用 Docker**：真实摄像头、USB 串口电锁、X11/Wayland 会话都不适合 Docker Desktop 透传。边缘源码部署用 `bash deploy/install.sh --deps` + `bash deploy/pi/run_all.sh`（或 `python deploy/start.py`）。
 
-推荐先容器化**云端 Web 后台**：
+---
+
+## 附录：历史 Docker / CI 配置原文（仅供理解与日后重构参考，不建议执行）
+
+## 1. 先划清范围（历史设想，现已不作推荐）
+
+原本设想推荐先容器化**云端 Web 后台**：
 
 - 纯云端 `services=cloud`；
 - 同机 `services=cloud,edge` 的 Web 部分也可以跑容器；
@@ -43,12 +63,12 @@ docker compose logs web | grep "WEB ADMIN INITIAL PASSWORD" | tail -1
 # 或宿主机 logs/web_admin.log
 ```
 
-容器首次启动会由 `deploy/docker_entrypoint.py` 生成 `/data/config.ini`，放在 `caos_config` 卷里；重建容器不会重置管理员密码、数据库配置和同步密钥。
+容器首次启动会由 `deploy/docker_entrypoint.py` 生成 `/data/cloud.ini`，放在 `caos_config` 卷里；重建容器不会重置管理员密码、数据库配置和同步密钥。
 
 ### 配置和密钥
 
-- `config.ini` 不再要求从宿主机挂载，容器内路径是 `/data/config.ini`；
-- `CAOS_CONFIG_PATH` 控制该路径，默认 `/data/config.ini`；
+- 历史设计：不要求从宿主机挂载配置文件，容器内 ini 路径是 `/data/cloud.ini`（未适配当前双 ini 拆分机制）；
+- `CAOS_CONFIG_PATH` 控制该路径，默认 `/data/cloud.ini`；
 - MySQL、S3、WebAdmin、Sync 的常用项由 `.env` 在首次生成配置时写入；
 - 已有配置卷不会被环境变量覆盖，避免重启时把线上配置改掉；
 - `CAOS_ENCRYPTION_KEY`、`CAOS_FLASK_SECRET_KEY`、Token 仍通过环境变量注入，不写入镜像。
@@ -56,7 +76,7 @@ docker compose logs web | grep "WEB ADMIN INITIAL PASSWORD" | tail -1
 如果要查看生成后的配置：
 
 ```bash
-docker compose exec web sed -n '1,120p' /data/config.ini
+docker compose exec web sed -n '1,120p' /data/cloud.ini
 ```
 
 不要把这个文件贴到群里，里面有数据库密码和同步密钥。
@@ -85,7 +105,7 @@ docker compose --profile edge up -d --build edge
 - 云端 `web` 已启动，边缘的 `CAOS_SYNC_ENDPOINT` 指向云端 6100；
 - 边缘 Web 端口默认 6101，避免和云端 6100 冲突。
 
-Windows/macOS Docker Desktop 不支持直接透传摄像头和桌面会话，不要用这条路径做生产边缘。生产门禁终端优先用原生 PyInstaller 包或 `deploy/pi/run_all.sh`。
+Windows/macOS Docker Desktop 不支持直接透传摄像头和桌面会话，不要用这条路径做生产边缘。生产门禁终端请使用**源码部署**（`bash deploy/install.sh --deps` + `bash deploy/pi/run_all.sh` 或 `python deploy/start.py`），PyInstaller 打包仅作特定离线场景备选。
 
 ## 4. CI：GitHub Actions
 
@@ -135,7 +155,7 @@ GitHub 仓库 Secrets：
 | `DEPLOY_PATH` | 仓库目录，例如 `/opt/CaosBioGuard` |
 | `DEPLOY_SSH_KEY` | 部署私钥 |
 
-在 Actions 里手动运行 **Deploy Cloud**，选择 `web` 或 `edge`。它执行 `deploy/docker-update.sh`：
+**（不推荐执行，仅为历史行为说明）** 手动触发是在 Actions 里运行 **Deploy Cloud**，选择 `web` 或 `edge`，它会 SSH 到服务器执行 `deploy/docker-update.sh`：
 
 ```bash
 docker compose pull web

@@ -83,7 +83,7 @@ Initially A and B exist; the cloud deletes B and edits A; locally A is edited an
 - `launch.py` gained a web backend watchdog: a backend exit is restarted with 3/5/10/20/40/60 s backoff; more than 5 restarts in 10 minutes writes `dd/launcher_blocked.json` and stops auto-restart to avoid burning CPU.
 - A terminal UI abnormal exit (non-zero return or exception) is restarted with the same backoff and trips the breaker after 6 restarts in 10 minutes; a clean exit (return 0) is not restarted.
 - After the breaker trips, recover locally with `bash deploy/pi/wake.sh` (the console no longer offers a one-click wake button).
-- The edge re-reads `config.ini` every 30 seconds: after changing `[Sync]` address/secret/device ID in the console, the terminal switches sync targets without restarting.
+- The edge sync client periodically reloads its active ini (`edge.ini` on an edge; keep `[Sync]` aligned with local `cloud.ini` on paired hosts): changes to `endpoint` / `secret` are picked up on reload, while **changes to `device_id` or `services` require a process restart** so in-memory identity and process roles stay consistent.
 - In separated deployments the cloud should use systemd `Restart=always` for `web_admin`; edges use the same launch watchdog.
 
 ## 9. Execution path of conflict adjudication (implemented in v0.4.24)

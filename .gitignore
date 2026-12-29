@@ -40,6 +40,7 @@ edge.ini
 .env
 web_admin/.env
 web_admin/data/
+.internal-docs/
 *.db-journal
 *.sqlite-journal
 *.db
@@ -89,7 +90,21 @@ docs/*
 !docs/architecture.md
 !docs/architecture-diagram.svg
 !docs/https-and-certificates.md
-# 英文版只随已入库的中文版成对入库：逐条白名单，未列入的 docs/*.md 一律不入库
+!docs/agent-deployment.md
+!docs/deployment-units.md
+!docs/docker-cicd.md
+!docs/pi-input-method.md
+!docs/sync-architecture.md
+!docs/terminal-deployment.md
+!docs/terminal-ui.md
+!docs/terminal-ui-selection.md
+!docs/小白部署与使用指南.md
+# 已入库架构图与 README 截图：必须显式白名单，否则已跟踪文件命中忽略规则会导致普通 git add 静默失效
+!docs/architecture-diagram_en.svg
+!docs/screenshots/
+!docs/screenshots/readme/
+!docs/screenshots/terminal/
+# 英文版只随已入库的中文版成对入库：逐条白名单，未列入的 docs/*.md 一律不入库（设计稿 *-design.md 与 docs/reports/ 仅本地留存）
 !docs/agent-deployment_en.md
 !docs/aliyun-integration_en.md
 !docs/application-guide_en.md
