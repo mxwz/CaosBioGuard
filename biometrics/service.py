@@ -169,10 +169,21 @@ class BiometricService:
             return MatchResult(modality, 0.0, threshold or engine.threshold, False,
                                details={'reason': f'特征提取失败: {exc}'})
 
+        sig_pool: Optional[List[tuple[str, BioTemplate]]] = None
         if candidates is None:
             if self.store is None:
                 raise ValueError('未配置模板库，且未提供候选模板')
-            result = self.store.locate_gallery(modality, engine, probe, device_id, threshold)
+            if modality == 'signature':
+                # 签名命中后还要用同一批模板计算 compare_detail 与个人阈值，只查库/解密一次并复用
+                from .base import TemplateGallery
+                sig_pool = self.store.gallery(modality, device_id, backend=probe.meta.get('backend'))
+                if not sig_pool:
+                    result = MatchResult(modality, 0.0, threshold or engine.threshold, False, '')
+                else:
+                    result = TemplateGallery(sig_pool).match(
+                        probe, engine.compare, threshold or engine.threshold, margin_threshold=0.05)
+            else:
+                result = self.store.locate_gallery(modality, engine, probe, device_id, threshold)
         else:
             from .base import TemplateGallery
             result = TemplateGallery(candidates).match(probe, engine.compare,
@@ -190,6 +201,8 @@ class BiometricService:
                     pool: List[tuple[str, BioTemplate]] = []
                     if candidates is not None:
                         pool = list(candidates)
+                    elif sig_pool is not None:
+                        pool = sig_pool
                     elif self.store is not None:
                         pool = self.store.gallery(modality, device_id,
                                                   backend=probe.meta.get('backend') or None)

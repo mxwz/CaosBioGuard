@@ -466,3 +466,96 @@ class TestFrontendChannelSwitchContract:
 
         login_html = (root / 'web_admin/templates/login.html').read_text(encoding='utf-8')
         assert 'onclick=' not in login_html
+
+
+class TestDtwPerfAndGalleryOnce:
+    @staticmethod
+    def _legacy_dtw(ta, tb):
+        n, m = len(ta), len(tb)
+        cost = np.full((n + 1, m + 1), np.inf, dtype=np.float64)
+        cost[0, 0] = 0.0
+        for i in range(1, n + 1):
+            row = cost[i]
+            prev_row = cost[i - 1]
+            ai = ta[i - 1]
+            for j in range(1, m + 1):
+                bj = tb[j - 1]
+                dx = ai[0] - bj[0]
+                dy = ai[1] - bj[1]
+                d = math.sqrt(dx * dx + dy * dy) + 0.22 * min(abs(ai[2] - bj[2]), 5.0)
+                a1 = prev_row[j]
+                a2 = row[j - 1]
+                a3 = prev_row[j - 1]
+                mn = a1 if a1 < a2 else a2
+                row[j] = d + (a3 if a3 < mn else mn)
+        return float(cost[n, m] / max(n + m, 1))
+
+    def test_dtw_distance_exact_match_and_large_speedup(self):
+        import time
+        eng = SignatureEngine()
+        t_a = eng._all_sources(eng.extract(signature_sample(2, 0, 'mouse')))[0][1]['traj']
+        t_b = eng._all_sources(eng.extract(signature_sample(2, 5, 'mouse')))[0][1]['traj']
+        rng = np.random.default_rng(42)
+        cases = [
+            (t_a, t_b),
+            (rng.uniform(0, 1, (96, 3)), rng.uniform(0, 1, (88, 3))),
+            (rng.uniform(0, 1, (40, 3)), rng.uniform(0, 1, (112, 3))),
+            (np.array([[0.1, 0.2, 0.0]]), np.array([[0.3, 0.5, 1.0]])),
+        ]
+        for ta, tb in cases:
+            ref = self._legacy_dtw(ta, tb)
+            new = eng._traj_dtw_distance(ta, tb)
+            # float32 原切片相减 vs float64 预转换相减的 ULP 差异 <1e-10，远小于展示分数 1e-4 精度
+            assert abs(new - ref) <= 1e-9, (new, ref)
+            s_dtw = math.exp(-(ref / 0.055) ** 2)
+            assert math.exp(-(new / 0.055) ** 2) == pytest.approx(s_dtw, abs=1e-9)
+
+        ta, tb = cases[0]
+        self._legacy_dtw(ta, tb)
+        eng._traj_dtw_distance(ta, tb)
+        t0 = time.perf_counter()
+        for _ in range(20):
+            self._legacy_dtw(ta, tb)
+        legacy_ms = (time.perf_counter() - t0) * 1000.0 / 20
+        t0 = time.perf_counter()
+        for _ in range(20):
+            eng._traj_dtw_distance(ta, tb)
+        new_ms = (time.perf_counter() - t0) * 1000.0 / 20
+        assert new_ms < legacy_ms * 0.4, f'DTW speedup insufficient: legacy={legacy_ms:.3f}ms new={new_ms:.3f}ms'
+
+    def test_match_one_signature_gallery_once_and_true_impostor_blocked(self, tmp_path):
+        service, store, cfg = _service_with_store(tmp_path)
+        # 1 个双通道用户 + 13 个鼠标用户，共 14 人库
+        samples_dual = (
+            [sample_from_signature_dict(_ch_dict(2, v, 'mouse')) for v in range(3)]
+            + [sample_from_signature_dict(_ch_dict(2, v, 'touchpad')) for v in range(3)]
+        )
+        r0 = service.enroll('u_dual', 'signature', samples_dual, device_id='admin',
+                            min_samples=1, replace_lower_quality=True)
+        assert r0.ok
+        for st in range(3, 16):
+            ss = [sample_from_signature_dict(_ch_dict(st, v, 'mouse')) for v in range(3)]
+            assert service.enroll(f'u_{st}', 'signature', ss, device_id='admin',
+                                  min_samples=1, replace_lower_quality=True).ok
+
+        # 新进程视角重新加载模板库
+        service2 = BiometricService(store=BioTemplateStore(str(tmp_path / 'dd' / 'biometrics.db'),
+                                                           config_manager=cfg), config_manager=cfg)
+        orig_gallery = service2.store.gallery
+        calls = {'n': 0}
+
+        def counting_gallery(*a, **kw):
+            calls['n'] += 1
+            return orig_gallery(*a, **kw)
+
+        service2.store.gallery = counting_gallery  # type: ignore[method-assign]
+        p_own = sample_from_signature_dict(_ch_dict(2, 21, 'mouse'))
+        r_own = service2.match_one('signature', p_own, require_liveness=True)
+        assert r_own.passed is True
+        assert r_own.details.get('matched_channel') == 'mouse'
+        assert calls['n'] == 1, f'signature match_one fetched gallery {calls["n"]} times (expected 1)'
+
+        # 未在 14 人库中出现的陌生风格（style 99）：真正冒名者必须被拒
+        p_imp = sample_from_signature_dict(_ch_dict(99, 55, 'mouse'))
+        r_imp = service2.match_one('signature', p_imp, require_liveness=False)
+        assert r_imp.passed is False, f'true impostor passed: score={r_imp.score} th={r_imp.threshold}'

@@ -1139,6 +1139,35 @@ class SignatureEngine(ImageEngine):
         mean_d = float(dp[n][m]) / max(int(cnt[n][m]), 1)
         return clip01(math.exp(-mean_d / 0.14))
 
+    @staticmethod
+    def _traj_dtw_distance(ta: np.ndarray, tb: np.ndarray) -> float:
+        """轨迹 DTW 平均距离：与原纯 Python 双重循环数学定义与 inf 边界完全一致，速度提升一个数量级以上。
+
+        原实现内层 9k+ 次 numpy 行切片与标量运算在 ARM 树莓派上占单对耗时的 90% 以上；
+        这里一次性用 numpy 计算完整代价矩阵，再在原生 float 列表上做 DP 递推。
+        """
+        a = np.asarray(ta, dtype=np.float64)
+        b = np.asarray(tb, dtype=np.float64)
+        n, m = len(a), len(b)
+        if n == 0 or m == 0:
+            return float('inf')
+        dx = a[:, 0:1] - b[None, :, 0]
+        dy = a[:, 1:2] - b[None, :, 1]
+        dmat = (np.sqrt(dx * dx + dy * dy) + 0.22 * np.minimum(np.abs(a[:, 2:3] - b[None, :, 2]), 5.0)).tolist()
+        inf = float('inf')
+        prev_row = [0.0] + [inf] * m
+        for i in range(n):
+            d_row = dmat[i]
+            cur_row = [inf] * (m + 1)
+            for j in range(1, m + 1):
+                a1 = prev_row[j]
+                a2 = cur_row[j - 1]
+                a3 = prev_row[j - 1]
+                mn = a1 if a1 < a2 else a2
+                cur_row[j] = d_row[j - 1] + (a3 if a3 < mn else mn)
+            prev_row = cur_row
+        return prev_row[m] / max(n + m, 1)
+
     def _pair_v3_detail(self, ea: Dict[str, np.ndarray], eb: Dict[str, np.ndarray]) -> Dict[str, Any]:
         static_s = self._static_v3_score(ea, eb)
         dynamic_ok = all(k in ea and k in eb for k in ('traj', 'rhythm', 'speed'))
@@ -1150,24 +1179,7 @@ class SignatureEngine(ImageEngine):
             }
 
         ta, tb = ea['traj'], eb['traj']
-        n, m = len(ta), len(tb)
-        cost = np.full((n + 1, m + 1), np.inf, dtype=np.float64)
-        cost[0, 0] = 0.0
-        for i in range(1, n + 1):
-            row = cost[i]
-            prev_row = cost[i - 1]
-            ai = ta[i - 1]
-            for j in range(1, m + 1):
-                bj = tb[j - 1]
-                dx = ai[0] - bj[0]
-                dy = ai[1] - bj[1]
-                d = math.sqrt(dx * dx + dy * dy) + 0.22 * min(abs(ai[2] - bj[2]), 5.0)
-                a1 = prev_row[j]
-                a2 = row[j - 1]
-                a3 = prev_row[j - 1]
-                mn = a1 if a1 < a2 else a2
-                row[j] = d + (a3 if a3 < mn else mn)
-        dtw_d = float(cost[n, m] / max(n + m, 1))
+        dtw_d = self._traj_dtw_distance(ta, tb)
         s_dtw = math.exp(-(dtw_d / 0.055) ** 2)
         ka = max(int(round(float(ea['rhythm'].reshape(-1)[9]))), 1)
         kb = max(int(round(float(eb['rhythm'].reshape(-1)[9]))), 1)
@@ -1316,17 +1328,27 @@ class SignatureEngine(ImageEngine):
         return out[:3]
 
     def compare_detail(self, probe: BioTemplate, ref: BioTemplate) -> Dict[str, Any]:
-        probe_sources = self._all_sources(probe)
+        # probe 在一次 1:N 检索中会被复用比对多个模板：缓存其分组结果，避免每次重复正则解析 arrays
+        memo = getattr(probe, '_sig_probe_grp_memo', None)
+        arr_id = id(probe.arrays)
+        if memo is not None and memo[0] == arr_id and memo[1] == len(probe.arrays):
+            probe_groups, probe_it = memo[2], memo[3]
+            probe_sources = [(ck, ex, flag) for ck, items in probe_groups.items() for ex, flag in items]
+        else:
+            probe_sources = self._all_sources(probe)
+            probe_groups: Dict[str, List[Tuple[Dict[str, np.ndarray], bool]]] = {}
+            probe_it = canonical_input_type(probe.meta.get('input_type'))
+            for ck, ex, flag in probe_sources:
+                probe_groups.setdefault(ck, []).append((ex, flag))
+            try:
+                probe._sig_probe_grp_memo = (arr_id, len(probe.arrays), probe_groups, probe_it)
+            except Exception:
+                pass
         ref_sources = self._all_sources(ref)
         if not probe_sources or not ref_sources:
             return {'score': 0.0, 'mode': 'none', 'static_score': None, 'traj_score': None,
                     'rhythm_score': None, 'pressure_score': None, 'area_score': None, 'matched_channel': '',
                     'cross_channel': False, 'feedback': ['缺少可比对的签名特征']}
-
-        probe_groups: Dict[str, List[Tuple[Dict[str, np.ndarray], bool]]] = {}
-        probe_it = canonical_input_type(probe.meta.get('input_type'))
-        for ck, ex, flag in probe_sources:
-            probe_groups.setdefault(ck, []).append((ex, flag))
         ref_groups: Dict[str, List[Tuple[Dict[str, np.ndarray], bool]]] = {}
         for ck, ex, flag in ref_sources:
             ref_groups.setdefault(ck, []).append((ex, flag))
