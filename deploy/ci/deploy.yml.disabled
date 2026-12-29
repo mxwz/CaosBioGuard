@@ -1,3 +1,6 @@
+# [DISABLED ARCHIVE] Do NOT copy into .github/workflows/ to auto-enable.
+# Disabled since v0.10.40-dev per maintainer decision: Docker is unverified/unmaintained;
+# only source deployment is supported. Kept here purely as historical reference.
 name: Deploy Cloud
 
 on:

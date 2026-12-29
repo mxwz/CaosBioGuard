@@ -2,32 +2,25 @@
 
 [**简体中文**](README.md) | [**English**](README_en.md)
 
-`.github/workflows/ci.yml` 和 `.github/workflows/deploy.yml` 已启用（2026-12-08）。`deploy/ci/` 下的同名文件是模板副本，修改工作流时两边要同步。
+`deploy/ci/ci.yml` 是 `.github/workflows/ci.yml` 的模板副本，修改 CI 时两边必须保持字节一致。
 
-> **部署方式状态提示（v0.10.39-dev 起）**：项目唯一推荐的部署方式是**源码部署**。`ci.yml` 的 `docker` job 每次 push `main` 仍会构建并推送 `ghcr.io/mxwz/caosbioguard/caos-web:latest`（单测也只跑 Docker 入口/迁移/锁 3 个文件，不启动容器验证）。**镜像构建绿灯不等于容器可部署运行**，Docker 配置未适配当前 `edge.ini` + `cloud.ini` 与 `launch.py` 机制。请勿用 `:latest` 镜像部署生产，也**不要手动触发 `Deploy Cloud` 工作流**（`deploy.yml`）。Docker 文件保留仅作历史参考，详见 [`docs/docker-cicd.md`](../../docs/docker-cicd.md)。
+> **当前状态（v0.10.40-dev 起）**：项目唯一支持的部署方式是**源码部署**。按维护者决定，CI 已收紧：
+> - `ci.yml` **只保留 `test` job**（轻量单测 + Python 编译检查），已删除自动构建并推送 `caos-web:latest` 的 `docker` job；
+> - `permissions` 仅保留 `contents: read`（去掉 `packages: write`），CI 令牌在权限层无法写入 GHCR；
+> - `Deploy Cloud`（原 `.github/workflows/deploy.yml`）已**移出 `.github/workflows/` 并彻底禁用**，GitHub Actions 页面不再显示该工作流，无法手动或自动触发；
+> - 历史部署工作流仅归档在 `deploy/ci/deploy.yml.disabled`（扩展名为 `.disabled`，不会被 Actions 加载），**请勿把它复制回 `.github/workflows/`**。Docker 配置未适配当前双 ini 与 `launch.py` 机制，未经实测验证，切勿用于生产。
 
-## 修改后的启用方式
+## 同步 CI 模板（如确需修改单测范围）
 
-如果以后重新签发凭据，仍需让 `gh` 具备 `workflow` scope：
-
-```powershell
-gh auth refresh -h github.com -s workflow
-gh auth setup-git
-```
-
-然后把模板同步到 GitHub 真正读取的位置：
+`ci.yml` 修改时必须同步两处文件，切勿恢复 `docker` 自动推送或复制 `deploy.yml.disabled`：
 
 ```powershell
-Copy-Item deploy\ci\ci.yml .github\workflows\ci.yml
-Copy-Item deploy\ci\deploy.yml .github\workflows\deploy.yml
-git add .github/workflows/ci.yml .github/workflows/deploy.yml
-git commit -m "ci: 更新云端镜像构建与手动部署"
+Copy-Item .github\workflows\ci.yml deploy\ci\ci.yml
+git add .github/workflows/ci.yml deploy/ci/ci.yml
+git commit -m "ci: 更新单元测试与编译检查范围"
 git push main main
 ```
 
-## 工作流内容
+若以后确需重新启用 Docker 镜像发布或 SSH 部署，须先完整验证 Docker 运行环境与双 ini 兼容性，并由维护者显式审核后手工新建工作流文件，不要直接恢复归档文件。
 
-- `ci.yml`：单测、编译检查、构建 `deploy/Dockerfile.web`，非 PR 推送 GHCR。
-- `deploy.yml`：手动触发，通过 SSH 执行服务器上的 `deploy/docker-update.sh`。
-
-完整说明见 `docs/docker-cicd.md`。
+完整背景与历史说明见 [`docs/docker-cicd.md`](../../docs/docker-cicd.md)。

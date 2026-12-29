@@ -1,31 +1,24 @@
 # CI/CD workflows
 
-`.github/workflows/ci.yml` and `.github/workflows/deploy.yml` are enabled (2026-12-08). The same-named files under `deploy/ci/` are template copies, so keep both sides in sync when editing workflows.
-
 [**简体中文**](README.md) | [**English**](README_en.md)
 
-## Re-enabling after changes
+`deploy/ci/ci.yml` is the template copy of `.github/workflows/ci.yml`; keep both byte-identical when editing CI.
 
-If credentials are reissued later, `gh` still needs the `workflow` scope:
+> **Current status (since v0.10.40-dev)**: **Source deployment** is the only supported deployment method. Per maintainer decision, CI has been locked down:
+> - `ci.yml` keeps **only the `test` job** (lightweight unit tests + Python compile check). The `docker` job that automatically built and pushed `caos-web:latest` has been removed;
+> - `permissions` is restricted to `contents: read` (`packages: write` removed), so the CI token cannot write to GHCR;
+> - **`Deploy Cloud`** (formerly `.github/workflows/deploy.yml`) has been **removed from `.github/workflows/` and disabled**. It no longer appears in GitHub Actions and cannot be triggered manually or automatically;
+> - The historical workflow is archived at `deploy/ci/deploy.yml.disabled` (`.disabled` suffix, never loaded by Actions). **Do NOT copy it back into `.github/workflows/`**. Docker configs have not been aligned with split ini files and `launch.py` and remain unverified.
+
+## Syncing the CI template (if changing test scope)
 
 ```powershell
-gh auth refresh -h github.com -s workflow
-gh auth setup-git
-```
-
-Then sync the templates to the location GitHub actually reads:
-
-```powershell
-Copy-Item deploy\ci\ci.yml .github\workflows\ci.yml
-Copy-Item deploy\ci\deploy.yml .github\workflows\deploy.yml
-git add .github/workflows/ci.yml .github/workflows/deploy.yml
-git commit -m "ci: update cloud image build and manual deployment"
+Copy-Item .github\workflows\ci.yml deploy\ci\ci.yml
+git add .github/workflows/ci.yml deploy/ci/ci.yml
+git commit -m "ci: update unit test and compile check scope"
 git push main main
 ```
 
-## What the workflows do
+Do not restore automatic `latest` pushes or copy `deploy.yml.disabled` back into `.github/workflows/`.
 
-- `ci.yml`: unit tests, compile check, build `deploy/Dockerfile.web`, push to GHCR on non-PR runs.
-- `deploy.yml`: manually triggered, runs `deploy/docker-update.sh` on the server over SSH.
-
-Full documentation in `docs/docker-cicd_en.md`.
+See [`docs/docker-cicd_en.md`](../../docs/docker-cicd_en.md) for historical background.

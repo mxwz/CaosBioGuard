@@ -13,7 +13,7 @@
 >    - `deploy/docker_entrypoint.py` defaults `CAOS_CONFIG_PATH` to `/data/cloud.ini` (older revisions of this page wrongly said `/data/cloud.ini`), generates a single ini and does not follow the current split `edge.ini` + `cloud.ini` + `launch.py` (`CAOS_NODE_SERVICES`) coordination;
 >    - `docker-compose.yml` injects `CAOS_SERVICES` / `CAOS_CLOUD_ENABLED`, whereas `deployment.py` and `launch.py` now read `CAOS_NODE_SERVICES` and ini `[Deployment] services`;
 >    - `deploy/Dockerfile.edge` defaults to `CMD ["python", "-m", "sideUI.kiosk.app"]` (legacy demo UI) rather than production `sideUI.terminal`.
-> 3. **CI green ≠ Docker works**: the `docker` job in `.github/workflows/ci.yml` still runs and **successfully builds and pushes** `ghcr.io/<owner>/<repo>/caos-web:latest` on every push to `main` (recent GitHub Actions runs are `success`). However, the CI `test` job only runs three lightweight unit-test files (`test_docker_entrypoint.py`, `test_migration.py`, `test_runtime_lock.py`) and **never boots a container to verify functionality**. Do **not** pull `caos-web:latest` for production and do **not** manually trigger the `Deploy Cloud` workflow (`workflow_dispatch` only; never runs on push).
+> 3. **CI locked down — automatic Docker image push and Deploy Cloud are disabled (since v0.10.40-dev)**: per maintainer decision, the `docker` build/push job and `packages: write` permission have been removed from `.github/workflows/ci.yml`. CI now runs only lightweight unit tests (`test_docker_entrypoint.py`, `test_migration.py`, `test_runtime_lock.py`) and Python compile checks. `Deploy Cloud` (`deploy.yml`) has been **removed from `.github/workflows/` and disabled** (not listed in GitHub Actions and cannot be triggered; archived read-only at `deploy/ci/deploy.yml.disabled`). Do **not** pull legacy `caos-web:latest` for production and never restore `deploy.yml.disabled` into workflows.
 > 4. **Do not containerise edge terminals**: cameras, serial locks and X11/Wayland sessions do not fit Docker Desktop pass-through. Deploy edges from source with `bash deploy/install.sh --deps` and `bash deploy/pi/run_all.sh` (or `python deploy/start.py`).
 
 ---
@@ -105,62 +105,39 @@ Prerequisites:
 
 Docker Desktop on Windows/macOS cannot pass cameras and desktop sessions through, so never use this path for a production edge. Production access terminals should use source deployment (`bash deploy/install.sh --deps` + `bash deploy/pi/run_all.sh` or `python deploy/start.py`). PyInstaller packages are only an optional offline-packaging path.
 
-## 4. CI: GitHub Actions
+## 4. CI: GitHub Actions (current configuration)
 
-> Enabled on 2026-12-08. `.github/workflows/ci.yml` and `.github/workflows/deploy.yml` are committed and running; `deploy/ci/` keeps template copies, so keep both in sync when editing.
+> Current config (since v0.10.40-dev): `.github/workflows/ci.yml` keeps only the `test` job; `deploy/ci/ci.yml` is an identical template copy.
 
-`.github/workflows/ci.yml`:
+Current CI behaviour:
 
-- Runs on pushes to `main`, `v*` tags, pull requests and manual dispatch;
-- First runs lightweight unit tests: Docker config bootstrap, migration tool, runtime lock;
-- Then builds `deploy/Dockerfile.web`;
-- Non-PR builds are pushed to GHCR:
-  `ghcr.io/<owner>/<repo>/caos-web`;
-- Tags include the branch name, tag, `sha-...`, and `latest` for the default branch;
-- The build argument `CAOS_VERSION` is read from `version.py`.
+- Triggered on pushes to `main`, `v*` tags, pull requests and `workflow_dispatch`;
+- Runs only `pytest` on `tests/test_docker_entrypoint.py`, `tests/test_migration.py`, `tests/test_runtime_lock.py`, then `python -m compileall -q deploy web_admin runtime_lock.py`;
+- **No longer builds `deploy/Dockerfile.web` and never pushes images to GHCR**;
+- `permissions` is `contents: read` only (`packages: write` removed), so the CI token cannot publish images.
 
-Before the first run, confirm:
+## 5. CD: former manual deploy workflow (disabled)
 
-1. Repository Settings → Actions → General allows Actions;
-2. Workflow permissions allow `Read and write permissions`, or the workflow relies on `packages: write`;
-3. GHCR packages may be private by default, so servers must log in before pulling.
+The former `.github/workflows/deploy.yml` (`Deploy Cloud`, manual SSH `bash deploy/docker-update.sh`) **has been removed from `.github/workflows/` and disabled**:
 
-CI builds only the `linux/amd64` cloud image. Supporting an arm64 cloud means adding QEMU and `linux/arm64`, which noticeably increases build time and image size; do not blindly multi-arch the edge image.
+- It no longer appears in GitHub Actions and has no manual or push trigger;
+- Its historical content is kept read-only at `deploy/ci/deploy.yml.disabled` (`.disabled` extension is ignored by Actions);
+- **Never copy `deploy/ci/deploy.yml.disabled` back into `.github/workflows/`** or rename it back to re-enable it, unless Docker dual-ini and `launch.py` compatibility is fully verified and explicitly approved by the maintainer.
 
-## 5. CD: manually triggered server update
-
-`.github/workflows/deploy.yml` supports manual triggering only and never deploys on every push.
-
-Prepare the server first:
+(The snippets below are historical reference only for a self-maintained, independently verified Docker environment — not the recommended deployment path.)
 
 ```bash
-# The server only needs Docker + Compose, no toolchain beyond the source
 cd /opt/CaosBioGuard
-cp .env.example .env
-# Fill in real secrets and set:
-# CAOS_WEB_IMAGE=ghcr.io/<owner>/<repo>/caos-web:latest
-
-# Log in once with a PAT that has read:packages
-echo "<PAT>" | docker login ghcr.io -u <github-user> --password-stdin
+# If you maintain your own verified image, pin an immutable tag, never `latest`:
+# CAOS_WEB_IMAGE=ghcr.io/<owner>/<repo>/caos-web:<fixed-tag>
 ```
 
-GitHub repository secrets:
-
-| Secret | Purpose |
-|---|---|
-| `DEPLOY_HOST` | Server IP/domain |
-| `DEPLOY_USER` | SSH user |
-| `DEPLOY_PATH` | Repository directory, e.g. `/opt/CaosBioGuard` |
-| `DEPLOY_SSH_KEY` | Deployment private key |
-
-(**Not recommended** — historical behaviour only) Previously you would run **Deploy Cloud** manually in Actions and choose `web` or `edge`. It executes `deploy/docker-update.sh`:
+Historically `deploy/docker-update.sh web` ran:
 
 ```bash
 docker compose pull web
 docker compose up -d --remove-orphans web
 ```
-
-The server must `docker login ghcr.io` first, otherwise the pull returns 401.
 
 ## 6. Rollback and release discipline
 

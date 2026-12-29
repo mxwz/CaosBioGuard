@@ -4,7 +4,7 @@
 > Human deployments: see the [From-scratch Deployment and Usage Guide](beginner-deployment-and-usage-guide_en.md).
 > This manual covers only the decisions, commands, acceptance and prohibitions an Agent needs; it does not repeat how to click through the UI.
 >
-> **Only recommended deployment path (since v0.10.39-dev)**: **source deployment**. Docker / Compose has not been kept in sync with the codebase and has not been verified in an environment here. **Never deploy production with Docker, never deploy the `ghcr.io/.../caos-web:latest` image, and never trigger the `Deploy Cloud` GitHub Actions workflow.** Note that the CI `docker` job still builds and pushes `latest` on every push to `main` — that only proves an image builds, **not** that it deploys or runs.
+> **Only recommended deployment path (since v0.10.39-dev)**: **source deployment**. Docker / Compose has not been kept in sync with the codebase and has not been verified in an environment here. **Never deploy production with Docker, never deploy the `ghcr.io/.../caos-web:latest` image, and never trigger the `Deploy Cloud` GitHub Actions workflow.** Note that CI has been locked down since v0.10.40-dev: it only runs tests (`packages: write` removed, automatic `latest` push disabled) and the `Deploy Cloud` workflow has been removed from `.github/workflows/` — never re-enable them.
 >
 > **Configuration source of truth**: runtime configuration lives in **`edge.ini`** and **`cloud.ini`** at the repository root (resolved by `config_paths.py`). **Legacy `config.ini` is deprecated and never read by the program.** Never create, overwrite or edit only `config.ini` expecting settings to take effect. If an old site only has `config.ini`, back it up first and run `python deploy/split_config.py` to split it into `edge.ini` + `cloud.ini`.
 
@@ -30,7 +30,7 @@ An Agent must not do on its own:
 - Expose `6100` directly to the public internet;
 - Write secrets, passwords or tokens into Git, log bodies or the final answer;
 - Change `services` based on "it looks like" before the role is confirmed;
-- Deploy production via Docker / Compose, pull `caos-web:latest` for production, or trigger the `Deploy Cloud` workflow;
+- Deploy production via Docker / Compose or pull legacy `caos-web:latest` images for production (CI auto-push is disabled and `Deploy Cloud` has been removed from `.github/workflows/` — never re-enable them);
 - Bypass application policy validation by writing directly to SQLite/MySQL to alter auth policies (e.g. inserting `voiceprint` or standalone `nfc` into `bio_auth_policies`).
 
 When a fork needs a user decision, ask rather than guess:
@@ -519,7 +519,7 @@ It does **not**:
 | Ordinary Linux (Ubuntu/Debian etc.) | `python deploy/start.py` | Foreground `Ctrl+C`; background persistence via `.venv/bin/python autostart.py enable` (auto `systemctl --user` + linger, no sudo) |
 | Raspberry Pi edge / combined | `bash deploy/pi/run_all.sh` or `python deploy/start.py` | `bash deploy/pi/stop_all.sh`; check autostart with `.venv/bin/python autostart.py status` (keep labwc autostart enabled) |
 | User-created custom system systemd unit | `sudo systemctl start <unit>` (only if the user really created it, e.g. `caos-https.service` via `https_service.py` or a hand-written `caos-cloud.service`) | `sudo systemctl stop <unit>`; **`caos-cloud.service` is NOT auto-installed by this repo — never call it by default** |
-| Docker / Compose | **Forbidden for deployment (unverified, unmaintained, not recommended)** | **Do not run `docker compose up` or trigger `Deploy Cloud`** |
+| Docker / Compose | **Forbidden for deployment (unverified, unmaintained, not recommended)** | **Do not run `docker compose up`; `Deploy Cloud` is removed from workflows and automatic `latest` push is off — never re-enable them** |
 
 Do not copy Raspberry Pi paths into ordinary x86 Linux servers: Pi is just one Linux target (`run_all.sh` handles `DISPLAY`, fcitx and libcamera); ordinary servers use `deploy/start.py` and `autostart.py`.
 

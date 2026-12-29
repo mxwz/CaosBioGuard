@@ -333,7 +333,7 @@ python deployment.py
 Docker files (`docker-compose.yml`, `deploy/Dockerfile.*`, `deploy/docker_entrypoint.py`) are kept for historical reference only; **source deployment is the only recommended path**:
 
 - Container config and entrypoints have not kept pace with split `edge.ini`/`cloud.ini` and `launch.py` (`CAOS_NODE_SERVICES`); `Dockerfile.edge` still defaults to the legacy demo `sideUI.kiosk.app`.
-- CI (`.github/workflows/ci.yml`) still builds and pushes `ghcr.io/<owner>/<repo>/caos-web:latest` on every push to `main`. **A green build only proves the image compiles, not that it deploys or runs correctly.** Do not deploy `caos-web:latest` to production and do not trigger the manual `Deploy Cloud` workflow.
+- CI has been locked down (since v0.10.40-dev): `.github/workflows/ci.yml` only runs unit tests and compile checks and **no longer builds or pushes** `caos-web:latest` (`packages: write` permission removed). The `Deploy Cloud` workflow has also been removed from `.github/workflows/` and disabled. Docker is unverified — use source deployment only.
 
 Details in [Docker and CI status notes](docs/docker-cicd_en.md).
 

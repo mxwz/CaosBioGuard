@@ -159,7 +159,7 @@ docker compose up -d --build web
 
 In Docker mode MySQL does not publish 3306 to the host, and web binds `127.0.0.1:6100` by default. For LAN access, change `WEB_BIND_ADDRESS` in `.env` to `0.0.0.0` and confirm your firewall policy.
 
-> **Docker is unverified and NOT recommended (since v0.10.39-dev)** — kept as historical reference only. `deploy/docker_entrypoint.py` generates a single ini at `/data/cloud.ini` by default (not `/data/config.ini` as older docs claimed) and does not coordinate split `edge.ini` + `cloud.ini`. CI pushes `caos-web:latest` on every build — that proves packaging only, **not deployability**. See [docker-cicd_en.md](docker-cicd_en.md) for historical details; use source deployment per the [Beginner Guide](beginner-deployment-and-usage-guide_en.md).
+> **Docker is unverified and NOT recommended (since v0.10.39-dev)** — kept as historical reference only. `deploy/docker_entrypoint.py` generates a single ini at `/data/cloud.ini` by default (not `/data/config.ini` as older docs claimed) and does not coordinate split `edge.ini` + `cloud.ini`. Legacy `caos-web:latest` images do not imply deployability — CI no longer pushes images (tests only) and `Deploy Cloud` is disabled. See [docker-cicd_en.md](docker-cicd_en.md) for historical details; use source deployment per the [Beginner Guide](beginner-deployment-and-usage-guide_en.md).
 
 ## 6. HTTPS and reverse proxies
 

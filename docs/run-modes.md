@@ -230,7 +230,7 @@ cp .env.example .env
 docker compose up -d --build web
 ```
 
-> **Docker 未验证、不推荐（v0.10.39-dev 起）**：推荐所有角色（含中心 Web 云端）均使用**源码部署**（见 [小白部署与使用指南](小白部署与使用指南.md) 与 [Agent 部署手册](agent-deployment.md)）。旧容器入口首次启动会在 `caos_config` 卷生成单份 `/data/cloud.ini`（非 `/data/config.ini`），未对齐当前双 ini 与 `CAOS_NODE_SERVICES` 机制；CI 每次构建推的 `caos-web:latest` 不代表可运行。以下 Docker 段落仅作遗留历史参考，切勿用于生产部署。
+> **Docker 未验证、不推荐（v0.10.39-dev 起）**：推荐所有角色（含中心 Web 云端）均使用**源码部署**（见 [小白部署与使用指南](小白部署与使用指南.md) 与 [Agent 部署手册](agent-deployment.md)）。旧容器入口首次启动会在 `caos_config` 卷生成单份 `/data/cloud.ini`（非 `/data/config.ini`），未对齐当前双 ini 与 `CAOS_NODE_SERVICES` 机制；CI 已关闭自动推 `caos-web:latest` 并禁用 `Deploy Cloud`（CI 只跑测试），仓库遗留的 `:latest` 镜像不代表可运行。以下 Docker 段落仅作遗留历史参考，切勿用于生产部署。
 
 完整命令、CI/CD 和排障见 [docker-cicd.md](docker-cicd.md)。
 

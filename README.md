@@ -412,7 +412,7 @@ python deployment.py
 仓库保留了 `docker-compose.yml`、`deploy/Dockerfile.web`、`deploy/Dockerfile.edge`、`deploy/docker_entrypoint.py` 与 `docs/docker-cicd.md` 等文件，但**本项目推荐且仅推荐源码部署**：
 
 - Docker 配置长期未同步更新，当前也没有环境验证其有效性；例如容器入口与 Compose 仍按单 ini / `CAOS_SERVICES` 等旧约定工作，未与当前 `edge.ini` + `cloud.ini` + `launch.py`（`CAOS_NODE_SERVICES`）机制对齐，`Dockerfile.edge` 默认起的还是旧演示 `kiosk` UI。
-- 注意 `.github/workflows/ci.yml` 的 `docker` job 在每次 push `main` 时仍会自动构建并推送 `ghcr.io/.../caos-web:latest`——**CI 构建绿灯只代表镜像能打包，不代表容器能正常部署运行**，请勿直接拉取 `caos-web:latest` 用于生产，也不要手动触发 Actions 里的 `Deploy Cloud` 工作流。
+- CI 已收紧（v0.10.40-dev 起）：`.github/workflows/ci.yml` 只跑单元测试与编译检查，**不再构建或推送** `caos-web:latest`（已去除 `packages: write` 权限）；`Deploy Cloud` 工作流也已移出 `.github/workflows/` 彻底禁用。Docker 未验证，请勿用于生产，部署一律走源码部署。
 - 边缘真机需要摄像头、串口电锁和桌面会话，应直接用源码部署（树莓派用 `deploy/install.sh` + `deploy/pi/run_all.sh`）。
 
 详细风险说明见 [Docker 与 CI 状态说明](docs/docker-cicd.md)。

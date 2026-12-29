@@ -26,7 +26,7 @@ Agent 不可以擅自做：
 - 把 `6100` 直接暴露公网；
 - 把密钥、密码、Token 写进 Git、日志正文或最终回答；
 - 在没确认角色前，凭“看起来像”就改 `services`；
-- 用 Docker / Compose 部署生产、拉 `caos-web:latest` 用于生产或触发 `Deploy Cloud` workflow；
+- 用 Docker / Compose 部署生产，或拉取仓库遗留的 `caos-web:latest` 镜像用于生产（CI 已关闭自动推送且已禁用 `Deploy Cloud` 工作流，严禁擅自恢复这些工作流）；
 - 绕过应用层策略校验直接写 SQLite/MySQL 篡改认证策略（如往 `bio_auth_policies` 插 `voiceprint` 或单 `nfc`）。
 
 遇到“需要用户决定”的岔路，先问，不要猜：
@@ -515,7 +515,7 @@ python deploy/start.py           # 预检 + 按 services 启动
 | 普通 Linux（Ubuntu/Debian 等，无桌面云） | `python deploy/start.py`（`services=cloud`） | 前台 `Ctrl+C`；常驻自启用 `.venv/bin/python autostart.py enable`（自动走 `systemctl --user` + linger，免 sudo） |
 | 树莓派边缘 / 同机 | `bash deploy/pi/run_all.sh` 或 `python deploy/start.py` | `bash deploy/pi/stop_all.sh`；自启检查 `.venv/bin/python autostart.py status`（labwc 自启应保持启用） |
 | 用户已手写创建的系统 systemd 服务 | `sudo systemctl start <用户自定义unit>`（例如用户明确建过 `caos-https.service` 或自建的 `caos-cloud.service`） | `sudo systemctl stop <unit>`；**`caos-cloud.service` 不是项目自动安装的，未手写创建前不要调用** |
-| Docker / Compose | **禁用（未验证、未同步维护，不推荐）** | **不要执行 `docker compose up` 或触发 `Deploy Cloud` workflow** |
+| Docker / Compose | **禁用（未验证、未同步维护，不推荐）** | **不要执行 `docker compose up`；`Deploy Cloud` workflow 已从 `.github/workflows/` 移除禁用，CI 自动推 `latest` 已关闭，严禁擅自恢复** |
 
 不要把树莓派的 `deploy/pi/` 路径生搬到普通 x86 Linux 服务器：树莓派只是 Linux 的一种部署目标，`run_all.sh` 会额外处理 `DISPLAY`、输入法与 libcamera 环境；普通服务器用 `deploy/start.py` 与 `autostart.py`。
 

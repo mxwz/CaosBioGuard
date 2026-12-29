@@ -13,9 +13,9 @@
 >    - `deploy/docker_entrypoint.py` 默认 `CAOS_CONFIG_PATH` 是 `/data/cloud.ini`（历史正文曾混写 `/data/config.ini`，已按代码修正），只生成单份 ini，不按当前 `edge.ini` + `cloud.ini` + `launch.py`（`CAOS_NODE_SERVICES`）双 ini 机制协调角色；
 >    - `docker-compose.yml` 给服务传的是 `CAOS_SERVICES` / `CAOS_CLOUD_ENABLED` 等环境变量，而当前 `deployment.py` / `launch.py` 读取的是 `CAOS_NODE_SERVICES` 与 ini 里的 `[Deployment] services`；
 >    - `deploy/Dockerfile.edge` 默认启动命令是 `python -m sideUI.kiosk.app`（旧演示界面），不是当前默认的生产 `sideUI.terminal`。
-> 3. **CI 绿灯 ≠ Docker 可用**：`.github/workflows/ci.yml` 的 `docker` job 目前在每次 push 到 `main` 时仍会执行并**成功构建、推送** `ghcr.io/<owner>/<repo>/caos-web:latest`（实测 GitHub Actions 最近多次运行状态为 `success`）。但 CI 的 `test` job 只跑 3 个轻量测试文件（`test_docker_entrypoint.py`、`test_migration.py`、`test_runtime_lock.py`），**不做容器启动后的功能验证**。因此：
->    - **严禁因为 GHCR 上 `:latest` 镜像在自动更新就以为 Docker 路径已维护可用**；
->    - **请勿拉取 `ghcr.io/.../caos-web:latest` 部署生产，也不要在 GitHub Actions 页面手动触发 `Deploy Cloud` 工作流**（该 workflow 是 `workflow_dispatch` 手动触发，不会随 push 自动跑）。
+> 3. **CI 已收紧、Docker 镜像自动发布与云端自动部署均已关闭（v0.10.40-dev 起）**：按维护者决定，`.github/workflows/ci.yml` 已删除 `docker` 构建/推送 job 并去除 `packages: write` 权限，CI 现在只跑轻量单测（`test_docker_entrypoint.py`、`test_migration.py`、`test_runtime_lock.py`）与 Python 编译检查。同时 `Deploy Cloud`（`deploy.yml`）已**移出 `.github/workflows/` 彻底禁用**（GitHub Actions 中不再存在、无法手动触发，历史模板归档于 `deploy/ci/deploy.yml.disabled`）。
+>    - GHCR 上历史遗留的 `:latest` 镜像不再自动更新，也**未经运行验证**；
+>    - **请勿拉取 `ghcr.io/.../caos-web:latest` 部署生产，也不要恢复归档的 `deploy.yml.disabled` 或重新开启自动推镜像工作流**。
 > 4. **边缘端更不应使用 Docker**：真实摄像头、USB 串口电锁、X11/Wayland 会话都不适合 Docker Desktop 透传。边缘源码部署用 `bash deploy/install.sh --deps` + `bash deploy/pi/run_all.sh`（或 `python deploy/start.py`）。
 
 ---
@@ -107,62 +107,39 @@ docker compose --profile edge up -d --build edge
 
 Windows/macOS Docker Desktop 不支持直接透传摄像头和桌面会话，不要用这条路径做生产边缘。生产门禁终端请使用**源码部署**（`bash deploy/install.sh --deps` + `bash deploy/pi/run_all.sh` 或 `python deploy/start.py`），PyInstaller 打包仅作特定离线场景备选。
 
-## 4. CI：GitHub Actions
+## 4. CI：GitHub Actions（当前配置）
 
-> 2026-12-08 已启用。`.github/workflows/ci.yml` 和 `.github/workflows/deploy.yml` 已提交并运行；`deploy/ci/` 保留模板副本，修改时两边同步。
+> 当前生效配置（自 v0.10.40-dev 起）：`.github/workflows/ci.yml` 仅保留 `test` job；`deploy/ci/ci.yml` 为相同模板副本，修改时两边保持字节一致。
 
-新增 `.github/workflows/ci.yml`：
+当前 CI 行为：
 
-- push 到 `main`、打 `v*` tag、PR、手动触发都会跑；
-- 先跑轻量单测：Docker 配置引导、迁移工具、运行时锁；
-- 再构建 `deploy/Dockerfile.web`；
-- 非 PR 构建推送到 GHCR：
-  `ghcr.io/<owner>/<repo>/caos-web`；
-- 标签包括分支名、tag、`sha-...`、默认分支的 `latest`；
-- 构建参数 `CAOS_VERSION` 从 `version.py` 读取。
+- push 到 `main`、打 `v*` tag、PR 与手动 `workflow_dispatch` 时触发；
+- 只执行：安装 `pytest cryptography` → 运行 `tests/test_docker_entrypoint.py`、`tests/test_migration.py`、`tests/test_runtime_lock.py` → `python -m compileall -q deploy web_admin runtime_lock.py`；
+- **不再构建 `deploy/Dockerfile.web`，不再向 GHCR 推送任何镜像**；
+- `permissions` 只有 `contents: read`（已去掉 `packages: write`），即使仓库默认权限宽松，workflow 令牌也没有推送镜像权限。
 
-第一次跑之前确认：
+## 5. CD：原手动部署工作流（已禁用）
 
-1. 仓库 Settings → Actions → General 允许 Actions；
-2. Workflow permissions 允许 `Read and write permissions`，或依赖 workflow 里的 `packages: write`；
-3. GHCR 包默认可能是 private，服务器拉取要登录。
+原 `.github/workflows/deploy.yml`（名称 `Deploy Cloud`，手动触发后 SSH 到服务器执行 `bash deploy/docker-update.sh`）**已移出 `.github/workflows/` 禁用**：
 
-CI 只构建 `linux/amd64` 云端镜像。要支持 arm64 云端，再加 QEMU 和 `linux/arm64`，构建时间和镜像体积都会明显增加；边缘镜像不要盲目 multi-arch。
+- GitHub Actions 页面不再加载 `Deploy Cloud`，没有手动触发入口，也不会被 push 触发；
+- 历史内容仅作为只读归档保存在 `deploy/ci/deploy.yml.disabled`（非 `.yml` 扩展名，Actions 忽略）；
+- **禁止把 `deploy/ci/deploy.yml.disabled` 复制回 `.github/workflows/`**，也不要修改后缀重新启用，除非未来 Docker 双 ini 与 `launch.py` 适配已完成并经维护者显式审批。
 
-## 5. CD：手动触发的服务器更新
-
-新增 `.github/workflows/deploy.yml`，只支持手动触发，不随每次 push 自动上线。
-
-先准备服务器：
+（以下为历史遗留服务器 `.env` / `deploy/docker-update.sh` 用法参考，仅适用于用户自行维护且已验证过的私有 Docker 环境，非本项目推荐部署路径。）
 
 ```bash
-# 服务器只需要 Docker + Compose，不需要源码之外的工具链
 cd /opt/CaosBioGuard
-cp .env.example .env
-# 填入真实密钥，并设置：
-# CAOS_WEB_IMAGE=ghcr.io/<owner>/<repo>/caos-web:latest
-
-# 用有 read:packages 权限的 PAT 登录一次
-echo "<PAT>" | docker login ghcr.io -u <github-user> --password-stdin
+# 若自行使用已验证镜像，请固定不可变版本 tag，切勿使用 latest
+# CAOS_WEB_IMAGE=ghcr.io/<owner>/<repo>/caos-web:<fixed-tag>
 ```
 
-GitHub 仓库 Secrets：
-
-| Secret | 用途 |
-|---|---|
-| `DEPLOY_HOST` | 服务器 IP/域名 |
-| `DEPLOY_USER` | SSH 用户 |
-| `DEPLOY_PATH` | 仓库目录，例如 `/opt/CaosBioGuard` |
-| `DEPLOY_SSH_KEY` | 部署私钥 |
-
-**（不推荐执行，仅为历史行为说明）** 手动触发是在 Actions 里运行 **Deploy Cloud**，选择 `web` 或 `edge`，它会 SSH 到服务器执行 `deploy/docker-update.sh`：
+历史上 `deploy/docker-update.sh web` 会执行：
 
 ```bash
 docker compose pull web
 docker compose up -d --remove-orphans web
 ```
-
-服务器必须先 `docker login ghcr.io`，否则 pull 会 401。
 
 ## 6. 回滚与发布纪律
 

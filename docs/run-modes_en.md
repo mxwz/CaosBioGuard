@@ -230,7 +230,7 @@ cp .env.example .env
 docker compose up -d --build web
 ```
 
-> **Docker is unverified and NOT recommended (since v0.10.39-dev)**: use **source deployment** for every role including the central web server (see [Beginner Guide](beginner-deployment-and-usage-guide_en.md) and [Agent Deployment](agent-deployment_en.md)). The legacy container entrypoint generates a single ini at `/data/cloud.ini` (not `/data/config.ini`) and has not been aligned with the current split-ini + `CAOS_NODE_SERVICES` mechanism; CI's pushed `caos-web:latest` is not a verified deployable artifact. Keep the Docker paragraphs below as historical reference only.
+> **Docker is unverified and NOT recommended (since v0.10.39-dev)**: use **source deployment** for every role including the central web server (see [Beginner Guide](beginner-deployment-and-usage-guide_en.md) and [Agent Deployment](agent-deployment_en.md)). The legacy container entrypoint generates a single ini at `/data/cloud.ini` (not `/data/config.ini`) and has not been aligned with the current split-ini + `CAOS_NODE_SERVICES` mechanism; CI no longer pushes `caos-web:latest` and `Deploy Cloud` is disabled (CI runs tests only); legacy `:latest` images are not verified deployable artifacts. Keep the Docker paragraphs below as historical reference only.
 
 Full commands, CI/CD and troubleshooting are in [docker-cicd_en.md](docker-cicd_en.md).
 

@@ -158,7 +158,7 @@ docker compose up -d --build web
 
 Docker 模式下 MySQL 不向宿主机发布 3306，Web 默认只绑定 `127.0.0.1:6100`。需要局域网访问时，将 `.env` 中的 `WEB_BIND_ADDRESS` 改为 `0.0.0.0`，并确认防火墙策略。
 
-> **Docker 未验证、不推荐（v0.10.39-dev 起）**：以下容器说明仅作历史参考。`deploy/docker_entrypoint.py` 在 `caos_config` 卷生成的默认单 ini 实际是 `/data/cloud.ini`（不是旧文档写的 `/data/config.ini`），且未适配当前 `edge.ini` + `cloud.ini` 双 ini 机制；CI 自动推送的 `caos-web:latest` 只证明能打包，**不要据此部署生产**。完整历史说明与 CI/CD 见 [docker-cicd.md](docker-cicd.md)（推荐只看源码部署 [小白指南](小白部署与使用指南.md)）。
+> **Docker 未验证、不推荐（v0.10.39-dev 起）**：以下容器说明仅作历史参考。`deploy/docker_entrypoint.py` 在 `caos_config` 卷生成的默认单 ini 实际是 `/data/cloud.ini`（不是旧文档写的 `/data/config.ini`），且未适配当前 `edge.ini` + `cloud.ini` 双 ini 机制；历史遗留的 `caos-web:latest` 镜像不代表可运行（CI 已关闭自动推送，只跑测试），**不要据此部署生产**。完整历史说明与 CI/CD 见 [docker-cicd.md](docker-cicd.md)（推荐只看源码部署 [小白指南](小白部署与使用指南.md)）。
 
 ## 6. HTTPS 与反向代理
 

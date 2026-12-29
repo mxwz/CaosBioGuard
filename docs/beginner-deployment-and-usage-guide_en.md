@@ -58,7 +58,7 @@ Choosing in one line:
 3. **`dd/`, `logs/`, `edge.ini` and `cloud.ini` are never shared.** Code can be identical; data must stay per machine.
 
 > **Deployment and biometric security floor (since v0.10.39-dev)**:
-> - **Source deployment only**: Docker / Compose is unmaintained and unverified here — **do not deploy production with it**. CI builds and pushes `caos-web:latest` on every push; that is only a packaging check, not a deployable guarantee.
+> - **Source deployment only**: Docker / Compose is unmaintained and unverified here — **do not deploy production with it**. CI only runs unit tests and compile checks (automatic `caos-web:latest` push and `Deploy Cloud` workflow are both disabled).
 > - **Legacy `config.ini` is dead**: the program never reads it. Edit only `edge.ini` / `cloud.ini`; for legacy sites with only `config.ini`, back it up and run `python deploy/split_config.py` first.
 > - **Pure cloud must not keep `edge.ini`**: first run of `install.py`/`start.py` creates **both** `edge.ini` and `cloud.ini` with default `services = cloud,edge`! On a pure cloud host set `cloud.ini` to `services = cloud` and **back up and remove `edge.ini`** — `deployment.py`/`launch.py` prefer `edge.ini` whenever it exists.
 > - **Device ID lives in two places on an edge**: `edge.ini` defaults `[Kiosk] device_id` and `[Sync] device_id` to `caos-terminal-01`. Change **both to the same new value**, unique across all edges.
