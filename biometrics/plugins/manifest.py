@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,16 @@ VALID_PERMISSIONS = {
     'camera', 'microphone', 'serial', 'gpio', 'network.localhost',
     'network.lan', 'files.plugin', 'files.models',
 }
+
+_PLUGIN_ID_RE = re.compile(r'[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*')
+
+
+def _is_safe_rel_path(value: str) -> bool:
+    s = str(value or '').strip().replace('\\', '/')
+    if not s or s.startswith('/') or re.match(r'^[A-Za-z]:', s):
+        return False
+    parts = s.split('/')
+    return all(p not in ('', '.', '..') for p in parts)
 
 
 @dataclass(frozen=True)
@@ -77,6 +88,15 @@ class PluginManifest:
     def validate(self) -> None:
         if self.schema_version != PLUGIN_SCHEMA_VERSION:
             raise ValueError(f'不支持的插件协议版本: {self.schema_version}')
+        pid = str(self.plugin_id or '')
+        if len(pid) > 128 or not _PLUGIN_ID_RE.fullmatch(pid):
+            raise ValueError(f'plugin_id 格式非法（仅允许字母开头的点分标识符，禁止 /、\\、.. 及绝对路径）: {pid!r}')
+        for label, val in (('model_path', self.model_path), ('license_path', self.license_path)):
+            if val and not _is_safe_rel_path(val):
+                raise ValueError(f'{label} 必须为插件目录内的相对路径，禁止绝对路径或 .. 越界')
+        for plat, rel in (self.native_libraries or {}).items():
+            if rel and not _is_safe_rel_path(str(rel)):
+                raise ValueError(f'native_libraries[{plat}] 必须为相对路径，禁止绝对路径或 .. 越界')
         if not self.modalities:
             raise ValueError('插件至少声明一个模态')
         unknown_platforms = set(self.platforms) - VALID_PLATFORMS
@@ -88,8 +108,9 @@ class PluginManifest:
         unknown_perms = set(self.permissions) - VALID_PERMISSIONS
         if unknown_perms:
             raise ValueError(f'不支持的权限: {sorted(unknown_perms)}')
-        if '.' not in self.adapter_class:
-            raise ValueError('adapter_class 必须为模块路径.类名')
+        parts = str(self.adapter_class or '').split('.')
+        if len(parts) < 2 or any(not p.isidentifier() for p in parts):
+            raise ValueError('adapter_class 必须为合法的 模块路径.类名（各段须为合法 Python 标识符）')
 
     def capability_set(self) -> Set[str]:
         return set(self.capabilities)

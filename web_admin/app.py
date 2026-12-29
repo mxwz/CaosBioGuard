@@ -66,6 +66,8 @@ def _resolve_flask_secret(cm):
 
 
 app.secret_key = _resolve_flask_secret(config_manager)
+app.config.setdefault('SESSION_COOKIE_SAMESITE', 'Lax')
+app.config.setdefault('SESSION_COOKIE_HTTPONLY', True)
 
 # Initialize managers
 # Ensure we are using absolute paths based on the project root
@@ -1154,7 +1156,43 @@ def _admin_bio_modalities() -> List[dict]:
     return out
 
 
+def _verify_web_face_liveness(img, bbox, kps) -> tuple:
+    """后台人脸登录强制 PAD 活体门控（远程高权限入口，拒绝启发式降级放行）。
+
+    - 仅接受 PAD 模型模式判定为真人的结果（report.mode == 'model' 且 passed=True）；
+    - 模型缺失、模型推理异常回退到启发式（mode 以 heuristic 开头）、或后台策略显式关闭活体时一律拒绝。
+    """
+    from biometrics.liveness import FaceLivenessDetector, LivenessPolicy
+    from biometrics.pad_iic import load_default_pad_model
+    try:
+        kiosk = config_manager.get_section('Kiosk') or {}
+        web_auth = config_manager.get_section('WebAuth') or {}
+    except Exception:
+        kiosk, web_auth = {}, {}
+    mode = str(web_auth.get('face_liveness_mode') or kiosk.get('liveness_mode') or 'strict').strip().lower()
+    if mode == 'off':
+        return False, '后台人脸登录要求开启活体检测，请使用密码或现场手写签名登录'
+    try:
+        passive_th = float(web_auth.get('face_liveness_threshold') or kiosk.get('liveness_threshold') or 0.60)
+    except Exception:
+        passive_th = 0.60
+    policy = LivenessPolicy(mode=mode, passive_threshold=passive_th, consecutive=1)
+    detector = FaceLivenessDetector(load_default_pad_model(), policy)
+    if not detector.has_model:
+        return False, '活体 PAD 模型未加载，为保障后台安全暂不支持人脸登录，请使用密码或签名登录'
+    try:
+        report = detector.evaluate(img, bbox, kps)
+    except Exception as exc:
+        logger.warning(f'Face login PAD evaluation error: {exc}')
+        return False, '活体模型推理异常，为安全起见拒绝本次人脸登录'
+    if report.mode != 'model' or not report.passed:
+        reason = '；'.join(list(report.reasons or [])[:2]) or '活体分数未达标'
+        return False, f'活体检测未通过（{reason}），请本人正对摄像头后重试，或改用密码/签名登录'
+    return True, ''
+
+
 def _complete_feature_login(name: str, modality: str):
+    session.clear()  # 防会话固定：登录成功后清空旧会话状态再签发身份
     session.permanent = True
     session['logged_in'] = True
     session['user'] = name
@@ -1204,6 +1242,7 @@ def login():
                     except Exception as _up_exc:
                         logger.warning(f"升级旧版密码哈希失败（不影响本次登录）: {_up_exc}")
                 _clear_login_attempts(rate_key)
+                session.clear()
                 session.permanent = True
                 session['logged_in'] = True
                 session['user'] = 'admin'
@@ -1226,28 +1265,36 @@ def login():
             else:
                 try:
                     # Decode base64 image
-                    # Remove header (data:image/jpeg;base64,)
                     if ',' in image_data:
-                        image_data = image_data.split(',')[1]
+                        image_data = image_data.split(',', 1)[1]
 
                     img_bytes = base64.b64decode(image_data)
                     nparr = np.frombuffer(img_bytes, np.uint8)
                     img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
 
                     if img is None:
-                         flash('无效的图像数据', 'error')
+                        flash('无效的图像数据', 'error')
                     else:
-                        # Use face analysis model
                         if not hasattr(app, 'face_app') or app.face_app is None:
-                             load_face_model()
+                            load_face_model()
 
                         if hasattr(app, 'face_app') and app.face_app:
                             faces = app.face_app.get(img)
                             if not faces:
-                                flash('未检测到人脸', 'error')
+                                flash('未检测到人脸，请正对摄像头', 'error')
                             elif len(faces) > 1:
-                                flash('检测到多张人脸，请确保只有一个人', 'error')
+                                flash('检测到多张人脸，请确保画面中只有本人一人', 'error')
                             else:
+                                # 先做 PAD 活体门控，再做模板比对（防照片直接匹配后台账号）
+                                ok_live, live_reason = _verify_web_face_liveness(
+                                    img, faces[0].bbox, getattr(faces[0], 'kps', None))
+                                if not ok_live:
+                                    db_manager.add_admin_log(
+                                        'unknown', 'login_failed', 'web_admin',
+                                        f'Face login liveness rejected: {live_reason}', 'medium')
+                                    flash(live_reason, 'error')
+                                    _record_failed_login(rate_key)
+                                    return redirect(url_for('login'))
                                 embedding = faces[0].embedding
                                 match_name, similarity, matched_device, _ = db_manager.find_best_match(embedding)
 
@@ -1258,14 +1305,14 @@ def login():
                                         return _complete_feature_login(match_name, 'face')
                                     db_manager.add_admin_log(match_name, 'login_failed', 'web_admin',
                                                              'Face login failed: not allowed', 'medium')
-                                    flash(f'用户 {match_name} 未启用“人脸”后台登录钥匙', 'error')
+                                    flash('该人脸未启用“人脸”后台登录权限，请使用密码登录', 'error')
                                 else:
-                                    flash('未匹配到已知用户', 'error')
+                                    flash('人脸验证未通过，请正对摄像头后重试或使用密码登录', 'error')
                         else:
-                             flash('人脸识别模型加载失败，请联系管理员', 'error')
+                            flash('人脸识别模型加载失败，请联系管理员', 'error')
 
                 except Exception as e:
-                    flash(f'登录失败: {e}', 'error')
+                    flash('登录验证未通过，请重试或使用密码登录', 'error')
                     logger.error(f"Login error: {e}")
 
         elif login_type in ('voiceprint', 'signature'):
@@ -1308,7 +1355,7 @@ def login():
                               else '该签名未启用后台登录权限', 'error')
                     else:
                         flash('声纹验证未通过，请重新录制后再试' if not result.passed
-                              else f'用户 {result.subject} 未启用该登录方式', 'error')
+                              else '该声纹未启用后台登录权限', 'error')
                 except Exception as e:
                     flash('登录验证出现异常，请重试', 'error')
                     logger.error(f"{login_type} login error: {e}")

@@ -124,7 +124,14 @@ class PluginManager:
             source_path, self._trusted_keys(), allow_unsigned=self.allow_unsigned
         )
         manifest = source_package.manifest
-        target = self.plugin_root / manifest.plugin_id
+        manifest.validate()
+        root_resolved = Path(self.plugin_root).resolve()
+        target = (root_resolved / str(manifest.plugin_id)).resolve()
+        if target == root_resolved or not target.is_relative_to(root_resolved):
+            raise ValueError(f'插件安装路径越界（plugin_id 非法）: {manifest.plugin_id!r}')
+        source_root_resolved = Path(source_package.root).resolve()
+        if target == source_root_resolved:
+            raise ValueError('插件安装目标目录不能与插件源目录相同')
         with self._lock:
             if target.exists():
                 if not replace:
@@ -202,7 +209,9 @@ class PluginManager:
         plugin = self.get(plugin_id)
         manifest = PluginManifest.load(Path(plugin.path) / 'plugin.toml')
         module_name, class_name = manifest.adapter_class.rsplit('.', 1)
-        module_path = Path(plugin.path) / f'{module_name.replace(".", "/")}.py'
+        module_path = (Path(plugin.path) / f'{module_name.replace(".", "/")}.py').resolve()
+        if not module_path.is_relative_to(Path(plugin.path).resolve()):
+            raise ValueError(f'插件模块路径越界: {module_name!r}')
         spec = importlib.util.spec_from_file_location(
             f'caos_plugin_{manifest.plugin_id.replace(".", "_")}', module_path
         )

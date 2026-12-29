@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import os
 import tempfile
@@ -76,7 +77,7 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         token = str(web.get('token') or '')
         auth = request.headers.get('Authorization', '')
         provided = auth.replace('Bearer ', '').strip() if auth else request.headers.get('X-Auth-Token', '')
-        return bool(token and provided == token)
+        return bool(token and hmac.compare_digest(str(provided).encode('utf-8'), str(token).encode('utf-8')))
 
     def _guard():
         if not _token_ok():
@@ -128,7 +129,16 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         if subject_clean == current_user and not block_self:
             return None
         if _target_is_admin_account(subject_clean):
-            return _err('普通管理员仅可维护本人的生物特征；修改、回滚或删除其他管理员、超级管理员的特征需超级管理员操作', 403)
+            return _err('普通管理员仅可维护本人及普通员工的生物特征；修改、回滚或删除其他管理员、超级管理员的特征需超级管理员操作', 403)
+        # 非管理员的普通登录会话仅允许维护本人模板，不能横向覆盖其他普通员工的生物特征
+        is_mgr = False
+        try:
+            from web_admin.admin_roles import get_role as _get_role
+            is_mgr = bool(_get_role(str(base), current_user))
+        except Exception:
+            is_mgr = False
+        if not is_mgr:
+            return _err('普通登录会话仅可维护本人的生物特征；维护他人特征需管理员权限', 403)
         return None
 
     def _decode_image(payload: Dict[str, Any]) -> Optional[np.ndarray]:
@@ -458,7 +468,7 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
 
     @bp.post('/plugins/install')
     def install_plugin():
-        guard = _guard()
+        guard = _admin_guard()
         if guard:
             return guard
         upload = request.files.get('plugin')
@@ -481,7 +491,7 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         return jsonify({'status': 'ok', 'data': item.to_dict()})
 
     def _set_plugin_state(enabled: bool):
-        guard = _guard()
+        guard = _admin_guard()
         if guard:
             return guard
         payload = _payload()
@@ -504,7 +514,7 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
 
     @bp.get('/plugins/health')
     def plugin_health():
-        guard = _guard()
+        guard = _admin_guard()
         if guard:
             return guard
         plugin_id = str(request.args.get('plugin_id') or '').strip()
@@ -747,10 +757,14 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         if modality == 'signature' and payload.get('image_base64'):
             # 动态笔画签名以 JSON 提交时，原始样本优先保存可视化 PNG 快照，落盘 MIME 与之保持一致
             image_mime = 'image/png'
+        try:
+            min_q = max(0.45, float(payload.get('min_quality') or 0.45))
+        except Exception:
+            min_q = 0.45
         out = enroll_with_capture(
             service, store, capture_repo, subject, modality, samples_list, raw_source,
             device_id=device_id, image_mime=image_mime,
-            min_quality=float(payload.get('min_quality') or 0.45),
+            min_quality=min_q,
             replace_lower_quality=bool(payload.get('replace_lower_quality', True)),
             capture_meta={'source': 'web_biometric_api'}, require_capture=True,
         )
@@ -781,10 +795,29 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         if sample is None:
             return _err('缺少可解析的样本')
         device_id = str(payload.get('device_id') or 'WEB')
+        if _rate_limited('verify1n', modality, per_subject_limit=60, per_ip_limit=120):
+            return _err('核验请求过于频繁，请稍后再试', 429)
+        try:
+            engine = registry.resolve(modality)
+            server_th = float(getattr(engine, 'threshold', 0.5) or 0.5)
+            if modality == 'signature':
+                server_th = float(signature_calibration_settings(config_manager)['threshold'])
+            elif modality == 'voiceprint':
+                server_th = float(mfa_mod.voice_settings(config_manager)['voice_threshold'])
+        except Exception:
+            server_th = None
+        try:
+            client_th = float(payload['threshold']) if payload.get('threshold') not in (None, '') else None
+        except Exception:
+            return _err('threshold 必须为数值', 400)
+        # 阈值不得低于服务端标定阈值，防客户端传极低阈值伪造“通过”
+        eff_th = max(server_th, client_th) if (server_th is not None and client_th is not None) else (
+            client_th if client_th is not None else None)
+        live = bool(sample.kind == 'strokes') if modality == 'signature' else (
+            bool(mfa_mod.voice_settings(config_manager)['voice_liveness']) if modality == 'voiceprint' else False)
         try:
             out = service.verify_1n(modality, sample, device_id=device_id,
-                                    threshold=float(payload['threshold']) if payload.get('threshold') else None,
-                                    require_liveness=False)
+                                    threshold=eff_th, require_liveness=live)
             if modality == 'signature':
                 out['results'] = [out['match']] if isinstance(out.get('match'), dict) else []
         except Exception as exc:
@@ -908,6 +941,40 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
     _issued_challenges: Dict[str, Dict[str, Any]] = {}
     _challenge_lock = threading.Lock()
 
+    # 核验/口令申领接口进程内滑动窗口限流（闭包内独立实例，避免多测试或多蓝图共享污染）
+    _rate_lock = threading.Lock()
+    _rate_buckets: Dict[str, list] = {}
+
+    def _rate_limited(scope: str, subject: str = '', per_subject_limit: int = 30,
+                      per_ip_limit: int = 120, window: float = 60.0) -> bool:
+        now = time.time()
+        ip = str(request.remote_addr or 'unknown')
+        subj = str(subject or '')[:80]
+        checks = [
+            (f'{scope}:s:{ip}:{subj}', int(per_subject_limit)),
+            (f'{scope}:ip:{ip}', int(per_ip_limit)),
+        ]
+        with _rate_lock:
+            if len(_rate_buckets) > 8000:
+                stale = [k for k, v in _rate_buckets.items() if not v or now - v[-1] >= window]
+                for k in stale[:2000]:
+                    _rate_buckets.pop(k, None)
+            lists = []
+            limited = False
+            for k, lim in checks:
+                lst = [t for t in _rate_buckets.get(k, []) if now - t < window]
+                if len(lst) >= lim:
+                    limited = True
+                lists.append((k, lst))
+            if limited:
+                for k, lst in lists:
+                    _rate_buckets[k] = lst
+                return True
+            for k, lst in lists:
+                lst.append(now)
+                _rate_buckets[k] = lst
+            return False
+
     def _is_admin_call() -> bool:
         if session.get('logged_in'):
             return str(session.get('user') or '') == 'admin'
@@ -918,7 +985,7 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         token = str(web.get('token') or '')
         auth = request.headers.get('Authorization', '')
         provided = auth.replace('Bearer ', '').strip() if auth else request.headers.get('X-Auth-Token', '')
-        return bool(token and provided == token)
+        return bool(token and hmac.compare_digest(str(provided).encode('utf-8'), str(token).encode('utf-8')))
 
     def _admin_guard():
         guard = _guard()
@@ -927,6 +994,26 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         if not _is_admin_call():
             return _err('仅管理员可修改认证因子策略或阈值参数', 403)
         return None
+
+    def _policy_subject_guard(subject: str):
+        """策略 / NFC 解绑权限：超管或 Bearer Token 全权；普通管理员可维护本人和普通员工；
+        普通非管理员会话不能自行调整认证策略或解绑门禁卡（防自助降低认证等级）；
+        非超管不能改超管 admin 或同级管理员。"""
+        g = _guard()
+        if g:
+            return g
+        if _is_admin_call():
+            return None
+        cur = str(session.get('user') or '').strip()
+        is_mgr = False
+        try:
+            from web_admin.admin_roles import get_role as _get_role
+            is_mgr = bool(_get_role(str(base), cur))
+        except Exception:
+            is_mgr = False
+        if not is_mgr:
+            return _err('仅管理员可配置认证策略或解绑 NFC 门禁卡', 403)
+        return _subject_write_guard(str(subject or '').strip())
 
     def _consume_challenge(challenge_id: str, subject: str = '') -> Tuple[Optional[str], str]:
         cid = str(challenge_id or '').strip()
@@ -939,9 +1026,14 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             rec = _issued_challenges.get(cid)
             if rec is None:
                 return None, '随机口令不存在、已过期或已使用，请重新下发新口令'
-            # 先校验主体归属、匹配后才 pop 消费：防止他人故意用错 subject 把受害者的有效口令提前烧掉
-            if rec.get('subject') and subject and rec['subject'] != subject:
-                return None, '该随机口令绑定的是其他人员，请重新下发'
+            # 先校验主体归属、匹配后才 pop 消费：防止他人故意用错 subject 把受害者的有效口令提前烧掉；
+            # 同时禁止空 subject 申领的口令消费给任意人员
+            rec_subj = str(rec.get('subject') or '').strip()
+            want_subj = str(subject or '').strip()
+            if not rec_subj or not want_subj or rec_subj != want_subj:
+                if rec_subj and want_subj and rec_subj != want_subj:
+                    return None, '该随机口令绑定的是其他人员，请重新下发'
+                return None, '随机口令未绑定当前人员，请重新下发后再试'
             _issued_challenges.pop(cid, None)
         return str(rec['digits']), ''
 
@@ -977,7 +1069,7 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
                 'hostname': str((eb.get('host_info') or {}).get('hostname') or ''),
                 'platform_model': str((eb.get('host_info') or {}).get('model') or ''),
                 'host_info': eb.get('host_info') or {},
-                'platform_model': str((eb.get('platform') or {}).get('model') or (eb.get('platform') or {}).get('system') or ''),
+                'platform_system': str((eb.get('platform') or {}).get('system') or ''),
                 'edge_selectable': {
                     x['key']: bool(x.get('selectable') and x.get('hardware_ok')) for x in edge_cat
                 },
@@ -1043,11 +1135,11 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
 
     @bp.post('/nfc/cards/delete')
     def nfc_card_delete():
-        guard = _admin_guard()
-        if guard:
-            return guard
         payload = _payload()
         subject = str(payload.get('subject') or '').strip()
+        guard = _policy_subject_guard(subject)
+        if guard:
+            return guard
         device_id = str(payload.get('device_id') or '').strip()
         if not subject or not device_id:
             return _err('缺少 subject 或 device_id')
@@ -1111,11 +1203,11 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
 
     @bp.post('/policy')
     def mfa_save_policy():
-        guard = _admin_guard()
-        if guard:
-            return guard
         payload = _payload()
         subject = str(payload.get('subject') or '').strip()
+        guard = _policy_subject_guard(subject)
+        if guard:
+            return guard
         if not subject:
             return _err('缺少 subject')
         rule = str(payload.get('rule') or 'all').strip().lower()
@@ -1139,11 +1231,11 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
     @bp.route('/policy', methods=['DELETE'])
     @bp.post('/policy/delete')
     def mfa_delete_policy():
-        guard = _admin_guard()
+        payload = _payload()
+        subject = str(payload.get('subject') or request.args.get('subject') or '').strip()
+        guard = _policy_subject_guard(subject)
         if guard:
             return guard
-        payload = _payload() if request.method == 'POST' else {}
-        subject = str(payload.get('subject') or request.args.get('subject') or '').strip()
         if not subject:
             return _err('缺少 subject')
         removed = policy_store.delete(subject)
@@ -1162,6 +1254,10 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             length = 6
         exclude = payload.get('exclude') or ''
         subject = str(payload.get('subject') or '').strip()[:80]
+        if not subject:
+            return _err('申领声纹口令必须指定目标人员 subject，禁止申领跨主体通用口令', 400)
+        if _rate_limited('voice_chal', subject, per_subject_limit=30, per_ip_limit=120):
+            return _err('口令申领过于频繁，请稍后再试', 429)
         digits = vc_mod.generate_challenge(length, exclude=[exclude])
         cid = secrets.token_urlsafe(16)
         ttl = 90
@@ -1187,6 +1283,8 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         subject = str(payload.get('subject') or '').strip()
         if not subject:
             return _err('缺少 subject')
+        if _rate_limited('verify_mfa', subject, per_subject_limit=30, per_ip_limit=120):
+            return _err('核验请求过于频繁，请稍后再试', 429)
         pol = policy_store.effective(subject)
         override = payload.get('override_policy')
         if isinstance(override, dict) and override.get('factors'):
@@ -1231,7 +1329,7 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             out = mfa_mod.evaluate_factors(
                 service, store, subject, samples_obj, policy=pol, policy_store=policy_store,
                 challenge_digits=challenge_digits, config_manager=config_manager,
-                require_face_liveness=bool(payload.get('require_face_liveness', False)),
+                require_face_liveness=None,
             )
         except Exception as exc:
             return _err(f'多因子核验异常: {exc}', 500)

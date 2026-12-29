@@ -480,7 +480,7 @@ def evaluate_factors(
     policy_store: Optional[PolicyStore] = None,
     challenge_digits: Optional[str] = None,
     config_manager: Any = None,
-    require_face_liveness: bool = False,
+    require_face_liveness: Optional[bool] = None,
     signature_threshold: Optional[float] = None,
     pre_results: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
@@ -505,6 +505,18 @@ def evaluate_factors(
     vset = voice_settings(config_manager)
     sig_th = float(signature_threshold) if signature_threshold is not None else float(
         signature_calibration_settings(config_manager)['threshold'])
+    # 人脸活体默认开启：仅在服务端显式配置 liveness_mode=off 时才关闭；调用方未传（None）不降级
+    if require_face_liveness is not None:
+        face_live_default = bool(require_face_liveness)
+    else:
+        face_live_default = True
+        if config_manager is not None:
+            try:
+                k_mode = str((config_manager.get_section('Kiosk') or {}).get('liveness_mode') or 'strict').strip().lower()
+                w_mode = str((config_manager.get_section('WebAuth') or {}).get('face_liveness_mode') or '').strip().lower()
+                face_live_default = ((w_mode or k_mode) != 'off')
+            except Exception:
+                face_live_default = True
 
     results: Dict[str, Any] = {}
     missing: List[str] = []
@@ -588,7 +600,21 @@ def evaluate_factors(
                 th = float(engine.threshold)
             else:
                 th = float(engine.threshold)
-            use_live = bool(require_face_liveness) if f == 'face' else False
+            if modality == 'signature':
+                if not isinstance(sample, BioSample) or sample.kind != 'strokes':
+                    results[f] = {
+                        'factor': f, 'label': FACTOR_MAP[f]['label'], 'state': 'fail',
+                        'passed': False, 'score': 0.0, 'threshold': float(th),
+                        'reason': '手写签名核验须现场动态书写笔迹，不接受静态签名图片',
+                    }
+                    continue
+                use_live = True
+            elif f == 'face':
+                use_live = face_live_default
+            elif f == 'voiceprint':
+                use_live = bool(vset.get('voice_liveness', False))
+            else:
+                use_live = False
             r = service.match_one(
                 modality, sample, device_id=None,
                 candidates=[(subject, tmpl)],

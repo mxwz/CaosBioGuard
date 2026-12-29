@@ -39,6 +39,27 @@ except Exception:  # 拼音库缺失时搜索自动退回中文子串
 
 FACE_MODALITIES = {'face'}
 
+# ZIP 导入解压上限（防止小压缩包膨胀为数 GB 数据撑爆内存/CPU）
+IMPORT_ZIP_MAX_JSON_BYTES = 256 * 1024
+IMPORT_ZIP_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+IMPORT_ZIP_MAX_MEDIA_BYTES = 60 * 1024 * 1024
+IMPORT_ZIP_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
+IMPORT_ZIP_MAX_FOLDERS = 1000
+
+
+def _read_zip_capped(zf: zipfile.ZipFile, path: str, max_bytes: int) -> bytes:
+    """分块流式解压并按真实读出的字节数截停（不信任 zip 头自报的 file_size）。"""
+    out = bytearray()
+    with zf.open(path, 'r') as fh:
+        while True:
+            chunk = fh.read(min(1024 * 1024, int(max_bytes) + 1))
+            if not chunk:
+                break
+            out.extend(chunk)
+            if len(out) > int(max_bytes):
+                raise ValueError(f'文件解压后超过大小上限（{int(max_bytes) // 1024} KB）')
+    return bytes(out)
+
 # 产品支持的 9 种模态；即使当前这台机器某个引擎没装起来，也要在下拉框里
 # 显示出来并标注“暂不可用”，不能因为注册器只成功构造了 4 个引擎就少显示。
 CANONICAL_MODALITIES = [
@@ -482,6 +503,10 @@ def match_login_modality(config_manager, base_dir: str, modality: str, sample: B
     registry = BiometricRegistry(config_manager=config_manager)
     service = BiometricService(registry, store, config_manager=config_manager)
     need_live = bool(modality == 'signature' and sample.kind == 'strokes')
+    if modality == 'signature' and sample.kind != 'strokes':
+        from biometrics.types import MatchResult
+        return MatchResult('signature', 0.0, float(threshold or 0.6), False,
+                           details={'reason': '后台签名登录须现场手写动态笔迹，不支持静态签名图片'})
     if modality == 'voiceprint' and threshold is None:
         try:
             from biometrics.mfa import voice_settings
@@ -496,7 +521,7 @@ def verify_signature_login(config_manager, base_dir: str, strokes_raw=None, imag
                            input_type=None, t_unit: str = 's',
                            threshold: Optional[float] = None,
                            canvas_w: float = 1000, canvas_h: float = 400):
-    """后台登录签名核验入口：优先用动态笔迹 + 干净轨迹重绘图，兼容旧版纯 PNG 提交。"""
+    """后台登录签名核验入口：仅接受现场动态手写笔迹 strokes（防重放，纯静态 PNG 图片提交一律拒绝）。"""
     from biometrics.types import MatchResult
 
     settings = signature_calibration_settings(config_manager)
@@ -509,8 +534,9 @@ def verify_signature_login(config_manager, base_dir: str, strokes_raw=None, imag
             return MatchResult('signature', 0.0, th, False, details={'reason': '签名轨迹数据格式错误'})
         if not isinstance(strokes_list, list):
             return MatchResult('signature', 0.0, th, False, details={'reason': '签名轨迹格式错误'})
-    if not strokes_list and not image_data:
-        return MatchResult('signature', 0.0, th, False, details={'reason': '未采集到签名'})
+    if not strokes_list:
+        return MatchResult('signature', 0.0, th, False,
+                           details={'reason': '后台签名登录须现场手写动态笔迹，不支持静态签名图片'})
 
     detected_input = canonical_input_type(input_type)
     if not detected_input and isinstance(strokes_list, list) and strokes_list:
@@ -1604,6 +1630,11 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 ignored_items.append({'name': folder, 'reason': '缺少 信息.json'})
 
         saved, failed = [], []
+        if len(folders) > IMPORT_ZIP_MAX_FOLDERS:
+            for extra_f in folders[IMPORT_ZIP_MAX_FOLDERS:]:
+                failed.append({'name': extra_f, 'modality': '信息', 'reason': '超出单次导入人数上限'})
+            folders = folders[:IMPORT_ZIP_MAX_FOLDERS]
+        total_unpacked = 0
         success_names = []
         current_user = str(session.get('user') or '')
         is_super = current_user == 'admin'
@@ -1614,7 +1645,12 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             if not meta_path:
                 continue
             try:
-                info = json.loads(zf.read(meta_path).decode('utf-8-sig'))
+                meta_bytes = _read_zip_capped(zf, meta_path, IMPORT_ZIP_MAX_JSON_BYTES)
+                total_unpacked += len(meta_bytes)
+                if total_unpacked > IMPORT_ZIP_MAX_TOTAL_BYTES:
+                    failed.append({'name': folder, 'modality': '信息', 'reason': '累计解压字节超出单次导入上限'})
+                    continue
+                info = json.loads(meta_bytes.decode('utf-8-sig'))
             except Exception as exc:
                 failed.append({'name': folder, 'modality': '信息', 'reason': f'JSON 解析失败: {exc}'})
                 continue
@@ -1686,7 +1722,17 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 path = f'{folder}/{filename}'
                 if path not in file_set:
                     continue
-                raw = zf.read(path)
+                cap_bytes = (IMPORT_ZIP_MAX_MEDIA_BYTES if modality in ('voiceprint', 'gait')
+                             else IMPORT_ZIP_MAX_IMAGE_BYTES)
+                try:
+                    raw = _read_zip_capped(zf, path, cap_bytes)
+                except Exception as exc:
+                    failed.append({'name': name, 'modality': modality, 'reason': f'样本读取失败: {exc}'})
+                    continue
+                total_unpacked += len(raw)
+                if total_unpacked > IMPORT_ZIP_MAX_TOTAL_BYTES:
+                    failed.append({'name': name, 'modality': modality, 'reason': '累计解压字节超出单次导入总上限'})
+                    break
                 sample = None
                 image_for_face = None
                 try:

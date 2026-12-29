@@ -807,6 +807,11 @@
                 enabled: true,
                 enforce_enrolled: $('mfaEnforceEnrolled').checked
             };
+            if (body.rule === 'any' && factors.indexOf('nfc') !== -1) {
+                if (!window.confirm('安全提示：当前选择了「任一通过」且包含 NFC 门禁卡。\n普通 NFC 卡的 UID 可被复制卡/手机模拟，单独刷卡即可放行存在被复制风险。\n\n确定仍按「任一通过（含 NFC 单因子）」保存吗？')) {
+                    return;
+                }
+            }
             post('/api/biometrics/policy', body).then(function () {
                 setMsg($('mfaPolicyMsg'), '已为「' + s + '」保存策略：' + (body.rule === 'all' ? '全部通过' : '任一通过') + ' [' + factors.join(', ') + ']', 'ok');
                 return loadSubject(s).then(function () { return loadPeople(true); });
@@ -818,6 +823,7 @@
         $('mfaDeletePolicyBtn').addEventListener('click', function () {
             var s = ensureSubject('删除策略');
             if (!s) return;
+            if (!window.confirm('确定删除「' + s + '」的多因子策略吗？\n删除后该人员将恢复默认人脸核验流程。')) return;
             post('/api/biometrics/policy/delete', {subject: s}).then(function () {
                 state.policy = null;
                 loadSubject(s).then(function () { loadPeople(true); });
@@ -963,7 +969,11 @@
         // 核验测试
         $('mfaVerifyGenBtn').addEventListener('click', function () {
             var s = activeSubject();
-            post('/api/biometrics/voice/challenge', {subject: s || undefined, length: parseInt($('mfaChallengeLen').value, 10) || 6})
+            if (!s) {
+                setMsg($('mfaVerifyResult'), '请先在页面上方选择目标人员后再签发口令（口令与人员绑定，不支持匿名口令）', 'warn');
+                return;
+            }
+            post('/api/biometrics/voice/challenge', {subject: s, length: parseInt($('mfaChallengeLen').value, 10) || 6})
                 .then(function (d) {
                     state.verifyChallengeId = d.challenge_id;
                     $('mfaVerifyChallengeText').textContent = String(d.digits || '').split('').join(' ');

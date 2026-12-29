@@ -717,17 +717,20 @@ def test_mfa_session_dialog_nfc_swipe_auto_verify_and_latch(qapp, env, monkeypat
         nc = nfc_ref['nfc_panel']
         assert '导入' not in nc.uid_edit.placeholderText()  # 边缘 NFC 也没有文件导入
 
-        # 非本人卡核验 → 不通过、不关闭弹窗、可继续重刷
+        # 非本人卡核验 → 不通过、不关闭弹窗、可继续重刷（模拟键盘 HID 读卡器按键突发输入）
+        from PySide6.QtTest import QTest
         emitted = []
         dlg.verified.connect(emitted.append)
-        nc.uid_edit.setText(UID_C)
+        nc.uid_edit.clear()
+        QTest.keyClicks(nc.uid_edit, UID_C.replace(':', ''))
         nc.confirm_from_input()
         qapp.processEvents()
         assert dlg.result() != 1 and emitted == []
         assert 'nfc' not in dlg._passed
 
         # 键盘读卡器刷本人卡回车 → 自动提交并通过（all 里 face 已 pre_results 锁存）
-        nc.uid_edit.setText('04:A3:12:34')
+        nc.uid_edit.clear()
+        QTest.keyClicks(nc.uid_edit, '04A31234')
         nc.uid_edit.returnPressed.emit()
         qapp.processEvents()
         assert dlg.result() == 1 and len(emitted) == 1 and emitted[0]['subject'] == '刷卡李四'

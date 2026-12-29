@@ -223,7 +223,33 @@ class VoiceCapturePanel(QWidget):
 
 
 class _NfcLineEdit(QLineEdit):
-    """点击/聚焦时全选已有内容，防止免驱键盘读卡器把新卡号拼接在旧卡号后面。"""
+    """点击/聚焦时全选已有内容，防止免驱键盘读卡器把新卡号拼接在旧卡号后面。
+
+    同时记录可打印字符按键的单调时间戳，用于现场核验区分「键盘 HID 读卡器高速突发输入」
+    与「人工逐字敲入/粘贴伪造卡号」。
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._key_times: List[float] = []
+
+    def keyPressEvent(self, event) -> None:  # type: ignore[override]
+        from PySide6.QtGui import QKeySequence
+        now = time.monotonic()
+        txt = event.text() or ''
+        is_return = event.key() in (Qt.Key_Return, Qt.Key_Enter)
+        is_paste = bool(event.matches(QKeySequence.StandardKey.Paste)) or bool(
+            event.modifiers() & (Qt.ControlModifier | Qt.AltModifier))
+        if is_return and not is_paste:
+            # 读卡器在突发输出卡号后立即发送回车：保留已有按键时间戳用于确认判定
+            pass
+        elif is_paste or not (len(txt) == 1 and txt.isprintable()):
+            self._key_times = []
+        else:
+            if self._key_times and (now - self._key_times[-1] > 1.0):
+                self._key_times = []
+            self._key_times.append(now)
+        super().keyPressEvent(event)
 
     def focusInEvent(self, event) -> None:  # type: ignore[override]
         super().focusInEvent(event)
@@ -234,7 +260,7 @@ class NfcCaptureWidget(QWidget):
     """可复用 NFC 刷卡组件：支持免驱 USB 键盘读卡器（输入框自动回车）与 PC/SC / 串口读卡器自动感应。
 
     - ``mode='enroll'``：读到的卡号暂存于 ``uid_hex``，由外层录入面板统一原子提交；
-    - ``mode='verify'``：每次确认卡号（键盘读卡器回车 / 点确认 / 自动读卡成功）立即发出 ``cardConfirmed`` 信号。
+    - ``mode='verify'``：仅接受实体读卡器（HID 高速刷卡回车 / 感应读卡成功）并立即发出 ``cardConfirmed`` 信号，拒绝手输。
     输入框禁用中文输入法（``WA_InputMethodEnabled=False``），避免中文拼音 IME 吞掉键盘读卡器的 A~F 字符。
     """
 
@@ -267,7 +293,7 @@ class NfcCaptureWidget(QWidget):
         self.uid_edit = _NfcLineEdit(self)
         self.uid_edit.setMinimumHeight(38)
         self.uid_edit.setMaxLength(64)
-        self.uid_edit.setPlaceholderText('点此框后刷免驱键盘读卡器（自动输入并回车），或手动输入十六进制卡号')
+        self.uid_edit.setPlaceholderText(self._default_placeholder())
         self.uid_edit.setStyleSheet('font-family: Consolas, monospace; font-size: 13px;')
         # 禁用中文输入法候选框，确保键盘模拟读卡器直接输入 A~F 十六进制字符
         self.uid_edit.setAttribute(Qt.WA_InputMethodEnabled, False)
@@ -289,11 +315,39 @@ class NfcCaptureWidget(QWidget):
             self.label_edit.setPlaceholderText('卡片备注（可选），如：蓝色门禁卡 / 工牌卡贴；留空自动按尾号命名')
             lay.addWidget(self.label_edit)
 
-        self.status_label = QLabel('支持两类读卡器：① 免驱 USB 键盘读卡器（光标放上方输入框直接刷）；② 本机 PC/SC 或串口读卡器（点上方按钮）。')
+        self.status_label = QLabel(self._default_hint())
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet(f'color:{THEME_MANAGER.current.text_muted}; font-size:12px;')
         lay.addWidget(self.status_label)
+        if mode == 'verify':
+            # 现场核验不开放手动输入确认按钮，杜绝“知道卡号手输即过”
+            self.confirm_btn.setEnabled(False)
+            self.confirm_btn.setVisible(False)
+            self.confirm_btn.setToolTip('现场核验须通过实体刷卡完成，不支持手动输入确认')
         self._readFinished.connect(self._on_read_done)
+
+    def _default_placeholder(self) -> str:
+        if self.mode == 'verify':
+            return '现场核验请直接刷卡（USB 键盘读卡器刷入或点上方感应按钮），不支持手动输入卡号'
+        return '点此框后刷免驱键盘读卡器（自动输入并回车），或手动输入十六进制卡号'
+
+    def _default_hint(self) -> str:
+        if self.mode == 'verify':
+            return '安全核验模式：请将实体卡贴近读卡器（键盘读卡器或本机 PC/SC / 串口感应），核验仅接受刷卡实时输入。'
+        return '支持两类读卡器：① 免驱 USB 键盘读卡器（光标放上方输入框直接刷）；② 本机 PC/SC 或串口读卡器（点上方按钮）。'
+
+    def _is_reader_burst(self, raw: str) -> bool:
+        hex_chars = [ch for ch in str(raw or '') if ch.upper() in '0123456789ABCDEF']
+        n = len(hex_chars)
+        ts = list(getattr(self.uid_edit, '_key_times', []) or [])
+        if n < 4 or len(ts) < n:
+            return False
+        recent = ts[-n:]
+        span = recent[-1] - recent[0]
+        diffs = sorted(max(0.0, b - a) for a, b in zip(recent, recent[1:]))
+        med = diffs[len(diffs) // 2] if diffs else 999.0
+        # HID 键盘读卡器通常 <2ms/字符；此处放宽到间隔中位数 <=25ms、首尾跨度 <=0.35s，远快于人手击键
+        return span <= 0.35 and med <= 0.025
 
     def _set_status(self, text: str, tone: str = 'text') -> None:
         theme = THEME_MANAGER.current
@@ -303,6 +357,7 @@ class NfcCaptureWidget(QWidget):
 
     def _accept_uid(self, uid: str, source: str, card_kind: str = '') -> None:
         self.uid_hex = uid
+        self.uid_edit._key_times = []
         if card_kind:
             self.last_card_kind = card_kind
         masked = nfc_reader.mask_uid(uid)
@@ -312,18 +367,27 @@ class NfcCaptureWidget(QWidget):
 
     def clear_card(self) -> None:
         self.uid_hex = ''
+        self.uid_edit._key_times = []
         self.uid_edit.clear()
-        self.uid_edit.setPlaceholderText('点此框后刷免驱键盘读卡器（自动输入并回车），或手动输入十六进制卡号')
+        self.uid_edit.setPlaceholderText(self._default_placeholder())
         self._set_status('已清除当前卡号，请重新刷卡。', 'text')
 
     def confirm_from_input(self) -> str:
         raw = self.uid_edit.text().strip()
+        if self.mode == 'verify' and not self._is_reader_burst(raw):
+            self.uid_hex = ''
+            self.uid_edit._key_times = []
+            self.uid_edit.clear()
+            self.uid_edit.setPlaceholderText(self._default_placeholder())
+            self._set_status('现场核验请直接刷卡，不支持手动输入或粘贴卡号。请使用实体读卡器刷卡后再试。', 'error')
+            return ''
         try:
             uid = nfc_mod.normalize_uid(raw)
         except Exception as exc:
+            self.uid_edit._key_times = []
             self._set_status(str(exc), 'error')
             return ''
-        self._accept_uid(uid, '输入框读卡')
+        self._accept_uid(uid, '键盘读卡器刷卡' if self.mode == 'verify' else '输入框录入')
         self.cardConfirmed.emit(uid)
         return uid
 
@@ -1313,7 +1377,7 @@ class MfaSessionDialog(QDialog):
             out = evaluate_factors(
                 self.service, self.store, self.subject, {key: sample},
                 policy=self.policy, challenge_digits=digits,
-                config_manager=self.config, require_face_liveness=False,
+                config_manager=self.config, require_face_liveness=None,
                 pre_results=self._passed,
             )
         except Exception as exc:
