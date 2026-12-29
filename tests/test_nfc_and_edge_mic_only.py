@@ -2,7 +2,7 @@
 
 覆盖：
 1. 卡号规范化、域分离哈希与明文不落 meta、加密落盘；
-2. 一人多卡、卡归属唯一、同卡重绑幂等更新备注；
+2. 一人一卡（新卡生效原子注销本人其余旧卡、失败回滚保原有效卡、SQL 直插兜底）、卡归属唯一、同卡幂等；
 3. ``save_capture`` 失败时新卡零残留、旧卡备注快照恢复的原子回滚；
 4. MFA 单/多因子（``all`` / ``any``、分步锁存 ``pre_results``）与 PolicyStore 已录入校验；
 5. ``sample_from_payload_for_factor`` 拒绝服务端 ``path`` 任意本地文件读取；
@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sys
+import threading
 import types
 import wave
 from pathlib import Path
@@ -173,100 +174,273 @@ def test_nfc_engine_template_meta_never_contains_plain_uid(env):
 
 
 # ---------------------------------------------------------------------------
-# 2. 多卡并存、归属唯一、回滚与解绑
+# 2. 一人一卡（新卡生效注销旧卡、失败回滚保旧卡）、归属唯一、解绑
 # ---------------------------------------------------------------------------
 
-def test_multi_card_binding_unique_owner_and_idempotent_update(env):
+def test_one_card_per_subject_replace_owner_unique_and_idempotent_update(env):
     store, cap_repo = env['store'], env['cap_repo']
-    assert _bind(store, cap_repo, '张三', UID_A, '门禁卡A')['ok']
-    assert _bind(store, cap_repo, '张三', UID_B, '门禁卡B')['ok']
-    assert _bind(store, cap_repo, '李四', UID_C, '李四卡')['ok']
-
-    cards_zs = nfc_mod.list_nfc_cards(store, '张三')
-    assert len(cards_zs) == 2
-    assert len({c['device_id'] for c in cards_zs}) == 2
-
-    # 本人两张卡各自都能过；别人卡、陌生卡不能过
-    va = nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_A})
-    vb = nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_B})
-    vc = nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_C})
-    v_other = nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': '04FFFFFF01'})
-    v_ls = nfc_mod.verify_nfc_for_subject(store, '李四', {'uid': UID_A})
-    assert va['passed'] and va['card_label'] == '门禁卡A'
-    assert vb['passed'] and vb['card_label'] == '门禁卡B'
-    assert not vc['passed'] and not v_other['passed'] and not v_ls['passed']
-    assert nfc_mod.verify_nfc_for_subject(store, '未绑卡者', {'uid': UID_A})['passed'] is False
-
-    # 李四抢绑张三的卡 → 409 拒绝，原归属不受影响
-    steal = _bind(store, cap_repo, '李四', UID_A, '抢绑尝试')
-    assert steal['ok'] is False and steal['code'] == 409
-    assert len(nfc_mod.list_nfc_cards(store, '李四')) == 1
+    # 张三先绑卡 A：名下唯一一张有效卡
+    r_a1 = _bind(store, cap_repo, '张三', UID_A, '门禁卡A')
+    assert r_a1['ok'] and r_a1['detail']['replaced_count'] == 0
     assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_A})['passed'] is True
 
-    # 张三重刷同一张卡改备注 → 原地更新，卡数仍 2 张
-    reb = _bind(store, cap_repo, '张三', UID_A, '门禁卡A-新备注')
-    assert reb['ok'] is True
+    # 张三换绑卡 B：新卡生效即同步注销旧卡 A，A 立刻核验失败，B 正常核验通过，名下仍仅 1 张
+    r_b1 = _bind(store, cap_repo, '张三', UID_B, '门禁卡B')
+    assert r_b1['ok'] is True and r_b1['code'] == 200
+    assert r_b1['detail']['replaced_count'] == 1
+    assert r_b1['detail']['one_card_per_subject'] is True
+    assert '旧卡' in r_b1['detail']['message']
+    cards_zs = nfc_mod.list_nfc_cards(store, '张三')
+    assert len(cards_zs) == 1 and cards_zs[0]['label'] == '门禁卡B'
+    va_old = nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_A})
+    vb_new = nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_B})
+    assert va_old['passed'] is False and vb_new['passed'] is True
+
+    # 李四绑自己的卡 C 不受影响
+    assert _bind(store, cap_repo, '李四', UID_C, '李四卡')['ok']
+    assert nfc_mod.verify_nfc_for_subject(store, '李四', {'uid': UID_C})['passed'] is True
+
+    # 李四抢绑张三当前有效卡 B → 409 拒绝；李四已有的卡 C 不被注销，张三的卡 B 也照旧有效
+    steal = _bind(store, cap_repo, '李四', UID_B, '抢绑尝试')
+    assert steal['ok'] is False and steal['code'] == 409
+    assert len(nfc_mod.list_nfc_cards(store, '李四')) == 1
+    assert nfc_mod.verify_nfc_for_subject(store, '李四', {'uid': UID_C})['passed'] is True
+    assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_B})['passed'] is True
+
+    # 张三重刷当前这张卡 B 改备注 → 原地更新（replaced_count=0），不注销自身，卡数仍 1
+    reb = _bind(store, cap_repo, '张三', '04:b1:c2:d3:e4:f5', '门禁卡B-新备注')
+    assert reb['ok'] is True and reb['detail']['replaced_count'] == 0
     cards_after = nfc_mod.list_nfc_cards(store, '张三')
-    assert len(cards_after) == 2
-    labels = {c['label'] for c in cards_after}
-    assert '门禁卡A-新备注' in labels and '门禁卡A' not in labels
+    assert len(cards_after) == 1 and cards_after[0]['label'] == '门禁卡B-新备注'
+
+    # 数据库部分唯一索引硬兜底：绕过全部 Python 逻辑直接 SQL 给张三插第二张 NFC 模板必抛 IntegrityError
+    import sqlite3 as _sqlite3
+    raised = False
+    try:
+        with store._lock, store._conn() as conn:
+            conn.execute(
+                'INSERT INTO bio_templates (subject, modality, device_id, backend, template, quality, '
+                'digest, version, meta, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                ('张三', 'nfc', 'nfc_' + 'f' * 16, 'model', b'raw', 0.95, 'd', 1, '{}', 1.0, 1.0),
+            )
+    except _sqlite3.IntegrityError:
+        raised = True
+    assert raised, '一人一卡部分唯一索引 uq_nfc_one_card_per_subject 未拦截 SQL 直插'
+    assert len(nfc_mod.list_nfc_cards(store, '张三')) == 1
+
+    # 未绑卡者核验任何卡均失败
+    assert nfc_mod.verify_nfc_for_subject(store, '未绑卡者', {'uid': UID_A})['passed'] is False
+
+
+def test_revoked_old_card_reissue_and_policy_all(env):
+    """被换卡注销释放的旧卡可由管理员重新发卡给他人；reissue 后原主刷旧卡不过、all 策略也不放行旧卡。"""
+    store, cap_repo, client = env['store'], env['cap_repo'], env['client']
+    assert _bind(store, cap_repo, '张三', UID_A, '卡A')['ok']
+    assert _bind(store, cap_repo, '张三', UID_B, '卡B')['ok']  # 张三换为 B，A 注销释放
+    # 张三配 NFC(辅助) + face 的 all 策略（NFC 只允许进 all）
+    r_pol = client.post('/api/biometrics/policy', json={
+        'subject': '张三', 'factors': ['nfc', 'face'], 'rule': 'all', 'enforce_enrolled': False,
+    })
+    assert r_pol.status_code == 200, r_pol.get_json()
+
+    # 李四目前无卡，管理员把已注销回收的卡 A 发卡给李四：合法（卡归属唯一已被释放）
+    r_reissue = _bind(store, cap_repo, '李四', UID_A, '李四领用回收卡A')
+    assert r_reissue['ok'] is True
+    assert nfc_mod.verify_nfc_for_subject(store, '李四', {'uid': UID_A})['passed'] is True
+    assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_A})['passed'] is False
+    assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_B})['passed'] is True
+
+    # all 是逻辑合取：张三刷已注销旧卡 A 时 NFC 因子必失败 → 按已保存策略核验整体 passed 必为 False
+    r_old = client.post('/api/biometrics/verify/mfa', json={
+        'subject': '张三', 'samples': {'nfc': {'uid': UID_A}},
+    })
+    assert r_old.status_code == 200 and r_old.get_json()['data']['passed'] is False
+    # 单因子 nfc 策略路径（override_policy）对照：旧卡 A 不过、当前唯一有效卡 B 正常通过
+    r_cur = client.post('/api/biometrics/verify/mfa', json={
+        'subject': '张三', 'override_policy': {'rule': 'all', 'factors': ['nfc']},
+        'samples': {'nfc': {'uid': UID_B}},
+    })
+    assert r_cur.status_code == 200 and r_cur.get_json()['data']['passed'] is True
+
+    # 张三想抢回李四当前持有的卡 A → 409，张三自己的 B 卡不被误注销
+    r_steal_back = _bind(store, cap_repo, '张三', UID_A, '张三抢回A')
+    assert r_steal_back['ok'] is False and r_steal_back['code'] == 409
+    assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_B})['passed'] is True
+    assert nfc_mod.verify_nfc_for_subject(store, '李四', {'uid': UID_A})['passed'] is True
 
 
 def test_enroll_nfc_capture_failure_atomic_rollback(env):
+    """save_capture 抛错/写后抛错/返回 None 时双库快照回滚，原有效卡完好继续可用，新卡零残留。"""
     store, cap_repo = env['store'], env['cap_repo']
     assert _bind(store, cap_repo, '张三', UID_A, '原备注A')['ok']
 
     orig_save = cap_repo.save_capture
 
-    # 场景 1：新卡绑定到加密样本保存失败 → 新卡模板行与样本行均无残留
     def boom(*a, **kw):
         raise RuntimeError('模拟磁盘写满')
 
-    cap_repo.save_capture = boom
     try:
+        # 场景 1：新卡绑定到加密样本保存失败 → 连旧卡 A 都不注销，新卡 B 模板行与样本行均无残留
+        cap_repo.save_capture = boom
         r_new = _bind(store, cap_repo, '张三', UID_B, '新卡B')
         assert r_new['ok'] is False and r_new['code'] == 500 and r_new['rolled_back'] is True
-        assert '已回滚' in r_new['error']
-        assert len(nfc_mod.list_nfc_cards(store, '张三')) == 1  # 只有原卡 A
+        assert '已回滚' in r_new['error'] and '有效卡' in r_new['error']
+        assert len(nfc_mod.list_nfc_cards(store, '张三')) == 1
         slot_b = nfc_mod.card_slot_device_id(UID_B)
         assert store.get_entry('张三', 'nfc', device_id=slot_b) is None
         with cap_repo._lock, cap_repo._conn() as conn:
             n = conn.execute('SELECT COUNT(*) FROM bio_capture_versions WHERE device_id=?', (slot_b,)).fetchone()[0]
             assert int(n) == 0
+        assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_A})['passed'] is True
 
-        # 场景 2：给已有卡改备注时 save_capture 失败 → 恢复原快照（备注仍是「原备注A」而非「被改坏的新名」）
+        # 场景 1b：采集版本已提交到原始样本库、随后抛异常 → 连已提交的 B 采集版本也一并清除，旧卡 A 原样保留
+        def write_then_boom(*a, **kw):
+            orig_save(*a, **kw)
+            raise RuntimeError('模拟采集版本提交后发生异常')
+
+        cap_repo.save_capture = write_then_boom
+        r_post = _bind(store, cap_repo, '张三', UID_C, '写后炸卡C')
+        assert r_post['ok'] is False and r_post['rolled_back'] is True
+        assert [c['label'] for c in nfc_mod.list_nfc_cards(store, '张三')] == ['原备注A']
+        slot_c = nfc_mod.card_slot_device_id(UID_C)
+        assert store.get_entry('张三', 'nfc', device_id=slot_c) is None
+        with cap_repo._lock, cap_repo._conn() as conn:
+            n = conn.execute('SELECT COUNT(*) FROM bio_capture_versions WHERE device_id=?', (slot_c,)).fetchone()[0]
+            assert int(n) == 0, '写后抛错场景下新卡采集版本未被快照清理'
+        assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_A})['passed'] is True
+
+        # 场景 2：给已有卡改备注时 save_capture 失败 → 恢复原备注，卡 A 继续有效
+        cap_repo.save_capture = boom
         r_exist = _bind(store, cap_repo, '张三', UID_A, '被改坏的新名')
         assert r_exist['ok'] is False and r_exist['rolled_back'] is True
-        labels = [c['label'] for c in nfc_mod.list_nfc_cards(store, '张三')]
-        assert labels == ['原备注A']
+        assert [c['label'] for c in nfc_mod.list_nfc_cards(store, '张三')] == ['原备注A']
+        assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_A})['passed'] is True
+
+        # 场景 3：save_capture 返回 None → 同样完整回滚，原卡 A 继续有效
+        cap_repo.save_capture = lambda *a, **kw: None
+        r_none = _bind(store, cap_repo, '张三', UID_B, 'None返回')
+        assert r_none['ok'] is False and r_none['rolled_back'] is True
+        assert [c['label'] for c in nfc_mod.list_nfc_cards(store, '张三')] == ['原备注A']
         assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_A})['passed'] is True
     finally:
         cap_repo.save_capture = orig_save
 
 
+def test_sector_and_uid_cross_mode_obey_one_card(env):
+    """普通卡与加密卡交叉换绑同样一人一卡（换不同物理卡注销旧加密卡；同一张加密卡原地防降级规则不变）。"""
+    store, cap_repo = env['store'], env['cap_repo']
+    secret = b'\x5a' * 16
+    r_enc = nfc_mod.enroll_nfc_card(
+        store, cap_repo, '张三', [BioSample('nfc', {'uid': UID_A})], card_label='加密卡A',
+        security_mode='sector_hmac', _card_secret=secret, sector=1, block=4,
+    )
+    assert r_enc['ok'] is True
+    # 同一物理卡槽位原地降级仍被拦截（409 nfc_downgrade_blocked），原加密卡不失效
+    r_down = _bind(store, cap_repo, '张三', UID_A, '原地降级尝试')
+    assert r_down['ok'] is False and r_down['code'] == 409
+    # 张三换绑另一张物理卡 B（普通卡）：新卡生效注销旧加密卡 A，库里仍只有 1 张
+    r_new = _bind(store, cap_repo, '张三', UID_B, '新普通卡B')
+    assert r_new['ok'] and r_new['detail']['replaced_count'] == 1
+    cards = nfc_mod.list_nfc_cards(store, '张三')
+    assert len(cards) == 1 and cards[0]['security_mode'] == 'uid'
+    assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_A})['passed'] is False
+    assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_B})['passed'] is True
+
+
+def test_concurrent_same_subject_never_leaves_multiple_cards(env, monkeypatch):
+    """并发给同一人员绑不同物理卡（连进程内写锁都移除只测 SQLite 事务与唯一索引兜底）：最终恒恰好 1 张有效卡。"""
+    import contextlib
+    store, cap_repo = env['store'], env['cap_repo']
+    monkeypatch.setattr(nfc_mod, '_NFC_WRITE_LOCK', contextlib.nullcontext())
+    uids = [f'04AB{i:02X}12' for i in range(12)]
+    results = []
+    errs = []
+    lock = threading.Lock()
+
+    def worker(u):
+        try:
+            r = nfc_mod.enroll_nfc_card(
+                store, cap_repo, '并发单人', [BioSample('nfc', {'uid': u})], card_label=f'卡{u[-4:]}'
+            )
+            with lock:
+                results.append((u, r['code'], r['ok']))
+        except Exception as exc:  # pragma: no cover
+            with lock:
+                errs.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(u,)) for u in uids]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=20)
+    assert errs == []
+    assert all(code in (200, 409) for _, code, _ in results), results
+    final_cards = nfc_mod.list_nfc_cards(store, '并发单人')
+    assert len(final_cards) == 1
+    passing = [u for u in uids if nfc_mod.verify_nfc_for_subject(store, '并发单人', {'uid': u})['passed']]
+    assert len(passing) == 1 and nfc_mod.card_slot_device_id(passing[0]) == final_cards[0]['device_id']
+
+
+def test_legacy_multi_card_db_dedupes_to_newest_on_index_init(tmp_path, monkeypatch):
+    """老版本遗留的一人多卡数据，在首次建唯一索引时自动收敛为最近更新的一张并注销其余旧卡。"""
+    import time as _t
+    monkeypatch.setenv('CAOS_BIO_ALLOW_PLAINTEXT', '0')
+    _key = Fernet.generate_key()
+
+    class _CM:
+        def get_encryption_key(self):
+            return _key.decode()
+
+    store = BioTemplateStore(str(tmp_path / 'legacy.db'), config_manager=_CM())
+    cap_repo = CaptureRepository(str(tmp_path / 'legacy_cap.db'), config_manager=_CM())
+    for idx, (uid, label) in enumerate([(UID_A, '历史旧卡A'), (UID_B, '历史新卡B')]):
+        eng = nfc_mod._ENGINE
+        s = BioSample('nfc', {'uid': uid})
+        tmpl = eng.aggregate([eng.extract(s)])
+        tmpl.meta['label'] = label
+        store.save('张三', tmpl, device_id=nfc_mod.card_slot_device_id(uid), backend='model')
+    # 人为拉开时间戳，确保「历史新卡B」为最近更新的一张
+    now = _t.time()
+    with store._lock, store._conn() as conn:
+        conn.execute('UPDATE bio_templates SET updated_at=? WHERE device_id=?',
+                     (now - 3600, nfc_mod.card_slot_device_id(UID_A)))
+        conn.execute('UPDATE bio_templates SET updated_at=? WHERE device_id=?',
+                     (now, nfc_mod.card_slot_device_id(UID_B)))
+        conn.execute('DROP INDEX IF EXISTS uq_nfc_one_card_per_subject')
+        conn.execute('DROP INDEX IF EXISTS uq_nfc_card_owner')
+    nfc_mod._NFC_UNIQUE_INDEX_READY.discard(str(store.db_path))
+    assert nfc_mod._ensure_nfc_owner_unique_index(store, cap_repo) is True
+    cards = nfc_mod.list_nfc_cards(store, '张三')
+    assert len(cards) == 1 and cards[0]['label'] == '历史新卡B'
+    assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_A})['passed'] is False
+    assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_B})['passed'] is True
+
+
 def test_delete_nfc_card_strict_slot_and_precise(env):
     store, cap_repo = env['store'], env['cap_repo']
     assert _bind(store, cap_repo, '张三', UID_A, '卡A')['ok']
-    assert _bind(store, cap_repo, '张三', UID_B, '卡B')['ok']
+    assert _bind(store, cap_repo, '张三', UID_B, '卡B')['ok']  # 换卡后张三只剩卡 B，卡 A 槽位已自动注销
     assert _bind(store, cap_repo, '李四', UID_C, '李四卡')['ok']
 
     for bad_id in ('EDGE', 'admin', 'nfc_short', 'nfc_' + 'g' * 16, "' OR 1=1 --", ''):
         assert nfc_mod.delete_nfc_card(store, cap_repo, '张三', bad_id) == 0
-    assert len(nfc_mod.list_nfc_cards(store, '张三')) == 2
+    assert len(nfc_mod.list_nfc_cards(store, '张三')) == 1
 
-    # 李四的卡 slot 拿去张三名下解绑 → 只删张三的行，不影响李四
+    # 张三不能删掉李四的卡；旧卡 A 的槽位再删也返回 0（证明已从库中真实删除，而非仅隐藏）
     slot_c = nfc_mod.card_slot_device_id(UID_C)
     assert nfc_mod.delete_nfc_card(store, cap_repo, '张三', slot_c) == 0
     assert len(nfc_mod.list_nfc_cards(store, '李四')) == 1
-
-    # 正常解绑张三的卡 A：只删这一张卡及其历史样本，卡 B 与李四卡均在
     slot_a = nfc_mod.card_slot_device_id(UID_A)
-    assert nfc_mod.delete_nfc_card(store, cap_repo, '张三', slot_a) == 1
-    remain_zs = nfc_mod.list_nfc_cards(store, '张三')
-    assert len(remain_zs) == 1 and remain_zs[0]['label'] == '卡B'
+    assert nfc_mod.delete_nfc_card(store, cap_repo, '张三', slot_a) == 0
+
+    # 正常解绑张三当前唯一有效卡 B：张三名下清空、张三两张卡都核验不过，李四的卡完全不受影响
+    slot_b = nfc_mod.card_slot_device_id(UID_B)
+    assert nfc_mod.delete_nfc_card(store, cap_repo, '张三', slot_b) == 1
+    assert nfc_mod.list_nfc_cards(store, '张三') == []
     assert len(nfc_mod.list_nfc_cards(store, '李四')) == 1
     assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_A})['passed'] is False
-    assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_B})['passed'] is True
+    assert nfc_mod.verify_nfc_for_subject(store, '张三', {'uid': UID_B})['passed'] is False
+    assert nfc_mod.verify_nfc_for_subject(store, '李四', {'uid': UID_C})['passed'] is True
 
 
 # ---------------------------------------------------------------------------
@@ -508,23 +682,32 @@ def test_nfc_web_api_flow_and_permissions(env):
     health = client.get('/api/biometrics/health').get_json()['data']
     assert health['engines'] == len(mods)
 
+    # 一人一卡：给 API张三 绑第二张物理卡 UID_C → 新卡生效即同步注销旧卡 UID_A，名下仍恰好 1 张
     r2 = client.post('/api/biometrics/enroll', json={'subject': 'API张三', 'modality': 'nfc', 'uid': UID_C})
     assert r2.status_code == 200
+    assert r2.get_json()['data']['replaced_count'] == 1 and r2.get_json()['data']['one_card_per_subject'] is True
     lst = client.get('/api/biometrics/nfc/cards?subject=API张三').get_json()['data']
-    assert isinstance(lst, list) and len(lst) == 2
+    assert isinstance(lst, list) and len(lst) == 1 and lst[0]['device_id'] == nfc_mod.card_slot_device_id(UID_C)
 
-    # 跨人重绑同一卡 409，非法卡号 422
-    r_conflict = client.post('/api/biometrics/enroll', json={'subject': 'API李四', 'modality': 'nfc', 'uid': UID_A})
+    # 跨人抢绑他人当前有效卡（张三的 UID_C）409，非法卡号 422；抢绑失败不注销李四/张三的卡
+    r_conflict = client.post('/api/biometrics/enroll', json={'subject': 'API李四', 'modality': 'nfc', 'uid': UID_C})
     assert r_conflict.status_code == 409 and r_conflict.get_json()['status'] == 'error'
+    assert len(client.get('/api/biometrics/nfc/cards?subject=API李四').get_json()['data']) == 0
     r_baduid = client.post('/api/biometrics/enroll', json={'subject': 'API李四', 'modality': 'nfc', 'uid': '00000000'})
     assert r_baduid.status_code in (400, 422) and r_baduid.get_json().get('error')
 
-    # MFA 核验：本人卡 pass，他人卡 fail；path 参数拒绝读取服务器文件
+    # MFA 核验：当前唯一有效卡 UID_C pass，已注销旧卡 UID_A fail，陌生卡 fail
     r_vok = client.post('/api/biometrics/verify/mfa', json={
+        'subject': 'API张三', 'override_policy': {'rule': 'all', 'factors': ['nfc']},
+        'samples': {'nfc': {'uid': UID_C}},
+    })
+    assert r_vok.status_code == 200 and r_vok.get_json()['data']['passed'] is True
+
+    r_vrevoked = client.post('/api/biometrics/verify/mfa', json={
         'subject': 'API张三', 'override_policy': {'rule': 'all', 'factors': ['nfc']},
         'samples': {'nfc': {'uid': UID_A}},
     })
-    assert r_vok.status_code == 200 and r_vok.get_json()['data']['passed'] is True
+    assert r_vrevoked.status_code == 200 and r_vrevoked.get_json()['data']['passed'] is False, '被换卡注销的旧卡仍能过 MFA'
 
     r_vno = client.post('/api/biometrics/verify/mfa', json={
         'subject': 'API张三', 'override_policy': {'rule': 'all', 'factors': ['nfc']},
@@ -551,13 +734,16 @@ def test_nfc_web_api_flow_and_permissions(env):
         assert r_rto.status_code == 200 and r_rto.get_json()['data']['ok'] is False
     assert client.post('/api/biometrics/nfc/read', json={'backend': 'bad_backend'}).status_code in (400, 422)
 
-    # 精确解绑：先 404（不存在卡），再删一张（剩 1 张）
+    # 精确解绑：不存在的卡 404；已被换卡注销的旧卡 A 再删也 404；删当前唯一卡 C 成功且名下清空
     missing_del = client.post('/api/biometrics/nfc/cards/delete', json={'subject': 'API张三', 'device_id': 'nfc_' + '0' * 16})
     assert missing_del.status_code == 404
     slot_a = nfc_mod.card_slot_device_id(UID_A)
-    del_ok = client.post('/api/biometrics/nfc/cards/delete', json={'subject': 'API张三', 'device_id': slot_a})
+    del_old = client.post('/api/biometrics/nfc/cards/delete', json={'subject': 'API张三', 'device_id': slot_a})
+    assert del_old.status_code == 404
+    slot_c = nfc_mod.card_slot_device_id(UID_C)
+    del_ok = client.post('/api/biometrics/nfc/cards/delete', json={'subject': 'API张三', 'device_id': slot_c})
     assert del_ok.status_code == 200 and del_ok.get_json()['data']['deleted'] is True
-    assert len(del_ok.get_json()['data']['nfc_cards']) == 1
+    assert len(del_ok.get_json()['data']['nfc_cards']) == 0
 
     # 策略 enforce_enrolled 联动：/policy 给已绑卡人设 nfc 因子成功
     r_pol = client.post('/api/biometrics/policy', json={
@@ -673,7 +859,7 @@ def test_edge_voice_no_file_import_and_hardware_guard(qapp, env, monkeypatch):
         qapp.processEvents()
         assert '成功' in panel.result_label.text() or env['store'].get_entry('有麦录入员', 'voiceprint') is not None
 
-        # NFC 录入与多卡解绑 UI
+        # NFC 录入一人一卡换绑与解绑 UI：录入第二张卡后下拉框仍只显示 1 张当前有效卡（旧卡已注销）
         panel.mod_combo.setCurrentIndex(idx_nfc)
         panel.subject_combo.setCurrentText('张三')
         panel.nfc_panel.uid_edit.setText('04:a3:12:34')
@@ -692,14 +878,18 @@ def test_edge_voice_no_file_import_and_hardware_guard(qapp, env, monkeypatch):
         panel.nfc_panel.label_edit.setText('终端白卡')
         panel._submit()
         qapp.processEvents()
-        assert panel.nfc_bound_combo.count() == 2
+        assert panel.nfc_bound_combo.count() == 1
+        assert '终端白卡' in panel.nfc_bound_combo.itemText(0)
+        assert nfc_mod.verify_nfc_for_subject(env['store'], '张三', {'uid': UID_A})['passed'] is False
+        assert nfc_mod.verify_nfc_for_subject(env['store'], '张三', {'uid': UID_B})['passed'] is True
+        assert '一人一卡' in panel.result_label.text() or '唯一有效卡' in panel.result_label.text()
 
-        # 解绑第一张卡（索引 0）只影响一张
+        # 解绑当前唯一有效卡后下拉框清空
         panel.nfc_bound_combo.setCurrentIndex(0)
         panel._unbind_selected_nfc()
         qapp.processEvents()
-        assert panel.nfc_bound_combo.count() == 1
-        assert len(nfc_mod.list_nfc_cards(env['store'], '张三')) == 1
+        assert panel.nfc_bound_combo.count() == 0
+        assert len(nfc_mod.list_nfc_cards(env['store'], '张三')) == 0
     finally:
         panel.cleanup()
         panel.close()

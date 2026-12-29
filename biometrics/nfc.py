@@ -1,19 +1,23 @@
-"""NFC 卡持有物认证因子（非生物特征）：卡号哈希模板、多卡绑定、原子写入与本人卡集核验。
+"""NFC 卡持有物认证因子（非生物特征）：卡号哈希模板、一人一卡原子换卡注销与防降级核验。
 
 设计要点：
 1. **隐私与落盘安全**：``bio_templates.meta`` 列是明文 JSON，因此 ``template.meta`` **绝不存放原始卡号
    UID**，只放 ``card_fp``（域分离 SHA-256 前 16 hex 字符）、``uid_len``、脱敏尾号 ``masked_uid``、
    用户备注 ``label``；完整哈希放在 ``arrays['uid_hash']`` 中，随整个模板 ``encode()`` 经 Fernet 加密后
    写入 ``bio_templates.template`` BLOB。比对时用 ``hmac.compare_digest`` 常量时间比较。
-2. **多卡并存、卡归属唯一**：每张物理卡在同一主体下使用固定槽位 ``device_id='nfc_<card_fp>'``
-   （满足 ``UNIQUE(subject, modality, device_id, backend)``）：
-   - 同一人绑定不同卡 → 新增独立行，不互相覆盖，一人可绑多张卡；
-   - 同一人重绑同一张卡 → 原地更新备注等元信息；
-   - 把别人已绑定的卡绑给另一人 → 明确拒绝（409），不悄悄共享或抢绑。
-3. **核验语义**：NFC 因子回答「当前刷的卡是否属于主体本人已绑定的卡之一」（1:1 对本人卡集）。
-   普通 IC 卡 UID 可被复制，因此 UI 与目录说明均建议与生物因子或口令组成 ``all`` 多因子使用。
-4. **原子性**：复用 ``biometrics.enroll_tx`` 的行级快照/恢复机制，``save_capture`` 抛错或返回 None
-   时精确回滚模板表与原始样本表，不留半份绑定。
+2. **一人一卡、卡归属唯一（v0.10.42-dev 起安全铁律）**：每张物理卡槽位 ``device_id='nfc_<card_fp>'``：
+   - **一名人员名下最多只有一张有效 NFC 卡**：新卡绑定成功落库时，在**同一个 SQLite 事务**内删除本人名下
+     其余全部 NFC 模板并写入新卡，被替换的旧卡即刻同步注销失效；同时由数据库部分唯一索引
+     ``uq_nfc_one_card_per_subject`` 兜底跨进程并发，无法突破一人一卡；
+   - **一卡全库只能归属一名人员**：部分唯一索引 ``uq_nfc_card_owner`` 保证一张物理卡只能属于一个主体，
+     把别人已绑定的卡绑给另一人返回 409，不悄悄共享或抢绑；
+   - **换卡失败不丢旧卡**：绑定前做覆盖涉及槽位的快照，若新卡模板或加密原始样本落盘失败，精确回滚到新卡
+     绑定前状态，本人原有有效卡继续有效，绝不出现“新旧两张都失效”的锁死事故；
+   - 同一张卡原地重绑（改备注 / `uid → sector_hmac` 升级 / 加密卡重发随机秘密覆盖）复用原槽位，卡数仍为 1。
+3. **核验语义**：NFC 因子回答「当前刷的卡是否为本人**当前唯一绑定有效卡**且满足其安全模式」（1:1 对本人当前卡）。
+   普通 IC 卡 UID 可被复制，因此 NFC（含加密卡）只能与生物因子或数字口令组成 ``all`` 多因子使用。
+4. **原子性**：模板表换卡与注销在单事务提交；原始样本版本 ``bio_capture_versions`` 独立库写入失败时，
+   通过事前快照同时回滚模板表与原始样本表，不留半份绑定、不注销原卡。
 """
 
 from __future__ import annotations
@@ -30,7 +34,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from .base import ModalityEngine
-from .enroll_tx import restore_enrollment, snapshot_enrollment
+from .enroll_tx import _CAPTURE_COLS, _TEMPLATE_COLS
 from .service import EnrollResult
 from .types import BioSample, BioTemplate, ModalitySpec, QualityReport
 
@@ -40,18 +44,23 @@ _HEX_RE = re.compile(r'^[0-9A-F]+$')
 _CARD_SLOT_RE = re.compile(r'^nfc_[0-9a-f]{16}$')
 _VALID_UID_BYTE_LENS = {4, 5, 6, 7, 8, 10}
 
-# NFC 绑定写事务锁（进程内串行化）；跨进程由 bio_templates 上的部分唯一索引兜底
+class _NfcQualitySkipError(Exception):
+    """内部控制流：同卡槽已有更高质量模板时不覆盖、不注销、不改库。"""
+
+
+# NFC 绑定写事务锁（进程内串行化）；跨进程由 bio_templates 上的两个部分唯一索引兜底
 _NFC_WRITE_LOCK = threading.RLock()
 _NFC_UNIQUE_INDEX_READY: set = set()
 
 
-def _ensure_nfc_owner_unique_index(store: Any) -> bool:
-    """在 ``bio_templates`` 上建立 NFC 卡槽级部分唯一索引，保证一卡全库最多一条归属行。
+def _ensure_nfc_owner_unique_index(store: Any, capture_repo: Any = None) -> bool:
+    """建立 NFC 归属唯一索引 ``uq_nfc_card_owner`` 与一人一卡索引 ``uq_nfc_one_card_per_subject``。
 
-    NFC 绑定槽位 ``device_id='nfc_<hash>'`` 由卡号哈希唯一决定、后端固定 ``model``，
-    一张物理卡在全库（无论哪个 subject）最多应存在一行。使用 SQLite 部分唯一索引
-    ``WHERE modality='nfc'`` 不影响其他模态的多 backend 行。
-    若历史库已存在重复行导致建索引失败，返回 False 并退化为仅靠进程内锁保护。
+    - ``uq_nfc_card_owner``：``(modality, device_id) WHERE modality='nfc'`` —— 一张物理卡全库最多归属一名人员；
+    - ``uq_nfc_one_card_per_subject``：``(subject, modality) WHERE modality='nfc'`` —— 一名人员最多一行有效
+      NFC 卡（跨进程并发与绕过 Python 锁直写 SQL 均被 SQLite 拒绝）。
+    若老库升级前已存在一人多卡历史行，按「保留 ``updated_at`` 最新（同时间取 ``id`` 最大）的卡、其余注销并记审计」
+    安全收敛后建索引，保证升级即满足一人一卡不变量。
     """
     key = str(getattr(store, 'db_path', ''))
     if key and key in _NFC_UNIQUE_INDEX_READY:
@@ -62,12 +71,129 @@ def _ensure_nfc_owner_unique_index(store: Any) -> bool:
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_nfc_card_owner "
                 "ON bio_templates(modality, device_id) WHERE modality='nfc'"
             )
+            try:
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_nfc_one_card_per_subject "
+                    "ON bio_templates(subject, modality) WHERE modality='nfc'"
+                )
+            except sqlite3.IntegrityError:
+                _dedupe_legacy_subject_nfc_in_tx(conn, store, capture_repo)
+                conn.commit()
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_nfc_one_card_per_subject "
+                    "ON bio_templates(subject, modality) WHERE modality='nfc'"
+                )
             conn.commit()
         if key:
             _NFC_UNIQUE_INDEX_READY.add(key)
         return True
     except Exception:
         return False
+
+
+def _dedupe_legacy_subject_nfc_in_tx(conn: Any, store: Any, capture_repo: Any = None) -> None:
+    """在事务内把一人多卡的历史遗留数据收敛为「仅保留最近更新的一张」，注销其余旧卡并留审计日志。"""
+    rows = conn.execute(
+        'SELECT id, subject, device_id, updated_at FROM bio_templates '
+        "WHERE modality='nfc' ORDER BY subject, updated_at DESC, id DESC"
+    ).fetchall()
+    keep_ids: Dict[str, int] = {}
+    drop_by_subj: Dict[str, List[str]] = {}
+    for r in rows:
+        subj = str(r['subject'])
+        if subj not in keep_ids:
+            keep_ids[subj] = int(r['id'])
+        else:
+            drop_by_subj.setdefault(subj, []).append(str(r['device_id']))
+    for subj, slots in drop_by_subj.items():
+        for slot in slots:
+            conn.execute(
+                'DELETE FROM bio_templates WHERE subject=? AND modality=? AND device_id=?',
+                (subj, NFC_MODALITY, slot),
+            )
+            store._log(conn, subj, NFC_MODALITY, slot, 'legacy-one-card-dedupe', 0.0)
+        if capture_repo is not None and hasattr(capture_repo, '_conn'):
+            with capture_repo._lock, capture_repo._conn() as cconn:
+                for slot in slots:
+                    cconn.execute(
+                        'DELETE FROM bio_capture_versions WHERE subject=? AND modality=? AND device_id=?',
+                        (subj, NFC_MODALITY, slot),
+                    )
+
+
+def _snapshot_subject_nfc_slots(store: Any, capture_repo: Any, subject: str,
+                                slots: Sequence[str]) -> Dict[str, Any]:
+    """对本人 NFC 涉及的槽位做模板表 + 原始样本表全字段行级快照（供失败精确恢复原有效卡）。"""
+    slots = sorted({str(s) for s in slots if s})
+    trows: List[Dict[str, Any]] = []
+    crows: List[Dict[str, Any]] = []
+    if slots:
+        qmarks = ','.join('?' for _ in slots)
+        with store._lock, store._conn() as conn:
+            trows = [dict(r) for r in conn.execute(
+                f'SELECT * FROM bio_templates WHERE subject=? AND modality=? AND device_id IN ({qmarks})',
+                (subject, NFC_MODALITY, *slots),
+            ).fetchall()]
+        if capture_repo is not None and hasattr(capture_repo, '_conn'):
+            with capture_repo._lock, capture_repo._conn() as conn:
+                crows = [dict(r) for r in conn.execute(
+                    f'SELECT * FROM bio_capture_versions WHERE subject=? AND modality=? AND device_id IN ({qmarks})',
+                    (subject, NFC_MODALITY, *slots),
+                ).fetchall()]
+    return {'subject': subject, 'slots': slots, 'templates': trows, 'captures': crows}
+
+
+def _cleanup_capture_rows(capture_repo: Any, subject: str, slots: Sequence[str],
+                          rows: Sequence[Dict[str, Any]]) -> None:
+    """在原始样本库单事务内清理指定槽位采集版本并回插快照行（不动其他槽位）。"""
+    slots = sorted({str(s) for s in slots if s})
+    if capture_repo is None or not hasattr(capture_repo, '_conn') or not slots:
+        return
+    qmarks = ','.join('?' for _ in slots)
+    cols_sql = ','.join(_CAPTURE_COLS)
+    ph = ','.join('?' for _ in _CAPTURE_COLS)
+    with capture_repo._lock, capture_repo._conn() as conn:
+        conn.execute(
+            f'DELETE FROM bio_capture_versions WHERE subject=? AND modality=? AND device_id IN ({qmarks})',
+            (subject, NFC_MODALITY, *slots),
+        )
+        for r in rows:
+            conn.execute(f'INSERT INTO bio_capture_versions ({cols_sql}) VALUES ({ph})',
+                         tuple(r.get(c) for c in _CAPTURE_COLS))
+
+
+def _compensate_failed_nfc_capture(store: Any, capture_repo: Any, subject: str, slot: str,
+                                   our_digest: str, snap: Dict[str, Any]) -> bool:
+    """模板事务已提交、后续采集样本保存失败时的跨库补偿。
+
+    安全前提：只有当库中本人当前唯一 NFC 行仍是本次刚写入的 ``slot + our_digest``（未被并发新卡取代）时，
+    才在 ``store._lock`` + 单事务内把它换回旧卡快照并恢复涉及槽位的采集版本快照；若已被并发更新的新卡取代，
+    绝不删除他人刚提交的新卡，只清理本槽位残留采集版本并返回 False（调用方返回 409 并发取代）。
+    """
+    restored = False
+    with store._lock, store._conn() as conn:
+        cur = conn.execute(
+            'SELECT device_id, digest FROM bio_templates WHERE subject=? AND modality=?',
+            (subject, NFC_MODALITY),
+        ).fetchall()
+        still_mine = (len(cur) == 1 and str(cur[0]['device_id']) == slot
+                      and str(cur[0]['digest']) == str(our_digest))
+        if still_mine:
+            conn.execute('DELETE FROM bio_templates WHERE subject=? AND modality=?', (subject, NFC_MODALITY))
+            cols_sql = ','.join(_TEMPLATE_COLS)
+            ph = ','.join('?' for _ in _TEMPLATE_COLS)
+            for r in (snap.get('templates') or []):
+                conn.execute(f'INSERT INTO bio_templates ({cols_sql}) VALUES ({ph})',
+                             tuple(r.get(c) for c in _TEMPLATE_COLS))
+            restored = True
+    if restored:
+        slots = list(snap.get('slots') or [slot])
+        crows = snap.get('captures') or []
+    else:
+        slots = [slot]
+        crows = [r for r in (snap.get('captures') or []) if str(r.get('device_id')) == slot]
+    _cleanup_capture_rows(capture_repo, subject, slots, crows)
+    return restored
 
 
 def normalize_uid(raw: Any) -> str:
@@ -199,6 +325,7 @@ def _mk_out(ok: bool, code: int, error: str = '', result: Optional[EnrollResult]
             payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     return {
         'ok': bool(ok), 'code': int(code), 'error': str(error or ''), 'result': result,
+        'detail': (result.detail if result is not None else {}),
         'capture': capture, 'rolled_back': bool(rolled_back), 'payload': payload,
     }
 
@@ -287,7 +414,7 @@ def enroll_nfc_card(
     block: Optional[int] = None,
     _card_secret: Optional[bytes] = None,
 ) -> Dict[str, Any]:
-    """原子绑定一张 NFC 卡（支持一人多卡、同卡原地升级加密、跨人抢绑拒绝、失败快照回滚、防降级）。
+    """原子绑定一张 NFC 卡（一人一卡：新卡生效即原子注销本人其余旧卡、同卡原地升级、跨人抢绑拒绝、失败回滚保旧卡、防降级）。
 
     ``_card_secret`` 为私有进程内参数：只允许本机 PC/SC / PN532 读卡会话现场读出后传入；
     任何 HTTP API 都不得从客户端 JSON 透传 ``_card_secret``。
@@ -354,7 +481,7 @@ def enroll_nfc_card(
         return _mk_out(False, 422, str(exc))
 
     slot = 'nfc_' + tmpl.meta['card_fp']
-    _ensure_nfc_owner_unique_index(store)
+    _ensure_nfc_owner_unique_index(store, capture_repo)
     with _NFC_WRITE_LOCK:
         return _enroll_nfc_card_locked(store, capture_repo, subject, clean_samples, raw_source,
                                        tmpl, slot, uid_hex, card_label=card_label,
@@ -417,24 +544,80 @@ def _enroll_nfc_card_locked(
         raw_source = json.dumps({'uid': uid_hex, 'ts': time.time(), 'security_mode': mode},
                                 ensure_ascii=False).encode('utf-8')
 
-    snap = snapshot_enrollment(store, capture_repo, subject, NFC_MODALITY, slot)
+    # 一人一卡：收集本人当前全部 NFC 槽位，快照覆盖「新槽位 + 所有将被同步注销的旧槽位」，
+    # 一旦后续任何一步失败，连被删旧卡的原行 id/密文/时间戳与采集版本一起精确还原。
     try:
-        saved = store.save(subject, tmpl, device_id=slot, replace_lower_quality=True, backend='model')
-        if not saved:
-            restore_enrollment(store, capture_repo, subject, NFC_MODALITY, slot, snap)
-            return _mk_out(False, 500, 'NFC 模板写入未完成，已回滚', rolled_back=True)
-        entry = store.get_entry(subject, NFC_MODALITY, device_id=slot, backend='model')
-        if entry is None:
-            restore_enrollment(store, capture_repo, subject, NFC_MODALITY, slot, snap)
-            return _mk_out(False, 500, '模板写入后读取失败，已回滚本次绑定', rolled_back=True)
+        with store._lock, store._conn() as conn:
+            subj_rows = [dict(r) for r in conn.execute(
+                'SELECT device_id, meta FROM bio_templates WHERE subject=? AND modality=?',
+                (subject, NFC_MODALITY),
+            ).fetchall()]
+    except Exception as exc:
+        return _mk_out(False, 500, f'读取本人已有 NFC 绑定失败，未做任何修改: {exc}')
+    old_slot_meta: Dict[str, str] = {}
+    for r in subj_rows:
+        did = str(r['device_id'])
+        if did != slot:
+            try:
+                m = json.loads(r['meta'] or '{}')
+            except Exception:
+                m = {}
+            old_slot_meta[did] = str(m.get('label') or '旧 NFC 卡')
+    affected_slots = sorted(set(old_slot_meta) | {slot})
+    snap = _snapshot_subject_nfc_slots(store, capture_repo, subject, affected_slots)
+
+    # 单连接单事务：先删本人其余 NFC 卡（释放 uq_nfc_one_card_per_subject 唯一占位）→ upsert 新卡
+    # → 写旧卡注销审计日志 → 校验本人 NFC 行数恰为 1；任一步异常由 sqlite3 连接上下文整体回滚，绝不部分提交。
+    blob = store.cipher.encrypt(tmpl.encode())
+    digest = tmpl.digest()
+    now = time.time()
+    meta_json = json.dumps(tmpl.meta, ensure_ascii=False)
+    backend = str(tmpl.meta.get('backend') or 'model').lower()
+    try:
+        with store._lock, store._conn() as conn:
+            prev = conn.execute(
+                'SELECT quality FROM bio_templates WHERE subject=? AND modality=? AND device_id=? AND backend=?',
+                (subject, NFC_MODALITY, slot, backend),
+            ).fetchone()
+            if prev is not None and float(prev['quality']) > float(tmpl.quality):
+                raise _NfcQualitySkipError()
+            conn.execute(
+                'DELETE FROM bio_templates WHERE subject=? AND modality=? AND device_id != ?',
+                (subject, NFC_MODALITY, slot),
+            )
+            conn.execute('''
+                INSERT INTO bio_templates
+                    (subject, modality, device_id, backend, template, quality, digest,
+                     version, meta, created_at, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(subject, modality, device_id, backend) DO UPDATE SET
+                    template=excluded.template, quality=excluded.quality, digest=excluded.digest,
+                    version=excluded.version, meta=excluded.meta, updated_at=excluded.updated_at
+            ''', (subject, NFC_MODALITY, slot, backend, blob, float(tmpl.quality),
+                  digest, int(tmpl.version), meta_json, now, now))
+            for old_did in sorted(old_slot_meta):
+                store._log(conn, subject, NFC_MODALITY, old_did,
+                           'auto-revoke-one-card-per-subject', 0.0)
+            store._log(conn, subject, NFC_MODALITY, slot, f'upsert-{backend}', float(tmpl.quality))
+            cnt_row = conn.execute(
+                'SELECT COUNT(*) FROM bio_templates WHERE subject=? AND modality=?',
+                (subject, NFC_MODALITY),
+            ).fetchone()
+            cnt = int(cnt_row[0] if cnt_row is not None else 0)
+            if cnt != 1:
+                raise RuntimeError(f'一人一卡原子事务校验失败（本人 NFC 行数={cnt}）')
+    except _NfcQualitySkipError:
+        return _mk_out(False, 422, '本次样本未写入模板（存储未更新），原有效卡保持不变',
+                       rolled_back=False)
     except sqlite3.IntegrityError:
-        # 跨进程并发抢绑同一张卡触发部分唯一索引 uq_nfc_card_owner：只回滚本人该槽位，绝不误删对方
-        restore_enrollment(store, capture_repo, subject, NFC_MODALITY, slot, snap)
+        # 跨进程并发抢绑同一张卡触发 uq_nfc_card_owner：with conn 已原子回滚整个事务（旧卡自动恢复），
+        # 严禁再按事前快照覆盖全库（避免抹掉其他并发请求刚提交的新卡）。
         return _conflict_out_for_slot(store, slot)
     except Exception as exc:
-        restore_enrollment(store, capture_repo, subject, NFC_MODALITY, slot, snap)
-        return _mk_out(False, 500, f'NFC 模板入库失败，已回滚: {exc}', rolled_back=True)
+        # 同上：单库事务异常已由 SQLite 整体回滚，采集库尚未写入任何内容
+        return _mk_out(False, 500, f'NFC 模板入库失败，已回滚（原有有效卡不受影响）: {exc}', rolled_back=True)
 
+    replaced_count = len(old_slot_meta)
     result = EnrollResult(
         ok=True, subject=subject, modality=NFC_MODALITY, quality=float(tmpl.quality),
         samples=len(clean_samples), template_bytes=tmpl.size_bytes(), issues=[],
@@ -443,17 +626,31 @@ def _enroll_nfc_card_locked(
             'card_slot': slot, 'samples_used': len(clean_samples),
             'accepted': len(clean_samples), 'saved': True,
             'security_mode': str(tmpl.meta.get('security_mode') or 'uid'),
+            'one_card_per_subject': True,
+            'replaced_count': replaced_count,
+            'replaced_labels': list(old_slot_meta.values()),
+            'message': (f'已绑定新卡并同步注销本人名下 {replaced_count} 张旧卡，旧卡即刻失效（一人一卡）'
+                        if replaced_count else '已绑定 NFC 卡（一人一卡，当前唯一有效卡）'),
         },
     )
 
+    # 模板事务已提交，接下来关联加密原始样本版本（不同 SQLite 文件）。
+    # 若采集保存失败，走“仅当仍为本进程本次写入行时才恢复旧卡快照”的条件补偿；若期间被并发新卡取代，
+    # 只清理本次槽位采集版本并返回 409，绝不回滚掉并发新卡。
     capture = None
     if capture_repo is not None:
         if require_capture and not raw_source:
-            restore_enrollment(store, capture_repo, subject, NFC_MODALITY, slot, snap)
-            return _mk_out(False, 400, '原始采集样本缺失，已回滚本次绑定',
-                           result=result, rolled_back=True)
+            still = _compensate_failed_nfc_capture(store, capture_repo, subject, slot, digest, snap)
+            return _mk_out(
+                False, 400 if still else 409,
+                ('原始采集样本缺失，已回滚本次绑定，原有效卡继续有效' if still
+                 else '并发换卡：另一张新卡已同时绑定生效（一人一卡）'),
+                result=result, rolled_back=still)
         if raw_source:
             try:
+                entry = store.get_entry(subject, NFC_MODALITY, device_id=slot, backend=backend)
+                if entry is None:
+                    raise RuntimeError('写入后读取 NFC 模板为空（可能已被并发新卡取代）')
                 capture = capture_repo.save_capture(
                     subject, NFC_MODALITY, raw_source, entry.template,
                     device_id=slot, image_mime='application/json',
@@ -462,18 +659,39 @@ def _enroll_nfc_card_locked(
                 if capture is None:
                     raise RuntimeError('save_capture 未返回版本对象')
             except Exception as exc:
-                restore_enrollment(store, capture_repo, subject, NFC_MODALITY, slot, snap)
-                return _mk_out(False, 500,
-                               f'原始样本加密保存失败，已回滚本次绑定: {exc}',
-                               result=result, rolled_back=True)
+                still = _compensate_failed_nfc_capture(store, capture_repo, subject, slot, digest, snap)
+                if still:
+                    return _mk_out(False, 500,
+                                   f'原始样本加密保存失败，已回滚本次绑定并恢复原有有效卡: {exc}',
+                                   result=result, rolled_back=True)
+                return _mk_out(False, 409,
+                               '并发换卡：另一张新卡已同时绑定生效，本次已被取代（一人一卡）',
+                               result=result, rolled_back=False)
             result.detail['capture'] = capture.to_dict()
+
+    # 收尾复核：本次模板写入完成后到采集保存之间，若已被并发另一张卡合法取代，不谎称自己是当前有效卡
+    try:
+        with store._lock, store._conn() as conn:
+            cur_fin = conn.execute(
+                'SELECT device_id, digest FROM bio_templates WHERE subject=? AND modality=?',
+                (subject, NFC_MODALITY),
+            ).fetchall()
+        if not (len(cur_fin) == 1 and str(cur_fin[0]['device_id']) == slot
+                and str(cur_fin[0]['digest']) == str(digest)):
+            _cleanup_capture_rows(capture_repo, subject, [slot],
+                                  [r for r in (snap.get('captures') or [])
+                                   if str(r.get('device_id')) == slot])
+            return _mk_out(False, 409, '并发换卡：另一张新卡已同时绑定生效，本次已被取代（一人一卡）',
+                           rolled_back=False)
+    except Exception:
+        pass
 
     return _mk_out(True, 200, result=result, capture=capture,
                    payload={'status': 'ok', 'data': result.to_dict()})
 
 
 def delete_nfc_card(store: Any, capture_repo: Any, subject: str, card_device_id: str) -> int:
-    """解绑某人的指定一张 NFC 卡（``device_id`` 严格限定 ``nfc_<16hex>`` 槽位，绝不误删其他模态）。"""
+    """解绑/注销某人的 NFC 卡（一人一卡下即注销其当前唯一有效卡；``device_id`` 严格限定 ``nfc_<16hex>``，不误删其他模态）。"""
     subject = str(subject or '').strip()
     slot = str(card_device_id or '').strip()
     if not subject or not _CARD_SLOT_RE.match(slot):
@@ -504,9 +722,9 @@ def verify_nfc_for_subject(
     nfc_challenge_store: Any = None,
     _live_card_secret: Optional[bytes] = None,
 ) -> Dict[str, Any]:
-    """多因子核验中 ``nfc`` 因子的评估：刷卡是否属于主体本人已绑定的卡集，且满足该卡的安全模式。
+    """多因子核验中 ``nfc`` 因子的评估：刷卡是否为本人**当前唯一有效绑定卡**，且满足该卡的安全模式。
 
-    - 普通 ``uid`` 卡：常量时间比对卡号哈希（可绑定多张，按刷入的那张卡各自的模式核验）。
+    - 普通 ``uid`` 卡：常量时间比对卡号哈希（本人只有一张有效卡，其余旧卡换卡时已同步注销）。
     - 加密 ``sector_hmac`` 卡：**纯卡号一律拒绝通过**（防复制、防降级）；只接受：
       1. 本机读卡器现场读出的 ``_live_card_secret``（进程内参数，HTTP 层绝不透传）；
       2. 一次性挑战应答 ``challenge_id + nonce + proof``（原子消费随机数，常量时间比对 HMAC）。
@@ -540,7 +758,7 @@ def verify_nfc_for_subject(
     if not matched:
         return {'factor': 'nfc', 'label': label, 'state': 'fail', 'passed': False,
                 'score': 0.0, 'threshold': 1.0,
-                'reason': '刷入的 NFC 卡未绑定到该人员名下（请使用本人已登记的卡片）'}
+                'reason': '刷入的 NFC 卡不是该人员当前绑定的有效卡（可能是换卡后已注销的旧卡、他人卡片或未绑定卡）'}
 
     t = matched[0]
     t_mode = str(t.meta.get('security_mode') or 'uid')

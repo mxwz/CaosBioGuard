@@ -682,8 +682,8 @@ class FeatureEnrollPanel(_BaseModalPanel):
         nb = QVBoxLayout(self.nfc_box)
         nb.setContentsMargins(0, 0, 0, 0)
         nb.setSpacing(8)
-        nhint = QLabel('NFC 属于「持有物」因子（非生物特征）。一人可绑定多张卡，一张卡只能归属一名人员；'
-                       '普通卡号可被复制，推荐与签名、人脸或声纹组成「全部通过」组合。')
+        nhint = QLabel('NFC 属于「持有物」因子（非生物特征）。一人一卡：绑定新卡成功即自动同步注销本人其余旧卡（旧卡即刻失效），'
+                       '一张物理卡只能归属一名人员；普通卡号可被复制，推荐与签名、人脸或声纹数字口令组成「全部通过」组合。')
         nhint.setWordWrap(True)
         nhint.setStyleSheet('font-size:12px; color:#e6b450;')
         nb.addWidget(nhint)
@@ -718,10 +718,10 @@ class FeatureEnrollPanel(_BaseModalPanel):
         nb.addWidget(self.nfc_sector_opts)
 
         b_row = QHBoxLayout()
-        b_row.addWidget(QLabel('本人已绑定的 NFC 卡：'))
+        b_row.addWidget(QLabel('本人当前有效 NFC 卡（一人一卡）：'))
         self.nfc_bound_combo = QComboBox()
         self.nfc_bound_combo.setMinimumHeight(32)
-        self.nfc_unbind_btn = _button('解绑选中卡')
+        self.nfc_unbind_btn = _button('解绑/注销此卡')
         self.nfc_unbind_btn.clicked.connect(self._unbind_selected_nfc)
         b_row.addWidget(self.nfc_bound_combo, 1)
         b_row.addWidget(self.nfc_unbind_btn)
@@ -789,7 +789,7 @@ class FeatureEnrollPanel(_BaseModalPanel):
         if removed > 0:
             self._enrolled_any = True
             self._refresh_nfc_cards()
-            self._set_result(f'✔ 已解绑「{subj}」的一张 NFC 卡（不影响其余已绑卡片）。', True)
+            self._set_result(f'✔ 已解绑/注销「{subj}」的这张 NFC 卡，其名下当前已无有效 NFC 卡。', True)
         else:
             self._set_result('解绑失败：未找到该卡片绑定或卡槽参数无效。', False)
 
@@ -943,7 +943,10 @@ class FeatureEnrollPanel(_BaseModalPanel):
                     extra = '（' + '；'.join(str(x) for x in res.issues if x and '未覆盖' not in str(x)) + '）'
                 if modality == 'nfc':
                     lbl = ((res.detail or {}).get('label') if res is not None else '') or 'NFC 卡'
-                    self._set_result(f'✔ 已为「{subject}」绑定 NFC 卡「{lbl}」（模板与加密原始样本已原子写入）。', True)
+                    rep_cnt = int(((out.get('detail') or {}).get('replaced_count')
+                                   or ((res.detail or {}).get('replaced_count') if res is not None else 0)) or 0)
+                    rep_txt = (f'，并同步注销 {rep_cnt} 张旧卡（旧卡即刻失效，一人一卡）' if rep_cnt > 0 else '（当前本人唯一有效卡）')
+                    self._set_result(f'✔ 已为「{subject}」绑定 NFC 卡「{lbl}」{rep_txt}（模板与加密原始样本已原子写入）。', True)
                     self.nfc_panel.clear_card()
                     self._refresh_nfc_cards()
                 else:
@@ -1009,14 +1012,16 @@ class FeatureEnrollPanel(_BaseModalPanel):
                 )
                 if out.get('ok'):
                     extra = '；已把出厂扇区密钥升级为私有密钥' if prov.get('sector_key_upgraded') else ''
+                    rep_cnt = int(((out.get('detail') or {}).get('replaced_count')) or 0)
+                    rep_txt = f'；并已同步注销本人名下 {rep_cnt} 张旧卡（旧卡即刻失效，一人一卡）' if rep_cnt > 0 else '；当前为本人唯一有效卡（一人一卡）'
                     payload_out['ok'] = True
                     payload_out['text'] = (
-                        f"✔ 已为「{subject}」完成加密卡绑定（{prov.get('masked_uid')}，扇区 {prov['sector']} 数据块 {prov['block']}{extra}）。"
+                        f"✔ 已为「{subject}」完成加密卡绑定（{prov.get('masked_uid')}，扇区 {prov['sector']} 数据块 {prov['block']}{extra}{rep_txt}）。"
                         '该卡现在拒绝纯卡号核验，核验时需用本机 PC/SC 或 PN532 读卡器点「加密卡感应核验」。'
                     )
                 else:
                     payload_out['text'] = (
-                        '卡内密钥已写入，但数据库绑定未成功（模板已回滚，未落库）。'
+                        '卡内密钥已写入，但数据库绑定未成功（已自动回滚未落库，原有已绑定有效卡如存在已恢复原样、继续有效）。'
                         f"原因：{out.get('error') or '绑定被拒绝'}。可重新执行绑定（若提示块非空请勾选允许覆盖）。"
                     )
             except Exception as exc:

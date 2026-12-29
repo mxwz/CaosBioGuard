@@ -361,7 +361,7 @@
                             <button type="button" class="btn btn-success btn-sm" id="mfaNfcBindBtn">绑定给当前人员</button>
                             <button type="button" class="btn btn-outline-secondary btn-sm" id="mfaNfcClearBtn">清空输入</button>
                         </div>
-                        <div id="mfaNfcMsg" class="small text-muted mt-2">尚未读取卡片。一人可绑定多张 NFC 卡，一张物理卡只能归属一名人员。</div>
+                        <div id="mfaNfcMsg" class="small text-muted mt-2">尚未读取卡片。一人一卡：绑定新卡成功即同步注销本人其余旧卡；一张物理卡只能归属一名人员。</div>
 
                         <hr class="my-3">
                         <strong class="small d-block mb-1">扇区密钥加密绑定（防复制 / 防重放，仍只作 all 辅助因子）</strong>
@@ -408,8 +408,8 @@
                 <div class="col-lg-6">
                     <div class="border rounded p-3 h-100">
                         <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
-                            <strong class="small">当前人员已绑定的 NFC 卡</strong>
-                            <span class="small text-muted">在上方输入人员姓名后自动刷新</span>
+                            <strong class="small">当前人员有效 NFC 卡（一人一卡）</strong>
+                            <span class="small text-muted">录入新卡自动注销旧卡</span>
                         </div>
                         <ul id="mfaNfcBoundList" class="list-group list-group-flush mb-2"></ul>
                         <div class="alert alert-warning small mb-0 py-2">
@@ -457,7 +457,7 @@
                 </div>
                 <div class="col-lg-6">
                     <div class="border rounded p-3 h-100">
-                        <strong class="small d-block mb-2">NFC 刷卡核验测试（是否属于该人员已绑卡集）</strong>
+                        <strong class="small d-block mb-2">NFC 刷卡核验测试（是否为该人员当前唯一有效卡）</strong>
                         <div class="small text-muted mb-2">光标放输入框直接刷键盘读卡器回车即自动提交；或使用读卡器感应按钮。</div>
                         <input type="text" id="mfaVerifyNfcInput" class="form-control form-control-sm font-monospace mb-2" maxlength="64" autocomplete="off" spellcheck="false" placeholder="在此框刷卡或输入卡号（回车提交）">
                         <div class="d-flex flex-wrap gap-2 align-items-center">

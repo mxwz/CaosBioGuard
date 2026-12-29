@@ -707,6 +707,9 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
                 return _err(out.get('error') or 'NFC 卡绑定失败', code)
             resp_payload = dict(out['payload'])
             data_part = dict(resp_payload.get('data') or {})
+            det_d = out.get('detail') or {}
+            data_part['replaced_count'] = int(det_d.get('replaced_count') or 0)
+            data_part['one_card_per_subject'] = True
             data_part['nfc_cards'] = nfc_mod.list_nfc_cards(store, subject)
             resp_payload['data'] = data_part
             return jsonify(resp_payload), int(out['code'])
@@ -1356,11 +1359,19 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         if not out['ok']:
             code = int(out.get('code') or 500)
             err = str(out.get('error') or '数据库绑定未成功')
-            detail = ('卡内密钥已写入并通过回读校验，但数据库绑定未完成（模板已回滚未落库）。'
-                      '可直接再次执行绑定（重新生成随机密钥）；若提示目标块非空请勾选「允许覆盖目标数据块」后重试。')
+            detail = ('卡内密钥已写入并通过回读校验，但数据库绑定未完成（已自动回滚未落库，'
+                      '原有已绑定有效卡如存在已恢复原样、继续有效）。')
             if out.get('payload') and isinstance(out['payload'].get('error'), str):
                 err = out['payload']['error']
+            elif out.get('error'):
+                err = str(out['error'])
             return jsonify({'status': 'error', 'error': f'{detail}原因：{err}'}), code
+
+        rep_cnt = int(((out.get('detail') or {}).get('replaced_count')) or 0)
+        ok_msg = ('已把卡内扇区密钥升级为私有密钥并完成防复制绑定'
+                  if prov['sector_key_upgraded'] else '已写入卡内独立随机密钥并完成加密卡绑定')
+        if rep_cnt > 0:
+            ok_msg += f'；并已同步注销本人名下 {rep_cnt} 张旧卡（旧卡即刻失效，一人一卡）'
 
         return jsonify({'status': 'ok', 'data': {
             'subject': subject,
@@ -1372,8 +1383,9 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             'sector_key_upgraded': bool(prov['sector_key_upgraded']),
             'backend': prov['backend'],
             'label': (out.get('detail') or {}).get('label'),
-            'message': ('已把卡内扇区密钥升级为私有密钥并完成防复制绑定'
-                        if prov['sector_key_upgraded'] else '已写入卡内独立随机密钥并完成加密卡绑定'),
+            'replaced_count': rep_cnt,
+            'one_card_per_subject': True,
+            'message': ok_msg,
             'nfc_cards': nfc_mod.list_nfc_cards(store, subject),
         }})
 

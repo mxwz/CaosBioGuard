@@ -348,7 +348,7 @@
             top.appendChild(cb);
             top.appendChild(lab);
             if (f.key === 'nfc') {
-                top.appendChild(f.enrolled ? badge('已绑 ' + (f.nfc_card_count || 0) + ' 张卡', 'text-bg-success') : badge('未绑卡', 'text-bg-secondary'));
+                top.appendChild(f.enrolled ? badge('已绑 1 张有效卡', 'text-bg-success') : badge('未绑卡', 'text-bg-secondary'));
             } else {
                 top.appendChild(f.enrolled ? badge('已录入', 'text-bg-success') : badge('未录入', 'text-bg-secondary'));
             }
@@ -359,7 +359,7 @@
             card.appendChild(top);
             var noteText = f.note || '';
             if (f.key === 'face') noteText = '人脸模板请在上方特征列表/人脸管理或边缘端录入；此处决定是否把人脸纳入组合。';
-            if (f.key === 'nfc') noteText = 'NFC 仅作辅助因子：须与人脸/签名/声纹数字口令组成「全部通过 (all)」，不能单独放行或放入 any。绑定/解卡请切到「NFC 卡管理」页签。';
+            if (f.key === 'nfc') noteText = '一人一卡：绑定新卡成功会同步注销本人其余旧卡。NFC 仅作辅助因子：须与人脸/签名/声纹数字口令组成「全部通过 (all)」，不能单独放行或放入 any。绑定/解卡请切到「NFC 卡管理」页签。';
             if (f.key === 'voiceprint') noteText = '自由朗读声纹无随机口令内容校验，禁止用于任何认证策略与后台登录；声纹核验请使用「声纹·数字口令」。下方声纹模板仍可用于数字口令比对。';
             if (f.legacy_voice_only) noteText = '存在旧版声纹模板（区分度不足），请在本页重新录入新版声纹后再用于数字口令核验。';
             card.appendChild(el('div', 'small text-muted', noteText));
@@ -396,7 +396,7 @@
         var s = ensureSubject('解绑 NFC 卡');
         if (!s || !slot) return;
         post('/api/biometrics/nfc/cards/delete', {subject: s, device_id: slot}).then(function () {
-            setMsg($('mfaNfcMsg'), '已解绑「' + s + '」的卡片「' + (label || slot) + '」，其余卡片绑定保持不变。', 'ok');
+            setMsg($('mfaNfcMsg'), '已解绑（注销）「' + s + '」的卡片「' + (label || slot) + '」，该人员名下当前已无有效 NFC 卡。', 'ok');
             return loadSubject(s);
         }).catch(function (e) {
             setMsg($('mfaNfcMsg'), '解绑失败：' + errText(e), 'error');
@@ -503,7 +503,7 @@
             nfcSectorBindBusy = false;
             btn.disabled = false;
             var okMsg = (d && d.message ? d.message : '加密卡绑定完成') + '（' + ((d && d.masked_uid) || '') + '，扇区 ' + ((d && d.sector) || '-') + '）。';
-            setMsg($('mfaNfcMsg'), okMsg + ' 提示：该卡以后不能只刷 UID 通过，需用「加密卡感应核验」。', 'ok');
+            setMsg($('mfaNfcMsg'), okMsg + ' 当前为本人唯一有效卡（一人一卡）。提示：该卡以后不能只刷 UID 通过，需用「加密卡感应核验」。', 'ok');
             $('mfaNfcLabelInput').value = '';
             if (typeof activeSubject === 'function' ? activeSubject() === s : true) {
                 loadSubject(s);
@@ -1267,7 +1267,9 @@
                 state.nfcUid = '';
                 $('mfaNfcLabelInput').value = '';
                 var detail = d && d.detail ? d.detail : {};
-                setMsg($('mfaNfcMsg'), '已为「' + s + '」绑定卡片「' + (detail.label || '') + '」（' + (detail.masked_uid || '') + '）。', 'ok');
+                var repCnt = (d && d.replaced_count != null) ? Number(d.replaced_count) : Number(detail.replaced_count || 0);
+                var repTip = repCnt > 0 ? (' 已同步注销本人名下 ' + repCnt + ' 张旧卡（旧卡即刻失效，一人一卡）。') : '（当前本人唯一有效卡）。';
+                setMsg($('mfaNfcMsg'), '已为「' + s + '」绑定卡片「' + (detail.label || '') + '」（' + (detail.masked_uid || '') + '）。' + repTip, 'ok');
                 return loadSubject(s);
             }).catch(function (e) {
                 btn.disabled = false;
