@@ -270,6 +270,12 @@ class TerminalUiTests(unittest.TestCase):
         """多机位切换：下拉框列出探测结果，切到非当前机位不动设备，应用后落盘并发信号。"""
         from sideUI.terminal.camera import CameraOption
 
+        # 隔离宿主机正在运行的真机实时预览元数据（如在线树莓派 dd/live/active.json 标记 CSI），
+        # 否则真机活跃 CSI 会让 _active_camera_key 忽略测试模拟的 USB 机位。
+        meta_patcher = patch('sideUI.terminal.livefeed.META_PATH', Path(self._tmp.name) / 'no_live_meta.json')
+        meta_patcher.start()
+        self.addCleanup(meta_patcher.stop)
+
         window = self._window('stage', 'hidden')
         console = window.console
         # --preview 下没有真实采集线程，管理台也不该去抢设备
