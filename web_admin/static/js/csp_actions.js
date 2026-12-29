@@ -40,6 +40,7 @@
         'searchFace': function (el, ev) { searchFace(); },
         'testDeviceCamera': function (el, ev) { testDeviceCamera(el); },
         'testDeviceMic': function (el, ev) { testDeviceMic(el); },
+        'testDeviceSpeaker': function (el, ev) { testDeviceSpeaker(el); },
         'toggleCustomDate': function (el, ev) { toggleCustomDate(); },
         'updateFormFields': function (el, ev) { updateFormFields(); },
         'viewDetailsDevice': function (el, ev) { viewDetails(el.dataset.p0); },

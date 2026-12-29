@@ -133,19 +133,21 @@ class VoiceCapturePanel(QWidget):
         self._record_seconds = int(v)
         self.rec_btn.setText(f'麦克风现场录音（{v}秒）')
 
-    def refresh_mic_state(self) -> None:
-        mic = cached_mic_probe()
+    def refresh_mic_state(self, force: bool = False) -> None:
+        mic = cached_mic_probe(ttl=0.0 if force else 5.0)
         ok = bool(mic.get('ok'))
         self.rec_btn.setEnabled(bool(ok and not self._recording))
         if ok:
             self.rec_btn.setToolTip(f"麦克风可用：{mic.get('device', '')}（现场实采）")
+            if force and self.wav_bytes is None:
+                self._set_status(f"已检测到麦克风：{mic.get('device', '默认设备')}，可点击上方按钮现场录音。", 'ok')
         else:
             detail = str(mic.get('detail') or '未检测到麦克风采集设备')
             self.rec_btn.setToolTip(f'本机无可用麦克风（{detail}）。边缘端仅支持麦克风实采，不支持导入音频文件。')
             if self.wav_bytes is None:
                 self._set_status(
                     f'未检测到麦克风硬件（{detail}）。边缘端仅支持麦克风现场实采、不支持导入音频文件；'
-                    '请接好麦克风后重开窗口，或前往 Web 云端录入声纹。', 'warn')
+                    '请接好麦克风后点击「重新检测」，或前往 Web 云端录入声纹。', 'warn')
 
     def _set_status(self, text: str, tone: str = 'text') -> None:
         theme = THEME_MANAGER.current
@@ -495,7 +497,10 @@ class FeatureEnrollPanel(_BaseModalPanel):
         self.mod_combo = QComboBox()
         self.mod_combo.setMinimumHeight(34)
         self.mod_combo.addItem('手写签名（signature）', 'signature')
-        self.mod_combo.addItem('声纹（voiceprint，需麦克风实采）', 'voiceprint')
+        _mic0 = cached_mic_probe()
+        self.mod_combo.addItem(
+            '声纹（voiceprint，麦克风实采）' if _mic0.get('ok') else '声纹（voiceprint，未检测到麦克风）',
+            'voiceprint')
         self.mod_combo.addItem('NFC 门禁卡（nfc）', 'nfc')
         self._vendor_items: Dict[str, str] = {}
         try:
@@ -505,14 +510,25 @@ class FeatureEnrollPanel(_BaseModalPanel):
                 k = f['key']
                 if k in ('face', 'signature', 'voiceprint', 'voice_challenge', 'nfc'):
                     continue
-                if f.get('hardware_ok') or self.config.get_bool('Terminal', 'show_all_vendor_enroll', True):
+                # 厂商因子当前无传感器实时取像驱动：保留下拉用于导入文件联调，但明确标注非实时采集
+                if self.config.get_bool('Terminal', 'show_all_vendor_enroll', True):
                     self._vendor_items[k] = f.get('label') or k
-                    self.mod_combo.addItem(f"{f.get('label') or k}（导入图像文件）", k)
+                    self.mod_combo.addItem(f"{f.get('label') or k}（文件联调·非实时采集）", k)
         except Exception:
             pass
         self.mod_combo.currentIndexChanged.connect(self._switch_mod)
         row.addWidget(self.mod_combo, 1)
         body.addLayout(row)
+
+        hw_row = QHBoxLayout()
+        self.hw_status_label = QLabel('正在检测当前模态硬件…')
+        self.hw_status_label.setWordWrap(True)
+        self.hw_status_label.setStyleSheet('font-size:12px; color:#9aa6bd;')
+        hw_row.addWidget(self.hw_status_label, 1)
+        self.hw_recheck_btn = _button('重新检测硬件')
+        self.hw_recheck_btn.clicked.connect(lambda: self._refresh_mod_hw(force=True))
+        hw_row.addWidget(self.hw_recheck_btn, 0)
+        body.addLayout(hw_row)
 
         self.sig_box = SignatureCaptureWidget(self, multi_collect=True)
         body.addWidget(self.sig_box)
@@ -579,6 +595,7 @@ class FeatureEnrollPanel(_BaseModalPanel):
         body.addWidget(self.result_label)
 
         b_ok = _button('录入并原子保存', 'primary')
+        self.submit_btn = b_ok
         b_ok.clicked.connect(self._submit)
         b_close = _button('关闭')
         b_close.clicked.connect(self._close)
@@ -633,6 +650,46 @@ class FeatureEnrollPanel(_BaseModalPanel):
         self.voice_box.setVisible(mod == 'voiceprint')
         self.nfc_box.setVisible(mod == 'nfc')
         self.file_box.setVisible(mod not in ('signature', 'voiceprint', 'nfc'))
+        self._refresh_mod_hw(force=False)
+
+    def _refresh_mod_hw(self, force: bool = False) -> None:
+        """先看硬件是否支持：每次切换模态或点击「重新检测硬件」时更新硬件结论与提交可用性。"""
+        if not hasattr(self, 'hw_status_label'):
+            return
+        mod = str(self.mod_combo.currentData() or 'signature')
+        if force and mod == 'voiceprint':
+            # 显式重检不走硬件 TTL 缓存
+            from biometrics.hardware import clear_probe_cache
+            clear_probe_cache()
+        from biometrics.hardware import live_modality_status
+        st = live_modality_status(mod, self.config)
+        # 声纹麦克风状态在 mfa_widgets 模块级 cached_mic_probe 缓存中，也一并刷新
+        if mod == 'voiceprint':
+            mic = cached_mic_probe(ttl=0.0 if force else 5.0)
+            hw_ok = bool(mic.get('ok'))
+            detail = (f"已检测到麦克风：{mic.get('device', '默认设备')}，可现场麦克风实采（边缘端禁止导入音频文件）。"
+                      if hw_ok else
+                      f"未检测到本机麦克风（{mic.get('detail', '无录音设备')}）。边缘端声纹仅支持麦克风现场实采、禁止导入文件；"
+                      '请接好麦克风后点「重新检测硬件」，或到 Web 端录入。')
+            st = {'hardware_ok': hw_ok, 'live_enroll_supported': hw_ok, 'detail': detail}
+            v_idx = self.mod_combo.findData('voiceprint')
+            if v_idx >= 0:
+                new_txt = ('声纹（voiceprint，麦克风实采）' if hw_ok else '声纹（voiceprint，未检测到麦克风）')
+                if self.mod_combo.itemText(v_idx) != new_txt:
+                    self.mod_combo.blockSignals(True)
+                    self.mod_combo.setItemText(v_idx, new_txt)
+                    self.mod_combo.blockSignals(False)
+            if hasattr(self, 'voice_panel'):
+                self.voice_panel.refresh_mic_state(force=force)
+        ok = bool(st.get('live_enroll_supported'))
+        color = '#4cd137' if ok else ('#e6b450' if mod not in ('signature', 'voiceprint', 'nfc') else '#ff6b6b')
+        prefix = '硬件先检（支持现场实时录入）：' if ok else (
+            '硬件/链路先检（暂不支持硬件实时录入）：' if mod not in ('signature', 'voiceprint', 'nfc')
+            else '硬件先检（当前硬件不支持实时录入）：')
+        self.hw_status_label.setStyleSheet(f'font-size:12px; color:{color};')
+        self.hw_status_label.setText(prefix + str(st.get('detail') or ''))
+        if hasattr(self, 'submit_btn'):
+            self.submit_btn.setEnabled(ok if mod in ('signature', 'voiceprint') else True)
 
     def _pick_vendor_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, '选择特征图像', '', '图片 (*.png *.jpg *.jpeg *.bmp)')
@@ -902,21 +959,26 @@ class PolicyConfigPanel(_BaseModalPanel):
             note = f.get('note') or ''
             if f.get('legacy_voice_only') and not f.get('enrolled'):
                 note = '已存在旧版声纹模板（区分度不足），请重新录入新版声纹后再启用。'
-            if f['key'] == 'nfc' and f.get('hardware_detail'):
-                note = (note + '\n当前读卡环境：' + str(f.get('hardware_detail'))).strip()
+            if f['key'] in ('nfc', 'voice_challenge', 'voiceprint') and f.get('hardware_detail'):
+                label_txt = '当前读卡环境：' if f['key'] == 'nfc' else '现场硬件状态：'
+                note = (note + '\n' + label_txt + str(f.get('hardware_detail'))).strip()
             if note:
                 nl = QLabel(note)
                 nl.setWordWrap(True)
                 nl.setStyleSheet('color:#8f9bb3; font-size:11px; border:none;')
                 vb.addWidget(nl)
             self._factors_container.addWidget(card)
-            self._factor_rows.append({'key': f['key'], 'selectable': bool(f.get('selectable')), 'cb': cb})
+            self._factor_rows.append({
+                'key': f['key'], 'selectable': bool(f.get('selectable')), 'cb': cb,
+                'live_verify_supported': bool(f.get('live_verify_supported', True)),
+            })
         self._apply_enabled_states()
 
     def _apply_enabled_states(self) -> None:
         force = self.force_hw_check.isChecked()
         for r in self._factor_rows:
-            r['cb'].setEnabled(bool(r['selectable'] or force))
+            # force_hw_check 只跳过「硬件是否暂时接入」检查；代码未接实时采集控件的因子即便 force 也不放开（防锁死门禁）
+            r['cb'].setEnabled(bool((r['selectable'] or force) and r.get('live_verify_supported', True)))
 
     def _save(self) -> None:
         subject = self.subject_combo.currentText().strip()

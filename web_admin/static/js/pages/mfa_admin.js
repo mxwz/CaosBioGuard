@@ -212,7 +212,8 @@
         verifyChallengeId: '',
         calibBusy: false,
         nfcUid: '',
-        verifyNfcUid: ''
+        verifyNfcUid: '',
+        edgeHardware: {}
     };
 
     function activeSubject() {
@@ -237,12 +238,64 @@
         return b;
     }
 
+    function edgeHwBadgeFor(key) {
+        var eh = state.edgeHardware || {};
+        var es = eh.edge_selectable || {};
+        if (key === 'fingerprint' || key === 'palmprint' || key === 'vein' ||
+            key === 'iris' || key === 'retina' || key === 'gait') {
+            return { text: '边缘现场：未接实时采集控件', cls: 'text-bg-secondary', ok: false, hardNo: true };
+        }
+        if (key === 'voice_challenge' || key === 'voiceprint') {
+            return eh.microphone
+                ? { text: '边缘麦克风：已就绪', cls: 'text-bg-success', ok: true }
+                : { text: '边缘未检测到麦克风', cls: 'text-bg-warning', ok: false, hardNo: true };
+        }
+        if (key === 'face') {
+            return eh.camera
+                ? { text: '边缘摄像头：已就绪', cls: 'text-bg-success', ok: true }
+                : { text: '边缘摄像头：未检测到', cls: 'text-bg-secondary', ok: false };
+        }
+        if (key === 'signature') {
+            return { text: '边缘现场书写：可用', cls: 'text-bg-success', ok: true };
+        }
+        if (key === 'nfc') {
+            return eh.nfc_auto_reader
+                ? { text: '边缘自动读卡器：已就绪', cls: 'text-bg-success', ok: true }
+                : { text: '未接自动读卡器（可键盘刷卡）', cls: 'text-bg-warning', ok: true };
+        }
+        return es[key] === false
+            ? { text: '边缘当前不可用', cls: 'text-bg-warning', ok: false }
+            : { text: '边缘可用', cls: 'text-bg-success', ok: true };
+    }
+
     function renderCatalog() {
         var box = $('mfaFactorList');
         box.textContent = '';
         if (!state.catalog.length) {
             box.appendChild(el('div', 'col-12 text-muted small', '未获取到因子列表。'));
             return;
+        }
+        var banner = $('mfaEdgeHwBanner');
+        if (banner) {
+            var eh0 = state.edgeHardware || {};
+            banner.textContent = '';
+            if (eh0 && typeof eh0.microphone !== 'undefined') {
+                var model = eh0.platform_model ? (' · ' + eh0.platform_model) : '';
+                var host = eh0.hostname ? ('主机 ' + eh0.hostname) : '本机服务器';
+                banner.appendChild(el('div', 'small fw-semibold mb-1',
+                    '边缘端（' + host + model + '）现场实采硬件状态——策略保存后作用于这台机器的现场门禁核验：'));
+                var row = el('div', 'd-flex flex-wrap gap-2');
+                row.appendChild(badge('摄像头 ' + (eh0.camera ? '在' : '未检测到'), eh0.camera ? 'text-bg-success' : 'text-bg-secondary'));
+                row.appendChild(badge('麦克风 ' + (eh0.microphone ? '已接' : '未接'), eh0.microphone ? 'text-bg-success' : 'text-bg-warning'));
+                row.appendChild(badge('扬声器/音频输出 ' + (eh0.speaker ? '有接口' : '未检测到'), eh0.speaker ? 'text-bg-info' : 'text-bg-secondary'));
+                row.appendChild(badge('触摸屏 ' + (eh0.touch_panel ? '有' : '无（可用鼠标/触控板签字）'), eh0.touch_panel ? 'text-bg-info' : 'text-bg-secondary'));
+                row.appendChild(badge('NFC 自动读卡器 ' + (eh0.nfc_auto_reader ? '已接' : '未接'), eh0.nfc_auto_reader ? 'text-bg-info' : 'text-bg-secondary'));
+                banner.appendChild(row);
+                if (!eh0.microphone) {
+                    banner.appendChild(el('div', 'small mt-1',
+                        '提示：当前边缘终端还没接麦克风。下方声纹因子可先勾选预配，但保存前会再次提醒确认；若要立即现场用声纹开门，请先在树莓派接好麦克风。'));
+                }
+            }
         }
         state.policy = state.policy || null;
         var enabledFactors = state.policy && state.policy.enabled ? (state.policy.factors || []) : [];
@@ -269,13 +322,18 @@
             } else {
                 top.appendChild(f.enrolled ? badge('已录入', 'text-bg-success') : badge('未录入', 'text-bg-secondary'));
             }
-            if (!f.selectable) top.appendChild(badge('当前端不可选', 'text-bg-warning'));
+            if (!f.selectable) top.appendChild(badge('当前不可勾选（见下方说明）', 'text-bg-secondary'));
+            var hwb = edgeHwBadgeFor(f.key);
+            top.appendChild(badge(hwb.text, hwb.cls));
             card.appendChild(top);
             var noteText = f.note || '';
             if (f.key === 'face') noteText = '人脸模板请在上方特征列表/人脸管理或边缘端录入；此处决定是否把人脸纳入组合。';
             if (f.key === 'nfc') noteText = '绑定/解卡请切到下方「NFC 卡管理」页签。' + (f.hardware_detail ? ' 读卡环境：' + f.hardware_detail : '');
             if (f.legacy_voice_only) noteText = '存在旧版声纹模板（区分度不足），请在本页重新录入新版声纹后再勾选。';
             card.appendChild(el('div', 'small text-muted', noteText));
+            if (f.hardware_detail) {
+                card.appendChild(el('div', 'small text-muted mt-1', '检测详情：' + f.hardware_detail));
+            }
             col.appendChild(card);
             box.appendChild(col);
         });
@@ -445,6 +503,7 @@
             .then(function (d) {
                 state.catalog = d.factors || [];
                 state.policy = d.policy || null;
+                state.edgeHardware = d.edge_hardware || {};
                 refreshVoiceSettingsFields(d.voice_settings);
                 renderCatalog();
                 updatePolicyStatus(d);
@@ -493,13 +552,13 @@
     /* ---------- 签名录入 ---------- */
     function ensureSigPad() {
         if (state.sigPad || !window.CaosSignaturePad) return;
-        state.sigPad = new window.CaosSignaturePad($('mfaSigPadBox'), { allowed_channel: 'mouse', channel_selector: true });
+        state.sigPad = new window.CaosSignaturePad($('mfaSigPadBox'), { allowed_channel: 'auto', channel_selector: true });
         if (state.sigPad && state.sigPad._resize) state.sigPad._resize();
     }
 
     function ensureVerifySigPad() {
         if (state.verifySigPad || !window.CaosSignaturePad) return;
-        state.verifySigPad = new window.CaosSignaturePad($('mfaVerifySigBox'), { allowed_channel: 'mouse', channel_selector: true });
+        state.verifySigPad = new window.CaosSignaturePad($('mfaVerifySigBox'), { allowed_channel: 'auto', channel_selector: true });
         if (state.verifySigPad && state.verifySigPad._resize) state.verifySigPad._resize();
     }
 
@@ -680,6 +739,7 @@
 
         loadPeople(false);
         get('/api/biometrics/factors?context=web').then(function (d) {
+            state.edgeHardware = d.edge_hardware || {};
             refreshVoiceSettingsFields(d.voice_settings);
             refreshPromptDigits();
         }).catch(function () { refreshPromptDigits(); });
@@ -726,6 +786,20 @@
                 return;
             }
             var ruleEl = document.querySelector('input[name="mfaRule"]:checked');
+            // 门禁策略作用于边缘现场：所选因子若边缘本机缺实采硬件，明确列出并二次确认，防误配锁门
+            var eh = state.edgeHardware || {};
+            var es = eh.edge_selectable || {};
+            var labelsMap = {face: '人脸', signature: '手写签名', voice_challenge: '声纹·数字口令', voiceprint: '声纹·自由朗读', nfc: 'NFC 门禁卡'};
+            var lacking = factors.filter(function (k) { return es[k] === false && k !== 'face'; });
+            if (lacking.length) {
+                var names = lacking.map(function (k) { return labelsMap[k] || k; }).join('、');
+                var ruleTxt = (ruleEl ? ruleEl.value : 'all') === 'all' ? '「全部通过」规则下人员将因此无法开门' : '该项在现场无法采集，只能靠其余因子通过';
+                if (!window.confirm('边缘端（树莓派本机）当前缺少以下因子的现场实采硬件：\n  ' + names +
+                    '\n\n' + ruleTxt + '。\n如果你是想提前预配策略（例如麦克风即将到货），可点「确定」继续保存；' +
+                    '否则建议先取消勾选。\n\n确定继续保存吗？')) {
+                    return;
+                }
+            }
             var body = {
                 subject: s,
                 factors: factors,

@@ -1878,4 +1878,43 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         return Response(blob, mimetype='audio/wav',
                         headers={'Content-Disposition': 'inline; filename=mic_test.wav'})
 
+    @bp.get('/api/hardware/edge-capabilities')
+    def api_edge_hardware_capabilities():
+        """边缘端（本机服务器）硬件与模态实时录入/核验支持矩阵。
+
+        非侵入式探测：只枚举视频节点、声卡、输入设备与读卡器，不打开摄像头取流，
+        因此不会干扰正在运行的人脸识别画面。``?refresh=1`` 清空探测缓存重新扫描。
+        """
+        guard = _login_required()
+        if guard:
+            return guard
+        try:
+            from biometrics.hardware import clear_probe_cache, edge_hardware_capability_bundle
+            if str(request.args.get('refresh') or '').lower() in ('1', 'true', 'yes'):
+                clear_probe_cache()
+            bundle = edge_hardware_capability_bundle(config_manager, registry)
+            bundle['camera_live_streaming'] = _live_snapshot() is not None
+            bundle['browser_subject_hint'] = (
+                '本接口探测的是运行本 Web 后台的服务器/边缘终端（如树莓派）硬件；'
+                '浏览器摄像头与麦克风属于访问网页的电脑/手机，需另行由浏览器 API 探测'
+            )
+            return jsonify({'ok': True, 'data': bundle})
+        except Exception as exc:
+            return jsonify({'ok': False, 'message': f'读取边缘端硬件状态失败：{exc}'}), 500
+
+    @bp.post('/api/hardware/test/speaker')
+    def api_test_speaker():
+        """在服务器/边缘端本机扬声器播放测试音（不是浏览器播放）。"""
+        guard = _login_required()
+        if guard:
+            return guard
+        try:
+            from biometrics.hardware import play_test_tone
+            res = play_test_tone()
+            return jsonify({'ok': bool(res.get('ok')), 'data': res,
+                            'message': res.get('detail', '')})
+        except Exception as exc:
+            return jsonify({'ok': False, 'data': {'ok': False, 'detail': f'扬声器测试异常：{exc}'},
+                            'message': f'扬声器测试异常：{exc}'})
+
     return bp

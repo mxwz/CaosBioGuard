@@ -29,6 +29,13 @@ from .types import BioSample
 from . import voice_challenge
 from . import nfc as nfc_mod
 from . import nfc_reader
+from .hardware import (
+    EDGE_LIVE_VERIFY_MODALITIES,
+    UNWIRED_VENDOR_MODALITIES,
+    probe_camera_nodes,
+    probe_fingerprint,
+    probe_ir_camera,
+)
 
 # 因子定义：voice_challenge 与 voiceprint 共用 voiceprint 模板，但前者强制随机数字口令文本挑战
 FACTOR_DEFS: List[Dict[str, Any]] = [
@@ -211,7 +218,8 @@ class PolicyStore:
         return rec
 
     def validate(self, factors: Sequence[str], rule: str,
-                 check_enrolled_for: Optional[str] = None) -> List[str]:
+                 check_enrolled_for: Optional[str] = None,
+                 enforce_live_drivers: bool = True) -> List[str]:
         errors: List[str] = []
         if rule not in ('all', 'any'):
             errors.append('规则 rule 只能是 all（全部通过）或 any（任一通过）')
@@ -224,6 +232,14 @@ class PolicyStore:
                 clean.append(f)
         if not clean:
             errors.append('至少选择一个认证因子（如仅人脸可删除策略恢复默认）')
+        if enforce_live_drivers:
+            unwired = [f for f in clean if FACTOR_MAP[f]['modality'] in UNWIRED_VENDOR_MODALITIES]
+            if unwired:
+                names = '、'.join(f'{FACTOR_MAP[f]["label"]}({f})' for f in unwired)
+                errors.append(
+                    f'{names} 尚未接入边缘端实时核验采集驱动与现场核验控件，启用后现场无法完成该因子核验'
+                    '（「全部通过」规则会锁死门禁）；当前仅支持导入采集器文件做模板联调，暂不开放为门禁策略因子'
+                )
         if 'voice_challenge' in clean and 'voiceprint' in clean:
             errors.append('「声纹·数字口令挑战」与「声纹·自由朗读」共用声纹特征，不能同时勾选，请二选一')
         if check_enrolled_for:
@@ -235,7 +251,8 @@ class PolicyStore:
 
     def save(self, subject: str, factors: Sequence[str], rule: str = 'all',
              enabled: bool = True, updated_by: str = 'admin',
-             enforce_enrolled: bool = True) -> Dict[str, Any]:
+             enforce_enrolled: bool = True,
+             enforce_live_drivers: bool = True) -> Dict[str, Any]:
         subject = str(subject or '').strip()
         if not subject:
             raise ValueError('subject 不能为空')
@@ -244,7 +261,8 @@ class PolicyStore:
             if str(f) in FACTOR_MAP and str(f) not in clean:
                 clean.append(str(f))
         errors = self.validate(clean, rule,
-                               check_enrolled_for=(subject if (enabled and enforce_enrolled) else None))
+                               check_enrolled_for=(subject if (enabled and enforce_enrolled) else None),
+                               enforce_live_drivers=bool(enforce_live_drivers and enabled))
         if errors:
             raise ValueError('；'.join(errors))
         now = time.time()
@@ -301,17 +319,19 @@ def factor_catalog(store: Any, subject: Optional[str] = None, *,
         k = fdef['key']
         hw_ok, hw_reason, selectable, note = True, '', True, ''
         enrollable_local = True
+        hw_present_flag, engine_ok_flag, live_ver_supported = True, True, True
         if k == 'face':
             c_ok = True if camera_ok is None else bool(camera_ok)
             if context == 'edge' and not c_ok:
                 hw_ok, selectable = False, False
+                hw_present_flag = False
                 hw_reason, note = '摄像头当前不可用', '摄像头恢复后可核验'
             enrollable_local = (context != 'web')
             if context == 'web':
                 note = '人脸模板通过「人脸管理」或边缘端录入，此处仅配置是否作为因子'
         elif k == 'signature':
-            hw_reason = '鼠标 / 触摸板 / 触屏可直接书写'
-            note = '无需触控屏，鼠标即可录入与核验'
+            hw_reason = '鼠标 / 触控板 / 触摸屏 / 手写笔任一可直接书写'
+            note = '无需专用触控屏，鼠标或触控板即可录入与核验'
         elif k == 'nfc':
             hw_ok, selectable, enrollable_local = True, True, True
             hw_reason = str(nfc_hw.get('summary') or '')
@@ -321,6 +341,7 @@ def factor_catalog(store: Any, subject: Optional[str] = None, *,
             if context == 'edge':
                 if not mic.get('ok'):
                     hw_ok, selectable = False, False
+                    hw_present_flag = False
                     hw_reason = str(mic.get('detail') or '未检测到可用麦克风')
                     note = ('现场核验需本机麦克风硬件实采（边缘端不支持导入音频文件）；'
                             '请在配备麦克风的边缘终端录入，或在 Web 云端录入声纹（Web 支持导入 WAV）')
@@ -334,29 +355,43 @@ def factor_catalog(store: Any, subject: Optional[str] = None, *,
                     '服务器本机有麦' if mic.get('ok') else '服务器本机未接麦（不影响浏览器录音）')
                 note = 'Web 端支持浏览器录音或导入 WAV 文件；现场核验终端若要用此因子，该终端需接麦克风实采'
         elif k in _EDGE_VENDOR_KEYS:
-            vendor_ok, vendor_reason = False, '未接入对应采集模组'
+            # 三层分开：算法引擎(cv2)可用 ≠ 采集硬件在场 ≠ 现场核验有实时采集控件。
+            # 旧代码把 cv2 可用当「模组可用」，导致无指纹传感器也允许勾指纹进门禁策略，现场无法提交而锁死。
+            vendor_ok, vendor_reason = True, ''
             if registry is not None:
                 try:
                     vendor_ok, vendor_reason = registry.resolve(factor_modality(k)).check_available()
                 except Exception as exc:
                     vendor_ok, vendor_reason = False, str(exc)
-            if context == 'edge':
-                if not vendor_ok:
-                    hw_ok, selectable = False, False
-                    hw_reason = vendor_reason or '未接入采集模组'
-                    note = '外接模组接入并可用后可勾选'
+            try:
+                if k == 'fingerprint':
+                    hp = probe_fingerprint(config_manager)
+                elif k == 'gait':
+                    hp = probe_camera_nodes()
                 else:
-                    hw_reason = vendor_reason or '模组可用'
-            else:
-                hw_ok = bool(vendor_ok)
-                hw_reason = (vendor_reason or '') + ('（引擎可用）' if vendor_ok else '（引擎不可用）')
-                note = '作为门禁现场因子前请确认终端已接入对应模组'
+                    hp = probe_ir_camera()
+            except Exception as exc:  # noqa: BLE001
+                hp = {'ok': False, 'detail': f'硬件探测异常：{exc}'}
+            hw_present_flag = bool(hp.get('ok'))
+            engine_ok_flag = bool(vendor_ok)
+            live_ver_supported = False
+            hw_ok = False
+            selectable = False
+            hw_reason = (f"算法引擎{'可用' if vendor_ok else '未就绪'}；采集硬件：{hp.get('detail') or vendor_reason}；"
+                         '实时核验控件：未接入')
+            note = (
+                f'尚未接入{fdef["label"]}的现场实时采集驱动与核验控件：当前仅支持导入采集器导出文件做模板联调。'
+                '为避免配入门禁策略后现场无法完成核验（尤其「全部通过」锁死门禁），暂不开放勾选。'
+            )
         item = dict(fdef)
         nfc_cards = nfc_mod.list_nfc_cards(store, subject) if (subject and k == 'nfc') else []
         item.update({
             'enrolled': enrolled_cache[k]['enrolled'],
             'legacy_voice_only': legacy_voice if fdef['modality'] == 'voiceprint' else False,
             'hardware_ok': bool(hw_ok),
+            'hardware_present': bool(hw_present_flag),
+            'engine_ok': bool(engine_ok_flag),
+            'live_verify_supported': bool(live_ver_supported),
             'hardware_detail': hw_reason,
             'selectable': bool(selectable),
             'enrollable_here': bool(enrollable_local),

@@ -1374,7 +1374,7 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
     modalEl.addEventListener('shown.bs.modal', function () {
         if (!stylePad && window.CaosSignaturePad) {
             stylePad = new window.CaosSignaturePad(document.getElementById('fsStylePadHost'), {
-                allowed_channel: 'mouse', channel_selector: true, toolbar: true
+                allowed_channel: 'auto', channel_selector: true, toolbar: true
             });
             window.fsStylePad = stylePad;
         } else if (stylePad) {
@@ -1395,4 +1395,182 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
         if (stylePad) stylePad.clear();
         document.getElementById('fsStyleResult').innerHTML = '<div class="text-muted small">已切换主体，请试签后重新点击「开始风格校对」。</div>';
     });
+})();
+
+/* -------------------------------------------------------------------------
+ * 边缘端（本机服务器）硬件支持与实时录入能力面板
+ * ------------------------------------------------------------------------- */
+(function () {
+    const cardsEl = document.getElementById('edgeHwCards');
+    const tbodyEl = document.getElementById('edgeCapTbody');
+    const refreshBtn = document.getElementById('edgeHwRefreshBtn');
+    const spkBtn = document.getElementById('edgeSpkTestBtn');
+    const spkResult = document.getElementById('edgeSpkResult');
+    if (!cardsEl || !tbodyEl) return;
+
+    function esc(s) {
+        return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[c]));
+    }
+
+    function pill(ok, okText, noText, warnWhenFalse) {
+        const cls = ok ? 'text-bg-success' : (warnWhenFalse ? 'text-bg-warning' : 'text-bg-secondary');
+        return `<span class="badge ${cls}">${esc(ok ? okText : noText)}</span>`;
+    }
+
+    function hwMiniCard(colClass, title, badgeHtml, linesHtml) {
+        return `<div class="${colClass}"><div class="border rounded p-2 h-100">
+            <div class="d-flex justify-content-between align-items-center gap-1 mb-1 flex-wrap">
+                <span class="small fw-semibold">${esc(title)}</span>${badgeHtml}
+            </div>${linesHtml}
+        </div></div>`;
+    }
+
+    async function loadEdgeHardware(refresh) {
+        if (refreshBtn) {
+            refreshBtn.disabled = true;
+            refreshBtn.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i>检测中…';
+        }
+        try {
+            const resp = await fetch('/api/hardware/edge-capabilities' + (refresh ? '?refresh=1' : ''), {
+                headers: {'Accept': 'application/json'}
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data.ok || !data.data) {
+                throw new Error(data.message || data.error || ('HTTP ' + resp.status));
+            }
+            const d = data.data;
+            const hostLine = document.getElementById('edgeHwHostLine');
+            if (hostLine && d.host_info) {
+                const hi = d.host_info;
+                hostLine.textContent = '被探测主机：' + (hi.hostname || '本机') +
+                    (hi.model ? ' · ' + hi.model : '') +
+                    (hi.is_raspberry_pi ? '（树莓派边缘终端）' : '（' + (hi.system || '服务器') + '）');
+            }
+            const hw = d.hardware || {};
+            const pi = d.pointer_inputs || {};
+
+            const cam = hw.camera || {};
+            const mic = hw.microphone || {};
+            const spk = hw.speaker || {};
+            const touch = hw.touch_panel || {};
+            const nfc = hw.nfc || {};
+            const nfcModes = nfc.modes || {};
+
+            let html = '';
+            html += hwMiniCard('col-6 col-md-4 col-xl-2', '摄像头',
+                pill(!!cam.ok, '硬件在', '未检测到', false),
+                `<div class="small text-muted">${esc((cam.devices || []).slice(0, 2).join('、') || cam.detail || '')}</div>` +
+                (d.camera_live_streaming ? '<div class="mt-1"><span class="badge text-bg-info">主程序实时取景中</span></div>' : ''));
+
+            html += hwMiniCard('col-6 col-md-4 col-xl-2', '麦克风',
+                pill(!!mic.ok, '已连接', '未连接麦克风', true),
+                `<div class="small text-muted">${esc(mic.ok ? (mic.device || '') : '边缘端声纹实采需先接麦克风；Web 浏览器录音不受影响')}</div>`);
+
+            html += hwMiniCard('col-6 col-md-4 col-xl-2', '扬声器 / 音频输出',
+                spk.ok ? '<span class="badge text-bg-info">输出接口在</span>' : '<span class="badge text-bg-secondary">无输出接口</span>',
+                `<div class="small text-muted">${esc(spk.ok ? '接口/声卡已识别；外接喇叭是否已接并出声，请点上方「测试本机扬声器」' : '未检测到声卡或 HDMI 音频输出')}</div>`);
+
+            html += hwMiniCard('col-6 col-md-4 col-xl-2', '触摸屏',
+                pill(!!touch.ok, '有触摸屏', '无触摸屏', false),
+                `<div class="small text-muted">${esc(touch.ok ? (touch.devices || []).slice(0, 1).join('') : '无触摸屏不影响签名，鼠标/触控板即可签字')}</div>`);
+
+            const chNames = {mouse: '鼠标', touchpad: '触控板', touch: '触屏', pen: '手写笔'};
+            const chBadges = ['mouse', 'touchpad', 'touch', 'pen'].map(k => {
+                const ok = !!(pi[k] && pi[k].ok);
+                return `<span class="badge ${ok ? 'text-bg-success' : 'text-bg-secondary'} me-1 mb-1">${chNames[k]}${ok ? '✓' : '—'}</span>`;
+            }).join('');
+            html += hwMiniCard('col-6 col-md-4 col-xl-2', '签名输入通道',
+                pi.mouse && pi.mouse.ok ? '<span class="badge text-bg-success">可签字</span>' : '<span class="badge text-bg-warning">无鼠标</span>',
+                `<div>${chBadges}</div><div class="small text-muted">四通道独立建模，有什么输入方式就分开录</div>`);
+
+            const nfcBadges =
+                `<span class="badge ${nfcModes.pcsc && nfcModes.pcsc.ok ? 'text-bg-success' : 'text-bg-secondary'} me-1 mb-1">PC/SC</span>` +
+                `<span class="badge ${nfcModes.uart_pn532 && nfcModes.uart_pn532.ok ? 'text-bg-success' : 'text-bg-secondary'} me-1 mb-1">PN532串口</span>` +
+                `<span class="badge text-bg-info me-1 mb-1">键盘HID支持</span>`;
+            html += hwMiniCard('col-6 col-md-4 col-xl-2', 'NFC 读卡器',
+                pill(!!nfc.ok, '自动读卡在', '未接自动读卡器', false),
+                `<div>${nfcBadges}</div><div class="small text-muted">无自动读卡器时可用免驱键盘读卡器刷卡</div>`);
+
+            cardsEl.innerHTML = html;
+
+            let rows = '';
+            (d.capabilities || []).forEach(c => {
+                const en = c.edge_live_enroll || {};
+                const ver = c.edge_live_verify || {};
+                const wb = c.web_browser_enroll || {};
+                const modBadge = c.is_biometric ? '' : ' <span class="badge text-bg-light text-muted border">非生物特征</span>';
+
+                const hwBadge = c.modality === 'signature'
+                    ? '<span class="badge text-bg-success">可书写</span>'
+                    : (c.hardware_ok
+                        ? '<span class="badge text-bg-success">已具备</span>'
+                        : `<span class="badge ${c.modality === 'voiceprint' ? 'text-bg-warning' : 'text-bg-secondary'}">未检测到</span>`);
+
+                const enBadge = en.supported
+                    ? '<span class="badge text-bg-success">支持实时录入</span>'
+                    : (c.modality === 'voiceprint'
+                        ? '<span class="badge text-bg-warning">当前缺麦不可实采</span>'
+                        : (c.modality === 'nfc' ? '<span class="badge text-bg-info">可绑定/刷卡</span>'
+                           : '<span class="badge text-bg-secondary">仅文件联调</span>'));
+
+                const verBadge = ver.supported
+                    ? '<span class="badge text-bg-success">支持现场核验</span>'
+                    : `<span class="badge ${c.modality === 'voiceprint' ? 'text-bg-warning' : 'text-bg-secondary'}">不可现场核验</span>`;
+
+                let wbBadge, wbBody;
+                if (wb.supported) {
+                    wbBadge = '<span class="badge text-bg-info">浏览器实时采集</span>';
+                    wbBody = `<div class="small text-muted">${esc(wb.reason || '')}</div>`;
+                } else {
+                    wbBadge = c.modality === 'nfc'
+                        ? '<span class="badge text-bg-secondary">手填卡号/边缘刷</span>'
+                        : '<span class="badge text-bg-secondary">仅导入文件</span>';
+                    wbBody = `<div class="small text-muted">${esc(wb.reason || '')}</div>`;
+                }
+
+                rows += `<tr>
+                    <td class="fw-semibold">${esc(c.label)}${modBadge}</td>
+                    <td title="${esc(c.engine_detail || '')}">${pill(!!c.engine_ok, '就绪', '未就绪', false)}</td>
+                    <td>${hwBadge}<div class="small text-muted">${esc(c.hardware_detail || '')}</div></td>
+                    <td>${enBadge}<div class="small text-muted">${esc(en.reason || '')}</div></td>
+                    <td>${verBadge}<div class="small text-muted">${esc(ver.reason || '')}</div></td>
+                    <td>${wbBadge}${wbBody}</td>
+                </tr>`;
+            });
+            tbodyEl.innerHTML = rows || '<tr><td colspan="6" class="text-muted small">无数据</td></tr>';
+        } catch (e) {
+            cardsEl.innerHTML = `<div class="col-12"><div class="alert alert-warning mb-0 small">边缘端硬件读取失败：${esc(e.message)}</div></div>`;
+        } finally {
+            if (refreshBtn) {
+                refreshBtn.disabled = false;
+                refreshBtn.innerHTML = '<i class="fas fa-rotate me-1"></i>重新检测硬件';
+            }
+        }
+    }
+
+    if (refreshBtn) refreshBtn.addEventListener('click', () => loadEdgeHardware(true));
+    if (spkBtn) {
+        spkBtn.addEventListener('click', async () => {
+            spkBtn.disabled = true;
+            if (spkResult) spkResult.innerHTML = '<span class="text-muted">正在通过树莓派/服务器本机扬声器播放双音测试音（约 1 秒）…</span>';
+            try {
+                const resp = await fetch('/api/hardware/test/speaker', {
+                    method: 'POST', headers: {'Content-Type': 'application/json', 'Accept': 'application/json'}, body: '{}'
+                });
+                const data = await resp.json().catch(() => ({}));
+                const r = (data && data.data) || {};
+                if (spkResult) {
+                    spkResult.innerHTML = `<div class="alert ${r.ok ? 'alert-success' : 'alert-warning'} py-1 px-2 mb-0">${esc(r.detail || data.message || (r.ok ? '播放完成' : '播放失败'))}</div>`;
+                }
+            } catch (e) {
+                if (spkResult) spkResult.innerHTML = `<div class="alert alert-warning py-1 px-2 mb-0">测试请求失败：${esc(e.message)}</div>`;
+            } finally {
+                spkBtn.disabled = false;
+            }
+        });
+    }
+
+    loadEdgeHardware(false);
 })();

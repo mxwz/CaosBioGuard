@@ -31,6 +31,31 @@
         return s ? '' : 'mouse';
     }
 
+    // 手机/平板等以触屏为主指针的设备（coarse pointer 且无 hover 能力）；触屏笔记本主指针仍是鼠标（hover:hover），不在此列。
+    function isCoarseTouchDevice() {
+        try {
+            if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+            var ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+            var uaMobile = /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(ua);
+            var hasTouch = typeof navigator !== 'undefined' && (navigator.maxTouchPoints || 0) > 0;
+            var coarse = window.matchMedia('(pointer: coarse)').matches;
+            var noHover = window.matchMedia('(hover: none)').matches;
+            return !!((hasTouch && coarse && noHover) || (uaMobile && (hasTouch || coarse)));
+        } catch (e) {
+            return false;
+        }
+    }
+
+    // 'auto' 默认通道：手机/平板触屏默认 touch（手指直接画，不被鼠标通道拦截），桌面/笔记本默认 mouse。
+    function defaultChannelForDevice() {
+        return isCoarseTouchDevice() ? 'touch' : 'mouse';
+    }
+
+    function resolveChannelOption(raw) {
+        if (raw === 'auto') return defaultChannelForDevice();
+        return (raw && CHANNEL_LABELS[raw]) ? raw : null;
+    }
+
     // 通道对应的浏览器物理指针类型：触控板硬件在 Pointer Events 中上报为 mouse，
     // 所以触控板通道放行物理 mouse 指针但归档到 touchpad 通道；鼠标通道同样接收物理 mouse。
     function physicalTypesForChannel(ch) {
@@ -110,7 +135,7 @@
     /* ====================================================================
      * CaosSignaturePad —— 单层米字签名板
      * options:
-     *   allowed_channel: 'mouse' | 'touchpad' | 'touch' | 'pen' | null
+     *   allowed_channel: 'auto'（默认按设备：手机/平板触屏=touch，桌面=mouse）| 'mouse' | 'touchpad' | 'touch' | 'pen' | null
      *   channel_selector: 是否在签名框上方渲染 鼠标/触控板/触摸屏/触控笔 切换按钮（默认 false）
      *   toolbar: 是否渲染撤销/清除/辅助线工具条（默认 true）
      *   on_event(type, detail): 'change' | 'reject' | 'channel'
@@ -119,10 +144,9 @@
         if (!container) throw new Error('CaosSignaturePad 需要容器元素');
         this.container = typeof container === 'string' ? document.querySelector(container) : container;
         this.options = options || {};
-        var initCh = this.options.allowed_channel;
-        this.allowed_channel = (initCh && CHANNEL_LABELS[initCh]) ? initCh : null;
+        this.allowed_channel = resolveChannelOption(this.options.allowed_channel);
         this.channel_selector = !!this.options.channel_selector;
-        if (this.channel_selector && !this.allowed_channel) this.allowed_channel = 'mouse';
+        if (this.channel_selector && !this.allowed_channel) this.allowed_channel = defaultChannelForDevice();
         this.guide_visible = true;
         this.strokes = [];           // 每点 {x, y, t, stroke, pressure?, r?}
         this.stroke_ids = [];        // 与 strokes 对齐的原始连续笔序号
@@ -597,7 +621,7 @@
     };
 
     CaosSignaturePad.prototype.set_allowed_channel = function (channel) {
-        var ch = channel && CHANNEL_LABELS[channel] ? channel : null;
+        var ch = resolveChannelOption(channel);
         this.allowed_channel = ch;
         this.lock_channel = ch || null;
         this.lock_pointer_type = null;
@@ -747,10 +771,11 @@
         this.calibrate_url = this.options.calibrate_url || '/api/biometrics/signature/calibrate';
         this.policy = this.options.default_policy || 'smart';
         var hasTouch = (typeof navigator !== 'undefined' && (navigator.maxTouchPoints || 0) > 0);
+        var coarseTouch = isCoarseTouchDevice();
         this.channels = {
-            mouse: { enabled: true, samples: [], summary: null, pending: false },
+            mouse: { enabled: !coarseTouch, samples: [], summary: null, pending: false },
             touchpad: { enabled: false, samples: [], summary: null, pending: false },
-            touch: { enabled: hasTouch, samples: [], summary: null, pending: false },
+            touch: { enabled: coarseTouch || hasTouch, samples: [], summary: null, pending: false },
             pen: { enabled: false, samples: [], summary: null, pending: false }
         };
         if (Array.isArray(this.options.initial_channels) && this.options.initial_channels.length) {
@@ -889,7 +914,9 @@
         this.bannerEl = el('div', 'caos-wiz-banner is-info');
         this.bannerEl.setAttribute('role', 'status');
         this.bannerEl.setAttribute('aria-live', 'polite');
-        this.bannerEl.textContent = '先用鼠标签下第 1 次；如需用触控板登录请勾选「触控板」分开采集。系统会告诉你能否提前完成。';
+        this.bannerEl.textContent = isCoarseTouchDevice()
+            ? '当前为触屏设备，默认使用「触摸屏」通道，请直接用一根手指书写；如需用鼠标/触控板请勾选上方对应项分开采集。'
+            : '先用鼠标签下第 1 次；如需用触控板登录请勾选「触控板」分开采集。系统会告诉你能否提前完成。';
         root.appendChild(this.bannerEl);
 
         this.samplesEl = el('div', 'caos-wiz-samples');
@@ -1352,4 +1379,9 @@
 
     window.CaosSignaturePad = CaosSignaturePad;
     window.CaosSignatureWizard = CaosSignatureWizard;
+    window.CaosSignatureDefaultChannel = {
+        isCoarse: isCoarseTouchDevice,
+        channel: defaultChannelForDevice,
+        resolve: resolveChannelOption,
+    };
     window.CaosSignatureChannels = CHANNEL_SHORT;})();

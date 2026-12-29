@@ -149,6 +149,51 @@
     </div>
 </div>
 
+<div class="card mb-3" id="edgeHardwareCard">
+    <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <span><i class="fas fa-microchip me-2"></i>边缘端硬件支持与实时录入能力（本机服务器）</span>
+        <div class="d-flex align-items-center flex-wrap gap-2">
+            <button type="button" class="btn btn-outline-info btn-sm" id="edgeSpkTestBtn">
+                <i class="fas fa-volume-high me-1"></i>测试本机扬声器
+            </button>
+            <button type="button" class="btn btn-outline-primary btn-sm" id="edgeHwRefreshBtn">
+                <i class="fas fa-rotate me-1"></i>重新检测硬件
+            </button>
+        </div>
+    </div>
+    <div class="card-body">
+        <div class="alert alert-light border small py-2 mb-3">
+            这里探测的是<strong>运行本 Web 后台的服务器/边缘终端本机</strong>的硬件（当 Web 后台部署在树莓派上时即树莓派硬件；若访问的是远端云端后台，则显示该服务器硬件）。
+            <div id="edgeHwHostLine" class="small mt-1 fw-bold"></div>
+            「边缘现场实时录入/核验」发生在该机器的现场界面；「Web 当前浏览器录入」发生在<strong>你当前打开网页的电脑或手机</strong>上（例如手机连树莓派网页录声纹用的是手机麦克风，与树莓派有没有麦克风无关）。
+            硬件状态「在」也不等于实时采集链路已接通（如指纹/虹膜等专用模组目前仅支持导入文件联调），右表逐项如实列出。
+        </div>
+        <div id="edgeSpkResult" class="small mb-2"></div>
+        <div id="edgeHwCards" class="row g-2 mb-3">
+            <div class="col-12 text-muted small">正在检测边缘端硬件…</div>
+        </div>
+        <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+            <h6 class="mb-0">各特征录入与核验方式支持矩阵</h6>
+            <span class="small text-muted">蓝/绿=支持 · 黄=缺硬件或需现场确认 · 灰=未接实时链路</span>
+        </div>
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0" id="edgeCapTable">
+                <thead><tr>
+                    <th style="min-width:90px">特征</th>
+                    <th style="min-width:80px">算法引擎</th>
+                    <th style="min-width:160px">边缘端硬件</th>
+                    <th style="min-width:220px">边缘现场实时录入</th>
+                    <th style="min-width:200px">边缘门禁现场核验</th>
+                    <th style="min-width:220px">Web 当前浏览器录入</th>
+                </tr></thead>
+                <tbody id="edgeCapTbody">
+                    <tr><td colspan="6" class="text-muted small">加载中…</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
 <div class="card mb-3" id="mfaAdminCard">
     <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
         <span><i class="fas fa-layer-group me-2"></i>多因子认证策略与特征录入</span>
@@ -165,7 +210,7 @@
             ① 未配置策略的人员默认走<strong>人脸单因子</strong>，原有流程完全不变。
             ② 单因子（如仅手写签名、仅声纹口令）或多因子均可；<strong>全部通过（all）</strong>表示所选因子须逐一通过，<strong>任一通过（any）</strong>表示任意一项通过即可放行。
             ③ 人脸模板请在上方「特征管理」或边缘终端录入；手写签名、声纹口令可直接在本页为任意人员录入。
-            ④ 边缘终端还需在终端管理台确认本机硬件可用性（例如终端本机无麦克风时不建议在终端现场勾选声纹采集）。
+            ④ 上方「边缘端硬件支持与实时录入能力」已实时显示树莓派本机有没有麦克风/扬声器/摄像头等；下方策略卡片上的徽标展示「边缘现场」条件。策略作用于边缘门禁核验：硬件暂时未接的声纹因子可预配，但保存前会要求确认；未接入现场实时采集驱动的厂商因子（指纹/虹膜等）不允许配入门禁策略，以防现场无法核验锁死门禁。
         </div>
 
         <div class="row g-2 align-items-end mb-3">
@@ -189,6 +234,9 @@
             </div>
         </div>
 
+        <div id="mfaEdgeHwBanner" class="alert alert-light border mb-3 py-2">
+            <span class="small text-muted">选择人员后加载边缘端现场硬件状态。</span>
+        </div>
         <div id="mfaFactorList" class="row g-2 mb-3">
             <div class="col-12 text-muted small">请先选择或输入人员姓名，点击「加载该人员配置」。</div>
         </div>

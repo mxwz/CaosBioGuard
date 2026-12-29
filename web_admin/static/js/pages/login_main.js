@@ -270,7 +270,7 @@
         var loginSigPad = null;
         if (sigHost && window.CaosSignaturePad) {
             loginSigPad = new window.CaosSignaturePad(sigHost, {
-                allowed_channel: 'mouse',
+                allowed_channel: 'auto',
                 channel_selector: true,
                 toolbar: false,
                 on_event: function (type, detail) {

@@ -1,14 +1,17 @@
 /* Externalized page script (strict script-src CSP compliant). */
 let currentHardwareDevice = null;
 const HARDWARE_LABELS = {
-    camera: '摄像头', microphone: '麦克风', fingerprint: '指纹采集器',
-    ir_camera: 'IR 摄像头', fundus_camera: '眼底相机', touch_panel: '触控/签字板'
+    camera: '摄像头', microphone: '麦克风', speaker: '扬声器 / 音频输出',
+    fingerprint: '指纹采集器', ir_camera: 'IR 摄像头', fundus_camera: '眼底相机',
+    touch_panel: '触摸屏（不含触控板）', nfc: 'NFC 读卡器（自动感应）'
 };
 const MODALITY_REQ = {
     face: ['camera', '人脸'], voiceprint: ['microphone', '声纹'], fingerprint: ['fingerprint', '指纹'],
     palmprint: ['ir_camera', '掌纹'], vein: ['ir_camera', '指静脉'], iris: ['ir_camera', '虹膜'],
-    retina: ['fundus_camera', '视网膜'], gait: ['camera', '步态'], signature: ['touch_panel', '签名']
+    retina: ['fundus_camera', '视网膜'], gait: ['camera', '步态'], signature: ['pointer_input', '签名']
 };
+const MOD_NAMES = {face: '人脸', signature: '签名', voiceprint: '声纹', nfc: 'NFC 门禁卡', fingerprint: '指纹',
+                   iris: '虹膜', palmprint: '掌纹', vein: '指静脉', retina: '视网膜', gait: '步态'};
 
 function viewDetails(deviceId) {
     var modal = new bootstrap.Modal(document.getElementById('detailsModal'));
@@ -169,9 +172,19 @@ async function loadDeviceHardware(deviceId) {
                 <td>${status}</td>
             </tr>`;
         });
-        let modRows = Object.keys(MODALITY_REQ).map(key => {
-            const [hwKey, label] = MODALITY_REQ[key];
+        const modOrder = ['face', 'signature', 'voiceprint', 'nfc', 'fingerprint', 'iris', 'palmprint', 'vein', 'retina', 'gait'];
+        const modKeys = data.local && modProbe && Object.keys(modProbe).length
+            ? modOrder.filter(k => modProbe[k])
+            : Object.keys(MODALITY_REQ);
+        let modRows = modKeys.map(key => {
             const live = modProbe[key];
+            if (data.local && live) {
+                const ok = !!live.ok;
+                return `<tr><td>${MOD_NAMES[key] || key}</td><td>${escHtml(live.hardware_label || '')}</td>
+                    <td>${ok ? '<span class="badge text-bg-success">硬件具备</span>' : '<span class="badge text-bg-secondary">硬件未具备</span>'}
+                    <span class="text-muted small ms-1">${escHtml(live.detail || '')}</span></td></tr>`;
+            }
+            const [hwKey, label] = MODALITY_REQ[key];
             let ok, detail;
             if (data.local && live) {
                 ok = !!live.ok;
@@ -180,8 +193,8 @@ async function loadDeviceHardware(deviceId) {
                 ok = !!hw[hwKey];
                 detail = ok ? '已登记 ' + HARDWARE_LABELS[hwKey] : '未登记 ' + HARDWARE_LABELS[hwKey];
             }
-            return `<tr><td>${label}</td><td>${HARDWARE_LABELS[hwKey]}</td>
-                <td>${ok ? '<span class="badge text-bg-success">可采集</span>' : '<span class="badge text-bg-secondary">不可采集</span>'}
+            return `<tr><td>${label}</td><td>${HARDWARE_LABELS[hwKey] || hwKey}</td>
+                <td>${ok ? '<span class="badge text-bg-success">硬件具备</span>' : '<span class="badge text-bg-secondary">硬件未具备</span>'}
                 <span class="text-muted small ms-1">${escHtml(detail)}</span></td></tr>`;
         }).join('');
         let profileHtml = '';
@@ -198,6 +211,8 @@ async function loadDeviceHardware(deviceId) {
         const tests = data.local ? `<div class="mt-3">
             <button class="btn btn-sm btn-outline-primary" data-ca-click="testDeviceCamera">测试拍照</button>
             <button class="btn btn-sm btn-outline-primary ms-2" data-ca-click="testDeviceMic">测试录音</button>
+            <button class="btn btn-sm btn-outline-info ms-2" data-ca-click="testDeviceSpeaker">测试扬声器（本机外放）</button>
+            <div class="small text-muted mt-1">测试录音验证麦克风输入；测试扬声器由本机音箱/HDMI 播放双音，需到现场听是否发声。</div>
             <div id="hwTestResult" class="mt-2"></div>
         </div>` : '';
         pane.innerHTML = `<div class="d-flex justify-content-between align-items-center mb-2">
@@ -242,6 +257,20 @@ async function testDeviceCamera(btn) {
         box.innerHTML = `<img src="${url}" class="img-fluid rounded border" style="max-height:240px">`;
     } catch (e) {
         box.innerHTML = `<div class="alert alert-warning mb-0">${escHtml(e.message)}</div>`;
+    } finally { btn.disabled = false; }
+}
+
+async function testDeviceSpeaker(btn) {
+    const box = document.getElementById('hwTestResult');
+    btn.disabled = true;
+    box.innerHTML = '<span class="text-muted">正在本机扬声器播放测试音…</span>';
+    try {
+        const resp = await fetch('/api/hardware/test/speaker', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+        const data = await resp.json().catch(() => ({}));
+        const r = (data && data.data) || {};
+        box.innerHTML = `<div class="alert ${r.ok ? 'alert-success' : 'alert-warning'} py-2 small mb-0">${escHtml(r.detail || data.message || '')}</div>`;
+    } catch (e) {
+        box.innerHTML = `<div class="alert alert-warning py-2 small mb-0">${escHtml(e.message)}</div>`;
     } finally { btn.disabled = false; }
 }
 

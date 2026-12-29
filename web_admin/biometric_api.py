@@ -959,6 +959,34 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
                                          registry=registry, config_manager=config_manager)
         except Exception as exc:
             return _err(f'读取因子可用性失败: {exc}', 500)
+        # 同时给出「本机边缘端硬件」快照（节点枚举，不占摄像头），供 Web 端策略勾选徽标展示
+        edge_hw = {}
+        try:
+            from biometrics.hardware import edge_hardware_capability_bundle
+            eb = edge_hardware_capability_bundle(config_manager, registry)
+            ehw = eb.get('hardware') or {}
+            edge_cat = mfa_mod.factor_catalog(store, subject, context='edge',
+                                              registry=registry, config_manager=config_manager)
+            edge_hw = {
+                'camera': bool((ehw.get('camera') or {}).get('ok')),
+                'microphone': bool((ehw.get('microphone') or {}).get('ok')),
+                'microphone_detail': str((ehw.get('microphone') or {}).get('detail') or ''),
+                'speaker': bool((ehw.get('speaker') or {}).get('ok')),
+                'touch_panel': bool((ehw.get('touch_panel') or {}).get('ok')),
+                'nfc_auto_reader': bool((ehw.get('nfc') or {}).get('ok')),
+                'hostname': str((eb.get('host_info') or {}).get('hostname') or ''),
+                'platform_model': str((eb.get('host_info') or {}).get('model') or ''),
+                'host_info': eb.get('host_info') or {},
+                'platform_model': str((eb.get('platform') or {}).get('model') or (eb.get('platform') or {}).get('system') or ''),
+                'edge_selectable': {
+                    x['key']: bool(x.get('selectable') and x.get('hardware_ok')) for x in edge_cat
+                },
+                'edge_notes': {
+                    x['key']: str(x.get('hardware_detail') or x.get('note') or '') for x in edge_cat
+                },
+            }
+        except Exception:
+            edge_hw = {}
         pol = policy_store.get(subject) if subject else None
         return jsonify({
             'status': 'ok',
@@ -967,6 +995,7 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
                 'policy': pol,
                 'voice_settings': mfa_mod.voice_settings(config_manager),
                 'context': context,
+                'edge_hardware': edge_hw,
             },
         })
 

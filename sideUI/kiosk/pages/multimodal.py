@@ -1,7 +1,10 @@
 """多模态页：9 种生物特征的选择、采集、注册与 1:N 验证。
 
-硬件未接入时仍可用「当前画面 / 图片 / WAV / 视频 / 签名板」完成全链路联调；
-真实指纹/虹膜/掌纹/静脉/视网膜设备通过同一 ``BioSample`` 接口接入。
+录入规则（先看硬件是否支持）：
+- **声纹**：边缘端仅限本机麦克风现场实采，**严禁导入 WAV/音频文件**；无麦时禁用录音并明确提示。
+- **签名**：米字手写签名板现场书写（鼠标/触控板/触屏/手写笔）。
+- **指纹/虹膜/掌纹/静脉/视网膜/步态**：尚未接入传感器实时取像驱动，导入采集器文件或抓当前画面仅用于
+  算法联调，界面明确标注非实时硬件采集；真实专用硬件驱动接入后通过同一 ``BioSample`` 接口替换。
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ from ui_kit import BusyIndicator, Card, SectionHeader, SignaturePad, StatusPill
 
 MODALITIES = [
     ('face', '人脸', 'FACE', '由人脸页管理，支持活体'),
-    ('voiceprint', '声纹', 'VOICE', 'WAV / 麦克风'),
+    ('voiceprint', '声纹', 'VOICE', '麦克风实采'),
     ('fingerprint', '指纹', 'FINGER', '高分辨率指腹图'),
     ('iris', '虹膜', 'IRIS', '近红外虹膜图'),
     ('palmprint', '掌纹', 'PALM', '掌面正拍图'),
@@ -110,7 +113,7 @@ class MultimodalPage(QWidget):
         mv = QVBoxLayout(mid_card)
         mv.setContentsMargins(18, 18, 18, 18)
         mv.setSpacing(12)
-        mv.addWidget(SectionHeader('样本采集', '无专用硬件时可直接用当前画面/文件联调'))
+        mv.addWidget(SectionHeader('样本采集', '声纹限麦克风实采；专用模组未接时画面/文件仅作联调'))
         self.stack = QStackedWidget()
         self.preview = QLabel('① 选择左侧模态\n② 采集当前画面 / 导入文件\n③ 加入样本队列\n④ 注册模板或 1:N 验证')
         self.preview.setAlignment(Qt.AlignCenter)
@@ -143,6 +146,31 @@ class MultimodalPage(QWidget):
         btns.addWidget(self.import_btn)
         btns.addWidget(self.clear_btn)
         mv.addLayout(btns)
+
+        # 声纹专用：本机麦克风现场实采面板（替代原「导入 WAV」与「摄像头抓帧」，边缘端严禁文件导入）
+        from sideUI.terminal.mfa_widgets import VoiceCapturePanel
+        self.voice_box = QWidget(self)
+        vbl = QVBoxLayout(self.voice_box)
+        vbl.setContentsMargins(0, 0, 0, 0)
+        vbl.setSpacing(6)
+        self.voice_panel = VoiceCapturePanel(default_seconds=5)
+        vbl.addWidget(self.voice_panel)
+        vr = QHBoxLayout()
+        self.voice_use_btn = QPushButton('将本次实采录音加入样本队列')
+        self.voice_use_btn.clicked.connect(self._use_voice_sample)
+        self.mic_recheck_btn = QPushButton('重新检测麦克风')
+        self.mic_recheck_btn.clicked.connect(lambda: self._refresh_voice_hw(force=True))
+        vr.addWidget(self.voice_use_btn)
+        vr.addWidget(self.mic_recheck_btn)
+        vr.addStretch(1)
+        vbl.addLayout(vr)
+        self.voice_box.setVisible(False)
+        mv.addWidget(self.voice_box)
+
+        self.hw_label = QLabel('')
+        self.hw_label.setWordWrap(True)
+        self.hw_label.setStyleSheet('font-size:12px;')
+        mv.addWidget(self.hw_label)
         root.addWidget(mid_card, 3)
 
         # 右：注册/验证
@@ -216,13 +244,67 @@ class MultimodalPage(QWidget):
                 f'默认阈值 {spec.default_threshold:.2f} · 安全等级 L{spec.security_level}')
         self.stack.setCurrentIndex(1 if name == 'signature' else 0)
         self.clear_btn.setEnabled(True)
-        self.import_btn.setText('导入 WAV' if name == 'voiceprint'
-                                else ('导入视频' if name == 'gait' else '导入图片'))
-        self.capture_btn.setText('采集签名' if name == 'signature' else '采集当前画面')
+        is_vp = (name == 'voiceprint')
+        unwired = name in ('fingerprint', 'iris', 'palmprint', 'vein', 'retina', 'gait')
+        # 边缘铁律：声纹绝不显示文件导入，也不允许拿普通摄像头 RGB 画面冒充声纹
+        self.import_btn.setVisible(not is_vp)
+        self.capture_btn.setVisible(not is_vp)
+        self.voice_box.setVisible(is_vp)
+        self.import_btn.setText('导入视频（联调）' if name == 'gait'
+                                else ('导入采集器图片（联调）' if unwired else '导入图片'))
+        self.capture_btn.setText('采集签名' if name == 'signature'
+                                 else ('抓当前RGB画面（仅联调）' if unwired else '采集当前画面'))
         self.undo_btn.setVisible(name == 'signature')
         self.guide_btn.setVisible(name == 'signature')
         self._update_buttons()
         self._clear()
+        if is_vp:
+            self._refresh_voice_hw(force=False)
+            self.preview.setText('请使用下方「麦克风现场录音」实采\n录好后点「将本次实采录音加入样本队列」\n（边缘端禁止导入音频文件）')
+            self.sample_meta.setText('边缘端声纹仅限本机麦克风实采')
+        else:
+            self._refresh_hw_hint(name)
+
+    def _refresh_hw_hint(self, modality: Optional[str] = None) -> None:
+        from biometrics.hardware import live_modality_status
+        mod = modality or self._current
+        st = live_modality_status(mod, self.config)
+        ok = bool(st.get('live_enroll_supported'))
+        color = '#1a7f4b' if ok else '#9a5b00'
+        self.hw_label.setStyleSheet(f'font-size:12px; color:{color};')
+        self.hw_label.setText(('硬件先检（支持现场实时录入）：' if ok else '硬件先检（非实时硬件录入）：') + str(st.get('detail') or ''))
+
+    def _refresh_voice_hw(self, force: bool = False) -> None:
+        if force:
+            from biometrics.hardware import clear_probe_cache
+            clear_probe_cache()
+        self.voice_panel.refresh_mic_state(force=force)
+        self._refresh_hw_hint('voiceprint')
+
+    def _use_voice_sample(self) -> None:
+        if self._current != 'voiceprint':
+            return
+        wav_bytes = self.voice_panel.wav_bytes
+        if not wav_bytes:
+            self.message.emit('请先点击「麦克风现场录音」完成一段清晰语音实采', 'warn')
+            return
+        try:
+            wav, sr = read_wav(wav_bytes)
+        except Exception as exc:
+            self.message.emit(f'实采音频解析失败：{exc}', 'danger')
+            return
+        dur = len(wav) / float(sr or 16000)
+        self._set_sample(BioSample.audio(wav, sr), f'麦克风现场实采 · {dur:.1f} 秒 · {int(sr)} Hz')
+        self.preview.setPixmap(QPixmap())
+        self.preview.setText(f'声纹麦克风实采\n时长 {dur:.1f} 秒 · {int(sr)} Hz')
+        self._add_sample()
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        try:
+            self.voice_panel.cleanup()
+        except Exception:
+            pass
+        super().closeEvent(event)
 
     def _toggle_signature_guide(self) -> None:
         self.sign_pad.set_guide_visible(not self.sign_pad.guide_visible)
@@ -274,6 +356,9 @@ class MultimodalPage(QWidget):
         if not self._current:
             self.message.emit('请先选择模态', 'warn')
             return
+        if self._current == 'voiceprint':
+            self.message.emit('声纹只能使用下方麦克风现场录音实采，不能抓摄像头画面', 'warn')
+            return
         if self._current == 'signature':
             img = self.sign_pad.image()
             strokes = self.sign_pad.dynamic_strokes()
@@ -302,15 +387,8 @@ class MultimodalPage(QWidget):
             self.message.emit('请先选择模态', 'warn')
             return
         if self._current == 'voiceprint':
-            path, _ = QFileDialog.getOpenFileName(self, '选择声纹 WAV', '', '音频 (*.wav *.flac *.ogg)')
-            if not path:
-                return
-            try:
-                wav, sr = read_wav(path)
-                self._set_sample(BioSample.audio(wav, sr), f'{Path(path).name} · {sr} Hz')
-                self.preview.setText(f'音频已载入\n{Path(path).name}\n{len(wav) / sr:.1f} 秒')
-            except Exception as exc:
-                self.message.emit(f'音频读取失败: {exc}', 'danger')
+            # 边缘铁律：声纹导入 WAV 只在 Web 云端开放，边缘端禁止任何文件导入，必须麦克风实采
+            self.message.emit('边缘端声纹不支持导入音频文件，请用本机麦克风现场录音实采', 'warn')
             return
         if self._current == 'gait':
             path, _ = QFileDialog.getOpenFileName(self, '选择步态视频', '', '视频 (*.mp4 *.avi *.mov)')
@@ -416,6 +494,11 @@ class MultimodalPage(QWidget):
             self.message.emit('请先加入至少一个样本', 'warn')
             return
         modality = self._current
+        if modality == 'voiceprint':
+            from biometrics.hardware import probe_microphone
+            if not probe_microphone().get('ok'):
+                self.message.emit('边缘端声纹录入必须本机麦克风硬件实采，当前未检测到麦克风，已拒绝注册。', 'warn')
+                return
         device_id = self.config.get('Kiosk', 'device_id', 'EDGE-KIOSK-01')
         samples = list(self._queue)
 

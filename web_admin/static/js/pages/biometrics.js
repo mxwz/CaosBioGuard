@@ -78,7 +78,7 @@
         panel.classList.toggle('d-none', !isSig);
         if (isSig && !verifyPad && window.CaosSignaturePad) {
             verifyPad = new window.CaosSignaturePad(document.getElementById('verifySigPadHost'), {
-                allowed_channel: 'mouse', channel_selector: true, toolbar: true
+                allowed_channel: 'auto', channel_selector: true, toolbar: true
             });
         }
     }
@@ -241,7 +241,7 @@
 
     /* ---------------- 签名风格校对（叠影） ---------------- */
     stylePad = new window.CaosSignaturePad(document.getElementById('stylePadHost'), {
-        allowed_channel: 'mouse', channel_selector: true, toolbar: true
+        allowed_channel: 'auto', channel_selector: true, toolbar: true
     });
 
     function scoreBar(label, val) {
