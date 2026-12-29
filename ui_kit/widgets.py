@@ -9,7 +9,7 @@ from typing import List, Optional, Sequence, Tuple
 import numpy as np
 from PySide6.QtCore import (QEasingCurve, QEvent, QPoint, QPointF, QPropertyAnimation, QRect, QRectF,
                             QSize, Qt, QTimer, Signal)
-from PySide6.QtGui import (QColor, QBrush, QFont, QLinearGradient, QPainter, QPainterPath,
+from PySide6.QtGui import (QColor, QBrush, QFont, QImage, QLinearGradient, QPainter, QPainterPath,
                           QPen, QPixmap, QRadialGradient)
 from PySide6.QtWidgets import (QButtonGroup, QFrame, QGraphicsDropShadowEffect,
                                QGraphicsOpacityEffect, QHBoxLayout, QLabel, QPushButton,
@@ -596,8 +596,10 @@ class SignaturePad(QWidget):
         self._channel_lock: Optional[str] = None
         self._t0: Optional[float] = None
         self._input_type = 'mouse'
+        self._tip_pos: Optional[Tuple[float, float]] = None   # 笔尖定位环逻辑坐标，仅屏幕显示不入导出图
         self.guide_visible = True
         self.setCursor(Qt.CrossCursor)
+        self.setMouseTracking(True)
         self.setAttribute(Qt.WA_AcceptTouchEvents, True)
 
     @property
@@ -631,6 +633,7 @@ class SignaturePad(QWidget):
         self._touch_point_id = None
         self._channel_lock = None
         self._t0 = None
+        self._tip_pos = None
         self.update()
         self.changed.emit()
 
@@ -684,7 +687,7 @@ class SignaturePad(QWidget):
                 p.drawLine(QPointF(stroke[i - 1][0] * sx, stroke[i - 1][1] * sy),
                            QPointF(stroke[i][0] * sx, stroke[i][1] * sy))
         p.end()
-        img = pm.toImage().convertToFormat(4)  # Format_RGB32
+        img = pm.toImage().convertToFormat(QImage.Format_RGB32)
         ptr = img.bits()
         arr = np.frombuffer(ptr, np.uint8).reshape(img.height(), img.width(), 4)
         return arr[:, :, :3].copy()
@@ -708,6 +711,7 @@ class SignaturePad(QWidget):
             self._t0 = now
         self._input_type = channel
         lx, ly = self._to_logical(pos)
+        self._tip_pos = (lx, ly)
         self._current = [(lx, ly, now, float(pressure or 0.0), channel)]
         self._strokes.append(self._current)
         self._active_kind = channel
@@ -722,6 +726,7 @@ class SignaturePad(QWidget):
         if len(self._current) >= 2 and now <= self._current[-1][2]:
             now = self._current[-1][2] + 0.001
         self._current.append((lx, ly, now, float(pressure or 0.0), self._active_kind))
+        self._tip_pos = (lx, ly)
         self.update()
 
     def _end_stroke(self) -> None:
@@ -748,13 +753,21 @@ class SignaturePad(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        self._tip_pos = self._to_logical(event.position())
         if self._current is not None and self._active_kind == 'mouse' and (event.buttons() & Qt.LeftButton):
             self._append_point(event.position(), 0.0)
             event.accept()
             return
+        self.update()
         super().mouseMoveEvent(event)
 
+    def leaveEvent(self, event):
+        self._tip_pos = None
+        self.update()
+        super().leaveEvent(event)
+
     def mouseReleaseEvent(self, event):
+        self._tip_pos = self._to_logical(event.position())
         if self._active_kind == 'mouse' and (event.button() == Qt.LeftButton):
             self._end_stroke()
             event.accept()
@@ -843,7 +856,7 @@ class SignaturePad(QWidget):
             p.setBrush(QColor('#fbf8f1'))
             p.drawRoundedRect(box, 6, 6)
 
-        p.setPen(QPen(QColor('#1e293b'), 2.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setPen(QPen(QColor('#0d2142'), 3.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         sx, sy = self.width() / self.LOGICAL_W, self.height() / self.LOGICAL_H
         for stroke in self._strokes:
             if len(stroke) == 1:
@@ -852,6 +865,16 @@ class SignaturePad(QWidget):
             for i in range(1, len(stroke)):
                 p.drawLine(QPointF(stroke[i - 1][0] * sx, stroke[i - 1][1] * sy),
                            QPointF(stroke[i][0] * sx, stroke[i][1] * sy))
+        if self._tip_pos is not None:
+            tx, ty = self._tip_pos[0] * sx, self._tip_pos[1] * sy
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(255, 255, 255, 235), 3.4))
+            p.drawEllipse(QPointF(tx, ty), 7.0, 7.0)
+            p.setPen(QPen(QColor(37, 99, 235, 225), 1.8))
+            p.drawEllipse(QPointF(tx, ty), 7.0, 7.0)
+            p.setBrush(QColor('#0d2142'))
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(QPointF(tx, ty), 2.0, 2.0)
         if not self.has_ink:
             font = QFont(p.font())
             font.setPointSize(10)

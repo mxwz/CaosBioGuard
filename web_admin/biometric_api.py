@@ -86,6 +86,51 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
     def _err(message: str, code: int = 400):
         return jsonify({'status': 'error', 'error': message}), code
 
+    def _target_is_admin_account(subject: str) -> bool:
+        name = str(subject or '').strip()
+        if not name:
+            return False
+        if name == 'admin':
+            return True
+        try:
+            from web_admin.admin_roles import get_role
+            if get_role(str(base), name):
+                return True
+        except Exception:
+            pass
+        try:
+            from web_admin import app as _web_app
+            rows = (_web_app.db_manager.database or {}).get(name) or []
+            if any(isinstance(r, dict) and r.get('is_admin') for r in rows):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _subject_write_guard(subject: str, block_self: bool = False):
+        """生物模板写/回滚/删的账号权限边界。
+
+        biometrics.db 的声纹/签名模板直接用于后台登录比对，因此仅校验“已登录”会留下越权口子：
+        普通管理员可绕过 features_api 覆盖或删除超管 admin 的模板再冒名登录。
+        规则：API Bearer Token 为受信通道；超管会话可维护他人（block_self 时禁删自己防自锁）；
+        普通登录会话只允许维护本人模板，不可碰其他管理员或超管模板，也不可删除自己。
+        """
+        if not session.get('logged_in'):
+            return None
+        current_user = str(session.get('user') or '').strip()
+        subject_clean = str(subject or '').strip()
+        if block_self and current_user and subject_clean == current_user:
+            return _err('不能删除当前登录账号自身的模板，请由其他超级管理员操作', 403)
+        if current_user == 'admin':
+            return None
+        if not subject_clean:
+            return _err('缺少 subject', 400)
+        if subject_clean == current_user and not block_self:
+            return None
+        if _target_is_admin_account(subject_clean):
+            return _err('普通管理员仅可维护本人的生物特征；修改、回滚或删除其他管理员、超级管理员的特征需超级管理员操作', 403)
+        return None
+
     def _decode_image(payload: Dict[str, Any]) -> Optional[np.ndarray]:
         import cv2
         raw = None
@@ -330,6 +375,9 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         device_id = str(payload.get('device_id') or 'WEB')
         if not subject or not modality:
             return _err('subject 和 modality 必填')
+        perm = _subject_write_guard(subject)
+        if perm:
+            return perm
         try:
             item = capture_repo.rollback(subject, modality, device_id)
         except ValueError as exc:
@@ -542,7 +590,7 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
 
     @bp.post('/templates/import')
     def import_standard_template():
-        guard = _guard()
+        guard = _admin_guard()
         if guard:
             return guard
         upload = request.files.get('template')
@@ -569,6 +617,9 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         guard = _guard()
         if guard:
             return guard
+        perm = _subject_write_guard(subject, block_self=True)
+        if perm:
+            return perm
         count = store.delete(subject)
         return jsonify({'status': 'ok', 'data': {'deleted': count}})
 
@@ -609,6 +660,9 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         modality = str(payload.get('modality') or '').strip()
         if not subject:
             return _err('缺少 subject')
+        perm = _subject_write_guard(subject)
+        if perm:
+            return perm
         if modality in FACE_MODALITIES:
             return _err('人脸请在 Web「人脸管理」或边缘端注册', 409)
         if modality == 'nfc':

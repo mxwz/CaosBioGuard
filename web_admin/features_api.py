@@ -1042,16 +1042,38 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         overwrite = str(request.form.get('overwrite') or '').lower() in ('1', 'true', 'on', 'yes')
         current_user = str(session.get('user') or '')
         is_super = current_user == 'admin'
-
-        if list_type == 'black' and is_admin:
-            return jsonify({'ok': False, 'message': '黑名单人员不能设为云端管理员'}), 400
-        if is_admin and not is_super:
-            return jsonify({'ok': False, 'message': '只有超级管理员 admin 可以设置管理员'}), 403
         target_is_admin = _is_admin_name(name)
-        if target_is_admin and not is_super:
-            return jsonify({'ok': False, 'message': '管理员不能修改同级管理员或超级管理员'}), 403
+        # 本人维护本人的生物特征属于个人信息维护而非越权（可增改本人、不可改同级/超管他人、不可删自己）
+        is_self_edit = bool(current_user) and name == current_user
+        if list_type == 'black' and is_admin and not (is_self_edit and not is_super):
+            return jsonify({'ok': False, 'message': '黑名单人员不能设为云端管理员'}), 400
+        if is_admin and not is_super and not is_self_edit:
+            return jsonify({'ok': False, 'message': '只有超级管理员 admin 可以设置管理员'}), 403
+        if target_is_admin and not is_super and not is_self_edit:
+            return jsonify({
+                'ok': False,
+                'message': '普通管理员可维护本人的生物特征；修改其他同级管理员或超级管理员需由超级管理员 admin 操作'
+            }), 403
         if name == 'admin' and not is_super:
             return jsonify({'ok': False, 'message': '不能修改超级管理员'}), 403
+        if is_self_edit and not is_super:
+            # 锁定安全相关字段：只给自己增加/更新特征，不能借表单篡改管理员身份、登录钥匙范围、门禁分组或黑名单
+            existing_role = get_role(str(base), name) or {}
+            prev_meta: dict = {}
+            try:
+                rows = (_db().database or {}).get(name) or []
+                if rows and isinstance(rows[0], dict):
+                    prev_meta = rows[0]
+            except Exception:
+                prev_meta = {}
+            admin_modalities = [
+                m for m in (existing_role.get('login_modalities') or []) if m in DEFAULT_ADMIN_MODALITIES
+            ]
+            groups_str = str(existing_role.get('groups') or prev_meta.get('groups') or 'all')
+            if not groups_str or groups_str in ('[]', 'null', 'None'):
+                groups_str = 'all'
+            list_type = 'white'
+            is_admin = True
 
         # 黑名单本身就是“禁止后台登录”，必须同时撤掉旧角色，避免只改名单但钥匙还在
         if list_type == 'black':
@@ -1069,10 +1091,14 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
 
         available = set(modalities) | _existing_modalities(name)
         if is_admin:
+            if is_self_edit and not is_super:
+                # 本人维护时只把原登录钥匙透传给 metadata 供样本记录参考，绝不做可用性替换或重写角色
+                if not admin_modalities:
+                    admin_modalities = [m for m in DEFAULT_ADMIN_MODALITIES if m in available]
             if not admin_modalities:
                 admin_modalities = [m for m in DEFAULT_ADMIN_MODALITIES if m in available]
             unavailable = [m for m in admin_modalities if m not in available]
-            if unavailable:
+            if unavailable and not (is_self_edit and not is_super):
                 return jsonify({
                     'ok': False,
                     'message': '登录钥匙未注册：' + '、'.join(unavailable) + '，请先录入对应特征'
@@ -1222,8 +1248,12 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 except Exception:
                     pass
 
-        # 角色单独落盘；即使没有录入人脸，声纹/签名管理员也能登记
-        if is_admin:
+        # 角色单独落盘；即使没有录入人脸，声纹/签名管理员也能登记。
+        # 本人自助维护非超管账号时跳过角色落盘与人脸角色元数据重写：角色表保持原封不动，
+        # 只更新本人生物特征与已保存样本（角色只能由超管 admin 显式变更）。
+        if is_self_edit and not is_super:
+            pass
+        elif is_admin:
             try:
                 set_role(str(base), name, admin_modalities,
                          extra={'groups': groups_str, 'list_type': list_type,
@@ -1239,7 +1269,15 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 pass
 
         message = f'已保存 {len(saved)} 项' + (f'；{len(failed)} 项未通过' if failed else '')
+        if is_self_edit and not is_super and saved:
+            message += '（本人特征已更新，管理员角色、登录钥匙与分组配置保持原样）'
+            try:
+                _db().add_admin_log(current_user, 'self_feature_update', 'features',
+                                    f'自助维护本人特征: {",".join(modalities)}（角色与登录钥匙未变）', 'medium')
+            except Exception:
+                pass
         return jsonify({'ok': bool(saved), 'saved': saved, 'failed': failed,
+                        'self_service': bool(is_self_edit and not is_super),
                         'message': message}), (200 if saved else 422)
 
     @bp.post('/api/features/delete')

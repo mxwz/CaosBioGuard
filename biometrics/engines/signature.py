@@ -78,6 +78,17 @@ def _ck_of(input_type: str) -> str:
     return input_type if input_type in INPUT_CHANNELS else 'default'
 
 
+# 各输入通道的书写时长画像：上限(秒)、质量满分平台(lo, hi)、衰减系数、活体时长满分上限。
+# 鼠标/触控板控制光标写中文名本就慢，且常中途停顿或点「撤销上一笔」；
+# 不能套用笔/触屏的 60s 硬拒与 6s 满分线，导致慢慢写反而被质量分压到不及格。
+_DURATION_PROFILES = {
+    'mouse': (240.0, 0.6, 30.0, 1.2, 60.0),
+    'touch': (120.0, 0.6, 15.0, 1.1, 60.0),
+    'pen': (90.0, 0.5, 10.0, 0.9, 45.0),
+}
+_DEFAULT_DURATION_PROFILE = (120.0, 0.6, 12.0, 1.0, 45.0)
+
+
 def _plateau(value: float, lo: float, hi: float, decay: float) -> float:
     if lo <= value <= hi:
         return 1.0
@@ -712,10 +723,15 @@ class SignatureEngine(ImageEngine):
                 issues.append('一次签名中混入了多种输入方式，请只用一种方式完整书写')
             if dstat['points'] < 20:
                 issues.append('轨迹点过少，请完整书写')
+            max_dur, dur_lo, dur_hi, dur_decay, _ = _DURATION_PROFILES.get(
+                parsed.input_type, _DEFAULT_DURATION_PROFILE)
             if dstat['duration'] < 0.22:
                 issues.append('书写时长过短')
-            elif dstat['duration'] > 60.0:
-                issues.append('书写间隔过长，请一次连贯完成')
+            elif dstat['duration'] > max_dur:
+                ch_label = {'mouse': '鼠标/触控板', 'touch': '手指触控', 'pen': '触控笔'}.get(
+                    parsed.input_type, '当前方式')
+                issues.append(
+                    f'{ch_label}书写用时过长（超过 {int(max_dur)} 秒），可分笔从容写但请尽量一次完整写完')
             if info['path_norm'] < 0.35:
                 issues.append('笔迹有效长度不足，请签下完整姓名')
             if parsed.canvas_w and parsed.canvas_h:
@@ -728,7 +744,7 @@ class SignatureEngine(ImageEngine):
             if core_ratio < 0.002:
                 issues.append('未检测到有效笔迹')
 
-            duration_s = _plateau(dstat['duration'], 0.6, 6.0, 0.8)
+            duration_s = _plateau(dstat['duration'], dur_lo, dur_hi, dur_decay)
             ink_s = _plateau(core_ratio, 0.004, 0.30, 0.6)
             path_s = clip01(info['path_norm'] / 1.8)
             if parsed.canvas_w and parsed.canvas_h:
@@ -1194,7 +1210,8 @@ class SignatureEngine(ImageEngine):
         _, dstat = self._dynamic_v3_arrays(parsed, ink, self._pressure_effective(parsed, sample))
         speed_var_s = clip01(dstat['cv_speed'] / 0.20)
         curve_s = clip01(dstat['mean_turn'] / 0.06)
-        dur_s = 1.0 if 0.25 <= dstat['duration'] <= 45.0 else 0.2
+        live_dur_hi = _DURATION_PROFILES.get(parsed.input_type, _DEFAULT_DURATION_PROFILE)[4]
+        dur_s = 1.0 if 0.25 <= dstat['duration'] <= live_dur_hi else 0.2
         pause_ind = 1.0 if dstat['pause_count'] >= 1 else 0.5
         score = clip01(0.40 * speed_var_s + 0.38 * curve_s + 0.12 * dur_s + 0.10 * pause_ind)
         issues = []

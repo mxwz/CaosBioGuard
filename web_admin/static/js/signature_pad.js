@@ -103,6 +103,7 @@
         this.lock_channel = this.allowed_channel || null;
         this._active_pointer = null;
         this._drawing = false;
+        this._tip_pos = null;   // 屏幕笔尖定位环位置（逻辑坐标），不写入导出图
         this._destroyed = false;
         this.reference_traces = null;
         this._on_reject_cooldown = 0;
@@ -159,6 +160,10 @@
         this.inkCanvas.addEventListener('pointerdown', function (ev) { self._onDown(ev); });
         this.inkCanvas.addEventListener('pointermove', function (ev) { self._onMove(ev); });
         this.inkCanvas.addEventListener('pointerup', function (ev) { self._onUp(ev); });
+        this.inkCanvas.addEventListener('pointerleave', function () {
+            self._tip_pos = null;
+            self._renderInk();
+        });
         this.inkCanvas.addEventListener('pointercancel', function (ev) { self._onUp(ev, true); });
         this.inkCanvas.addEventListener('contextmenu', function (ev) { ev.preventDefault(); });
 
@@ -292,7 +297,29 @@
     CaosSignaturePad.prototype._renderInk = function () {
         var c = this.inkCanvas, ctx = c.getContext('2d');
         ctx.clearRect(0, 0, c.width, c.height);
-        drawStrokesOnCanvas(ctx, this.strokes, c.width, c.height, '#1b2432', 2.4, this._dpr || 1);
+        // 深墨蓝黑 + 3.2px 线宽：比原 2.4px 浅墨线醒目，又不至于纯黑粗重遮死米字辅助格
+        drawStrokesOnCanvas(ctx, this.strokes, c.width, c.height, '#0d2142', 3.2, this._dpr || 1);
+        if (this._tip_pos) {
+            var dpr = this._dpr || 1;
+            var px = this._tip_pos.x * (c.width / LOGICAL_W);
+            var py = this._tip_pos.y * (c.height / LOGICAL_H);
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(px, py, 7.5 * dpr, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+            ctx.lineWidth = 3.4 * dpr;
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(px, py, 7.5 * dpr, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(37, 99, 235, 0.88)';
+            ctx.lineWidth = 1.8 * dpr;
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(px, py, 2.0 * dpr, 0, Math.PI * 2);
+            ctx.fillStyle = '#0d2142';
+            ctx.fill();
+            ctx.restore();
+        }
     };
 
     CaosSignaturePad.prototype._renderAll = function () {
@@ -350,6 +377,7 @@
         this._emit('channel', { input_type: pt });
 
         var lp = this._logicalPoint(ev);
+        this._tip_pos = { x: lp.x, y: lp.y };
         var item = {
             x: lp.x, y: lp.y,
             t: Math.max(0, (ev.timeStamp - this._t0) / 1000),
@@ -364,7 +392,14 @@
     };
 
     CaosSignaturePad.prototype._onMove = function (ev) {
-        if (!this._drawing || ev.pointerId !== this._active_pointer || this._active_pointer === null) return;
+        if (!this._drawing || ev.pointerId !== this._active_pointer || this._active_pointer === null) {
+            if (ev.pointerType === 'mouse') {
+                var hoverLp = this._logicalPoint(ev);
+                this._tip_pos = { x: hoverLp.x, y: hoverLp.y };
+                this._renderInk();
+            }
+            return;
+        }
         ev.preventDefault();
         var list = (typeof ev.getCoalescedEvents === 'function') ? ev.getCoalescedEvents() : null;
         if (!list || !list.length) list = [ev];
@@ -407,6 +442,10 @@
         }
         this._drawing = false;
         this._active_pointer = null;
+        if (ev && ev.pointerType === 'mouse') {
+            var upLp = this._logicalPoint(ev);
+            this._tip_pos = { x: upLp.x, y: upLp.y };
+        }
         if (!this.strokes.length) {
             this._t0 = null;
             if (!this.allowed_channel) this.lock_channel = null;
