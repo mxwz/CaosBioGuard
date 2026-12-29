@@ -4,6 +4,8 @@
 
 `.github/workflows/ci.yml` 和 `.github/workflows/deploy.yml` 已启用（2026-12-08）。`deploy/ci/` 下的同名文件是模板副本，修改工作流时两边要同步。
 
+> **部署方式状态提示（v0.10.39-dev 起）**：项目唯一推荐的部署方式是**源码部署**。`ci.yml` 的 `docker` job 每次 push `main` 仍会构建并推送 `ghcr.io/mxwz/caosbioguard/caos-web:latest`（单测也只跑 Docker 入口/迁移/锁 3 个文件，不启动容器验证）。**镜像构建绿灯不等于容器可部署运行**，Docker 配置未适配当前 `edge.ini` + `cloud.ini` 与 `launch.py` 机制。请勿用 `:latest` 镜像部署生产，也**不要手动触发 `Deploy Cloud` 工作流**（`deploy.yml`）。Docker 文件保留仅作历史参考，详见 [`docs/docker-cicd.md`](../../docs/docker-cicd.md)。
+
 ## 修改后的启用方式
 
 如果以后重新签发凭据，仍需让 `gh` 具备 `workflow` scope：
