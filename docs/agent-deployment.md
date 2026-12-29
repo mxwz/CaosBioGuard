@@ -743,6 +743,58 @@ python -m deploy.migrate push user@host --apply --target-dir /home/user/CaosBioG
 - `edge.ini` / `cloud.ini` 含密钥，迁移包按敏感文件保管，绝不把包内容或 secret 打印到聊天或公开日志；
 - 目标机须先部署同版本源码（含最新 `deploy/migrate/`）；MySQL 仍需 `mysqldump --single-transaction` 单独备份、R2/S3 单独同步，本工具不替代。
 
+### 9.5 三档待机、LD2410B 毫米波、屏幕背光与 NFC 扇区加密（v0.10.40-dev 起）
+
+**三档待机（配置在 `edge.ini` 的 `[Terminal]` 段，管理台下拉直接修改）：**
+
+| `standby_mode` | 行为 | 准入与降级规则 |
+| --- | --- | --- |
+| `light`（默认） | 浅待机：暗色光轨屏保（`standby_anim=1` 开启 20fps 轻量矢量动画，`0` 为静态低功耗时钟），摄像头保持开启，人脸或交互唤醒 | 任何硬件均可用；也是深待机无硬件/掉线时的降级目标 |
+| `standby`（深待机） | 释放摄像头与演示流 + 背光调 0/写 `bl_power=4`（有背光节点时）+ 纯黑 `#000000` 覆盖层仅显示 2 秒一刷的低亮时钟/日期；**绝不打卡、绝不 `hardware.unlock()`、绝不自动开门** | **仅当 LD2410B 串口握手在线时允许进入**。无硬件/未配置串口时内存自动降级 `light` 且**绝不改写 ini**；深待机中雷达掉线立即恢复摄像头、背光并退出深待机；雷达检测到人员靠近自动恢复显示与摄像头（**只恢复画面，不开门**） |
+| `off` | 无待机常亮 | 永远可选 |
+
+- `[Terminal]` 相关键：`standby_mode`（默认 `light`）、`standby_enter_sec`（无人活动多少秒进入待机，默认 `30`）、`standby_anim`（默认 `1`）、`backlight_enabled`（默认 `1`）、`standby_backlight_percent`（浅待机背光百分比，默认 `20`）、`deep_standby_backlight_off`（深待机关背光，默认 `1`）。
+- 有人在场保护：雷达判定 `presence_is_present()` 为真时持续刷新待机活动计时（有人站着不动也不会误判进入深待机）；管理台 `standby` 下拉项在传感器不在线时置灰，手动保存 `standby` 会被拒绝且不写 ini。
+- 屏保文案铁律：屏保层**绝不出现**「触摸屏幕 / 点击鼠标 / 按任意键」等提示词，也不要在主题/语言补丁里加回。
+
+**LD2410B 毫米波人体存在传感器（`edge.ini` 的 `[Presence]` 段，全部只读、不自动改 ini）：**
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `port` | 空（不启用雷达，安全停留在浅待机） | 串口路径：Linux 推荐 `/dev/serial/by-id/...` 或 `/dev/ttyUSB0`，Windows 为 `COMx`；禁止含 `..` |
+| `type` | `ld2410` | 传感器类型（`ld2410` / `ld2410b` / `mmwave`） |
+| `baudrate` | `256000` | LD2410B 串口固定 256000 8N1 |
+| `offline_sec` | `3.0`（1–15） | 超过该秒数无 UART 帧判为掉线（心跳离线检测） |
+| `hold_sec` | `1.0`（0–10） | 无人状态保持/去抖秒数 |
+| `reconnect_sec` | `5.0`（2–60） | 掉线后重连串口间隔 |
+| `wake_max_gate` | `8`（1–8） | 参与唤醒判定的最大距离门（distance gate） |
+
+- **接线与串口纪律**：LD2410B 用 5V 供电（电源峰值余量建议 >200mA）、TX/RX 交叉连接并共地；TTL 为 3.3V 电平可接 Pi GPIO UART 或 USB 转 TTL（CH340/CP2102 等，出现 `/dev/ttyUSB*`）。运行用户须在 `dialout` 组（如 `hakan` 已在组内）。
+- **绝不抢占其他进程或外设串口**：打开前会校验与 `[NFC] uart_port`、指纹、X2000 等 ini 串口配置不冲突、串口节点存在，并在 Linux 扫描 `/proc/<pid>/fd` 检测**其他进程是否已打开该节点**（例如智行领航 `car-edge.service`、GPS/4G 模块、串口控制台）。若被占用一律拒绝打开并在硬件面板标明原因，**绝不强开、绝不杀第三方进程**；另有跨进程 `flock` 文件锁与原子快照协调 Qt 监测线程与 Web 读取。配置后点 Qt 管理台「重新检测人体传感器」按钮做握手确认。
+- 硬件面板：Web「特征与硬件」页与边缘硬件能力接口会给出 `hardware['presence_sensor']` 和 `hardware['backlight']`（只读探测，`probe_handshake=False` 或读取快照，**不打开摄像头、不抢占串口**）。传感器离线时只禁用深待机，不影响人脸/签名/普通 NFC 识别。
+
+**屏幕背光软件控制（`biometrics/backlight.py`）：**
+
+- 自动探测 `/sys/class/backlight/*/brightness` 与 `bl_power`（`FB_BLANK_POWERDOWN=4`），浅待机调暗到 `standby_backlight_percent`，深待机亮度 0 + 关背光电源；所有唤醒、切模式、进管理台、关机路径都会幂等 `restore()` 恢复首次保存的原始亮度（绝不调得比原亮度更高）。
+- **普通 HDMI/USB 显示器（含当前部分树莓派外接屏）没有 `/sys/class/backlight` 节点**：此时探测返回 `supported=False / controllable=False / reason='no_backlight_device'`，属**正常降级**（屏保用深色像素覆盖，液晶屏背光仍常亮），不是 Bug；以后更换向内核暴露背光驱动的适配 MIPI DSI / 背光屏后**无需改代码**自动生效（需保证运行用户对 `brightness`/`bl_power` 有写权限，可用 udev 规则授权）。
+
+**NFC 扇区密钥加密（防复制 UID、防重放；仍只是辅助因子）：**
+
+- **硬件门槛（先探测再承诺）**：
+  - 支持 **PC/SC 读卡器**（如 ACR122U；树莓派/Debian 需安装系统服务 `pcscd` 与 Python 包 `pyscard`，见环境准备文档）或 **PN532 串口模块**（`[NFC] backend=pn532_uart` 或 `auto` + `[NFC] uart_port`，`baudrate` 默认 `115200`，也可用环境变量 `CAOS_NFC_BACKEND` / `CAOS_NFC_UART_PORT`）。
+  - 卡片要求 **MIFARE Classic S50（1K，4 字节 UID）**；PN532 代码明确只接受 4 字节 UID。扇区 `sector` 取 `1–15`（默认 `1`），数据块默认 `sector*4+1`，且必须落在该扇区的普通数据块 `sector*4`～`sector*4+2` 内（跨扇区块拒绝）；**严禁块 0，严禁任何扇区尾块当数据块**。
+  - **免驱 USB HID 键盘读卡器只能输出卡号 UID**，物理上无法做扇区认证，只能绑定普通 `uid` 卡。
+- **扇区密钥配置**：推荐环境变量 `CAOS_NFC_SECTOR_KEY`（优先于 ini），或在 Web「特征管理 → NFC」页保存到 `[NFC] sector_key_hex`（12 位十六进制 = 6 字节；`000000000000`、`FFFFFFFFFFFF`、`A0A1A2A3A4A5`、`D3F7D3F7D3F7`、`B0B1B2B3B4B5` 等出厂/弱密钥一律拒绝）。相关键：`[NFC] sector`、`block`、`auth_key_type`（`A`/`B`，默认 `A`）、`challenge_ttl_sec`（挑战有效期秒数，默认 `20`，范围 `5–60`）。**密钥属机密：不要写进文档/聊天/commit，Pi 未接读卡器时保持不配置即可。**
+- **初始化与安全边界（已实现且有测试覆盖，排障时按此理解）**：
+  - 全新白卡初始化必须显式勾选/传入 `init_blank_key`（普通 `uid` 绑定永远不会改卡密钥）。流程：私有 KeyA 认证失败时允许用出厂 `FFFFFFFFFFFF` 尝试 → **先读目标数据块**，非全 `00`/非全 `FF` 且未显式 `allow_overwrite=True` 时返回 `409 data_block_not_empty`，**一个字节都不写卡** → 写入每卡独立 16 字节随机 `card_secret` 并回读校验 → 将扇区尾块 KeyA 升级为私有 KeyA（固定访问位 `FF 07 80`，保留原 GPB 与 KeyB，绝不动 0 扇区）→ 用新 KeyA 重新认证并回读比对。全部成功才落库；写库失败如实报错并提示卡内密钥已写入需重试覆盖，绝不静默不一致。
+  - 存储与防泄漏：`card_secret` 只存在 **Fernet 加密的 `template` BLOB**（`tmpl.arrays['card_secret']`）中；`meta`、原始采集 JSON、日志、异常文本、HTTP 响应、Qt 提示/信号字典**均不含** `card_secret` 或 KeyA（M1 KeyA 本身物理不可读）。
+  - 核验防重放与防降级：Web 远程/服务端核验使用一次性 `nonce`（16 字节）+ `uid` 的 **HMAC-SHA256** 挑战应答（`hmac.compare_digest` 比较）；`NfcChallengeStore` 校验 `subject` 归属（**subject 不符拒绝且不销毁原挑战**，防止恶意烧毁他人挑战；归属与有效期通过后在锁内立即弹出，单次作废，无论 HMAC 对错）。`/api/biometrics/verify/mfa` **不接受**客户端传 `nfc_live_secret` / `_live_card_secret` 等密钥注入参数，`/api/biometrics/enroll` 也拒绝伪造 `security_mode='sector_hmac'`。
+  - 原地升级与按卡核验：同一卡 `uid → sector_hmac` 升级复用原卡槽（卡数不增）；已加密卡再收到普通 `uid` 绑定返回 **409** 拒绝降级（防知道卡号者绕过密钥），需先解绑再重绑。核验以**库中模板 `meta.security_mode`** 为准，加密卡纯 `uid` 一律拒绝；同一人可同时拥有普通卡与加密卡，各按各模式核验。
+  - 写卡前归属预检：卡已绑定给他人时直接 409 拦截且不改写卡片任何字节；全程持有非重入读卡互斥锁（默认最长等锁 15s），普通刷卡的非阻塞 `reader_busy` 语义不变。
+- **不变的安全铁律（Agent 不得因「卡已加密」而放宽）**：
+  - MIFARE Classic 底层 Crypto-1 已被密码学界破解，扇区加密提升的是「复制 UID / 手机 NFC 模拟卡号 / 手输卡号 / 抓包重放」的门槛，**不是绝对不可破**。因此后端继续硬限制：**NFC（普通卡与加密卡一样）只能进 `all` 组合当辅助因子，必须与生物特征或声纹数字口令一起通过；禁止单 NFC、禁止 `any` 含 NFC、禁止单独 NFC 开门/登录**（`PolicyStore.validate` 保存期校验 + `evaluate_factors` 运行期 fail-closed 双重强制）。
+  - 声纹铁律同样不变：认证**只允许数字口令 `voice_challenge`**，禁止自由朗读 `voiceprint` 当认证因子；**边缘端声纹录入仅允许本机麦克风实采，禁止导入 WAV**（仅 Web 支持导入）。未接麦克风/扬声器时如实报硬件不支持，严禁用文件冒充现场录音。
+
 ---
 
 ## 10. Agent 输出模板

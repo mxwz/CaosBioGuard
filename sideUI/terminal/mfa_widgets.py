@@ -29,6 +29,7 @@ from ui_kit.widgets import SignaturePad
 from biometrics.enroll_tx import enroll_with_capture
 from biometrics import nfc as nfc_mod
 from biometrics import nfc_reader
+from biometrics import nfc_crypto
 from biometrics.mfa import (FACTOR_MAP, PolicyStore, evaluate_factors, factor_catalog,
                             voice_settings, write_config_values)
 from biometrics.signature_workflow import signature_calibration_settings
@@ -265,7 +266,9 @@ class NfcCaptureWidget(QWidget):
     """
 
     cardConfirmed = Signal(str)
+    sectorSecretReady = Signal(str, object)  # (uid, card_secret_bytes)：仅进程内 Qt 信号传递，绝不落盘/打印
     _readFinished = Signal(object)
+    _sectorReadFinished = Signal(object)
 
     def __init__(self, parent: Optional[QWidget] = None, mode: str = 'enroll',
                  show_label: bool = True, config_manager: Any = None) -> None:
@@ -286,6 +289,14 @@ class NfcCaptureWidget(QWidget):
         self.read_btn.setToolTip('使用接在本机上的 USB PC/SC 读卡器或配置的 PN532 串口自动读卡（后台读取，不卡界面）')
         self.read_btn.clicked.connect(self._start_hw_read)
         r1.addWidget(self.read_btn)
+        self.sector_read_btn: Optional[QPushButton] = None
+        if mode == 'verify':
+            self.sector_read_btn = _button('加密卡感应核验（读卡内密钥块）', 'primary')
+            self.sector_read_btn.setToolTip(
+                '用本机 PC/SC（如 ACR122U）或 PN532 读卡器现场做扇区密钥认证，读取卡内随机密钥进行比对（防复制/防降级）。'
+                '免驱 USB 键盘读卡器无法做扇区认证')
+            self.sector_read_btn.clicked.connect(self._start_sector_read)
+            r1.addWidget(self.sector_read_btn)
         r1.addStretch(1)
         lay.addLayout(r1)
 
@@ -325,6 +336,7 @@ class NfcCaptureWidget(QWidget):
             self.confirm_btn.setVisible(False)
             self.confirm_btn.setToolTip('现场核验须通过实体刷卡完成，不支持手动输入确认')
         self._readFinished.connect(self._on_read_done)
+        self._sectorReadFinished.connect(self._on_sector_read_done)
 
     def _default_placeholder(self) -> str:
         if self.mode == 'verify':
@@ -333,7 +345,8 @@ class NfcCaptureWidget(QWidget):
 
     def _default_hint(self) -> str:
         if self.mode == 'verify':
-            return '安全核验模式：请将实体卡贴近读卡器（键盘读卡器或本机 PC/SC / 串口感应），核验仅接受刷卡实时输入。'
+            return ('普通卡：将实体卡贴近键盘读卡器或本机 PC/SC 读卡器。\n'
+                    '加密卡（扇区密钥绑定）：请点上方「加密卡感应核验」，用本机 PC/SC 或 PN532 读卡器读取卡内密钥（纯刷UID不能过）。')
         return '支持两类读卡器：① 免驱 USB 键盘读卡器（光标放上方输入框直接刷）；② 本机 PC/SC 或串口读卡器（点上方按钮）。'
 
     def _is_reader_burst(self, raw: str) -> bool:
@@ -428,6 +441,49 @@ class NfcCaptureWidget(QWidget):
             self.cardConfirmed.emit(uid)
         else:
             self._set_status(str(r.get('error') or '未感应到卡片，请重试'), 'warn')
+
+    def _start_sector_read(self) -> None:
+        if self._reading or self._closed:
+            return
+        self._reading = True
+        self.read_btn.setEnabled(False)
+        if self.sector_read_btn is not None:
+            self.sector_read_btn.setEnabled(False)
+        self._set_status('正在做扇区密钥认证并读取卡内随机密钥（最长 8 秒，密钥不离开本机）…', 'warn')
+        cm = self.config_manager
+
+        def worker() -> None:
+            try:
+                res = nfc_crypto.read_live_card_secret(cm, timeout_sec=8.0)
+            except Exception as exc:
+                res = {'ok': False, 'error': f'加密卡读取异常：{exc}'}
+            try:
+                self._sectorReadFinished.emit(res)
+            except RuntimeError:
+                if isinstance(res, dict):
+                    res.pop('card_secret', None)
+
+        threading.Thread(target=worker, daemon=True, name='nfc-sector-read').start()
+
+    def _on_sector_read_done(self, res: Any) -> None:
+        r = res if isinstance(res, dict) else {}
+        secret = r.pop('card_secret', None)  # 从字典剥离，不留在字典或日志里
+        if self._closed:
+            secret = None
+            return
+        self._reading = False
+        self.read_btn.setEnabled(True)
+        if self.sector_read_btn is not None:
+            self.sector_read_btn.setEnabled(True)
+        try:
+            if r.get('ok') and r.get('uid') and secret:
+                uid = nfc_mod.normalize_uid(str(r['uid']))
+                self._set_status(f'✔ 已读取加密卡 {nfc_reader.mask_uid(uid)} 的卡内密钥块，正在进行比对…', 'ok')
+                self.sectorSecretReady.emit(uid, secret)
+            else:
+                self._set_status(str(r.get('error') or '加密卡读取失败，请确认读卡器类型与扇区密钥配置'), 'warn')
+        finally:
+            secret = None
 
     def cleanup(self) -> None:
         self._closed = True
@@ -527,8 +583,12 @@ class _BaseModalPanel(QFrame):
 class FeatureEnrollPanel(_BaseModalPanel):
     """管理台：为指定人员录入非人脸特征（也可录入后去因子配置勾选）。"""
 
+    _sectorBindDone = Signal(object)
+
     def __init__(self, console: Any, initial_subject: str = '', parent: Optional[QWidget] = None) -> None:
         super().__init__(parent, max_width=860)
+        self._closed = False
+        self._sector_binding = False
         self.console = console
         self.config = console.config
         self.repo = console.repo
@@ -630,6 +690,33 @@ class FeatureEnrollPanel(_BaseModalPanel):
         self.nfc_panel = NfcCaptureWidget(self, mode='enroll', show_label=True, config_manager=self.config)
         nb.addWidget(self.nfc_panel)
 
+        self.nfc_sector_mode_check = QCheckBox('扇区密钥加密绑定（写卡内独立随机密钥，防复制/防降级；需 PC/SC 或 PN532 读卡器）')
+        self.nfc_sector_mode_check.setStyleSheet('font-size:12px; color:#5fd3ff; font-weight:600;')
+        self.nfc_sector_mode_check.setToolTip(
+            '免驱 USB 键盘读卡器物理上无法做扇区认证，只能录普通卡号。加密绑定请使用 ACR122U 等 PC/SC 读卡器或 PN532 串口模块，'
+            '配 MIFARE Classic（S50）卡。仍需在策略中与生物特征或声纹数字口令组成 all。')
+        self.nfc_sector_opts = QWidget(self)
+        so_lay = QVBoxLayout(self.nfc_sector_opts)
+        so_lay.setContentsMargins(14, 2, 0, 2)
+        so_lay.setSpacing(6)
+        self.nfc_init_blank_check = QCheckBox('全新 M1 空白卡初始化：把该扇区出厂默认密钥升级为私有扇区密钥（仅限全新白卡勾选）')
+        self.nfc_init_blank_check.setStyleSheet('font-size:12px;')
+        self.nfc_allow_overwrite_check = QCheckBox('允许覆盖目标数据块已有的非空数据（默认保护原卡门禁/饭卡数据不覆盖）')
+        self.nfc_allow_overwrite_check.setStyleSheet('font-size:12px;')
+        so_lay.addWidget(self.nfc_init_blank_check)
+        so_lay.addWidget(self.nfc_allow_overwrite_check)
+        self.nfc_sector_bind_btn = _button('读卡器现场写卡并绑定加密卡', 'primary')
+        self.nfc_sector_bind_btn.clicked.connect(self._submit_nfc_sector_bind)
+        so_lay.addWidget(self.nfc_sector_bind_btn)
+        sec_cfg_hint = QLabel('当前扇区与扇区块号来自服务端 [NFC] 配置（或 CAOS_NFC_SECTOR_KEY 环境变量）。若卡已绑定给他人，写卡前会直接拦截不改动卡片。')
+        sec_cfg_hint.setWordWrap(True)
+        sec_cfg_hint.setStyleSheet('font-size:11px; color:#9aa6bd;')
+        so_lay.addWidget(sec_cfg_hint)
+        self.nfc_sector_opts.setVisible(False)
+        self.nfc_sector_mode_check.toggled.connect(self.nfc_sector_opts.setVisible)
+        nb.addWidget(self.nfc_sector_mode_check)
+        nb.addWidget(self.nfc_sector_opts)
+
         b_row = QHBoxLayout()
         b_row.addWidget(QLabel('本人已绑定的 NFC 卡：'))
         self.nfc_bound_combo = QComboBox()
@@ -670,6 +757,7 @@ class FeatureEnrollPanel(_BaseModalPanel):
         self._new_digits()
         self._refresh_nfc_cards()
         self._switch_mod(0)
+        self._sectorBindDone.connect(self._on_sector_bind_done)
 
     def _safe_subjects(self) -> List[str]:
         try:
@@ -685,8 +773,9 @@ class FeatureEnrollPanel(_BaseModalPanel):
         self.nfc_bound_combo.blockSignals(True)
         self.nfc_bound_combo.clear()
         for c in cards:
+            mode_tag = '，加密卡' if c.get('security_mode') == 'sector_hmac' else ''
             self.nfc_bound_combo.addItem(
-                f"{c['label']}（{c['masked_uid']}，{c['uid_len']} 字节）", c['device_id'])
+                f"{c['label']}（{c['masked_uid']}，{c['uid_len']} 字节{mode_tag}）", c['device_id'])
         self.nfc_bound_combo.blockSignals(False)
         self.nfc_unbind_btn.setEnabled(bool(cards))
 
@@ -768,6 +857,8 @@ class FeatureEnrollPanel(_BaseModalPanel):
         self.result_label.setText(text)
 
     def _submit(self) -> None:
+        if self._closed or self._sector_binding:
+            return
         subject = self.subject_combo.currentText().strip()
         if not subject:
             self._set_result('请先选择或输入人员姓名。', False)
@@ -775,6 +866,9 @@ class FeatureEnrollPanel(_BaseModalPanel):
         modality = str(self.mod_combo.currentData() or 'signature')
         try:
             if modality == 'nfc':
+                if self.nfc_sector_mode_check.isChecked():
+                    self._submit_nfc_sector_bind()
+                    return
                 uid = self.nfc_panel.uid_hex
                 if not uid:
                     raw_txt = self.nfc_panel.uid_edit.text().strip()
@@ -870,7 +964,91 @@ class FeatureEnrollPanel(_BaseModalPanel):
         except Exception as exc:
             self._set_result(f'录入异常：{exc}', False)
 
+    def _submit_nfc_sector_bind(self) -> None:
+        if self._closed or self._sector_binding:
+            return
+        subject = self.subject_combo.currentText().strip()
+        if not subject:
+            self._set_result('请先选择或输入人员姓名。', False)
+            return
+        label = self.nfc_panel.label_edit.text().strip() if self.nfc_panel.label_edit is not None else ''
+        allow_overwrite = bool(self.nfc_allow_overwrite_check.isChecked())
+        init_blank_key = bool(self.nfc_init_blank_check.isChecked())
+        self._sector_binding = True
+        self.nfc_sector_bind_btn.setEnabled(False)
+        self.submit_btn.setEnabled(False)
+        self._set_result('正在读卡器现场写卡并绑定加密卡（请勿移开卡片，最长约 10 秒）…', None)
+        store, cap_repo, cfg = self.store, self.capture_repo, self.config
+
+        def worker() -> None:
+            payload_out: Dict[str, Any] = {'ok': False, 'subject': subject, 'text': ''}
+            secret = None
+            try:
+                def _pre(uid_hex: str):
+                    others = [s for s in nfc_mod.card_owner_subjects(store, uid_hex) if s != subject]
+                    if others:
+                        return False, f'该卡已绑定给「{"、".join(others)}」，写卡前已拦截，未改动卡内数据'
+                    return True, ''
+
+                prov = nfc_crypto.provision_card_secret_on_reader(
+                    cfg, allow_overwrite=allow_overwrite, init_blank_key=init_blank_key,
+                    timeout_sec=10.0, preflight_owner_check=_pre)
+                secret = prov.pop('card_secret', None) if isinstance(prov, dict) else None
+                if not prov.get('ok') or secret is None:
+                    payload_out['text'] = f"✘ 加密卡绑定未完成：{prov.get('error') or '读卡失败'}"
+                    return
+                sample = BioSample('nfc', {'uid': prov['uid'], 'label': label})
+                raw_b = json.dumps({'uid': prov['uid'], 'security_mode': 'sector_hmac',
+                                    'source': 'terminal_admin_sector_hmac'}, ensure_ascii=False).encode('utf-8')
+                out = nfc_mod.enroll_nfc_card(
+                    store, cap_repo, subject, [sample], raw_b, card_label=label,
+                    security_mode='sector_hmac', sector=int(prov['sector']), block=int(prov['block']),
+                    _card_secret=secret,
+                    capture_meta={'source': 'terminal_admin', 'operator': 'admin_console'},
+                    require_capture=True,
+                )
+                if out.get('ok'):
+                    extra = '；已把出厂扇区密钥升级为私有密钥' if prov.get('sector_key_upgraded') else ''
+                    payload_out['ok'] = True
+                    payload_out['text'] = (
+                        f"✔ 已为「{subject}」完成加密卡绑定（{prov.get('masked_uid')}，扇区 {prov['sector']} 数据块 {prov['block']}{extra}）。"
+                        '该卡现在拒绝纯卡号核验，核验时需用本机 PC/SC 或 PN532 读卡器点「加密卡感应核验」。'
+                    )
+                else:
+                    payload_out['text'] = (
+                        '卡内密钥已写入，但数据库绑定未成功（模板已回滚，未落库）。'
+                        f"原因：{out.get('error') or '绑定被拒绝'}。可重新执行绑定（若提示块非空请勾选允许覆盖）。"
+                    )
+            except Exception as exc:
+                payload_out['text'] = f'加密卡写卡异常：{exc}'
+            finally:
+                secret = None
+            try:
+                self._sectorBindDone.emit(payload_out)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=worker, daemon=True, name='nfc-sector-bind').start()
+
+    def _on_sector_bind_done(self, payload: Any) -> None:
+        self._sector_binding = False
+        if self._closed:
+            return
+        self.nfc_sector_bind_btn.setEnabled(True)
+        self.submit_btn.setEnabled(True)
+        p = payload if isinstance(payload, dict) else {}
+        self._refresh_nfc_cards()
+        if p.get('ok'):
+            self._enrolled_any = True
+        cur_subject = self.subject_combo.currentText().strip()
+        bound_subject = str(p.get('subject') or '')
+        if bound_subject and bound_subject != cur_subject:
+            # 写卡期间用户切换了人员：不覆盖当前人上下文的结果提示（列表已按当前人刷新）
+            return
+        self._set_result(str(p.get('text') or ''), True if p.get('ok') else False)
+
     def cleanup(self) -> None:
+        self._closed = True
         try:
             self.voice_panel.cleanup()
         except Exception:
@@ -1281,12 +1459,13 @@ class MfaSessionDialog(QDialog):
                 av.addLayout(row)
                 ref['submit_btns'] = [b_submit]
             elif key == 'nfc':
-                hint = QLabel('请刷本人已绑定的 NFC 卡：光标放在下方输入框用免驱读卡器刷卡会自动提交核验，也可点「读卡器感应读卡」。')
+                hint = QLabel('普通 NFC 卡可直接用读卡器/键盘刷卡提交；若绑定的是扇区密钥加密卡，请点击下方「加密卡感应核验」用本机 PC/SC 或 PN532 读卡器读取卡内密钥（仅刷卡号不会放行）。')
                 hint.setWordWrap(True)
                 hint.setStyleSheet('color:#9fb0d0; font-size:12px;')
                 av.addWidget(hint)
                 nc = NfcCaptureWidget(area, mode='verify', show_label=False, config_manager=self.config)
                 nc.cardConfirmed.connect(lambda u, k=key: self._submit_nfc_uid(k, u))
+                nc.sectorSecretReady.connect(lambda u, s, k=key: self._submit_nfc_sector(k, u, s))
                 av.addWidget(nc)
                 ref['nfc_panel'] = nc
                 ref['submit_btns'] = []
@@ -1363,6 +1542,16 @@ class MfaSessionDialog(QDialog):
             return
         self._evaluate_one(key, BioSample('nfc', {'uid': uid}))
 
+    def _submit_nfc_sector(self, key: str, uid_hex: str, card_secret: Any) -> None:
+        uid = str(uid_hex or '').strip()
+        sec = card_secret if isinstance(card_secret, (bytes, bytearray)) else None
+        try:
+            if not uid or key in self._passed or not sec:
+                return
+            self._evaluate_one(key, BioSample('nfc', {'uid': uid}), nfc_live_secret=bytes(sec))
+        finally:
+            sec = None
+
     def _submit_voice(self, key: str, vc: VoiceCapturePanel) -> None:
         if not cached_mic_probe(ttl=1.0).get('ok'):
             vc._set_status('当前未检测到麦克风硬件，边缘端声纹核验仅支持麦克风现场实采。', 'error')
@@ -1392,17 +1581,18 @@ class MfaSessionDialog(QDialog):
             return
         self._evaluate_one(key, BioSample.image(np.asarray(frame).copy()))
 
-    def _evaluate_one(self, key: str, sample: BioSample, digits: Optional[str] = None) -> None:
+    def _evaluate_one(self, key: str, sample: BioSample, digits: Optional[str] = None,
+                      nfc_live_secret: Optional[bytes] = None) -> Dict[str, Any]:
         try:
             out = evaluate_factors(
                 self.service, self.store, self.subject, {key: sample},
                 policy=self.policy, challenge_digits=digits,
                 config_manager=self.config, require_face_liveness=None,
-                pre_results=self._passed,
+                pre_results=self._passed, nfc_live_secret=nfc_live_secret,
             )
         except Exception as exc:
             self.msg_label.setText(f'核验异常：{exc}')
-            return out
+            return {'passed': False, 'results': {}, 'missing': [key], 'error': str(exc)}
         for k, r in (out.get('results') or {}).items():
             self._last_results[k] = r
             if r.get('passed'):

@@ -43,6 +43,7 @@ from biometrics import mfa as mfa_mod
 from biometrics import voice_challenge as vc_mod
 from biometrics import nfc as nfc_mod
 from biometrics import nfc_reader
+from biometrics import nfc_crypto
 
 FACE_MODALITIES = {'face'}
 
@@ -676,6 +677,11 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         if modality in FACE_MODALITIES:
             return _err('人脸请在 Web「人脸管理」或边缘端注册', 409)
         if modality == 'nfc':
+            # 防伪造加密绑定：普通 /enroll 只处理纯卡号（uid）模式；加密卡必须走读卡器现场读写的 /nfc/sector/bind。
+            # 同时即使已有加密卡槽位，纯卡号绑定也会被 nfc.enroll_nfc_card 以 409 拒绝降级。
+            req_mode = str(payload.get('security_mode') or 'uid').strip().lower()
+            if req_mode != 'uid' or payload.get('_card_secret'):
+                return _err('普通 /enroll 仅支持普通卡号绑定（security_mode="uid"）。扇区密钥加密卡绑定必须通过本机 PC/SC 或 PN532 读卡器现场写入卡内随机密钥，请使用「加密卡绑定」（/nfc/sector/bind）', 400)
             label = str(payload.get('card_label') or payload.get('label') or '').strip()[:40]
             sample = mfa_mod.sample_from_payload_for_factor('nfc', payload)
             if sample is None:
@@ -685,7 +691,7 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             out = nfc_mod.enroll_nfc_card(
                 store, capture_repo, subject, [sample], raw_nfc, card_label=label,
                 capture_meta={'source': 'web_biometric_api', 'operator': str(session.get('user') or 'admin')},
-                require_capture=True,
+                require_capture=True, security_mode='uid',
             )
             if not out['ok']:
                 code = int(out['code'])
@@ -940,6 +946,8 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
 
     _issued_challenges: Dict[str, Dict[str, Any]] = {}
     _challenge_lock = threading.Lock()
+    # 加密 NFC 卡一次性挑战存储（蓝图闭包独立实例，TTL + 原子单次消费 + 上限淘汰）
+    nfc_challenge_store = nfc_crypto.NfcChallengeStore(max_entries=2048)
 
     # 核验/口令申领接口进程内滑动窗口限流（闭包内独立实例，避免多测试或多蓝图共享污染）
     _rate_lock = threading.Lock()
@@ -1188,6 +1196,220 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         # 超时/未感应到卡片属于正常业务结果，返回 HTTP 200 由 data.ok 区分，避免前端弹通用请求错误
         return jsonify({'status': 'ok', 'data': dict(data, ok=ok_flag)})
 
+    # ------------------------------------------------------------------
+    # NFC 扇区密钥加密（卡内随机密钥 HMAC 挑战应答防复制/防重放）
+    # 安全铁律：HTTP 请求体绝不接受客户端提交 card_secret / sector_key_hex 作为绑定或核验凭据；
+    # sector_key_hex 只能由超管写入服务器配置（或运维写 ini/环境变量），且任何接口响应都不回显密钥本身。
+    # ------------------------------------------------------------------
+    def _nfc_reader_overrides(payload: Dict[str, Any]) -> Tuple[Optional[str], Optional[str], float]:
+        backend = payload.get('backend')
+        backend = str(backend).strip() if backend else None
+        if backend and backend not in ('auto', 'pcsc', 'pn532_uart'):
+            raise ValueError('backend 只能是 auto / pcsc / pn532_uart')
+        port = payload.get('port')
+        port = str(port).strip()[:64] if port else None
+        try:
+            timeout_sec = min(max(float(payload.get('timeout_sec', 10) or 10), 1.0), 20.0)
+        except Exception:
+            timeout_sec = 10.0
+        return backend, port, timeout_sec
+
+    @bp.get('/nfc/sector/config')
+    def nfc_sector_config_get():
+        guard = _guard()
+        if guard:
+            return guard
+        pub = nfc_crypto.public_sector_config(config_manager)
+        try:
+            info = nfc_reader.probe_nfc_cached(config_manager) or {}
+        except Exception:
+            info = {}
+        pcsc_ok = bool((info.get('pcsc') or {}).get('ok'))
+        uart_cfg = bool((info.get('uart') or {}).get('configured'))
+        reader_pub = {
+            'ok': bool(pcsc_ok or uart_cfg),
+            'mode': str(info.get('default_backend') or 'auto'),
+            'pcsc_ok': pcsc_ok,
+            'uart_configured': uart_cfg,
+            'supports_sector_auth': bool(pcsc_ok or uart_cfg),
+            'detail': str(info.get('summary') or '')[:240],
+        }
+        pub['reader'] = reader_pub
+        pub['note'] = '加密卡仍需与生物特征或声纹数字口令组成 all 辅助因子，禁止单独放行或进 any'
+        return jsonify({'status': 'ok', 'data': pub})
+
+    @bp.post('/nfc/sector/config')
+    def nfc_sector_config_save():
+        guard = _admin_guard()
+        if guard:
+            return guard
+        if _rate_limited('nfc_cfg_save', '', per_subject_limit=30, per_ip_limit=60):
+            return _err('保存扇区密钥配置过于频繁，请稍后再试', 429)
+        payload = _payload()
+        cur = nfc_crypto.sector_key_config(config_manager)
+        values: Dict[str, str] = {}
+        try:
+            if payload.get('clear_key'):
+                values['sector_key_hex'] = ''
+            elif payload.get('sector_key_hex') is not None and str(payload.get('sector_key_hex')).strip() != '':
+                key_hex = nfc_crypto.normalize_sector_key_hex(payload.get('sector_key_hex'), allow_default=False)
+                values['sector_key_hex'] = key_hex
+            sector = int(payload.get('sector', cur['sector']))
+            block_val = payload.get('block', None)
+            if block_val in (None, '') and sector != int(cur['sector']):
+                block_val = None  # 换扇区时默认取该扇区 +1 数据块，避免沿用旧扇区块号越界
+            sector, block = nfc_crypto.validate_sector_block(sector, block_val)
+            values['sector'] = str(sector)
+            values['block'] = str(block)
+            values['auth_key_type'] = nfc_crypto.normalize_auth_key_type(
+                payload.get('auth_key_type') if payload.get('auth_key_type') is not None else cur['auth_key_type'])
+            ttl = min(max(float(payload.get('challenge_ttl_sec', cur['challenge_ttl_sec']) or 20), 5.0), 60.0)
+            values['challenge_ttl_sec'] = str(int(round(ttl)))
+        except Exception as exc:
+            return _err(str(exc), 400)
+        ok = mfa_mod.write_config_values(config_manager, 'NFC', values)
+        if not ok:
+            return _err('当前配置管理器不支持写入扇区配置', 500)
+        pub = nfc_crypto.public_sector_config(config_manager)
+        note = ''
+        if pub['key_source'] == 'env':
+            note = '注意：当前已设置环境变量 CAOS_NFC_SECTOR_KEY，环境变量优先生效，写入 ini 的 sector_key_hex 仅在环境变量取消后生效'
+        return jsonify({'status': 'ok', 'data': dict(pub, saved=True, note=note)})
+
+    @bp.post('/nfc/challenge')
+    def nfc_challenge_issue():
+        guard = _guard()
+        if guard:
+            return guard
+        payload = _payload()
+        subject = str(payload.get('subject') or '').strip()[:80]
+        if not subject:
+            return _err('申领加密卡挑战随机数必须指定具体人员 subject', 400)
+        if _rate_limited('nfc_chal', subject, per_subject_limit=30, per_ip_limit=120):
+            return _err('随机数申领过于频繁，请稍后再试', 429)
+        cfg = nfc_crypto.sector_key_config(config_manager)
+        issued = nfc_challenge_store.issue(subject, ttl_sec=cfg['challenge_ttl_sec'])
+        return jsonify({'status': 'ok', 'data': dict(
+            issued, sector=cfg['sector'], block=cfg['block'], auth_key_type=cfg['auth_key_type'])})
+    # 兼容单独路由命名（远程客户端按卡领取一次性 HMAC 随机数）
+    bp.add_url_rule('/nfc/sector/challenge', endpoint='nfc_sector_challenge_alias',
+                    view_func=nfc_challenge_issue, methods=['POST'])
+
+    @bp.post('/nfc/sector/bind')
+    def nfc_sector_bind():
+        guard = _guard()
+        if guard:
+            return guard
+        payload = _payload()
+        subject = str(payload.get('subject') or '').strip()
+        if not subject:
+            return _err('缺少 subject', 400)
+        perm = _subject_write_guard(subject)
+        if perm:
+            return perm
+        if _rate_limited('nfc_sector_bind', subject, per_subject_limit=12, per_ip_limit=40):
+            return _err('加密卡绑定操作过于频繁，请稍后再试', 429)
+        try:
+            backend, port, timeout_sec = _nfc_reader_overrides(payload)
+        except Exception as exc:
+            return _err(str(exc), 400)
+        label = str(payload.get('card_label') or payload.get('label') or '').strip()[:40]
+        allow_overwrite = bool(payload.get('allow_overwrite'))
+        init_blank_key = bool(payload.get('init_blank_key'))
+
+        def _preflight_owner(uid_hex: str) -> Tuple[bool, str]:
+            others = [s for s in nfc_mod.card_owner_subjects(store, uid_hex) if s != subject]
+            if others:
+                return False, f'该 NFC 卡已绑定给「{"、".join(others)}」，一张卡只能归属一名人员（写卡前已拦截，未改动卡内数据）'
+            return True, ''
+
+        prov = nfc_crypto.provision_card_secret_on_reader(
+            config_manager,
+            allow_overwrite=allow_overwrite,
+            init_blank_key=init_blank_key,
+            timeout_sec=timeout_sec,
+            backend=backend,
+            port=port,
+            preflight_owner_check=_preflight_owner,
+        )
+        secret = prov.pop('card_secret', None) if isinstance(prov, dict) else None
+        if not prov.get('ok'):
+            code = int(prov.get('code') or 400)
+            err = str(prov.get('error') or '加密卡初始化失败')
+            return jsonify({'status': 'error', 'error': err, 'error_code': prov.get('error_code'),
+                            'masked_uid': prov.get('masked_uid')}), code
+
+        sample = mfa_mod.sample_from_payload_for_factor('nfc', {'uid': prov['uid'], 'label': label})
+        raw_nfc = json.dumps({'uid': prov['uid'], 'source': 'nfc_sector_bind', 'security_mode': 'sector_hmac'},
+                             ensure_ascii=False).encode('utf-8')
+        try:
+            out = nfc_mod.enroll_nfc_card(
+                store, capture_repo, subject, [sample], raw_nfc, card_label=label,
+                security_mode='sector_hmac', sector=int(prov['sector']), block=int(prov['block']),
+                _card_secret=secret,
+                capture_meta={'source': 'nfc_sector_bind', 'operator': str(session.get('user') or 'admin')},
+                require_capture=True,
+            )
+        finally:
+            secret = None  # 立即释放内存中的卡内密钥引用
+
+        if not out['ok']:
+            code = int(out.get('code') or 500)
+            err = str(out.get('error') or '数据库绑定未成功')
+            detail = ('卡内密钥已写入并通过回读校验，但数据库绑定未完成（模板已回滚未落库）。'
+                      '可直接再次执行绑定（重新生成随机密钥）；若提示目标块非空请勾选「允许覆盖目标数据块」后重试。')
+            if out.get('payload') and isinstance(out['payload'].get('error'), str):
+                err = out['payload']['error']
+            return jsonify({'status': 'error', 'error': f'{detail}原因：{err}'}), code
+
+        return jsonify({'status': 'ok', 'data': {
+            'subject': subject,
+            'masked_uid': prov['masked_uid'],
+            'card_kind': 'mifare_classic',
+            'security_mode': 'sector_hmac',
+            'sector': int(prov['sector']),
+            'block': int(prov['block']),
+            'sector_key_upgraded': bool(prov['sector_key_upgraded']),
+            'backend': prov['backend'],
+            'label': (out.get('detail') or {}).get('label'),
+            'message': ('已把卡内扇区密钥升级为私有密钥并完成防复制绑定'
+                        if prov['sector_key_upgraded'] else '已写入卡内独立随机密钥并完成加密卡绑定'),
+            'nfc_cards': nfc_mod.list_nfc_cards(store, subject),
+        }})
+
+    @bp.post('/nfc/sector/verify')
+    def nfc_sector_verify_live():
+        guard = _guard()
+        if guard:
+            return guard
+        payload = _payload()
+        subject = str(payload.get('subject') or '').strip()
+        if not subject:
+            return _err('缺少 subject', 400)
+        if _rate_limited('nfc_sector_verify', subject, per_subject_limit=30, per_ip_limit=120):
+            return _err('加密卡核验过于频繁，请稍后再试', 429)
+        try:
+            backend, port, timeout_sec = _nfc_reader_overrides(payload)
+            if timeout_sec > 15:
+                timeout_sec = 15.0
+        except Exception as exc:
+            return _err(str(exc), 400)
+        live = nfc_crypto.read_live_card_secret(
+            config_manager, timeout_sec=timeout_sec, backend=backend, port=port)
+        sec = live.pop('card_secret', None) if isinstance(live, dict) else None
+        if not live.get('ok'):
+            return jsonify({'status': 'ok', 'data': {
+                'ok': False, 'subject': subject, 'passed': False,
+                'reason': live.get('error') or '未读取到加密卡', 'error_code': live.get('error_code'),
+                'masked_uid': live.get('masked_uid'),
+            }})
+        try:
+            s = mfa_mod.sample_from_payload_for_factor('nfc', {'uid': live['uid']})
+            r = nfc_mod.verify_nfc_for_subject(store, subject, s, _live_card_secret=sec)
+        finally:
+            sec = None
+        return jsonify({'status': 'ok', 'data': dict(r, ok=bool(r.get('passed')), subject=subject)})
+
     @bp.get('/policy')
     def mfa_get_policy():
         guard = _guard()
@@ -1331,6 +1553,7 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
                 service, store, subject, samples_obj, policy=pol, policy_store=policy_store,
                 challenge_digits=challenge_digits, config_manager=config_manager,
                 require_face_liveness=None,
+                nfc_challenge_store=nfc_challenge_store,
             )
         except Exception as exc:
             return _err(f'多因子核验异常: {exc}', 500)

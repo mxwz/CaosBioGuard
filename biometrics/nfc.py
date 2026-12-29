@@ -25,7 +25,7 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -226,9 +226,50 @@ def list_nfc_cards(store: Any, subject: str) -> List[Dict[str, Any]]:
             'masked_uid': str(m.get('masked_uid') or '****'),
             'uid_len': int(m.get('uid_len') or 0),
             'card_kind': str(m.get('card_kind') or 'iso14443'),
+            'security_mode': str(m.get('security_mode') or 'uid'),
+            'sector': int(m.get('sector') or 0) if m.get('security_mode') == 'sector_hmac' else None,
             'updated_at': float(r['updated_at'] or 0),
         })
     return out
+
+
+def card_owner_subjects(store: Any, uid_hex: str) -> List[str]:
+    """返回已绑定该物理卡号槽位的全部主体姓名（供写卡前归属预检与跨人冲突拦截）。"""
+    try:
+        slot = card_slot_device_id(uid_hex)
+    except Exception:
+        return []
+    try:
+        with store._lock, store._conn() as conn:
+            rows = conn.execute(
+                'SELECT DISTINCT subject FROM bio_templates WHERE modality=? AND device_id=?',
+                (NFC_MODALITY, slot),
+            ).fetchall()
+        return sorted({str(r['subject']) for r in rows})
+    except Exception:
+        return []
+
+
+def subject_has_encrypted_card(store: Any, subject: str) -> bool:
+    subject = str(subject or '').strip()
+    if not subject:
+        return False
+    try:
+        with store._lock, store._conn() as conn:
+            rows = conn.execute(
+                'SELECT meta FROM bio_templates WHERE subject=? AND modality=?',
+                (subject, NFC_MODALITY),
+            ).fetchall()
+        for r in rows:
+            try:
+                m = json.loads(r['meta'] or '{}')
+            except Exception:
+                m = {}
+            if m.get('security_mode') == 'sector_hmac':
+                return True
+    except Exception:
+        return False
+    return False
 
 
 def enroll_nfc_card(
@@ -241,15 +282,35 @@ def enroll_nfc_card(
     card_label: str = '',
     capture_meta: Optional[Dict[str, Any]] = None,
     require_capture: bool = True,
+    security_mode: Optional[str] = None,
+    sector: Optional[int] = None,
+    block: Optional[int] = None,
+    _card_secret: Optional[bytes] = None,
 ) -> Dict[str, Any]:
-    """原子绑定一张 NFC 卡（支持一人多卡、同卡幂等更新备注、跨人抢绑拒绝、失败快照回滚）。
+    """原子绑定一张 NFC 卡（支持一人多卡、同卡原地升级加密、跨人抢绑拒绝、失败快照回滚、防降级）。
 
-    返回字段与 ``enroll_tx.enroll_with_capture`` 完全一致，便于直接嵌入 Web ``/enroll``
-    与终端管理台录入面板。
+    ``_card_secret`` 为私有进程内参数：只允许本机 PC/SC / PN532 读卡会话现场读出后传入；
+    任何 HTTP API 都不得从客户端 JSON 透传 ``_card_secret``。
     """
     subject = str(subject or '').strip()
     if not subject:
         return _mk_out(False, 400, 'subject 不能为空')
+    mode = str(security_mode or ('sector_hmac' if _card_secret is not None else 'uid')).strip().lower()
+    if mode not in ('uid', 'sector_hmac'):
+        return _mk_out(False, 400, f'未知 NFC 绑定安全模式: {mode}')
+    secret_bytes: Optional[bytes] = None
+    sec_id: Tuple[int, int] = (1, 5)
+    if mode == 'sector_hmac':
+        if _card_secret is None:
+            return _mk_out(False, 400, '扇区密钥加密绑定必须通过本机 PC/SC 或 PN532 读卡器现场读取卡内密钥，不能仅凭卡号绑定')
+        try:
+            from .nfc_crypto import validate_new_card_secret, validate_sector_block, sector_key_config
+            secret_bytes = validate_new_card_secret(_card_secret)
+            s_def = sector_key_config()['sector'] if sector is None else sector
+            sec_id = validate_sector_block(s_def, block)
+        except Exception as exc:
+            return _mk_out(False, 422, f'加密卡参数校验失败：{exc}')
+
     clean_samples = [s for s in (samples or []) if s is not None]
     if not clean_samples:
         return _mk_out(False, 400, '缺少 NFC 卡号样本')
@@ -271,8 +332,20 @@ def enroll_nfc_card(
                        payload={'status': 'error', 'data': {
                            'ok': False, 'subject': subject, 'modality': NFC_MODALITY,
                            'quality': 0.0, 'issues': [msg]}})
+    if mode == 'sector_hmac' and secret_bytes is not None:
+        tmpl.version = 2
+        tmpl.arrays['card_secret'] = np.frombuffer(bytes(secret_bytes), dtype=np.uint8).copy()
+        tmpl.meta['security_mode'] = 'sector_hmac'
+        tmpl.meta['sector'] = int(sec_id[0])
+        tmpl.meta['block'] = int(sec_id[1])
+        tmpl.meta['anti_clone'] = 'm1_sector_secret_hmac_challenge'
+        tmpl.meta['card_kind'] = 'mifare_classic'
+    else:
+        tmpl.meta['security_mode'] = 'uid'
     if card_label and str(card_label).strip():
         tmpl.meta['label'] = str(card_label).strip()[:40]
+    elif mode == 'sector_hmac' and not tmpl.meta.get('label'):
+        tmpl.meta['label'] = f"加密卡(尾号 {str(tmpl.meta.get('masked_uid', '')[-4:])})"
 
     # 从样本提取规范化卡号（仅用于生成加密原始记录，不写进 meta/result/payload）
     try:
@@ -285,7 +358,8 @@ def enroll_nfc_card(
     with _NFC_WRITE_LOCK:
         return _enroll_nfc_card_locked(store, capture_repo, subject, clean_samples, raw_source,
                                        tmpl, slot, uid_hex, card_label=card_label,
-                                       capture_meta=capture_meta, require_capture=require_capture)
+                                       capture_meta=capture_meta, require_capture=require_capture,
+                                       mode=mode, secret_bytes=secret_bytes)
 
 
 def _conflict_out_for_slot(store: Any, slot: str) -> Dict[str, Any]:
@@ -310,11 +384,12 @@ def _enroll_nfc_card_locked(
     store: Any, capture_repo: Any, subject: str, clean_samples: Sequence[Any],
     raw_source: Optional[bytes], tmpl: Any, slot: str, uid_hex: str, *,
     card_label: str = '', capture_meta: Optional[Dict[str, Any]] = None, require_capture: bool = True,
+    mode: str = 'uid', secret_bytes: Optional[bytes] = None,
 ) -> Dict[str, Any]:
     # 卡归属唯一：若该物理卡槽位已被其他主体绑定，直接拒绝且不写库
     with store._lock, store._conn() as conn:
         owner_rows = conn.execute(
-            'SELECT DISTINCT subject FROM bio_templates WHERE modality=? AND device_id=?',
+            'SELECT subject, meta FROM bio_templates WHERE modality=? AND device_id=?',
             (NFC_MODALITY, slot),
         ).fetchall()
     other_owners = sorted({str(r['subject']) for r in owner_rows if str(r['subject']) != subject})
@@ -323,8 +398,24 @@ def _enroll_nfc_card_locked(
                '请先在原人员名下解绑该卡，再绑定给当前人员')
         return _mk_out(False, 409, msg, payload={'status': 'error', 'error': msg})
 
+    # 防降级：已绑定为扇区密钥加密卡的槽位，禁止退回纯卡号绑定（攻击者知道卡号即可尝试降级绕过密钥）
+    existing_modes = set()
+    for r in owner_rows:
+        if str(r['subject']) == subject:
+            try:
+                m = json.loads(r['meta'] or '{}')
+            except Exception:
+                m = {}
+            existing_modes.add(str(m.get('security_mode') or 'uid'))
+    if 'sector_hmac' in existing_modes and mode != 'sector_hmac':
+        msg = ('该卡当前已绑定为扇区密钥加密卡，禁止降级为普通卡号绑定（防止仅凭卡号恶意降级绕过密钥校验）。'
+               '如确需改回普通卡号模式，请管理员先解绑该卡后再重新绑定。')
+        return _mk_out(False, 409, msg, payload={'status': 'error', 'error': msg, 'code': 'nfc_downgrade_blocked'})
+
     if require_capture and not raw_source:
-        raw_source = json.dumps({'uid': uid_hex, 'ts': time.time()}, ensure_ascii=False).encode('utf-8')
+        # 原始样本记录卡号与模式但绝不包含卡内秘密或扇区密钥
+        raw_source = json.dumps({'uid': uid_hex, 'ts': time.time(), 'security_mode': mode},
+                                ensure_ascii=False).encode('utf-8')
 
     snap = snapshot_enrollment(store, capture_repo, subject, NFC_MODALITY, slot)
     try:
@@ -351,6 +442,7 @@ def _enroll_nfc_card_locked(
             'label': tmpl.meta['label'], 'masked_uid': tmpl.meta['masked_uid'],
             'card_slot': slot, 'samples_used': len(clean_samples),
             'accepted': len(clean_samples), 'saved': True,
+            'security_mode': str(tmpl.meta.get('security_mode') or 'uid'),
         },
     )
 
@@ -404,11 +496,25 @@ def delete_nfc_card(store: Any, capture_repo: Any, subject: str, card_device_id:
         return removed_t if removed_t else 0
 
 
-def verify_nfc_for_subject(store: Any, subject: str, sample: Any) -> Dict[str, Any]:
-    """多因子核验中 ``nfc`` 因子的评估：当前刷卡是否在主体本人已绑定的卡集中。"""
+def verify_nfc_for_subject(
+    store: Any,
+    subject: str,
+    sample: Any,
+    *,
+    nfc_challenge_store: Any = None,
+    _live_card_secret: Optional[bytes] = None,
+) -> Dict[str, Any]:
+    """多因子核验中 ``nfc`` 因子的评估：刷卡是否属于主体本人已绑定的卡集，且满足该卡的安全模式。
+
+    - 普通 ``uid`` 卡：常量时间比对卡号哈希（可绑定多张，按刷入的那张卡各自的模式核验）。
+    - 加密 ``sector_hmac`` 卡：**纯卡号一律拒绝通过**（防复制、防降级）；只接受：
+      1. 本机读卡器现场读出的 ``_live_card_secret``（进程内参数，HTTP 层绝不透传）；
+      2. 一次性挑战应答 ``challenge_id + nonce + proof``（原子消费随机数，常量时间比对 HMAC）。
+    """
     label = 'NFC 门禁卡'
     subject = str(subject or '').strip()
     try:
+        uid_hex, _, _ = _extract_uid_label(sample)
         probe = _ENGINE.extract(sample)
     except Exception as exc:
         return {'factor': 'nfc', 'label': label, 'state': 'fail', 'passed': False,
@@ -416,7 +522,7 @@ def verify_nfc_for_subject(store: Any, subject: str, sample: Any) -> Dict[str, A
 
     with store._lock, store._conn() as conn:
         rows = conn.execute(
-            'SELECT template FROM bio_templates WHERE subject=? AND modality=?',
+            'SELECT device_id, template FROM bio_templates WHERE subject=? AND modality=?',
             (subject, NFC_MODALITY),
         ).fetchall()
     if not rows:
@@ -430,21 +536,87 @@ def verify_nfc_for_subject(store: Any, subject: str, sample: Any) -> Dict[str, A
             templates.append(BioTemplate.decode(store.cipher.decrypt(r['template'])))
         except Exception:
             continue
-    for t in templates:
-        if _ENGINE.compare(probe, t) >= 1.0:
-            card_lbl = str(t.meta.get('label') or 'NFC 卡')
-            masked = str(t.meta.get('masked_uid') or '****')
+    matched = [t for t in templates if _ENGINE.compare(probe, t) >= 1.0]
+    if not matched:
+        return {'factor': 'nfc', 'label': label, 'state': 'fail', 'passed': False,
+                'score': 0.0, 'threshold': 1.0,
+                'reason': '刷入的 NFC 卡未绑定到该人员名下（请使用本人已登记的卡片）'}
+
+    t = matched[0]
+    t_mode = str(t.meta.get('security_mode') or 'uid')
+    card_lbl = str(t.meta.get('label') or 'NFC 卡')
+    masked = str(t.meta.get('masked_uid') or '****')
+
+    if t_mode != 'sector_hmac':
+        return {'factor': 'nfc', 'label': label, 'state': 'pass', 'passed': True,
+                'score': 1.0, 'threshold': 1.0,
+                'security_mode': 'uid',
+                'reason': f'NFC 卡核验通过（匹配已绑定卡片「{card_lbl}」{masked}）',
+                'card_label': card_lbl}
+
+    # ---- sector_hmac 加密卡核验（绝不降级到纯 UID 比对） ----
+    sec_arr = (t.arrays or {}).get('card_secret')
+    if sec_arr is None or getattr(sec_arr, 'shape', ()) != (16,):
+        return {'factor': 'nfc', 'label': label, 'state': 'fail', 'passed': False,
+                'score': 0.0, 'threshold': 1.0, 'security_mode': 'sector_hmac',
+                'reason': '加密卡模板数据不完整（缺少卡内密钥字段），请管理员重新绑定该加密卡'}
+    stored_secret = bytes(sec_arr.tobytes())
+
+    if _live_card_secret is not None:
+        ok_live = (isinstance(_live_card_secret, (bytes, bytearray))
+                   and len(_live_card_secret) == 16
+                   and hmac.compare_digest(bytes(_live_card_secret), stored_secret))
+        if ok_live:
             return {'factor': 'nfc', 'label': label, 'state': 'pass', 'passed': True,
-                    'score': 1.0, 'threshold': 1.0,
-                    'reason': f'NFC 卡核验通过（匹配已绑定卡片「{card_lbl}」{masked}）',
+                    'score': 1.0, 'threshold': 1.0, 'security_mode': 'sector_hmac',
+                    'reason': f'加密 NFC 卡核验通过（卡内密钥块实时读取匹配「{card_lbl}」{masked}）',
                     'card_label': card_lbl}
+        return {'factor': 'nfc', 'label': label, 'state': 'fail', 'passed': False,
+                'score': 0.0, 'threshold': 1.0, 'security_mode': 'sector_hmac',
+                'reason': f'加密 NFC 卡核验失败：卡内密钥与「{card_lbl}」已登记密钥不一致（疑似复制卡或密钥已变更）'}
+
+    data = sample.data if isinstance(sample, BioSample) and isinstance(sample.data, dict) else {}
+    cid = str(data.get('challenge_id') or '').strip()
+    nonce_hex = str(data.get('nonce') or '').strip()
+    proof = str(data.get('proof') or '').strip().lower()
+    if not cid or not nonce_hex or not proof:
+        return {'factor': 'nfc', 'label': label, 'state': 'fail', 'passed': False,
+                'score': 0.0, 'threshold': 1.0, 'security_mode': 'sector_hmac',
+                'reason': (
+                    f'「{card_lbl}」是扇区密钥加密卡，仅提供卡号不能通过（防复制/防降级）。'
+                    '请在终端点「加密卡感应核验」用本机 PC/SC 或 PN532 读卡器读卡；远程客户端请走一次性 HMAC 挑战应答'
+                ),
+                'card_label': card_lbl}
+
+    store_obj = nfc_challenge_store
+    if store_obj is None:
+        from .nfc_crypto import _GLOBAL_CHALLENGE_STORE
+        store_obj = _GLOBAL_CHALLENGE_STORE
+    nonce_bytes, cerr = store_obj.consume(cid, subject, nonce_hex)
+    if nonce_bytes is None:
+        return {'factor': 'nfc', 'label': label, 'state': 'fail', 'passed': False,
+                'score': 0.0, 'threshold': 1.0, 'security_mode': 'sector_hmac',
+                'reason': cerr, 'card_label': card_lbl}
+    try:
+        from .nfc_crypto import compute_card_proof
+        expected = compute_card_proof(stored_secret, nonce_bytes, uid_hex)
+    except Exception:
+        return {'factor': 'nfc', 'label': label, 'state': 'fail', 'passed': False,
+                'score': 0.0, 'threshold': 1.0, 'security_mode': 'sector_hmac',
+                'reason': '加密卡应答参数无效（本次随机数已作废）', 'card_label': card_lbl}
+    if hmac.compare_digest(expected, proof):
+        return {'factor': 'nfc', 'label': label, 'state': 'pass', 'passed': True,
+                'score': 1.0, 'threshold': 1.0, 'security_mode': 'sector_hmac',
+                'reason': f'加密 NFC 卡挑战应答通过（卡内密钥 HMAC 匹配「{card_lbl}」{masked}，随机数已单次作废）',
+                'card_label': card_lbl}
     return {'factor': 'nfc', 'label': label, 'state': 'fail', 'passed': False,
-            'score': 0.0, 'threshold': 1.0,
-            'reason': '刷入的 NFC 卡未绑定到该人员名下（请使用本人已登记的卡片）'}
+            'score': 0.0, 'threshold': 1.0, 'security_mode': 'sector_hmac',
+            'reason': '加密 NFC 卡应答校验未通过（密钥不匹配或应答错误），本次随机数已作废，请重新申领后再试',
+            'card_label': card_lbl}
 
 
 __all__ = [
     'NFC_MODALITY', 'NfcEngine', 'get_nfc_engine', 'normalize_uid', 'card_uid_hash',
-    'card_slot_device_id', 'list_nfc_cards', 'enroll_nfc_card', 'delete_nfc_card',
-    'verify_nfc_for_subject',
+    'card_slot_device_id', 'list_nfc_cards', 'card_owner_subjects', 'subject_has_encrypted_card',
+    'enroll_nfc_card', 'delete_nfc_card', 'verify_nfc_for_subject',
 ]

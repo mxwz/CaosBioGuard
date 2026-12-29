@@ -1459,20 +1459,21 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
             const nfcModes = nfc.modes || {};
 
             let html = '';
-            html += hwMiniCard('col-6 col-md-4 col-xl-2', '摄像头',
+            const colCls = 'col-6 col-md-4 col-xl-3';
+            html += hwMiniCard(colCls, '摄像头',
                 pill(!!cam.ok, '硬件在', '未检测到', false),
                 `<div class="small text-muted">${esc((cam.devices || []).slice(0, 2).join('、') || cam.detail || '')}</div>` +
                 (d.camera_live_streaming ? '<div class="mt-1"><span class="badge text-bg-info">主程序实时取景中</span></div>' : ''));
 
-            html += hwMiniCard('col-6 col-md-4 col-xl-2', '麦克风',
+            html += hwMiniCard(colCls, '麦克风',
                 pill(!!mic.ok, '已连接', '未连接麦克风', true),
                 `<div class="small text-muted">${esc(mic.ok ? (mic.device || '') : '边缘端声纹实采需先接麦克风；Web 浏览器录音不受影响')}</div>`);
 
-            html += hwMiniCard('col-6 col-md-4 col-xl-2', '扬声器 / 音频输出',
+            html += hwMiniCard(colCls, '扬声器 / 音频输出',
                 spk.ok ? '<span class="badge text-bg-info">输出接口在</span>' : '<span class="badge text-bg-secondary">无输出接口</span>',
                 `<div class="small text-muted">${esc(spk.ok ? '接口/声卡已识别；外接喇叭是否已接并出声，请点上方「测试本机扬声器」' : '未检测到声卡或 HDMI 音频输出')}</div>`);
 
-            html += hwMiniCard('col-6 col-md-4 col-xl-2', '触摸屏',
+            html += hwMiniCard(colCls, '触摸屏',
                 pill(!!touch.ok, '有触摸屏', '无触摸屏', false),
                 `<div class="small text-muted">${esc(touch.ok ? (touch.devices || []).slice(0, 1).join('') : '无触摸屏不影响签名，鼠标/触控板即可签字')}</div>`);
 
@@ -1481,7 +1482,7 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
                 const ok = !!(pi[k] && pi[k].ok);
                 return `<span class="badge ${ok ? 'text-bg-success' : 'text-bg-secondary'} me-1 mb-1">${chNames[k]}${ok ? '✓' : '—'}</span>`;
             }).join('');
-            html += hwMiniCard('col-6 col-md-4 col-xl-2', '签名输入通道',
+            html += hwMiniCard(colCls, '签名输入通道',
                 pi.mouse && pi.mouse.ok ? '<span class="badge text-bg-success">可签字</span>' : '<span class="badge text-bg-warning">无鼠标</span>',
                 `<div>${chBadges}</div><div class="small text-muted">四通道独立建模，有什么输入方式就分开录</div>`);
 
@@ -1489,9 +1490,27 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
                 `<span class="badge ${nfcModes.pcsc && nfcModes.pcsc.ok ? 'text-bg-success' : 'text-bg-secondary'} me-1 mb-1">PC/SC</span>` +
                 `<span class="badge ${nfcModes.uart_pn532 && nfcModes.uart_pn532.ok ? 'text-bg-success' : 'text-bg-secondary'} me-1 mb-1">PN532串口</span>` +
                 `<span class="badge text-bg-info me-1 mb-1">键盘HID支持</span>`;
-            html += hwMiniCard('col-6 col-md-4 col-xl-2', 'NFC 读卡器',
+            html += hwMiniCard(colCls, 'NFC 读卡器',
                 pill(!!nfc.ok, '自动读卡在', '未接自动读卡器', false),
-                `<div>${nfcBadges}</div><div class="small text-muted">无自动读卡器时可用免驱键盘读卡器刷卡</div>`);
+                `<div>${nfcBadges}</div><div class="small text-muted">免驱键盘读卡器仅支持卡号；加密卡需 PC/SC 或 PN532</div>`);
+
+            const ps = hw.presence_sensor || {};
+            const psBadge = ps.online
+                ? pill(!!ps.present, '在线·有人', '在线·无人', false)
+                : pill(!!ps.configured, '已配置·未握手', '未配置/不在线', true);
+            const psBody = `<div class="small text-muted">${esc(ps.detail || ps.reason || '')}</div>` +
+                `<div class="small text-muted mt-1">深待机硬门禁：必须协议握手在线，当前 ${ps.online && ps.distance_m != null ? ('距离 ' + esc(String(ps.distance_m)) + ' m') : (ps.port ? esc('端口 ' + String(ps.port)) : '未占用串口')}</div>`;
+            html += hwMiniCard(colCls, '人体存在传感器', psBadge, psBody);
+
+            const bl = hw.backlight || {};
+            const blBadge = bl.controllable
+                ? pill(true, '可调背光', '', false)
+                : (bl.supported ? '<span class="badge text-bg-warning">有节点·无权限</span>' : '<span class="badge text-bg-secondary">无背光节点</span>');
+            const blPct = (bl.current_percent !== null && bl.current_percent !== undefined)
+                ? ` · 当前 ${esc(String(bl.current_percent))}%` : '';
+            html += hwMiniCard(colCls, '屏幕背光控制', blBadge,
+                `<div class="small text-muted">${esc(bl.detail || '')}${esc(blPct)}</div>` +
+                '<div class="small text-muted mt-1">无背光节点时自动用纯黑覆盖层替代，不报错</div>');
 
             cardsEl.innerHTML = html;
 

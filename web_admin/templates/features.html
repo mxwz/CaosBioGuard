@@ -362,6 +362,47 @@
                             <button type="button" class="btn btn-outline-secondary btn-sm" id="mfaNfcClearBtn">清空输入</button>
                         </div>
                         <div id="mfaNfcMsg" class="small text-muted mt-2">尚未读取卡片。一人可绑定多张 NFC 卡，一张物理卡只能归属一名人员。</div>
+
+                        <hr class="my-3">
+                        <strong class="small d-block mb-1">扇区密钥加密绑定（防复制 / 防重放，仍只作 all 辅助因子）</strong>
+                        <div class="small text-muted mb-2">
+                            向 M1 卡受密钥保护的数据块写入每卡独立的 16 字节随机密钥，核验时做 HMAC 挑战应答比对；复制 UID 到空白卡也无法通过。
+                            <span class="text-warning">需要 PC/SC 读卡器（如 ACR122U）或 PN532 串口模块 + MIFARE Classic（S50）卡</span>；
+                            免驱 USB 键盘读卡器物理上只能敲卡号，做不了扇区认证。
+                        </div>
+                        <div class="row g-2 align-items-end mb-2">
+                            <div class="col-md-5">
+                                <label class="form-label small mb-1" for="mfaNfcSectorKeyInput">私有扇区 KeyA（6 字节 hex，不回显已保存值）</label>
+                                <input type="password" id="mfaNfcSectorKeyInput" class="form-control form-control-sm font-monospace" maxlength="23" autocomplete="new-password" placeholder="留空表示不修改已保存密钥">
+                            </div>
+                            <div class="col-4 col-md-2">
+                                <label class="form-label small mb-1" for="mfaNfcSectorInput">扇区(1-15)</label>
+                                <input type="number" id="mfaNfcSectorInput" class="form-control form-control-sm" min="1" max="15" value="1">
+                            </div>
+                            <div class="col-4 col-md-3">
+                                <label class="form-label small mb-1" for="mfaNfcKeyTypeInput">密钥类型</label>
+                                <select id="mfaNfcKeyTypeInput" class="form-select form-select-sm">
+                                    <option value="A" selected>KeyA (0x60)</option>
+                                    <option value="B">KeyB (0x61)</option>
+                                </select>
+                            </div>
+                            <div class="col-4 col-md-2">
+                                <button type="button" class="btn btn-outline-primary btn-sm w-100" id="mfaNfcSectorSaveKeyBtn">保存密钥/参数</button>
+                            </div>
+                        </div>
+                        <div class="small mb-2" id="mfaNfcSectorKeyStatus">正在读取服务端加密配置…</div>
+                        <div class="form-check mb-1">
+                            <input class="form-check-input" type="checkbox" id="mfaNfcInitBlankCheck">
+                            <label class="form-check-label small" for="mfaNfcInitBlankCheck">全新 M1 空白卡初始化：把该扇区出厂默认密钥升级为上方私有 KeyA（仅限全新白卡勾选）</label>
+                        </div>
+                        <div class="form-check mb-2">
+                            <input class="form-check-input" type="checkbox" id="mfaNfcAllowOverwriteCheck">
+                            <label class="form-check-label small" for="mfaNfcAllowOverwriteCheck">允许覆盖目标数据块已有的非空数据（默认保护原卡门禁/饭卡数据不覆盖）</label>
+                        </div>
+                        <div class="d-flex flex-wrap gap-2 align-items-center">
+                            <button type="button" class="btn btn-outline-success btn-sm" id="mfaNfcSectorBindBtn">服务器读卡器写卡并绑定加密卡</button>
+                            <span class="small text-muted">卡贴到本机读卡器后点击；已绑定给他人的卡会在写卡前拦截</span>
+                        </div>
                     </div>
                 </div>
                 <div class="col-lg-6">
@@ -373,9 +414,9 @@
                         <ul id="mfaNfcBoundList" class="list-group list-group-flush mb-2"></ul>
                         <div class="alert alert-warning small mb-0 py-2">
                             <div class="fw-bold mb-1">NFC 因子定位与安全说明</div>
-                            NFC 属于「持有物」因子（非生物特征），与签名、声纹、人脸等因子自由组合（支持 all 全部通过 / any 任一通过）。
-                            数据库只保存域分离哈希与尾号掩码，不在 meta 明文存完整卡号。普通 IC/门禁卡 UID 可被复制设备复制，
-                            高安全场景建议把 NFC 与生物特征组合为「全部通过」，不要单独用普通卡号替代强生物因子。
+                            NFC 属于「持有物」因子（非生物特征），<strong>只能与生物特征或声纹数字口令组成「全部通过 (all)」</strong>，禁止单独放行或放入「任一通过 (any)」。
+                            数据库只保存域分离哈希、尾号掩码与 Fernet 加密的卡内密钥模板，不在 meta/日志/接口回显秘密。即便做了扇区密钥加密，MIFARE Classic Crypto-1 仍有已知算法弱点，
+                            因此加密卡也只用于提高复制门槛，不替代强生物因子。
                         </div>
                     </div>
                 </div>
@@ -423,6 +464,7 @@
                             <button type="button" class="btn btn-outline-primary btn-sm" id="mfaVerifyNfcReadBtn">感应读卡</button>
                             <button type="button" class="btn btn-primary btn-sm" id="mfaVerifyNfcBtn">单因子核验此卡（是否本人卡）</button>
                             <button type="button" class="btn btn-outline-secondary btn-sm" id="mfaVerifyNfcPolicyBtn">按已保存策略核验</button>
+                            <button type="button" class="btn btn-success btn-sm" id="mfaVerifyNfcSectorBtn">加密卡现场感应核验（读卡内密钥）</button>
                         </div>
                         <div class="small text-muted mt-2">「按已保存策略核验」会把刷卡结果代入该人员 all/any 策略，直观展示 NFC 与其它因子的缺项或放行关系。</div>
                         <div id="mfaVerifyNfcResult" class="mt-3 small text-muted">核验结果将在此显示。</div>

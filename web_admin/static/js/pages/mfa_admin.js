@@ -415,15 +415,124 @@
         cards.forEach(function (c) {
             var li = el('li', 'list-group-item px-0 d-flex justify-content-between align-items-center gap-2 flex-wrap');
             var info = el('div');
-            info.appendChild(el('div', 'small fw-semibold', c.label || 'NFC 卡'));
+            var titleLine = el('div', 'small fw-semibold', c.label || 'NFC 卡');
+            var isEnc = c.security_mode === 'sector_hmac';
+            titleLine.appendChild(badge(isEnc ? '加密卡' : '普通卡号', isEnc ? 'text-bg-success' : 'text-bg-secondary'));
+            info.appendChild(titleLine);
             info.appendChild(el('div', 'small text-muted',
-                '掩码 ' + (c.masked_uid || '') + ' · ' + (c.uid_len || '-') + ' 字节' + (c.updated_at ? ' · 更新于 ' + c.updated_at : '')));
+                '掩码 ' + (c.masked_uid || '') + ' · ' + (c.uid_len || '-') + ' 字节' + (isEnc && c.sector ? ' · 扇区 ' + c.sector : '') + (c.updated_at ? ' · 更新于 ' + c.updated_at : '')));
             var btn = el('button', 'btn btn-outline-danger btn-sm py-0', '解绑');
             btn.type = 'button';
             btn.addEventListener('click', function () { unbindNfcCard(c.device_id, c.label); });
             li.appendChild(info);
             li.appendChild(btn);
             list.appendChild(li);
+        });
+    }
+
+    /* ---------- 加密 NFC 扇区密钥配置与现场读写绑定 ---------- */
+    var nfcSectorCfgBusy = false;
+    var nfcSectorBindBusy = false;
+    var nfcSectorBindSeq = 0;
+
+    function applySectorConfigView(d) {
+        var statusEl = $('mfaNfcSectorKeyStatus');
+        if (!d || !statusEl) return;
+        if ($('mfaNfcSectorInput')) $('mfaNfcSectorInput').value = String(d.sector || 1);
+        if ($('mfaNfcKeyTypeInput')) $('mfaNfcKeyTypeInput').value = d.auth_key_type || 'A';
+        var keyTxt = d.sector_key_configured
+            ? ('已配置私有扇区密钥（来源：' + (d.key_source === 'env' ? '环境变量 CAOS_NFC_SECTOR_KEY' : '服务端配置文件') + '）')
+            : ('未配置私有扇区密钥' + (d.sector_key_error ? '（' + d.sector_key_error + '）' : ''));
+        var readerTxt = (d.reader && d.reader.ok)
+            ? ('检测到读卡器：' + (d.reader.detail || d.reader.mode || 'PC/SC / PN532'))
+            : ('未检测到可用 PC/SC 或 PN532 读卡器' + (d.reader && d.reader.detail ? '（' + d.reader.detail + '）' : ''));
+        statusEl.className = 'small mb-2 ' + (d.sector_key_configured ? 'text-success' : 'text-warning');
+        statusEl.textContent = keyTxt + ' · 目标扇区 ' + (d.sector || 1) + ' / 数据块 ' + (d.block || 5) + ' · ' + readerTxt;
+    }
+
+    function loadSectorConfig() {
+        get('/api/biometrics/nfc/sector/config').then(function (d) {
+            applySectorConfigView(d);
+        }).catch(function (e) {
+            setMsg($('mfaNfcSectorKeyStatus'), '读取加密配置失败：' + errText(e), 'error');
+        });
+    }
+
+    function saveSectorConfig(btn) {
+        if (nfcSectorCfgBusy) return;
+        nfcSectorCfgBusy = true;
+        btn.disabled = true;
+        var body = {
+            sector: parseInt($('mfaNfcSectorInput').value || '1', 10),
+            auth_key_type: $('mfaNfcKeyTypeInput').value || 'A'
+        };
+        var keyVal = ($('mfaNfcSectorKeyInput').value || '').trim();
+        if (keyVal) body.sector_key_hex = keyVal;
+        post('/api/biometrics/nfc/sector/config', body).then(function (d) {
+            nfcSectorCfgBusy = false;
+            btn.disabled = false;
+            $('mfaNfcSectorKeyInput').value = '';
+            applySectorConfigView(d);
+            var msg = '扇区密钥参数已保存到服务器（密钥不回显）。';
+            if (d && d.note) msg += ' ' + d.note;
+            setMsg($('mfaNfcSectorKeyStatus'), msg, d && d.sector_key_configured ? 'ok' : 'warn');
+        }).catch(function (e) {
+            nfcSectorCfgBusy = false;
+            btn.disabled = false;
+            setMsg($('mfaNfcSectorKeyStatus'), '保存失败：' + errText(e), 'error');
+        });
+    }
+
+    function bindSectorCardLive(btn) {
+        if (nfcSectorBindBusy) return;
+        var s = ensureSubject('绑定加密 NFC 卡');
+        if (!s) return;
+        nfcSectorBindBusy = true;
+        nfcSectorBindSeq += 1;
+        var seq = nfcSectorBindSeq;
+        btn.disabled = true;
+        setMsg($('mfaNfcMsg'), '正在本机读卡器写卡并绑定加密卡（最长约 10 秒，请勿移开卡片）…', 'warn');
+        post('/api/biometrics/nfc/sector/bind', {
+            subject: s,
+            card_label: $('mfaNfcLabelInput').value.trim(),
+            allow_overwrite: !!$('mfaNfcAllowOverwriteCheck').checked,
+            init_blank_key: !!$('mfaNfcInitBlankCheck').checked,
+            timeout_sec: 10
+        }).then(function (d) {
+            if (seq !== nfcSectorBindSeq) return;
+            nfcSectorBindBusy = false;
+            btn.disabled = false;
+            var okMsg = (d && d.message ? d.message : '加密卡绑定完成') + '（' + ((d && d.masked_uid) || '') + '，扇区 ' + ((d && d.sector) || '-') + '）。';
+            setMsg($('mfaNfcMsg'), okMsg + ' 提示：该卡以后不能只刷 UID 通过，需用「加密卡感应核验」。', 'ok');
+            $('mfaNfcLabelInput').value = '';
+            if (typeof activeSubject === 'function' ? activeSubject() === s : true) {
+                loadSubject(s);
+            }
+            loadSectorConfig();
+        }).catch(function (e) {
+            if (seq !== nfcSectorBindSeq) return;
+            nfcSectorBindBusy = false;
+            btn.disabled = false;
+            setMsg($('mfaNfcMsg'), '加密卡绑定失败：' + errText(e), 'error');
+        });
+    }
+
+    function verifySectorCardLive(btn) {
+        if (btn.disabled) return;
+        var s = ensureSubject('加密卡核验');
+        if (!s) return;
+        btn.disabled = true;
+        setMsg($('mfaVerifyNfcResult'), '正在读取本机读卡器上的加密卡密钥块并核验…', 'warn');
+        post('/api/biometrics/nfc/sector/verify', {subject: s, timeout_sec: 8}).then(function (d) {
+            btn.disabled = false;
+            if (d && d.passed) {
+                setMsg($('mfaVerifyNfcResult'), '✔ ' + (d.reason || '加密卡核验通过'), 'ok');
+            } else {
+                setMsg($('mfaVerifyNfcResult'), '✘ ' + ((d && d.reason) || '加密卡核验未通过'), d && d.error_code ? 'warn' : 'error');
+            }
+        }).catch(function (e) {
+            btn.disabled = false;
+            setMsg($('mfaVerifyNfcResult'), '加密卡核验请求失败：' + errText(e), 'error');
         });
     }
 
@@ -763,6 +872,7 @@
             b.classList.toggle('active', b.getAttribute('data-mfa-tab') === name);
         });
         if (name === 'sig') ensureSigPad();
+        if (name === 'nfc') loadSectorConfig();
         if (name === 'verify') {
             ensureVerifySigPad();
             if (state.verifySigPad && state.verifySigPad._resize) state.verifySigPad._resize();
@@ -1188,6 +1298,9 @@
         });
         $('mfaVerifyNfcBtn').addEventListener('click', function () { runNfcVerify(false); });
         $('mfaVerifyNfcPolicyBtn').addEventListener('click', function () { runNfcVerify(true); });
+        $('mfaNfcSectorSaveKeyBtn').addEventListener('click', function () { saveSectorConfig($('mfaNfcSectorSaveKeyBtn')); });
+        $('mfaNfcSectorBindBtn').addEventListener('click', function () { bindSectorCardLive($('mfaNfcSectorBindBtn')); });
+        $('mfaVerifyNfcSectorBtn').addEventListener('click', function () { verifySectorCardLive($('mfaVerifyNfcSectorBtn')); });
 
         // 校准
         addCalibRow('');

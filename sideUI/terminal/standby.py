@@ -55,7 +55,12 @@ class StandbyStateMachine:
 
     @staticmethod
     def normalize_mode(mode: Any) -> str:
-        return 'off' if str(mode or 'light').strip().lower() in ('off', 'none', '0', 'false', '无待机') else 'light'
+        m = str(mode or 'light').strip().lower()
+        if m in ('off', 'none', '0', 'false', '无待机'):
+            return 'off'
+        if m in ('standby', 'deep', 'deep_standby', '深待机'):
+            return 'standby'
+        return 'light'
 
     def configure(self, mode: Any = None, enter_sec: Any = None, fps: Any = None) -> None:
         if mode is not None:
@@ -79,7 +84,7 @@ class StandbyStateMachine:
     def tick(self, now: float, suppressed: bool = False) -> bool:
         """推进状态机；返回当前是否应显示屏保层。"""
         now = float(now)
-        if self.mode != 'light' or suppressed:
+        if self.mode not in ('light', 'standby') or suppressed:
             self.active = False
             if suppressed:
                 self.last_activity = now
@@ -118,6 +123,7 @@ class StandbyOverlay(QWidget):
         self.setCursor(Qt.PointingHandCursor)
         self._anim_enabled = bool(anim_enabled)
         self._anim_fps = self._clamp_fps(anim_fps)
+        self._deep_mode = False
         self._bg_pix = QPixmap()
         self._clock_pix = QPixmap()
         self._clock_key = ''
@@ -142,7 +148,7 @@ class StandbyOverlay(QWidget):
             return 20.0
 
     def _target_interval_ms(self) -> int:
-        if not self._anim_enabled:
+        if self._deep_mode or not self._anim_enabled:
             return 2000
         return max(33, int(round(1000.0 / self._anim_fps)))
 
@@ -168,6 +174,16 @@ class StandbyOverlay(QWidget):
             self._ensure_timer()
             if changed:
                 self.update()
+
+    def set_deep_mode(self, deep: bool) -> None:
+        """切换深待机（纯黑底 + 低亮静态时钟，2 秒一刷）与浅待机（矢量光轨动效）视觉形态。"""
+        deep = bool(deep)
+        if self._deep_mode != deep:
+            self._deep_mode = deep
+            self._clock_key = ''
+        if self.isVisible():
+            self._ensure_timer()
+            self.update()
 
     def show_overlay(self) -> None:
         was_hidden = not self.isVisible()
@@ -266,7 +282,8 @@ class StandbyOverlay(QWidget):
         self._clock_pix = QPixmap()
 
     def _ensure_clock_pix(self, clock_str: str) -> None:
-        if clock_str == self._clock_key and not self._clock_pix.isNull():
+        cache_key = f'{"D" if self._deep_mode else "L"}:{clock_str}'
+        if cache_key == self._clock_key and not self._clock_pix.isNull():
             return
         f_clock = QFont(self.font())
         f_clock.setWeight(QFont.Weight.DemiBold)
@@ -286,10 +303,10 @@ class StandbyOverlay(QWidget):
         with QPainter(pm) as p:
             p.setRenderHint(QPainter.TextAntialiasing, True)
             p.setFont(f_clock)
-            p.setPen(QColor('#e8f3fa'))
+            p.setPen(QColor('#8ea7b8') if self._deep_mode else QColor('#e8f3fa'))
             p.drawText(pm.rect(), Qt.AlignCenter, clock_str)
         self._clock_pix = pm
-        self._clock_key = clock_str
+        self._clock_key = cache_key
 
     # ------------------------------------------------------------------
     # 每帧绘制：纯位图 blit + 少量矢量图元
@@ -313,6 +330,25 @@ class StandbyOverlay(QWidget):
             p.setRenderHint(QPainter.Antialiasing, True)
             p.setRenderHint(QPainter.TextAntialiasing, True)
             p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            if self._deep_mode:
+                # 深待机：纯黑低功耗像素 + 低亮静态时钟（不画光晕/光轨/星尘，2 秒只重绘一次）
+                p.fillRect(self.rect(), QColor('#000000'))
+                cw, ch = self._clock_pix.width(), self._clock_pix.height()
+                p.drawPixmap(int(round(self.width() / 2.0 - cw / 2.0)),
+                             int(round(self.height() * 0.46 - ch / 2.0)), self._clock_pix)
+                f_date = QFont(self.font())
+                f_date.setPointSize(max(12, int(unit * 0.0205)))
+                p.setFont(f_date)
+                p.setPen(QColor('#5f7486'))
+                p.drawText(QRectF(0, self.height() * 0.46 + ch * 0.5 + 18, self.width(), 30),
+                           Qt.AlignCenter, date_str)
+                f_status = QFont(self.font())
+                f_status.setPointSize(max(11, int(unit * 0.0155)))
+                p.setFont(f_status)
+                p.setPen(QColor('#4a5d6e'))
+                p.drawText(QRectF(0, self.height() * 0.46 + ch * 0.5 + 54, self.width(), 26),
+                           Qt.AlignCenter, status_str)
+                return
             p.drawPixmap(0, 0, self._bg_pix)
 
             # 动态柔光呼吸圈（仅动画模式；透明度极低，2 次 drawEllipse 极便宜）

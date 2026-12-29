@@ -553,7 +553,7 @@ def _run_mw_case(mw_cls, token_value, environ):
 
 
 def test_trusted_proxy_middleware_enforces_trust_and_spoof_protection():
-    import app as web_app  # noqa: PLC0415
+    import web_admin.app as web_app  # noqa: PLC0415
 
     cls = getattr(web_app, 'TrustedProxyMiddleware', None)
     assert cls is not None, 'web_admin.app 缺少 TrustedProxyMiddleware'
@@ -793,7 +793,7 @@ def test_proxy_to_middleware_real_ip_end_to_end(tmp_path):
     import threading
     from wsgiref.simple_server import WSGIServer, WSGIRequestHandler, make_server
 
-    import app as web_app  # noqa: PLC0415
+    import web_admin.app as web_app  # noqa: PLC0415
 
     proxy_mod = _load_https_proxy_module()
     cert_path, key_path = _make_self_signed_cert(tmp_path)

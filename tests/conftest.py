@@ -61,13 +61,17 @@ def pytest_sessionfinish(session, exitstatus):
     except Exception:
         return
 
-    try:
-        app.closeAllWindows()
-    except Exception:
-        pass
+    # 纯逻辑测试可能只创建 QCoreApplication（没有 topLevelWidgets / closeAllWindows）
+    has_gui_app = isinstance(app, QApplication)
+    if has_gui_app:
+        try:
+            app.closeAllWindows()
+        except Exception:
+            pass
 
     for _ in range(3):
-        for widget in list(app.topLevelWidgets()):
+        widgets = list(app.topLevelWidgets()) if has_gui_app else []
+        for widget in widgets:
             try:
                 if not shiboken6.isValid(widget):
                     continue

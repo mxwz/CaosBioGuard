@@ -836,10 +836,17 @@ class AdminConsole(QWidget):
         grid.setColumnStretch(1, 1)
 
         self.standby_mode_combo = QComboBox()
-        self.standby_mode_combo.addItem('浅待机（推荐）：全屏暗色屏保，人脸 / 触摸 / 按键自动唤醒', 'light')
+        self.standby_mode_combo.addItem('浅待机（推荐）：全屏暗色光轨屏保，人脸 / 操作自动唤醒（摄像头常开）', 'light')
+        self.standby_mode_combo.addItem('深待机（毫米波驱动）：释放摄像头 + 关闭背光/纯黑低亮，需 LD2410B 在线', 'standby')
         self.standby_mode_combo.addItem('无待机（常亮）：始终显示识别画面，不进入屏保', 'off')
         cur_mode = str(self.config.get('Terminal', 'standby_mode', 'light') or 'light').strip().lower()
-        idx = self.standby_mode_combo.findData('off' if cur_mode == 'off' else 'light')
+        if cur_mode in ('standby', 'deep', 'deep_standby', '深待机'):
+            norm_mode = 'standby'
+        elif cur_mode == 'off':
+            norm_mode = 'off'
+        else:
+            norm_mode = 'light'
+        idx = self.standby_mode_combo.findData(norm_mode)
         if idx >= 0:
             self.standby_mode_combo.setCurrentIndex(idx)
         grid.addWidget(QLabel('待机模式'), 0, 0)
@@ -873,12 +880,110 @@ class AdminConsole(QWidget):
         save.setMaximumWidth(180)
         save.clicked.connect(self._save_standby)
         row.addWidget(save)
+        self.standby_reprobe_btn = QPushButton('重新检测人体传感器')
+        self.standby_reprobe_btn.setToolTip('后台通过串口与 LD2410B 做一次协议握手并读取固件版本（只读，不改雷达参数）')
+        self.standby_reprobe_btn.clicked.connect(self._reprobe_standby_sensor)
+        row.addWidget(self.standby_reprobe_btn)
         row.addStretch(1)
         layout.addLayout(row)
+        self.standby_sensor_label = QLabel('')
+        self.standby_sensor_label.setObjectName('standbySensorLabel')
+        self.standby_sensor_label.setWordWrap(True)
+        layout.addWidget(self.standby_sensor_label)
+        self.refresh_standby_sensor_ui()
         return card
+
+    def _standby_host_window(self):
+        w = self
+        for _ in range(12):
+            if w is None:
+                break
+            if hasattr(w, 'presence_hardware_ready'):
+                return w
+            w = w.parentWidget()
+        win = self.window()
+        if win is not None and hasattr(win, 'presence_hardware_ready'):
+            return win
+        return None
+
+    def refresh_standby_sensor_ui(self) -> None:
+        """按 LD2410B 是否在线握手实时刷新深待机选项可用性与说明；off/light 永不禁用。"""
+        combo = getattr(self, 'standby_mode_combo', None)
+        if combo is None:
+            return
+        host = self._standby_host_window()
+        ready = False
+        if host is not None:
+            try:
+                ready = bool(host.presence_hardware_ready())
+            except Exception:
+                ready = False
+        try:
+            idx = combo.findData('standby')
+            if idx >= 0:
+                item = combo.model().item(idx, 0)
+                if item is not None:
+                    item.setEnabled(ready)
+        except Exception:
+            pass
+        label = getattr(self, 'standby_sensor_label', None)
+        if label is not None:
+            if host is None:
+                text = '人体传感器状态：未关联主终端窗口（深待机不可选；浅待机 / 无待机不受影响）'
+            else:
+                try:
+                    text = str(host.presence_status_text())
+                except Exception as exc:
+                    text = f'人体传感器状态读取异常：{exc}'
+                note = str(getattr(host, '_standby_runtime_note', '') or '')
+                if note and note not in text:
+                    text = note + '；' + text
+            label.setText(text)
+        btn = getattr(self, 'standby_reprobe_btn', None)
+        if btn is not None:
+            probing = bool(getattr(host, '_presence_probe_running', False)) if host is not None else False
+            btn.setEnabled(not probing)
+
+    def _reprobe_standby_sensor(self) -> None:
+        host = self._standby_host_window()
+        label = getattr(self, 'standby_sensor_label', None)
+        if host is None or not hasattr(host, 'redetect_presence_sensor'):
+            if label is not None:
+                label.setText('当前窗口不支持触发人体传感器后台检测')
+            return
+        if label is not None:
+            label.setText('正在后台与 LD2410B 做协议握手并读取固件版本（只读，不改雷达参数）…')
+        btn = getattr(self, 'standby_reprobe_btn', None)
+        if btn is not None:
+            btn.setEnabled(False)
+        try:
+            started = bool(host.redetect_presence_sensor())
+        except Exception as exc:
+            started = False
+            if label is not None:
+                label.setText(f'启动人体传感器检测失败：{exc}')
+        if not started and btn is not None:
+            btn.setEnabled(True)
+            if label is not None and '失败' not in label.text():
+                label.setText('上一次人体传感器检测仍在进行中或终端正在退出，请稍候')
 
     def _save_standby(self) -> None:
         mode = str(self.standby_mode_combo.currentData() or 'light')
+        if mode == 'standby':
+            host = self._standby_host_window()
+            ready = False
+            if host is not None:
+                try:
+                    ready = bool(host.presence_hardware_ready())
+                except Exception:
+                    ready = False
+            if not ready:
+                self.message.emit(
+                    '未检测到在线握手通过的 LD2410B 人体传感器，深待机已拒绝启用（避免释放摄像头后无法唤醒）。'
+                    '请接好传感器并点击「重新检测人体传感器」，或改用浅待机 / 无待机。',
+                    'warn')
+                self.refresh_standby_sensor_ui()
+                return
         secs = int(self.standby_sec_spin.value())
         fps = float(self.standby_fps_spin.value())
         self.config.set('Terminal', 'standby_mode', mode)
@@ -887,10 +992,14 @@ class AdminConsole(QWidget):
         self.config.set('Terminal', 'standby_anim',
                         '1' if self.standby_anim_check.isChecked() else '0')
         self.standbyChanged.emit()
-        self.message.emit(
-            '已切换为「无待机」模式，屏保关闭' if mode == 'off'
-            else f'浅待机设置已保存：{secs} 秒无操作进入屏保，巡检 {fps:g} fps',
-            'ok')
+        if mode == 'off':
+            msg = '已切换为「无待机」模式，屏保关闭'
+        elif mode == 'standby':
+            msg = f'深待机已启用：持续无人 {secs} 秒进入深待机（释放摄像头与背光），有人靠近立即唤醒且不自动开门'
+        else:
+            msg = f'浅待机设置已保存：{secs} 秒无操作进入屏保，巡检 {fps:g} fps'
+        self.message.emit(msg, 'ok')
+        self.refresh_standby_sensor_ui()
 
     # ------------------------------------------------------------------
     # 参数页 · 摄像头机位
@@ -1608,6 +1717,7 @@ class AdminConsole(QWidget):
         self._session_timer.start()
         self._tick_session()
         self.refresh()
+        self.refresh_standby_sensor_ui()
         app = QApplication.instance()
         if app is not None:
             app.installEventFilter(self)
@@ -1731,6 +1841,7 @@ class AdminConsole(QWidget):
 
     def refresh(self) -> None:
         self._sync_camera_resolution()
+        self.refresh_standby_sensor_ui()
         stats = self.events.stats_today()
         names = self.repo.names()
         bio = self.repo.bio_summary() or {}

@@ -49,7 +49,7 @@ FACTOR_DEFS: List[Dict[str, Any]] = [
      'hint': '鼠标、触摸板或触屏手写签名笔迹核验，无需专用硬件'},
     {'key': 'nfc', 'modality': 'nfc', 'label': 'NFC 门禁卡',
      'kind': 'nfc', 'group': 'credential',
-     'hint': 'NFC/IC 门禁卡刷卡核验（仅作辅助因子：须与人脸/签名/声纹数字口令组成全部通过 all，禁止单独放行或用于 any）'},
+     'hint': 'NFC/IC 门禁卡；支持普通卡号或 PC/SC、PN532 扇区密钥加密卡（卡内密钥 HMAC 挑战应答防复制）。两种模式均仅作辅助因子，须与人脸/签名/声纹数字口令组成 all，禁止单独放行或用于 any'},
     {'key': 'voiceprint', 'modality': 'voiceprint', 'label': '声纹·自由朗读',
      'kind': 'audio', 'group': 'builtin', 'challenge': False,
      'hint': '已禁止用于认证（不可作为核验/登录因子）；录入声纹模板仅作为「声纹·数字口令挑战」的说话人底库'},
@@ -448,11 +448,17 @@ def sample_from_payload_for_factor(key: str, payload: Dict[str, Any]) -> Optiona
             norm_uid = nfc_mod.normalize_uid(raw_uid)
         except Exception:
             return None
-        return BioSample('nfc', {
+        out_nfc: Dict[str, Any] = {
             'uid': norm_uid,
             'label': str(sub.get('label') or sub.get('card_label') or '')[:40],
             'card_kind': str(sub.get('card_kind') or 'iso14443')[:40],
-        })
+        }
+        # 加密卡一次性挑战应答字段（公开随机数与 HMAC 摘要，非秘密；是否必需由库内卡片安全模式决定）
+        for k in ('challenge_id', 'nonce', 'proof'):
+            val = str(sub.get(k) or '').strip()
+            if val:
+                out_nfc[k] = val[:160]
+        return BioSample('nfc', out_nfc)
     if modality == 'signature':
         if isinstance(sub.get('strokes'), (list, dict, str)) or sub.get('image_base64') or sub.get('image'):
             return sample_from_signature_dict(sub)
@@ -503,6 +509,8 @@ def evaluate_factors(
     require_face_liveness: Optional[bool] = None,
     signature_threshold: Optional[float] = None,
     pre_results: Optional[Dict[str, Dict[str, Any]]] = None,
+    nfc_live_secret: Optional[bytes] = None,
+    nfc_challenge_store: Any = None,
 ) -> Dict[str, Any]:
     """按主体策略评估已采集因子，支持分步核验（未提供的因子列入 ``missing`` 继续采集）。
 
@@ -622,7 +630,11 @@ def evaluate_factors(
                 continue
 
             if f == 'nfc':
-                results[f] = nfc_mod.verify_nfc_for_subject(store, subject, sample)
+                results[f] = nfc_mod.verify_nfc_for_subject(
+                    store, subject, sample,
+                    nfc_challenge_store=nfc_challenge_store,
+                    _live_card_secret=nfc_live_secret,
+                )
                 continue
 
             tmpl = _entry_for_factor(store, subject, f)

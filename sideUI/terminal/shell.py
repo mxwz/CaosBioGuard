@@ -36,6 +36,8 @@ from .config import TerminalConfig
 from .edition import current_edition, is_pure_edition
 from .ipc import CameraIpcServer
 from .livefeed import LiveSnapshot
+from biometrics import presence as presence_mod
+from biometrics.backlight import BacklightController
 from .standby import StandbyOverlay, StandbyStateMachine
 from .tokens import (LAYOUTS, TerminalTheme, admin_metrics, metrics_for, safe_layout)
 from .tracking import TrackingWorker
@@ -50,6 +52,10 @@ class TerminalWindow(QMainWindow):
     trackedBox = Signal(object, int, float)
     # 云边探测线程 → UI：ok / warn / danger / idle + 说明
     cloudProbe = Signal(str, str)
+    # 人体存在传感器监测线程 → UI：掉线原因（Queued 到 Qt 主线程恢复摄像头与降级）
+    presenceOffline = Signal(str)
+    # 人体传感器手动重测完成 → UI
+    presenceProbeDone = Signal(object)
 
     def __init__(self, config: Optional[TerminalConfig] = None,
                  layout: Optional[str] = None,
@@ -119,6 +125,22 @@ class TerminalWindow(QMainWindow):
         # 进入管理台时主摄像头会被释放；记录恢复方式，避免退出后台后错误地拉起演示流
         self._admin_camera_mode = 'camera'
         self._shutting_down = False
+        # 深待机（毫米波人体存在传感器）与背光控制状态：
+        # 注意绝不能用 _suspended 表示深待机（_is_standby_suppressed 会把 _suspended=True 视为立即唤醒）
+        self._deep_standby_camera_stopped = False
+        self._deep_camera_mode = 'camera'
+        self._deep_resume_grace_until = 0.0
+        self._deep_resume_count = 0
+        self._sb_forced_light = False
+        self._standby_runtime_note = ''
+        self._presence_probe_running = False
+        self._backlight = BacklightController(config_manager=self.config)
+        self._presence_monitor = presence_mod.PresenceMonitor(
+            config_manager=self.config,
+            on_offline=self._on_presence_offline_from_thread,
+        )
+        self.presenceOffline.connect(self._on_presence_offline_ui, Qt.QueuedConnection)
+        self.presenceProbeDone.connect(self._on_presence_probe_done_ui, Qt.QueuedConnection)
         # 云边同步：本地 outbox + 后台定时 flush（不阻塞 UI）
         self._outbox = None
         self._sync = None
@@ -158,6 +180,7 @@ class TerminalWindow(QMainWindow):
                 except Exception:
                     self.hardware = None
             self._start_threads()
+        self._start_presence_monitor_if_configured()
         self._apply_theme(self.config.get('UI', 'theme', 'obsidian'), persist=False)
 
         self._clock = QTimer(self)
@@ -631,7 +654,7 @@ class TerminalWindow(QMainWindow):
             QTimer.singleShot(1200, self._finish_loading)
 
     def _on_x2000_guide(self, text: str, tone: str) -> None:
-        if self._shutting_down or self._suspended:
+        if self._shutting_down or self._suspended or self._deep_standby_camera_stopped:
             return
         if getattr(self.view, '_showing_result', False):
             return
@@ -643,7 +666,7 @@ class TerminalWindow(QMainWindow):
             pass
 
     def _on_x2000_result(self, result) -> None:
-        if self._shutting_down or self._suspended:
+        if self._shutting_down or self._suspended or self._deep_standby_camera_stopped:
             return
         # 考勤、门禁、事件入库、开门、冷却全部复用摄像头结果链路
         self._on_result(result)
@@ -908,6 +931,12 @@ class TerminalWindow(QMainWindow):
             self._admin_camera_mode = 'camera'
             print(f'[camera] 管理台模式：记录机位 backend={backend} index={index}，暂不启动', flush=True)
             return
+        if self._deep_standby_camera_stopped:
+            # 深待机释放了摄像头：仅记录新机位，唤醒后再启动
+            self._camera_key = ('csi', 0) if backend == 'csi' else ('usb', int(index))
+            self._deep_camera_mode = 'camera'
+            print(f'[camera] 深待机中：记录机位 backend={backend} index={index}，唤醒后启动', flush=True)
+            return
         if self.preview:
             # --preview 演示模式本来就不跑采集线程，切机位只落配置，别把真设备拉起来
             print(f'[camera] 预览模式：仅写入配置 backend={backend} index={index}', flush=True)
@@ -952,6 +981,8 @@ class TerminalWindow(QMainWindow):
         # 真打开失败时 CameraWorker 会发「摄像头不可用/中断」，_on_camera_status 里有 _demo_kick。
 
     def _start_demo(self) -> None:
+        if self._deep_standby_camera_stopped:
+            return
         if self._demo is not None:
             return
         if self._camera is not None:
@@ -993,8 +1024,8 @@ class TerminalWindow(QMainWindow):
         self._start_demo()
 
     def _on_camera_status(self, text: str, ok) -> None:
-        if self._suspended:
-            # 管理台已经主动释放摄像头，停止/中断信号不应再触发演示流兜底
+        if self._suspended or self._deep_standby_camera_stopped:
+            # 管理台/深待机已经主动释放摄像头，停止/中断信号不应再触发演示流兜底
             return
         sender = self.sender()
         if sender is self._camera and self._demo is not None and not ok and '停止' in text:
@@ -1022,7 +1053,8 @@ class TerminalWindow(QMainWindow):
             self.console.set_camera_status(text, state)
         if self._loading is not None:
             self._set_loading_status('正在连接摄像头…' if not ok and '连接' in text else text)
-        if not ok and sender is self._camera and any(k in text for k in ('不可用', '中断', '异常')):
+        if (not ok and sender is self._camera and time.time() >= self._deep_resume_grace_until
+                and any(k in text for k in ('不可用', '中断', '异常'))):
             self._demo_kick.start(200)
 
     def _on_engine_status(self, text: str, ok: bool) -> None:
@@ -1035,8 +1067,8 @@ class TerminalWindow(QMainWindow):
             self._set_loading_status('人脸引擎就绪，正在等待画面…')
 
     def _on_frame(self, frame: np.ndarray) -> None:
-        if self._shutting_down or self._suspended:
-            # 管理台/录入弹窗期间主采集线程已经释放；残留的排队帧也不能再画检测界面
+        if self._shutting_down or self._suspended or self._deep_standby_camera_stopped:
+            # 管理台/录入弹窗/深待机期间主采集线程已经释放；残留的排队帧也不能再画检测界面
             return
         first = self._frame_count == 0
         self._frame_count += 1
@@ -1060,7 +1092,7 @@ class TerminalWindow(QMainWindow):
 
     def _on_tracked(self, box, seq: int, ts: float) -> None:
         """跟踪线程的输出：只接受比已画过的更新的帧，避免回跳。"""
-        if self._shutting_down or self._suspended:
+        if self._shutting_down or self._suspended or self._deep_standby_camera_stopped:
             return
         if int(seq) < self._last_box_seq:
             return
@@ -1115,7 +1147,7 @@ class TerminalWindow(QMainWindow):
         return inter / union
 
     def _on_result(self, result: FaceResult) -> None:
-        if self._suspended:
+        if self._suspended or self._deep_standby_camera_stopped:
             return
         now = time.time()
         # 浅待机屏保：只负责「有人靠近 → 唤醒回检测界面」，屏保期间绝不打卡/开门
@@ -1448,13 +1480,234 @@ class TerminalWindow(QMainWindow):
         if code == QDialog.DialogCode.Accepted and chosen:
             self._start_mfa_session(chosen)
 
+    # ------------------------------------------------------------------
+    # 人体存在传感器与背光协同（深待机准入、降级、恢复）
+    # ------------------------------------------------------------------
+    def _start_presence_monitor_if_configured(self) -> None:
+        try:
+            cfg = presence_mod.presence_config(self.config)
+            mon = getattr(self, '_presence_monitor', None)
+            if cfg.get('port') and mon is not None and not self.preview:
+                mon.start()
+        except Exception as exc:
+            print(f'[presence] 启动人体传感器监测失败：{exc}', flush=True)
+
+    def presence_hardware_ready(self) -> bool:
+        mon = getattr(self, '_presence_monitor', None)
+        if mon is None:
+            return False
+        try:
+            return bool(mon.hardware_ready())
+        except Exception:
+            return False
+
+    def presence_is_present(self) -> bool:
+        mon = getattr(self, '_presence_monitor', None)
+        if mon is None:
+            return False
+        try:
+            return bool(mon.is_present())
+        except Exception:
+            return False
+
+    def presence_status_text(self) -> str:
+        mon = getattr(self, '_presence_monitor', None)
+        if mon is None:
+            return '未创建人体存在传感器监测器'
+        try:
+            st = mon.snapshot()
+        except Exception as exc:
+            return f'人体存在传感器状态读取异常：{exc}'
+        if not st.get('configured'):
+            return '未配置人体存在传感器串口（edge.ini [Presence] port，如 /dev/ttyUSB0）——深待机不可选'
+        if not st.get('online'):
+            return str(st.get('detail') or '人体存在传感器离线（未通过协议握手或未收到周期数据帧）——深待机不可选')
+        dist = st.get('distance_cm') or 0
+        who = f'有人（约 {dist} cm）' if st.get('present') else '当前无人'
+        return f'LD2410B 在线 · {who} · {st.get("port") or ""}（{st.get("firmware") or "固件已识别"}）'
+
+    def _on_presence_offline_from_thread(self, reason: str) -> None:
+        # 运行线程回调里只发 Qt Signal，绝不直接操作 Qt 控件
+        try:
+            self.presenceOffline.emit(str(reason or '人体存在传感器离线'))
+        except Exception:
+            pass
+
+    def _on_presence_offline_ui(self, reason: str) -> None:
+        if self._shutting_down:
+            return
+        # 运行中传感器掉线：立即恢复摄像头/背光，并把深待机降级为浅待机（不改写 edge.ini）
+        if self._standby_sm is not None and (self._standby_sm.mode == 'standby' or self._deep_standby_camera_stopped):
+            self._sb_forced_light = True
+            self._standby_runtime_note = f'人体存在传感器离线，已恢复摄像头并降级浅待机（{reason}）'
+            self._exit_standby('人体传感器离线，立即恢复摄像头')
+            self._exit_deep_standby_resources('传感器离线')
+            self._standby_sm.configure(mode='light')
+            self._standby_sm.touch(time.time())
+        self._sync_console_standby_ui()
+        try:
+            if getattr(self, 'toast', None) is not None and self.isVisible() and not self._suspended:
+                self.toast_message('人体传感器已断开，已自动恢复摄像头并切为浅待机', 'warn')
+        except Exception:
+            pass
+
+    def redetect_presence_sensor(self) -> bool:
+        """管理台「重新检测人体传感器」：后台线程协议握手，防并发重复触发，结果回主线程刷新 UI。"""
+        if self._shutting_down or self._presence_probe_running:
+            return False
+        self._presence_probe_running = True
+        try:
+            self.config.reload()
+        except Exception:
+            pass
+        self._start_presence_monitor_if_configured()
+
+        def job() -> None:
+            try:
+                res = presence_mod.probe_presence(self.config, probe_handshake=True)
+            except Exception as exc:
+                res = {'ok': False, 'supported': False, 'online': False, 'present': False,
+                       'detail': f'人体存在传感器检测异常：{exc}'}
+            try:
+                self.presenceProbeDone.emit(res)
+            except Exception:
+                pass
+
+        threading.Thread(target=job, name='presence-redetect', daemon=True).start()
+        return True
+
+    def _on_presence_probe_done_ui(self, res: dict) -> None:
+        self._presence_probe_running = False
+        if self._shutting_down:
+            return
+        res = res if isinstance(res, dict) else {'ok': False, 'detail': str(res)}
+        # 若在线就绪（监测线程可能刚启动、快照 1 秒内转 online），清掉临时降级标记并刷新状态机
+        mon_ready = self.presence_hardware_ready()
+        if res.get('ok') and res.get('supported'):
+            self._sb_forced_light = False
+        if self._standby_sm is not None and self._standby_sm.mode != 'standby' and mon_ready:
+            # 如果 ini 配的是 standby 且传感器现在已就绪，恢复深待机模式可用性
+            try:
+                if StandbyStateMachine.normalize_mode(self.config.get('Terminal', 'standby_mode', 'light')) == 'standby':
+                    self._sb_forced_light = False
+                    self._reload_standby_config()
+            except Exception:
+                pass
+        self._sync_console_standby_ui()
+        try:
+            if getattr(self, 'toast', None) is not None:
+                detail = str(res.get('detail') or ('人体传感器在线' if res.get('ok') else '未检测到人体传感器'))
+                self.toast_message(detail[:90], 'ok' if (res.get('ok') and (res.get('online') or mon_ready)) else 'warn')
+        except Exception:
+            pass
+
+    def _sync_console_standby_ui(self) -> None:
+        console = getattr(self, 'console', None)
+        if console is not None and hasattr(console, 'refresh_standby_sensor_ui'):
+            try:
+                console.refresh_standby_sensor_ui()
+            except Exception:
+                pass
+
+    def _enter_deep_standby_resources(self) -> None:
+        """进入深待机：释放识别摄像头/演示流并关闭或调低背光（不影响 X2000 串口，绝不触发打卡/解锁）。"""
+        if not self._deep_standby_camera_stopped and self.recognize_source != 'x2000':
+            for tname in ('_demo_kick', '_demo_fallback'):
+                t = getattr(self, tname, None)
+                if t is not None:
+                    t.stop()
+            mode = self._stop_camera_for_admin()
+            self._deep_camera_mode = mode if mode in ('camera', 'demo', 'x2000') else 'camera'
+            self._deep_standby_camera_stopped = True
+        elif not self._deep_standby_camera_stopped:
+            self._deep_camera_mode = 'x2000'
+            self._deep_standby_camera_stopped = True
+        self._sb_paced = False
+        try:
+            self._backlight.dim_for_standby('standby')
+        except Exception as exc:
+            print(f'[standby] 背光控制调用失败（已降级纯黑屏保）：{exc}', flush=True)
+
+    def _exit_deep_standby_resources(self, reason: str = '唤醒') -> None:
+        """退出深待机并恢复摄像头与背光；关机阶段只恢复背光与关闭覆盖层，不重启摄像头。"""
+        stopped = bool(getattr(self, '_deep_standby_camera_stopped', False))
+        self._deep_standby_camera_stopped = False
+        try:
+            self._backlight.restore()
+        except Exception:
+            pass
+        if not stopped:
+            return
+        # 给重新打开的摄像头 4 秒首帧宽限期，防止 CSI/USB 首帧 2s+ 期间被误切成演示流
+        self._deep_resume_grace_until = time.time() + 4.0
+        for tname in ('_demo_kick', '_demo_fallback'):
+            t = getattr(self, tname, None)
+            if t is not None:
+                t.stop()
+        ov = getattr(self, '_standby_overlay', None)
+        if ov is not None:
+            ov.hide_overlay()
+        if self._inference is not None:
+            try:
+                self._inference.set_standby_pacing(False)
+            except Exception:
+                pass
+        self._sb_paced = False
+        self._deep_resume_count = int(getattr(self, '_deep_resume_count', 0)) + 1
+        if not self._shutting_down and not self._suspended and not self.preview and self.recognize_source != 'x2000':
+            try:
+                if self._deep_camera_mode == 'demo':
+                    self._start_demo()
+                else:
+                    self._restart_camera(*self._camera_key)
+            except Exception as exc:
+                print(f'[standby] 深待机恢复摄像头异常：{exc}', flush=True)
+        print(f'[standby] 已恢复摄像头与背光（{reason}）', flush=True)
+
+    def _cleanup_standby_on_shutdown(self) -> None:
+        """关机/应用退出幂等清理：恢复背光、隐藏屏保、停止雷达监测线程并释放串口锁（不重启摄像头）。"""
+        try:
+            self._backlight.restore()
+        except Exception:
+            pass
+        self._deep_standby_camera_stopped = False
+        try:
+            ov = getattr(self, '_standby_overlay', None)
+            if ov is not None:
+                ov.set_deep_mode(False)
+                ov.hide_overlay()
+        except Exception:
+            pass
+        mon = getattr(self, '_presence_monitor', None)
+        if mon is not None:
+            try:
+                mon.stop(timeout=2.0)
+            except Exception:
+                pass
+
     def _reload_standby_config(self) -> None:
+        self._sb_forced_light = False
+        want_mode = StandbyStateMachine.normalize_mode(self.config.get('Terminal', 'standby_mode', 'light'))
+        if want_mode == 'standby' and not self.presence_hardware_ready():
+            eff_mode = 'light'
+            self._standby_runtime_note = '未检测到在线 LD2410B 人体传感器，深待机已自动降级为浅待机'
+            print(f'[standby] {self._standby_runtime_note}', flush=True)
+        else:
+            eff_mode = want_mode
+            self._standby_runtime_note = ''
+        if eff_mode != 'standby' and self._deep_standby_camera_stopped:
+            was_deep_active = bool(self._standby_sm.active)
+            self._exit_deep_standby_resources('待机模式已切换')
+            self._standby_sm.active = False
+            if was_deep_active:
+                self._standby_sm.last_activity = time.time()
         self._standby_sm.configure(
-            mode=self.config.get('Terminal', 'standby_mode', 'light'),
+            mode=eff_mode,
             enter_sec=self.config.get_float('Terminal', 'standby_enter_sec', 30.0),
             fps=self.config.get_float('Terminal', 'standby_fps', 2.0),
         )
         if getattr(self, '_standby_overlay', None) is not None:
+            self._standby_overlay.set_deep_mode(eff_mode == 'standby')
             self._standby_overlay.set_animation(
                 self.config.get_bool('Terminal', 'standby_anim', True),
                 self.config.get_float('Terminal', 'standby_anim_fps', 20.0),
@@ -1479,29 +1732,75 @@ class TerminalWindow(QMainWindow):
 
     def _tick_standby(self) -> None:
         now = time.time()
-        was = self._standby_sm.active
-        want = self._standby_sm.tick(now, self._is_standby_suppressed())
+        sm = self._standby_sm
+        if sm is None:
+            return
+        # 运行期深待机准入守护：传感器掉线/握手丢失时立即退出深待机、恢复摄像头并降级浅待机
+        if sm.mode == 'standby' and not self.presence_hardware_ready():
+            self._sb_forced_light = True
+            self._standby_runtime_note = '人体存在传感器离线或未通过握手，已恢复摄像头并临时降级为浅待机'
+            if self._deep_standby_camera_stopped or sm.active:
+                self._exit_standby('人体传感器不可用，恢复摄像头')
+            self._exit_deep_standby_resources('传感器不可用')
+            sm.configure(mode='light')
+            sm.touch(now)
+            self._apply_standby_state(False, False)
+            self._sync_console_standby_ui()
+            return
+        suppressed = self._is_standby_suppressed()
+        if sm.mode == 'standby' and not suppressed:
+            # 深待机：只有持续无人 enter_sec 秒才进入（有人在场持续 touch 防抖动循环）；有人靠近立即唤醒
+            if self.presence_is_present():
+                sm.touch(now)
+                if sm.active:
+                    self._exit_standby('人体存在传感器检测到人员靠近，自动唤醒')
+                    return
+        was = sm.active
+        want = sm.tick(now, suppressed)
         self._apply_standby_state(want, was)
 
     def _apply_standby_state(self, active: bool, was_active: bool) -> None:
         ov = getattr(self, '_standby_overlay', None)
         changed = (active != was_active)
         if active:
+            is_deep = bool(
+                self._standby_sm.mode == 'standby'
+                and self.presence_hardware_ready()
+                and not self._is_standby_suppressed()
+            )
+            if not is_deep and self._deep_standby_camera_stopped:
+                self._exit_deep_standby_resources('转入浅待机')
+            if ov is not None:
+                ov.set_deep_mode(is_deep)
+                ov.setGeometry(self.centralWidget().rect())
+                ov.show_overlay()
+            if is_deep:
+                self._enter_deep_standby_resources()
+            else:
+                if self._inference is not None and (changed or getattr(self, '_sb_paced', False) is False):
+                    self._inference.set_standby_pacing(True, self._standby_sm.fps)
+                self._sb_paced = True
+                try:
+                    self._backlight.dim_for_standby('light')
+                except Exception:
+                    pass
             if changed:
                 self._standby_entered_ts = time.time()
                 self._standby_face_hits = 0
                 self._standby_last_face_ts = 0.0
-            if ov is not None:
-                ov.setGeometry(self.centralWidget().rect())
-                ov.show_overlay()
-            if self._inference is not None and (changed or getattr(self, '_sb_paced', False) is False):
-                self._inference.set_standby_pacing(True, self._standby_sm.fps)
-            self._sb_paced = True
-            if changed:
                 self.view.reset_result()
-                print(f'[standby] 进入浅待机屏保（巡检 {self._standby_sm.fps:g} fps）', flush=True)
+                if is_deep:
+                    print('[standby] 进入深待机屏保（摄像头已释放、背光关闭/纯黑低亮，雷达监测唤醒）', flush=True)
+                else:
+                    print(f'[standby] 进入浅待机屏保（巡检 {self._standby_sm.fps:g} fps）', flush=True)
         else:
-            if changed or getattr(self, '_sb_paced', False):
+            if self._deep_standby_camera_stopped:
+                self._exit_deep_standby_resources('退出深待机')
+            try:
+                self._backlight.restore()
+            except Exception:
+                pass
+            if changed or getattr(self, '_sb_paced', False) or was_active:
                 if ov is not None:
                     ov.hide_overlay()
                 if self._inference is not None:
@@ -1514,13 +1813,19 @@ class TerminalWindow(QMainWindow):
     def _exit_standby(self, reason: str = '唤醒') -> bool:
         now = time.time()
         was = self._standby_sm.wake(now)
-        if was:
-            self._apply_standby_state(False, True)
-            print(f'[standby] {reason}', flush=True)
+        if was or self._deep_standby_camera_stopped or getattr(self, '_sb_paced', False):
+            self._apply_standby_state(False, was)
+            try:
+                self._backlight.restore()
+            except Exception:
+                pass
+            if was:
+                print(f'[standby] {reason}', flush=True)
         return was
 
     def _on_app_about_to_quit(self) -> None:
         """应用退出前解除全局事件过滤器并停止待机轮询（不依赖窗口 closeEvent 一定被调用）。"""
+        self._shutting_down = True
         app = QApplication.instance()
         if app is not None:
             try:
@@ -1529,6 +1834,7 @@ class TerminalWindow(QMainWindow):
                 pass
         if self._standby_timer is not None:
             self._standby_timer.stop()
+        self._cleanup_standby_on_shutdown()
 
     def eventFilter(self, obj, event) -> bool:
         # 屏保激活时：鼠标/触摸/滚轮/按键一碰即醒，并消费该事件（防止穿透点到下方按钮或误触退出）
@@ -1606,6 +1912,7 @@ class TerminalWindow(QMainWindow):
             self._standby_timer.stop()
         if self._standby_overlay is not None:
             self._standby_overlay.hide_overlay()
+        self._cleanup_standby_on_shutdown()
         if self._mfa_dialog is not None:
             try:
                 self._mfa_dialog.reject()

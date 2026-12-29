@@ -47,6 +47,11 @@ def clear_probe_cache() -> None:
     """清空硬件探测缓存（供「重新检测硬件」与测试使用）。"""
     with _CACHE_LOCKS_GUARD:
         _CACHE.clear()
+    try:
+        from biometrics.presence import clear_presence_cache
+        clear_presence_cache()
+    except Exception:
+        pass
 
 
 def _cached(key: str, ttl: float, factory):
@@ -1212,6 +1217,16 @@ def probe_all(config_manager: Any = None, refresh: bool = False, *, open_camera:
         'touch_panel': probe_touch_panel(),
         'nfc': probe_nfc_summary(config_manager),
     }
+    try:
+        from biometrics.presence import probe_presence
+        results['presence_sensor'] = probe_presence(config_manager, probe_handshake=False)
+    except Exception as exc:
+        results['presence_sensor'] = {'ok': False, 'supported': False, 'detail': f'人体存在传感器探测异常：{exc}'}
+    try:
+        from biometrics.backlight import probe_backlight
+        results['backlight'] = probe_backlight()
+    except Exception as exc:
+        results['backlight'] = {'ok': False, 'supported': False, 'detail': f'屏幕背光探测异常：{exc}'}
     manual = _hardware_section(config_manager)
     modalities: Dict[str, Any] = {}
     for modality, (hardware, label) in MODALITY_HARDWARE.items():
@@ -1512,6 +1527,17 @@ def edge_hardware_capability_bundle(
             'touch_panel': probe_touch_panel(),
             'nfc': probe_nfc_summary(config_manager),
         }
+        try:
+            from biometrics.presence import probe_presence
+            hardware['presence_sensor'] = _cached(
+                'presence_sensor', 2.0, lambda: probe_presence(config_manager, probe_handshake=False))
+        except Exception as exc:
+            hardware['presence_sensor'] = {'ok': False, 'supported': False, 'detail': f'人体存在传感器探测异常：{exc}'}
+        try:
+            from biometrics.backlight import probe_backlight
+            hardware['backlight'] = _cached('backlight', 4.0, probe_backlight)
+        except Exception as exc:
+            hardware['backlight'] = {'ok': False, 'supported': False, 'detail': f'屏幕背光探测异常：{exc}'}
         pi = probe_pointer_inputs()
         labels = {'mouse': '鼠标', 'touchpad': '触控板', 'touch': '触摸屏', 'pen': '手写笔'}
         ok_chs = [ck for ck in labels if pi.get(ck, {}).get('ok')]

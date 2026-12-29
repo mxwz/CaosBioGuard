@@ -746,6 +746,55 @@ Behaviour and constraints (matching `deploy/migrate/core.py`):
 
 ---
 
+### 9.5 Three standby modes, LD2410B presence radar, screen backlight and NFC sector encryption (since v0.10.40-dev)
+
+**Standby modes (`edge.ini` → `[Terminal]`, also editable from the Qt admin console):**
+
+| `standby_mode` | Behaviour | Gating and fallback |
+| --- | --- | --- |
+| `light` (default) | Light standby: dark animated light-trail screensaver (`standby_anim=1` for ~20 fps vector trails, `0` for a low-power clock), camera stays on, wakes on face or interaction | Available on any hardware; also the fallback target when deep standby has no sensor or loses connection |
+| `standby` (deep standby) | Releases camera & demo stream + sets backlight to 0 / writes `bl_power=4` when `/sys/class/backlight` exists + pure `#000000` overlay with dim clock/date refreshing every 2 s; **never clocks attendance, never calls `hardware.unlock()`, never opens a door** | **Only allowed when the LD2410B serial handshake is online.** Without hardware or without `port` it degrades in memory to `light` **without modifying any ini file**; if the radar drops offline during deep standby it immediately restores camera/backlight and exits deep standby; when a person approaches it restores display and camera (**display only — never unlocks**). While `presence_is_present()` is true, activity timers are refreshed so a motionless person is not ignored |
+| `off` | Always-on screen, no standby | Always selectable |
+
+- `[Terminal]` keys: `standby_mode` (default `light`), `standby_enter_sec` (default `30`), `standby_anim` (default `1`), `backlight_enabled` (default `1`), `standby_backlight_percent` (default `20`), `deep_standby_backlight_off` (default `1`).
+- In the admin console the `standby` combo item is disabled when the sensor is offline and saving `standby` without hardware is rejected without writing ini. Never add "touch screen / click mouse / press any key" strings back onto the screensaver overlay.
+
+**LD2410B mmWave presence sensor (`edge.ini` → `[Presence]`, read-only, never auto-written to ini):**
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `port` | empty (radar disabled, safe fallback to `light`) | Serial node, e.g. `/dev/serial/by-id/...` or `/dev/ttyUSB0` on Linux, `COMx` on Windows; `..` path segments are rejected |
+| `type` | `ld2410` | Sensor family (`ld2410` / `ld2410b` / `mmwave`) |
+| `baudrate` | `256000` | LD2410B UART runs at 256000 8N1 |
+| `offline_sec` | `3.0` (1–15) | Heartbeat silence before declaring the sensor offline |
+| `hold_sec` | `1.0` (0–10) | Absence debounce/hold seconds |
+| `reconnect_sec` | `5.0` (2–60) | Serial reconnect interval after offline |
+| `wake_max_gate` | `8` (1–8) | Maximum distance gate used for wake detection |
+
+- **Wiring**: 5 V supply (with >200 mA peak headroom), cross TX/RX and share GND; 3.3 V TTL logic (GPIO UART or USB-to-TTL adapter such as CH340/CP2102); user must be in the `dialout` group.
+- **Never seize another process's serial port**: before opening, code checks conflicts against other ini serial keys (`[NFC] uart_port`, fingerprint, X2000, etc.), validates path syntax, checks that the node exists, scans `/proc/<pid>/fd` on Linux for **other processes already holding the node open** (e.g. ADAS `car-edge.service`, GPS/4G modems, serial consoles), and uses a cross-process `flock` lock plus atomic snapshot files so Qt monitor and Web probes do not fight. If occupied, connection is refused with a clear status — **never force-open and never kill third-party processes**. After configuring `port`, click "重新检测人体传感器 / Redetect presence sensor" in the admin console to run the handshake.
+- Hardware status appears in `hardware['presence_sensor']` and `hardware['backlight']` (read-only probes: never open the camera and never seize a serial port with `probe_handshake=False` / snapshot reads).
+
+**Screen backlight (`biometrics/backlight.py`):**
+
+- Auto-detects `/sys/class/backlight/*/brightness` and `bl_power` (`FB_BLANK_POWERDOWN=4`). `light` dims to `standby_backlight_percent`; `standby` sets brightness 0 and disables backlight power. Every wake / mode-switch / admin-entry / shutdown path calls idempotent `restore()` back to the **first saved original brightness** (never brightens beyond it).
+- **Plain HDMI/USB monitors often expose no `/sys/class/backlight` node**: `probe_backlight()` then reports `supported=False, controllable=False, reason='no_backlight_device'`. This is **normal graceful degradation** (dark overlay pixels, LCD backlight still on), not a bug; switching to a MIPI DSI panel whose kernel driver exposes backlight works automatically without code changes (ensure write permission on `brightness`/`bl_power` via permissions/udev rules).
+
+**NFC sector-key encryption (anti-UID-clone and anti-replay — still an auxiliary factor only):**
+
+- **Hardware prerequisites**: a **PC/SC reader** (e.g. ACR122U; on Raspberry Pi/Debian install `pcscd` and Python `pyscard`) **or a PN532 UART module** (`[NFC] backend` = `auto` / `pcsc` / `pn532_uart` (env `CAOS_NFC_BACKEND`), `[NFC] uart_port` (env `CAOS_NFC_UART_PORT`), `baudrate` default `115200`), plus **MIFARE Classic S50 1K cards with 4-byte UIDs** (PN532 path explicitly accepts only 4-byte UIDs). `sector` is `1–15` (default `1`); `block` defaults to `sector*4+1` and must lie within that sector's own data blocks `sector*4`–`sector*4+2` (cross-sector block numbers are rejected; block 0 and sector trailer blocks where `block % 4 == 3` are strictly forbidden). **Driver-free USB HID keyboard readers can only type UIDs and physically cannot perform sector authentication.**
+- **Sector key configuration**: environment variable `CAOS_NFC_SECTOR_KEY` (takes precedence over ini, recommended) or `[NFC] sector_key_hex` via the Web NFC admin page (12 hex chars = 6 bytes). Factory/weak keys (`FFFFFFFFFFFF`, `000000000000`, `A0A1A2A3A4A5`, `D3F7D3F7D3F7`, `B0B1B2B3B4B5`) are rejected. Optional `[NFC]` keys: `sector`, `block`, `auth_key_type` (`A`/`B`, default `A`), `challenge_ttl_sec` (default `20`, range `5–60`). Treat the key as a secret: never paste it into docs, chat or commits, and leave it unconfigured on machines with no reader.
+- **Security mechanics**:
+  - Blank-card initialization requires explicit `init_blank_key=True` / checkbox. Order of operations: try private KeyA, then factory `FFFFFFFFFFFF` only on failure → **read the data block first**; if non-all-`00` and non-all-`FF` without `allow_overwrite=True`, return `409 data_block_not_empty` and **write zero bytes to the card** → write per-card random 16-byte `card_secret` and verify readback → upgrade trailer KeyA to the private key with fixed access bits `FF 07 80` (preserving GPB and KeyB, never touching sector 0) → re-authenticate with new KeyA and verify again. Only then is the DB template saved; DB failure surfaces an explicit retry message.
+  - `card_secret` is stored **only inside the Fernet-encrypted `template` BLOB** (`tmpl.arrays['card_secret']`); it and KeyA never appear in `meta`, raw capture JSON, logs, exceptions, HTTP responses or Qt toast payloads (KeyA itself is physically non-readable on MIFARE Classic).
+  - Verification uses a one-time 16-byte `nonce` + `uid` **HMAC-SHA256** challenge-response (`hmac.compare_digest`). `NfcChallengeStore` binds challenges to `subject` (wrong `subject` is rejected **without popping** the challenge so attackers cannot burn a victim's challenge; once subject and TTL match, it is popped under lock immediately regardless of HMAC outcome). `/api/biometrics/verify/mfa` ignores/rejects client-injected `nfc_live_secret` or `_live_card_secret`, and `/api/biometrics/enroll` refuses forged `security_mode='sector_hmac'`.
+  - Upgrading a `uid` card to `sector_hmac` updates the **same slot in place** (card count unchanged); an encrypted card presented for plain `uid` binding gets **409** (anti-downgrade — unbind first). Verification checks the **DB template's `meta.security_mode`** (never client-supplied mode); an encrypted card cannot pass with bare UID. Provisioning checks ownership preflight before writing and returns 409 without touching card bytes if the card belongs to someone else.
+- **Non-negotiable policy rule (do NOT relax even with encrypted cards)**:
+  - MIFARE Classic's underlying Crypto-1 cipher is broken. Sector encryption raises the bar against cloned UIDs, phone NFC UID emulation, typed card numbers and replayed responses, **not unconditional security**. Therefore backend policy remains hard-enforced: **NFC (plain or encrypted) may only join an `all` policy together with a biometric factor or numeric voice challenge. Standalone NFC, `any` containing NFC, and NFC-only door/login are forbidden** (enforced both by `PolicyStore.validate` and fail-closed at runtime in `evaluate_factors`).
+  - Voice rules likewise: **numeric challenge `voice_challenge` only** (free-reading `voiceprint` forbidden for authentication); **edge voice enrollment is microphone-only — importing WAV files is forbidden on the edge** (Web only). Without a mic/speaker, report hardware unavailable honestly — never substitute prerecorded files.
+
+---
+
 ## 10. Agent output templates
 
 Deployment complete:

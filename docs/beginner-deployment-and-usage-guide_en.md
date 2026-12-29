@@ -2183,7 +2183,57 @@ Key rules:
 
 ---
 
-## 13. One last thing
+## 13. Optional peripherals: standby modes, presence radar, backlight and encrypted NFC cards (since v0.10.40-dev)
+
+Everything in this section is **optional**. If you do not buy these accessories and change no config, the system keeps running with the default light-standby screensaver and plain NFC UID mode, and **deployment upgrades never modify your existing `edge.ini` or `cloud.ini`**.
+
+### 13.1 The three standby modes
+
+In the local Qt admin console on the edge screen, open the standby mode dropdown (`edge.ini` → `[Terminal] standby_mode`):
+
+| Mode | What you see | When it is allowed |
+| --- | --- | --- |
+| **Light standby (`light`)** | Default. Full-screen dark animated light-trail screensaver (set `standby_anim = 0` for a static low-power clock). The camera stays on; approaching or interacting wakes the recognition view | Works on any machine with no extra sensors |
+| **Deep standby (`standby`)** | Releases the camera, turns off backlight (when controllable) or shows a pure black screen with a dim clock. A person approaching wakes the display and camera (**display only — never unlocks the door and never records attendance**) | **Only selectable when an LD2410B mmWave sensor is connected and online.** Without hardware the option is greyed out; even if you hand-edit ini to `standby`, the program falls back in memory to `light` **without rewriting your ini**. If the radar drops offline mid-standby, camera and screen are restored immediately |
+| **Always-on (`off`)** | Screen stays on showing the recognition view continuously | Always selectable |
+
+> Plain external HDMI monitors usually do not expose backlight control to Linux (`/sys/class/backlight` is empty). That is **not a fault**: light standby covers the screen with dark pixels. With a compatible MIPI DSI panel whose driver exposes backlight, real dimming works automatically without code changes.
+
+### 13.2 Wiring an LD2410B presence sensor (do this after the part arrives)
+
+1. **Wiring**: power LD2410B from **5 V** (leave >200 mA peak headroom), connect **TX → Pi RX, RX → Pi TX**, and **share GND**. Signal level is 3.3 V, so either use the Pi UART pins or a **USB-to-TTL serial adapter** (shows up as `/dev/ttyUSB0`, etc.).
+2. **Add a `[Presence]` section in `edge.ini`** (replace `port` with your real serial path):
+
+   ```ini
+   [Presence]
+   port = /dev/serial/by-id/your-stable-usb-serial-path
+   baudrate = 256000
+   offline_sec = 3.0
+   hold_sec = 1.0
+   reconnect_sec = 5.0
+   wake_max_gate = 8
+   ```
+
+3. **Never point it at a serial port used by something else**: if another project (such as an ADAS service) or a serial touchscreen / fingerprint / NFC module uses a serial port, leave it alone. The program has built-in anti-seizure protection: if another process already has the port open (or another ini device key uses it), it refuses to open it and explains why on the hardware panel — it **never force-opens or kills other programs**. After setting `port`, click "Redetect presence sensor" in the Qt admin console to verify the handshake.
+
+### 13.3 Encrypted NFC cards (sector-key encryption)
+
+- **Why**: ordinary NFC cards expose a public serial number (UID) that can be cloned by a blank card, emulated by a phone, or typed by hand. An encrypted card stores a **unique random secret inside a protected card sector**, and verification proves possession using a one-time random challenge (HMAC-SHA256 challenge-response).
+- **What hardware you need (avoid cheap-reader traps)**:
+  - A **PC/SC reader** (e.g. ACR122U; on Raspberry Pi install the `pcscd` system service and Python `pyscard` package) **or a PN532 UART module** (set `[NFC] uart_port` and `backend = pn532_uart` or `auto` in `edge.ini`), plus **MIFARE Classic S50 cards (M1, 1K, 4-byte UID)**.
+  - **Cheap driver-free "USB keyboard readers" that type the card number like a keyboard CANNOT do sector encryption!** They only read the public UID. With only such a reader, use plain card mode and always combine it with face, signature or numeric voice challenge.
+- **Setting the sector key**: in Web Admin → "Features / NFC", save a 12-hex-character private sector key (6 bytes; weak/factory keys like `FFFFFFFFFFFF` or `000000000000` are rejected), or set environment variable `CAOS_NFC_SECTOR_KEY` (takes priority and is recommended). Keep this key private.
+- **Binding a card**: tick "Sector-key encrypted binding". For a brand-new blank M1 card, also tick "New blank card initialization" so the factory sector key is upgraded to your private key. If the target data block already holds non-empty data, by default **nothing is written to the card** (HTTP 409 protection) unless you explicitly allow overwrite. An encrypted card cannot later be silently downgraded back to plain UID binding (unbind first).
+- **Security baseline does not change**: MIFARE Classic's underlying Crypto-1 cipher is academically broken. Sector encryption defeats copied UIDs, phone UID emulation, typed card numbers and simple replay, **but is not unbreakable**. Therefore **NFC (plain or encrypted) can only be an auxiliary factor inside an `all` policy combined with face, signature or numeric voice challenge — NFC-only door opening is forbidden by the backend**.
+
+### 13.4 Microphone, speaker and numeric voice challenge (after parts arrive)
+
+- **Voice authentication only allows reading random on-screen digits** (`voice_challenge`); free-speech recordings (`voiceprint`) are not accepted as an authentication factor.
+- **Edge voice enrollment uses the on-device microphone only** — importing WAV files is forbidden on the edge UI (WAV import is Web-only). Without a microphone connected, the UI honestly reports "microphone hardware not detected"; that is normal protection, not a freeze.
+
+---
+
+## 14. One last thing
 
 If you just want it running:
 

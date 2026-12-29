@@ -287,6 +287,15 @@ Only deployment mode is left: reset or a USB `provision.ini` to change the netwo
 9. Three power cycles: no black screen; on failure it reaches `minimal` safe mode.
 10. A deployment code fails after one use; `:8080/setup` closes once provisioning completes.
 
+### 7.1 Standby modes, backlight and NFC sector encryption acceptance (optional peripherals, since v0.10.40-dev)
+
+11. **Default regression without accessories**: with `[Presence]` absent and `standby_mode` left at `light` (or unset), light-standby trails, face wake-up and plain NFC behave exactly as before and existing ini files are untouched; the screensaver never contains "touch screen / click mouse / press any key" prompts.
+12. **Deep standby rejected without hardware**: without an online LD2410B handshake (or when the serial port is offline/busy in another process), the Qt admin dropdown disables `standby` and refuses to save it to ini. If set at runtime via ini, the process falls back in memory to `light` with a reason logged and never releases the camera.
+13. **Deep standby with hardware online and offline recovery** (with LD2410B): once handshake is online, deep standby releases the camera and demo stream, dims backlight to 0 where supported, and draws pure black with a dim clock. Approaching a person **only restores screen and camera — it never records attendance and never triggers `unlock`**. Unplugging the radar mid-standby immediately restores light standby.
+14. **Serial anti-seizure**: deliberately pointing `[Presence] port` at a node held open by a third-party process or used by another ini device key must return a busy/conflict status **without opening the port**, leaving the other service's serial communication undisturbed.
+15. **Backlight compatibility**: on plain HDMI panels without `/sys/class/backlight`, the hardware panel reports backlight unsupported/non-controllable without crashing and the screensaver overlays normally; on supported panels, wake-up, mode switching and admin entry all restore the original brightness.
+16. **NFC encryption policy and anti-downgrade** (with PC/SC or PN532 + M1 S50 card): weak factory keys are rejected; non-empty data blocks are never modified without explicit overwrite consent; plain `uid` binding of an encrypted card is refused with 409; forged `_card_secret` / `nfc_live_secret` in HTTP requests cannot bind or pass verification; saving a single-`nfc` or `any`+`nfc` policy still returns 400, and at runtime pure NFC verification with `override=False` never passes even with the right secret.
+
 ## 8. Current implementation status
 
 | Capability | Status |
