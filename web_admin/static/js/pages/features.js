@@ -1155,12 +1155,14 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
         let resp = await postEnroll(form);
         let data = await resp.json();
         if (resp.status === 409 && data.code === 'exists') {
-            if (!confirm(data.message + '\n\n继续会覆盖所选模态的旧记录，是否继续？')) {
-                show('alert-secondary', '已取消，没有写入。');
+            const msg = data.message || '所选模态中已有同名模态记录，覆盖后仅更新这些模态。确定继续吗？';
+            show('alert-warning', msg);
+            if (!confirm(msg)) {
+                show('alert-secondary', '已取消覆盖，原有特征保持不变。');
                 return;
             }
             form.set('overwrite', '1');
-            show('alert-info', '正在覆盖并重新注册…');
+            show('alert-info', '正在覆盖同名模态并注册…');
             resp = await postEnroll(form);
             data = await resp.json();
         }

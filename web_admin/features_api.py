@@ -52,6 +52,7 @@ CANONICAL_MODALITIES = [
     ('gait', '步态', '正面行走 3-5 秒视频'),
     ('signature', '签名', '米字格直接手写（鼠标/触摸屏/触控板），数位笔可选'),
 ]
+_MODALITY_LABELS = {name: label for name, label, _ in CANONICAL_MODALITIES}
 
 # 云端配置缺失时的兜底模板，字段与现场 cloud.ini 保持一致。
 DEFAULT_BUSINESS_TEMPLATES = {
@@ -1082,14 +1083,20 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             except Exception:
                 pass
 
-        exists = bool(((_db().database or {}).get(name)) or _existing_modalities(name))
-        if exists and not overwrite:
+        # 不同模态彼此独立：已有「人脸」不冲突于新增「签名」，纯新增其他模态直接放行不告警。
+        # 只有本次勾选的模态中，确有该姓名已录入过的同名模态、存在覆盖旧模板风险时才需要确认。
+        existing_modalities = _existing_modalities(name)
+        conflict_modalities = [m for m in modalities if m in existing_modalities]
+        if conflict_modalities and not overwrite:
+            conflict_label = '、'.join(_MODALITY_LABELS.get(m, m) for m in conflict_modalities)
             return jsonify({
                 'ok': False, 'code': 'exists', 'exists': True,
-                'message': f'{name} 已存在同名的特征记录。继续会覆盖所选模态的旧记录，其他特征保留。'
+                'conflict_modalities': conflict_modalities,
+                'message': (f'{name} 已录入过「{conflict_label}」，继续将覆盖这部分同名模态的旧记录；'
+                            f'其他未选中的模态特征不受影响。确定继续吗？')
             }), 409
 
-        available = set(modalities) | _existing_modalities(name)
+        available = set(modalities) | existing_modalities
         if is_admin:
             if is_self_edit and not is_super:
                 # 本人维护时只把原登录钥匙透传给 metadata 供样本记录参考，绝不做可用性替换或重写角色
@@ -1122,10 +1129,10 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 except ValueError as exc:
                     return jsonify({'ok': False, 'message': f'签名校准数据未通过：{exc}'}), 400
 
-        # 覆盖只替换本次选中的模态，不会把此人的其他模态一起删掉。
+        # 覆盖只替换本次选中的同名冲突模态，不会把此人的其他模态一起删掉。
         # 签名不预先删除：service.enroll 成功后原子覆盖，失败时保留旧签名基准。
-        if exists and overwrite:
-            for modality in modalities:
+        if overwrite and conflict_modalities:
+            for modality in conflict_modalities:
                 if modality == 'signature':
                     continue
                 _delete_subject_modalities(name, modality)
@@ -1202,9 +1209,11 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                     min_q = 0.35 if modality != 'face' else 0.3
                     if modality == 'signature':
                         min_q = 0.45
+                    # 用户已明确确认覆盖（overwrite=1）时不再用「已有更高质量模板」拦截本次替换；
+                    # 非覆盖新增仍保留质量保护，避免低分模板挤掉高分旧模板。
                     result = service.enroll(name, modality, enroll_list, device_id=device_id,
                                             min_samples=1, min_quality=min_q,
-                                            use_liveness=False, replace_lower_quality=True)
+                                            use_liveness=False, replace_lower_quality=not overwrite)
                     # 证件照/自拍常见“脸占满整幅”，检测器会漏；补一圈边再试一次
                     if not result.ok and modality == 'face' and image_for_face is not None:
                         import cv2
