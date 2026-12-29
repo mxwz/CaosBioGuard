@@ -318,22 +318,26 @@ class TestSelfServiceAdminPermissions:
 
 def test_qt_signature_pad_brush_color_tip_ring_and_clean_export(qapp):
     from PySide6.QtWidgets import QApplication
-    from PySide6.QtCore import QPoint, Qt
-    from PySide6.QtTest import QTest
-    from PySide6.QtGui import QImage
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QImage, QMouseEvent
     from ui_kit.widgets import SignaturePad
 
     _ = qapp
+
+    def _mev(etype, x, y, button, buttons):
+        return QMouseEvent(etype, QPointF(x, y), button, buttons, Qt.NoModifier)
+
     pad = SignaturePad()
     pad.resize(600, 240)
     pad.show()
-    QTest.mouseMove(pad, QPoint(120, 100))
+    pad.mouseMoveEvent(_mev(QEvent.Type.MouseMove, 120, 100, Qt.NoButton, Qt.NoButton))
     QApplication.processEvents()
     assert pad._tip_pos is not None
-    QTest.mousePress(pad, Qt.LeftButton, pos=QPoint(120, 100))
+    pad.mousePressEvent(_mev(QEvent.Type.MouseButtonPress, 120, 100, Qt.LeftButton, Qt.LeftButton))
     for i in range(1, 25):
-        QTest.mouseMove(pad, QPoint(120 + i * 10, 100 + int(30 * np.sin(i / 3.0))))
-    QTest.mouseRelease(pad, Qt.LeftButton, pos=QPoint(360, 105))
+        pad.mouseMoveEvent(_mev(QEvent.Type.MouseMove, 120 + i * 10, 100 + int(30 * np.sin(i / 3.0)),
+                                Qt.NoButton, Qt.LeftButton))
+    pad.mouseReleaseEvent(_mev(QEvent.Type.MouseButtonRelease, 360, 105, Qt.LeftButton, Qt.NoButton))
     QApplication.processEvents()
     pix = pad.grab()
     img = pix.toImage().convertToFormat(QImage.Format_RGB32)
