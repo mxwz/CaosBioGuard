@@ -347,6 +347,8 @@ class NfcCaptureWidget(QWidget):
         threading.Thread(target=worker, daemon=True, name='nfc-hw-read').start()
 
     def _on_read_done(self, res: Any) -> None:
+        if self._closed:
+            return
         self._reading = False
         self.read_btn.setEnabled(True)
         r = res if isinstance(res, dict) else {}
@@ -969,7 +971,7 @@ class MfaSessionDialog(QDialog):
         self.config = config
         self._face_frame_provider = face_frame_provider
         self.policy = PolicyStore(store).effective(self.subject)
-        self._policy_factors: List[str] = list(self.policy.get('factors') or [])
+        self._policy_factors = [str(k) for k in (self.policy.get('factors') or []) if str(k) in FACTOR_MAP]
         self._passed: Dict[str, Dict[str, Any]] = {
             k: dict(v) for k, v in (pre_results or {}).items()
             if k in self._policy_factors and isinstance(v, dict) and v.get('passed')
@@ -1050,6 +1052,35 @@ class MfaSessionDialog(QDialog):
         self._tick_timer.start()
         self._refresh_cards()
         self._on_tick()
+        # 若调用方传入的会话内已通过结果已满足策略（如 any 规则下人脸已通过），
+        # 延后到下一轮事件循环自动放行，确保外部 finished/verified 信号已连接、且用户不会白等超时。
+        if self._pre_results_satisfied():
+            QTimer.singleShot(0, self._finish_pre_passed)
+
+    def _pre_results_satisfied(self) -> bool:
+        if not (self.policy.get('configured') and self.policy.get('enabled', True)):
+            return False
+        if not self._policy_factors:
+            return False
+        rule = self.policy.get('rule') if self.policy.get('rule') in ('all', 'any') else 'all'
+        if rule == 'any':
+            return any(k in self._passed and self._passed[k].get('passed') for k in self._policy_factors)
+        return all(k in self._passed and self._passed[k].get('passed') for k in self._policy_factors)
+
+    def _finish_pre_passed(self) -> None:
+        if self._finished_clean or not self._pre_results_satisfied():
+            return
+        passed_labels = ' + '.join(
+            FACTOR_MAP.get(k, {}).get('label', k) for k in self._policy_factors
+            if k in self._passed and self._passed[k].get('passed'))
+        scores = [float(self._passed[k].get('score') or 0.0) for k in self._policy_factors
+                  if k in self._passed and self._passed[k].get('passed')]
+        avg_score = float(sum(scores) / len(scores)) if scores else 1.0
+        self.msg_label.setText('✔ 本次会话已通过所需认证因子，直接放行')
+        self._finished_clean = True
+        self.verified.emit({'subject': self.subject, 'summary': passed_labels,
+                            'score': avg_score, 'results': dict(self._passed)})
+        self.accept()
 
     def _new_challenge(self) -> None:
         length = int(voice_settings(self.config).get('challenge_length', 6) or 6)

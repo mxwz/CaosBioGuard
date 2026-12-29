@@ -19,6 +19,7 @@ import glob
 import os
 import platform
 import select
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -27,6 +28,10 @@ _PN532_WAKE = b'\x55\x55' + b'\x00' * 14
 _PN532_ACK = b'\x00\x00\xff\x00\xff\x00'
 
 _NFC_CACHE: Dict[str, Any] = {'ts': 0.0, 'value': None}
+# 读卡互斥：PC/SC 会话与 PN532 串口帧不能被两个并发读卡请求拆开争抢
+# （录入弹窗自动读卡、API /nfc/read、后台轮询可能同时触发）。
+_READ_LOCK = threading.Lock()
+_CACHE_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -216,13 +221,14 @@ def probe_nfc(config_manager: Any = None) -> Dict[str, Any]:
 
 
 def probe_nfc_cached(config_manager: Any = None, ttl: float = 5.0) -> Dict[str, Any]:
-    now = time.monotonic()
-    if _NFC_CACHE['value'] is not None and now - float(_NFC_CACHE['ts']) < ttl:
-        return dict(_NFC_CACHE['value'])
-    val = probe_nfc(config_manager)
-    _NFC_CACHE['ts'] = now
-    _NFC_CACHE['value'] = val
-    return dict(val)
+    with _CACHE_LOCK:
+        now = time.monotonic()
+        if _NFC_CACHE['value'] is not None and now - float(_NFC_CACHE['ts']) < ttl:
+            return dict(_NFC_CACHE['value'])
+        val = probe_nfc(config_manager)
+        _NFC_CACHE['ts'] = now
+        _NFC_CACHE['value'] = val
+        return dict(val)
 
 
 # ---------------------------------------------------------------------------
@@ -485,7 +491,8 @@ def read_card_once(timeout_sec: float = 8.0, config_manager: Any = None,
                    backend: Optional[str] = None, port: Optional[str] = None) -> Dict[str, Any]:
     """在 ``timeout_sec`` 秒内尝试读一张卡的卡号（永不向调用方抛未捕获异常）。
 
-    ``timeout_sec=0`` 表示只做一次即时探测不等待（适合外部定时轮询循环）。
+    ``timeout_sec=0`` 表示只做一次即时探测不等待（适合外部定时轮询循环）；
+    若读卡器正被另一读卡请求占用，立即返回 ``error_code='reader_busy'`` 而不并发打开设备抢帧。
     """
     try:
         timeout = min(max(float(timeout_sec), 0.0), 30.0)
@@ -493,23 +500,33 @@ def read_card_once(timeout_sec: float = 8.0, config_manager: Any = None,
         timeout = 8.0
     cfg = nfc_config(config_manager)
     mode = str(backend or cfg['backend'] or 'auto').strip().lower()
-    use_port = str(port if port is not None else cfg['uart_port']).strip()
-    baud = cfg['baudrate']
 
+    if timeout <= 0:
+        acquired = _READ_LOCK.acquire(blocking=False)
+    else:
+        acquired = _READ_LOCK.acquire(timeout=min(timeout + 2.0, 25.0))
+    if not acquired:
+        return {'ok': False, 'error_code': 'reader_busy',
+                'error': '读卡器正被另一读卡操作占用，本次读卡已跳过，请稍候重试', 'backend': mode}
     try:
-        if mode == 'pn532_uart':
-            return _read_pn532_uart_once(use_port, baud, timeout)
-        if mode == 'pcsc':
-            return _read_pcsc_once(timeout, cfg['reader_name'])
-        # auto：优先 PC/SC（无库/无读卡器时才回退到显式配置的串口，绝不占用无关串口）
-        pc = _read_pcsc_once(timeout, cfg['reader_name'])
-        if pc.get('ok'):
+        use_port = str(port if port is not None else cfg['uart_port']).strip()
+        baud = cfg['baudrate']
+        try:
+            if mode == 'pn532_uart':
+                return _read_pn532_uart_once(use_port, baud, timeout)
+            if mode == 'pcsc':
+                return _read_pcsc_once(timeout, cfg['reader_name'])
+            # auto：优先 PC/SC（无库/无读卡器时才回退到显式配置的串口，绝不占用无关串口）
+            pc = _read_pcsc_once(timeout, cfg['reader_name'])
+            if pc.get('ok'):
+                return pc
+            if pc.get('error_code') in ('no_pyscard', 'no_reader') and use_port:
+                return _read_pn532_uart_once(use_port, baud, timeout)
             return pc
-        if pc.get('error_code') in ('no_pyscard', 'no_reader') and use_port:
-            return _read_pn532_uart_once(use_port, baud, timeout)
-        return pc
-    except Exception as exc:
-        return {'ok': False, 'error_code': 'exception', 'error': f'读卡异常：{exc}', 'backend': mode}
+        except Exception as exc:
+            return {'ok': False, 'error_code': 'exception', 'error': f'读卡异常：{exc}', 'backend': mode}
+    finally:
+        _READ_LOCK.release()
 
 
 __all__ = [

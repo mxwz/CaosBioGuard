@@ -876,11 +876,13 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         with _challenge_lock:
             for k in [k for k, v in _issued_challenges.items() if float(v['expires']) < now]:
                 _issued_challenges.pop(k, None)
-            rec = _issued_challenges.pop(cid, None)  # 一次性消费：pop 后即不可再次使用，防重放请求
-        if not rec:
-            return None, '随机口令不存在、已过期或已使用，请重新下发新口令'
-        if rec.get('subject') and subject and rec['subject'] != subject:
-            return None, '该随机口令绑定的是其他人员，请重新下发'
+            rec = _issued_challenges.get(cid)
+            if rec is None:
+                return None, '随机口令不存在、已过期或已使用，请重新下发新口令'
+            # 先校验主体归属、匹配后才 pop 消费：防止他人故意用错 subject 把受害者的有效口令提前烧掉
+            if rec.get('subject') and subject and rec['subject'] != subject:
+                return None, '该随机口令绑定的是其他人员，请重新下发'
+            _issued_challenges.pop(cid, None)
         return str(rec['digits']), ''
 
     @bp.get('/factors')
@@ -1070,7 +1072,7 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         except Exception:
             length = 6
         exclude = payload.get('exclude') or ''
-        subject = str(payload.get('subject') or '').strip()
+        subject = str(payload.get('subject') or '').strip()[:80]
         digits = vc_mod.generate_challenge(length, exclude=[exclude])
         cid = secrets.token_urlsafe(16)
         ttl = 90
@@ -1078,6 +1080,10 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             now = time.time()
             for k in [k for k, v in _issued_challenges.items() if float(v['expires']) < now]:
                 _issued_challenges.pop(k, None)
+            # 上限保护：防止认证客户端高频申领造成字典无限膨胀（超限时淘汰最早过期的一批）
+            if len(_issued_challenges) >= 2000:
+                for k, _ in sorted(_issued_challenges.items(), key=lambda kv: kv[1]['expires'])[:200]:
+                    _issued_challenges.pop(k, None)
             _issued_challenges[cid] = {'digits': digits, 'subject': subject, 'expires': now + ttl}
         return jsonify({'status': 'ok', 'data': {
             'challenge_id': cid, 'digits': digits, 'length': len(digits), 'expires_in': ttl,
@@ -1148,11 +1154,26 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         if guard:
             return guard
         payload = _payload()
-        target_far = float(payload.get('target_far', 0.01) or 0.01)
-        target_far = min(max(target_far, 0.0001), 0.5)
+        try:
+            target_far = float(payload.get('target_far', 0.01) or 0.01)
+            if not (target_far == target_far) or target_far in (float('inf'), float('-inf')):
+                return _err('target_far 必须是有限数值', 400)
+            target_far = min(max(target_far, 0.0001), 0.5)
+        except Exception:
+            return _err('target_far 必须是有效数值', 400)
         warnings = []
         genuine_scores = payload.get('genuine_scores')
         impostor_scores = payload.get('impostor_scores')
+        if isinstance(genuine_scores, list) and isinstance(impostor_scores, list) and (genuine_scores or impostor_scores):
+            if not (genuine_scores and impostor_scores):
+                return _err('genuine_scores 与 impostor_scores 需同时提供非空数组', 400)
+            if len(genuine_scores) > 50000 or len(impostor_scores) > 50000:
+                return _err('分数样本数量过大（单个列表最多 50000 条）', 400)
+            try:
+                genuine_scores = [float(x) for x in genuine_scores]
+                impostor_scores = [float(x) for x in impostor_scores]
+            except Exception:
+                return _err('genuine_scores / impostor_scores 元素必须为数值', 400)
         if not (isinstance(genuine_scores, list) and isinstance(impostor_scores, list)
                 and genuine_scores and impostor_scores):
             by_subj = payload.get('samples_by_subject') or {}
@@ -1218,21 +1239,24 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             return guard
         payload = _payload()
         values = {}
-        if payload.get('voice_threshold') is not None:
-            th = float(payload['voice_threshold'])
-            if not (0.30 <= th <= 0.95):
-                return _err('声纹相似度阈值应在 0.30~0.95 之间')
-            values['voiceprint_threshold'] = f'{th:.4f}'
-        if payload.get('content_threshold') is not None:
-            cth = float(payload['content_threshold'])
-            if not (-10.0 <= cth <= 5.0):
-                return _err('口令内容得分阈值应在 -10.0~5.0 之间（推荐默认 -2.6）')
-            values['voice_content_threshold'] = f'{cth:.3f}'
-        if payload.get('challenge_length') is not None:
-            ln = int(payload['challenge_length'])
-            if not (4 <= ln <= 8):
-                return _err('口令长度支持 4~8 位，推荐默认 6 位')
-            values['voice_challenge_length'] = str(ln)
+        try:
+            if payload.get('voice_threshold') is not None:
+                th = float(payload['voice_threshold'])
+                if not (0.30 <= th <= 0.95):
+                    return _err('声纹相似度阈值应在 0.30~0.95 之间')
+                values['voiceprint_threshold'] = f'{th:.4f}'
+            if payload.get('content_threshold') is not None:
+                cth = float(payload['content_threshold'])
+                if not (-10.0 <= cth <= 5.0):
+                    return _err('口令内容得分阈值应在 -10.0~5.0 之间（推荐默认 -2.6）')
+                values['voice_content_threshold'] = f'{cth:.3f}'
+            if payload.get('challenge_length') is not None:
+                ln = int(payload['challenge_length'])
+                if not (4 <= ln <= 8):
+                    return _err('口令长度支持 4~8 位，推荐默认 6 位')
+                values['voice_challenge_length'] = str(ln)
+        except Exception:
+            return _err('阈值或口令长度参数格式无效，请传入有效数值', 400)
         if payload.get('voice_liveness') is not None:
             values['voice_liveness'] = 'true' if payload['voice_liveness'] else 'false'
         if not values:

@@ -22,6 +22,8 @@ import hmac
 import hashlib
 import json
 import re
+import sqlite3
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -37,6 +39,35 @@ _UID_DOMAIN = b'CaosBioGuard-NFC-v1\x00'
 _HEX_RE = re.compile(r'^[0-9A-F]+$')
 _CARD_SLOT_RE = re.compile(r'^nfc_[0-9a-f]{16}$')
 _VALID_UID_BYTE_LENS = {4, 5, 6, 7, 8, 10}
+
+# NFC 绑定写事务锁（进程内串行化）；跨进程由 bio_templates 上的部分唯一索引兜底
+_NFC_WRITE_LOCK = threading.RLock()
+_NFC_UNIQUE_INDEX_READY: set = set()
+
+
+def _ensure_nfc_owner_unique_index(store: Any) -> bool:
+    """在 ``bio_templates`` 上建立 NFC 卡槽级部分唯一索引，保证一卡全库最多一条归属行。
+
+    NFC 绑定槽位 ``device_id='nfc_<hash>'`` 由卡号哈希唯一决定、后端固定 ``model``，
+    一张物理卡在全库（无论哪个 subject）最多应存在一行。使用 SQLite 部分唯一索引
+    ``WHERE modality='nfc'`` 不影响其他模态的多 backend 行。
+    若历史库已存在重复行导致建索引失败，返回 False 并退化为仅靠进程内锁保护。
+    """
+    key = str(getattr(store, 'db_path', ''))
+    if key and key in _NFC_UNIQUE_INDEX_READY:
+        return True
+    try:
+        with store._lock, store._conn() as conn:
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_nfc_card_owner "
+                "ON bio_templates(modality, device_id) WHERE modality='nfc'"
+            )
+            conn.commit()
+        if key:
+            _NFC_UNIQUE_INDEX_READY.add(key)
+        return True
+    except Exception:
+        return False
 
 
 def normalize_uid(raw: Any) -> str:
@@ -250,6 +281,36 @@ def enroll_nfc_card(
         return _mk_out(False, 422, str(exc))
 
     slot = 'nfc_' + tmpl.meta['card_fp']
+    _ensure_nfc_owner_unique_index(store)
+    with _NFC_WRITE_LOCK:
+        return _enroll_nfc_card_locked(store, capture_repo, subject, clean_samples, raw_source,
+                                       tmpl, slot, uid_hex, card_label=card_label,
+                                       capture_meta=capture_meta, require_capture=require_capture)
+
+
+def _conflict_out_for_slot(store: Any, slot: str) -> Dict[str, Any]:
+    try:
+        with store._lock, store._conn() as conn:
+            rows = conn.execute(
+                'SELECT DISTINCT subject FROM bio_templates WHERE modality=? AND device_id=?',
+                (NFC_MODALITY, slot),
+            ).fetchall()
+        owners = sorted({str(r['subject']) for r in rows})
+    except Exception:
+        owners = []
+    if owners:
+        msg = (f'该 NFC 卡已绑定给「{"、".join(owners)}」，一张卡只能归属一名人员；'
+               '请先在原人员名下解绑该卡，再绑定给当前人员')
+    else:
+        msg = '该 NFC 卡正被其他绑定请求处理或已存在绑定，请刷新卡列表确认后重试'
+    return _mk_out(False, 409, msg, payload={'status': 'error', 'error': msg})
+
+
+def _enroll_nfc_card_locked(
+    store: Any, capture_repo: Any, subject: str, clean_samples: Sequence[Any],
+    raw_source: Optional[bytes], tmpl: Any, slot: str, uid_hex: str, *,
+    card_label: str = '', capture_meta: Optional[Dict[str, Any]] = None, require_capture: bool = True,
+) -> Dict[str, Any]:
     # 卡归属唯一：若该物理卡槽位已被其他主体绑定，直接拒绝且不写库
     with store._lock, store._conn() as conn:
         owner_rows = conn.execute(
@@ -275,6 +336,10 @@ def enroll_nfc_card(
         if entry is None:
             restore_enrollment(store, capture_repo, subject, NFC_MODALITY, slot, snap)
             return _mk_out(False, 500, '模板写入后读取失败，已回滚本次绑定', rolled_back=True)
+    except sqlite3.IntegrityError:
+        # 跨进程并发抢绑同一张卡触发部分唯一索引 uq_nfc_card_owner：只回滚本人该槽位，绝不误删对方
+        restore_enrollment(store, capture_repo, subject, NFC_MODALITY, slot, snap)
+        return _conflict_out_for_slot(store, slot)
     except Exception as exc:
         restore_enrollment(store, capture_repo, subject, NFC_MODALITY, slot, snap)
         return _mk_out(False, 500, f'NFC 模板入库失败，已回滚: {exc}', rolled_back=True)
@@ -321,23 +386,22 @@ def delete_nfc_card(store: Any, capture_repo: Any, subject: str, card_device_id:
     slot = str(card_device_id or '').strip()
     if not subject or not _CARD_SLOT_RE.match(slot):
         return 0
-    removed_capture = 0
-    if capture_repo is not None and hasattr(capture_repo, '_conn'):
-        with capture_repo._lock, capture_repo._conn() as conn:
+    with _NFC_WRITE_LOCK:
+        if capture_repo is not None and hasattr(capture_repo, '_conn'):
+            with capture_repo._lock, capture_repo._conn() as conn:
+                conn.execute(
+                    'DELETE FROM bio_capture_versions WHERE subject=? AND modality=? AND device_id=?',
+                    (subject, NFC_MODALITY, slot),
+                )
+                conn.commit()
+        with store._lock, store._conn() as conn:
             cur = conn.execute(
-                'DELETE FROM bio_capture_versions WHERE subject=? AND modality=? AND device_id=?',
+                'DELETE FROM bio_templates WHERE subject=? AND modality=? AND device_id=?',
                 (subject, NFC_MODALITY, slot),
             )
             conn.commit()
-            removed_capture = int(cur.rowcount or 0)
-    with store._lock, store._conn() as conn:
-        cur = conn.execute(
-            'DELETE FROM bio_templates WHERE subject=? AND modality=? AND device_id=?',
-            (subject, NFC_MODALITY, slot),
-        )
-        conn.commit()
-        removed_t = int(cur.rowcount or 0)
-    return removed_t if removed_t else 0
+            removed_t = int(cur.rowcount or 0)
+        return removed_t if removed_t else 0
 
 
 def verify_nfc_for_subject(store: Any, subject: str, sample: Any) -> Dict[str, Any]:

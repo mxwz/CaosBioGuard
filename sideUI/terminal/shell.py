@@ -1291,6 +1291,20 @@ class TerminalWindow(QMainWindow):
         pol = self._effective_policy(subject)
         if not pol or not pol.get('configured'):
             return False
+        # any 规则下主屏人脸已通过即已满足策略，无需再弹窗让用户多刷一次卡
+        from biometrics.mfa import FACTOR_MAP
+        factors = [f for f in (pol.get('factors') or []) if f in FACTOR_MAP]
+        rule = pol.get('rule') if pol.get('rule') in ('all', 'any') else 'all'
+        pre_passed = {k for k, v in (pre_results or {}).items()
+                      if k in factors and isinstance(v, dict) and v.get('passed')}
+        if factors and pre_passed and (rule == 'any' or len(pre_passed) == len(set(factors))):
+            labels = ' + '.join(FACTOR_MAP.get(k, {}).get('label', k) for k in factors if k in pre_passed)
+            self._exit_standby('会话内已通过所需多因子')
+            self._grant_mfa_pass({
+                'subject': subject, 'summary': labels, 'score': 1.0,
+                'results': {k: (pre_results or {})[k] for k in pre_passed},
+            })
+            return True
         self._exit_standby('开始多因子核验')
         from .mfa_widgets import MfaSessionDialog
         dlg = MfaSessionDialog(

@@ -195,7 +195,8 @@ class PolicyStore:
             except Exception:
                 factors = []
             out.append({
-                'subject': r['subject'], 'rule': r['rule'], 'factors': list(factors),
+                'subject': r['subject'], 'rule': r['rule'] if r['rule'] in ('all', 'any') else 'all',
+                'factors': [str(f) for f in factors if str(f) in FACTOR_MAP],
                 'enabled': bool(r['enabled']), 'configured': True,
                 'updated_at': float(r['updated_at']), 'updated_by': r['updated_by'],
             })
@@ -461,7 +462,11 @@ def evaluate_factors(
                 'missing': [], 'results': {}, 'reason': '该人员未配置多因子策略，走默认人脸核验'}
 
     rule = pol.get('rule') if pol.get('rule') in ('all', 'any') else 'all'
-    required: List[str] = list(pol['factors'])
+    # 防御未知/历史遗留因子键：只评估受支持的因子，避免下方 FACTOR_MAP[f] 抛 KeyError
+    required = [str(f) for f in (pol.get('factors') or []) if str(f) in FACTOR_MAP]
+    if not required:
+        return {'subject': subject, 'configured': False, 'passed': False, 'done': False,
+                'missing': [], 'results': {}, 'reason': '策略中没有受支持的认证因子，走默认人脸核验'}
     vset = voice_settings(config_manager)
     sig_th = float(signature_threshold) if signature_threshold is not None else float(
         signature_calibration_settings(config_manager)['threshold'])
@@ -497,6 +502,15 @@ def evaluate_factors(
 
         try:
             if f == 'voice_challenge':
+                # 安全铁律：文本挑战因子绝不允许因缺少口令文本而静默降级为「无防回放」的自由声纹比对
+                if not str(challenge_digits or '').strip():
+                    results[f] = {
+                        'factor': f, 'label': FACTOR_MAP[f]['label'], 'state': 'fail',
+                        'passed': False, 'score': 0.0,
+                        'threshold': float(vset['voice_threshold']), 'content_score': None,
+                        'reason': '缺少本次随机数字口令，防回放校验拒绝降级；请重新下发口令后朗读',
+                    }
+                    continue
                 audio_src = sample.data if isinstance(sample, BioSample) and sample.kind == 'audio' else sample
                 out = voice_challenge.verify_voice_factor(
                     service, store, subject, audio_src,

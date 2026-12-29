@@ -14,7 +14,11 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any, Dict, List, Optional, Sequence
+
+# 同进程内同一模态录入事务串行化，避免两个并发录入互相覆盖对方快照后误回滚
+_ENROLL_TX_LOCK = threading.RLock()
 
 _TEMPLATE_COLS = ('id', 'subject', 'modality', 'device_id', 'backend', 'template', 'quality',
                   'digest', 'version', 'meta', 'created_at', 'updated_at')
@@ -63,26 +67,56 @@ def restore_enrollment(store: Any, capture_repo: Any, subject: str, modality: st
                       subject, modality, device_id)
 
 
-def pick_enrolled_entry(store: Any, subject: str, modality: str, device_id: str,
-                        snap: Dict[str, Any]) -> Optional[Any]:
-    """定位本次 ``service.enroll`` 刚写入的 ``StoredTemplate``（兼容多 backend 模板库）。
+def _row_fp(rows: Sequence[Dict[str, Any]]) -> List[tuple]:
+    """行内容指纹（忽略加密随机 IV 的密文字节差异，比较业务字段与时间戳）。"""
+    return sorted(
+        (int(r.get('id') or 0), str(r.get('backend') or ''), str(r.get('digest') or ''),
+         round(float(r.get('quality') or 0.0), 6), int(r.get('version') or 0),
+         round(float(r.get('updated_at') or 0.0), 5))
+        for r in rows
+    )
 
-    ``service.enroll`` 可能写入与旧模板不同的 ``backend``，而 ``get_entry`` 不带 backend 时
-    只按 quality 排序可能拿到旧 backend 行。优先选 ``(backend, digest)`` 相比快照新增或
-    ``updated_at`` 有变化的行；若内容与旧模板完全一致（重复录入同一向量）则按 backend 匹配。
-    """
-    before_map = {(r['backend'], r['digest']): r for r in (snap.get('templates') or [])}
+
+def _templates_changed(store: Any, subject: str, modality: str, device_id: str,
+                       snap: Dict[str, Any]) -> bool:
     with store._lock, store._conn() as conn:
         rows = [dict(r) for r in conn.execute(
             'SELECT * FROM bio_templates WHERE subject=? AND modality=? AND device_id=?',
             (subject, modality, device_id),
         ).fetchall()]
-    if not rows:
+    return _row_fp(rows) != _row_fp(snap.get('templates') or [])
+
+
+def _changed_template_rows(store: Any, subject: str, modality: str, device_id: str,
+                           snap: Dict[str, Any]) -> List[Dict[str, Any]]:
+    before_map = {(r.get('backend'), r.get('digest')): r for r in (snap.get('templates') or [])}
+    before_ids = {int(r.get('id') or 0) for r in (snap.get('templates') or [])}
+    with store._lock, store._conn() as conn:
+        rows = [dict(r) for r in conn.execute(
+            'SELECT * FROM bio_templates WHERE subject=? AND modality=? AND device_id=?',
+            (subject, modality, device_id),
+        ).fetchall()]
+    out = []
+    for r in rows:
+        prev = before_map.get((r['backend'], r['digest']))
+        if (int(r.get('id') or 0) not in before_ids or prev is None
+                or float(r.get('updated_at') or 0) > float(prev.get('updated_at') or 0) + 1e-6
+                or abs(float(r.get('quality') or 0) - float(prev.get('quality') or 0)) > 1e-6):
+            out.append(r)
+    return out
+
+
+def pick_enrolled_entry(store: Any, subject: str, modality: str, device_id: str,
+                        snap: Dict[str, Any]) -> Optional[Any]:
+    """定位本次刚写入的 ``StoredTemplate``（只从本次真正新增/更新的行中挑选，绝不拿旧模板顶替）。
+
+    若本次没有任何新增或更新的模板行，返回 ``None`` 交由上层按「未写入」处理并回滚。
+    """
+    changed = _changed_template_rows(store, subject, modality, device_id, snap)
+    if not changed:
         return None
-    changed = [r for r in rows if (r['backend'], r['digest']) not in before_map
-               or float(r.get('updated_at') or 0) > float((before_map.get((r['backend'], r['digest'])) or {}).get('updated_at') or 0)]
-    pool = changed or rows
-    pool.sort(key=lambda r: float(r['quality'] or 0), reverse=True)
+    pool = changed
+    pool.sort(key=lambda r: (float(r.get('updated_at') or 0), float(r.get('quality') or 0)), reverse=True)
     chosen = pool[0]
     return store.get_entry(subject, modality, device_id=device_id, backend=chosen['backend'])
 
@@ -108,54 +142,72 @@ def enroll_with_capture(
     返回字段：``ok`` / ``code`` / ``error`` / ``result``（EnrollResult 或 None）/
     ``capture``（CaptureVersion 或 None）/ ``rolled_back`` / ``payload``（可直接 JSON 序列化）。
     """
-    snap = snapshot_enrollment(store, capture_repo, subject, modality, device_id)
-    try:
-        result = service.enroll(
-            subject, modality, samples, device_id=device_id, min_samples=1,
-            min_quality=float(min_quality), use_liveness=False,
-            replace_lower_quality=bool(replace_lower_quality),
-        )
-    except Exception as exc:
-        restore_enrollment(store, capture_repo, subject, modality, device_id, snap)
-        return {'ok': False, 'code': 500, 'error': f'注册失败，已回滚: {exc}',
-                'result': None, 'capture': None, 'rolled_back': True, 'payload': None}
-
-    if not result.ok:
-        # service.enroll 在返回 ok=False 的所有分支均在写库前退出；不触发快照回写以免多余写库
-        return {'ok': False, 'code': 422, 'error': '',
-                'result': result, 'capture': None, 'rolled_back': False,
-                'payload': {'status': 'error', 'data': result.to_dict()}}
-
-    entry = pick_enrolled_entry(store, subject, modality, device_id, snap)
-    if entry is None:
-        restore_enrollment(store, capture_repo, subject, modality, device_id, snap)
-        return {'ok': False, 'code': 500, 'error': '模板已处理但读取入库模板失败，已回滚本次注册',
-                'result': result, 'capture': None, 'rolled_back': True, 'payload': None}
-
-    capture = None
-    if capture_repo is not None:
-        if require_capture and not raw_source:
-            restore_enrollment(store, capture_repo, subject, modality, device_id, snap)
-            return {'ok': False, 'code': 400, 'error': '原始采集样本缺失，已回滚本次注册',
-                    'result': result, 'capture': None, 'rolled_back': True, 'payload': None}
-        if raw_source:
-            try:
-                capture = capture_repo.save_capture(
-                    subject, modality, raw_source, entry.template,
-                    device_id=device_id, image_mime=image_mime,
-                    meta=dict(capture_meta or {'source': 'biometric_api'}),
-                )
-                if capture is None:
-                    raise RuntimeError('save_capture 未返回版本对象')
-            except Exception as exc:
+    with _ENROLL_TX_LOCK:
+        snap = snapshot_enrollment(store, capture_repo, subject, modality, device_id)
+        try:
+            result = service.enroll(
+                subject, modality, samples, device_id=device_id, min_samples=1,
+                min_quality=float(min_quality), use_liveness=False,
+                replace_lower_quality=bool(replace_lower_quality),
+            )
+        except Exception as exc:
+            if _templates_changed(store, subject, modality, device_id, snap):
                 restore_enrollment(store, capture_repo, subject, modality, device_id, snap)
-                return {'ok': False, 'code': 500,
-                        'error': f'原始样本加密保存失败，已回滚本次注册: {exc}',
-                        'result': result, 'capture': None, 'rolled_back': True, 'payload': None}
-            result.detail['capture'] = capture.to_dict()
+            return {'ok': False, 'code': 500, 'error': f'注册失败，已回滚: {exc}',
+                    'result': None, 'capture': None, 'rolled_back': True, 'payload': None}
 
-    return {
-        'ok': True, 'code': 200, 'error': '', 'result': result, 'capture': capture,
-        'rolled_back': False,
-        'payload': {'status': 'ok', 'data': result.to_dict()},
-    }
+        if not result.ok:
+            # service.enroll 的多后端/存储分支可能在返回 ok=False 前已部分写库：
+            # 只有模板表相比快照确实发生变化时才回写快照，正常质量拒绝则零多余写库。
+            if _templates_changed(store, subject, modality, device_id, snap):
+                restore_enrollment(store, capture_repo, subject, modality, device_id, snap)
+                msg = ('；'.join(str(i) for i in (result.issues or []) if i) or '注册未成功')
+                return {'ok': False, 'code': 500,
+                        'error': f'{msg}（检测到部分模板写入，已回滚至注册前状态）',
+                        'result': result, 'capture': None, 'rolled_back': True,
+                        'payload': {'status': 'error', 'error': msg, 'data': result.to_dict()}}
+            return {'ok': False, 'code': 422, 'error': '',
+                    'result': result, 'capture': None, 'rolled_back': False,
+                    'payload': {'status': 'error', 'data': result.to_dict()}}
+
+        entry = pick_enrolled_entry(store, subject, modality, device_id, snap)
+        if entry is None:
+            if not _templates_changed(store, subject, modality, device_id, snap):
+                # fusion 引擎在全部 backend 的 store.save 均返回 False 时仍报 ok=True（saved_backends=[]）。
+                # 绝不能把 capture 绑到旧模板上冒充本次录入成功。
+                return {'ok': False, 'code': 422,
+                        'error': '本次样本未写入模板（全部后端均低于已有模板质量或存储未更新），未保存原始样本',
+                        'result': result, 'capture': None, 'rolled_back': False,
+                        'payload': {'status': 'error', 'error': '模板未写入新内容，未保存原始样本',
+                                    'data': result.to_dict()}}
+            restore_enrollment(store, capture_repo, subject, modality, device_id, snap)
+            return {'ok': False, 'code': 500, 'error': '模板已处理但读取入库模板失败，已回滚本次注册',
+                    'result': result, 'capture': None, 'rolled_back': True, 'payload': None}
+
+        capture = None
+        if capture_repo is not None:
+            if require_capture and not raw_source:
+                restore_enrollment(store, capture_repo, subject, modality, device_id, snap)
+                return {'ok': False, 'code': 400, 'error': '原始采集样本缺失，已回滚本次注册',
+                        'result': result, 'capture': None, 'rolled_back': True, 'payload': None}
+            if raw_source:
+                try:
+                    capture = capture_repo.save_capture(
+                        subject, modality, raw_source, entry.template,
+                        device_id=device_id, image_mime=image_mime,
+                        meta=dict(capture_meta or {'source': 'biometric_api'}),
+                    )
+                    if capture is None:
+                        raise RuntimeError('save_capture 未返回版本对象')
+                except Exception as exc:
+                    restore_enrollment(store, capture_repo, subject, modality, device_id, snap)
+                    return {'ok': False, 'code': 500,
+                            'error': f'原始样本加密保存失败，已回滚本次注册: {exc}',
+                            'result': result, 'capture': None, 'rolled_back': True, 'payload': None}
+                result.detail['capture'] = capture.to_dict()
+
+        return {
+            'ok': True, 'code': 200, 'error': '', 'result': result, 'capture': capture,
+            'rolled_back': False,
+            'payload': {'status': 'ok', 'data': result.to_dict()},
+        }
