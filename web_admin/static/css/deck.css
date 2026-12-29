@@ -4,7 +4,7 @@
    适用范围：仅 html[data-deck="1"]（deepbio / bridge / titanium）
    - deepbio  墨绿深空 · 生物识别舱（默认）
    - bridge   冷黑舰桥 · 战术 HUD
-   - titanium 钛白冷银 · 光学实验室（深色仪器导轨框 + 浅钛白工作台）
+   - titanium 钛白冷银 · 光学实验室（浅钛白一体仪器导轨 + 冷白工作台）
    原 amber / midnight 主题完整保留（仅共享同一个 5 主题光学拨盘组件）。
    设计红线：无蓝紫渐变、无圆角 KPI 四宫格、无大白卡片包表格、无蜘蛛网粒子、
    无假数据仪表读数、不用 emoji 充当图标。
@@ -503,11 +503,11 @@ html[data-deck="1"][data-theme="titanium"] {
     --emerald: #0b7a53;
     --violet: #4c5fb5;
 
-    --rail-bg: #0f1c28;
-    --rail-bg-2: #0c1722;
-    --sidebar-text: #b8cadb;
-    --sidebar-muted: #6f8ba3;
-    --sidebar-active: rgba(45, 212, 191, 0.15);
+    --rail-bg: #f7fafc;
+    --rail-bg-2: #eef4f9;
+    --sidebar-text: #2d445b;
+    --sidebar-muted: #5b7186;
+    --sidebar-active: rgba(12, 132, 117, 0.11);
 
     --shadow: 0 1px 2px rgba(14, 27, 41, .04);
     --shadow-1: 0 2px 6px rgba(14, 27, 41, .05);
@@ -533,12 +533,68 @@ html[data-deck="1"][data-theme="titanium"] {
     --acc-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='%230c8475'%3E%3Cpath d='M8.5 1a.75.75 0 0 0-1.5 0v6.5H.5a.75.75 0 0 0 0 1.5H7V15.5a.75.75 0 0 0 1.5 0V9h6.5a.75.75 0 0 0 0-1.5H8.5V1z'/%3E%3C/svg%3E");
 }
 
-/* titanium 侧栏固定为深钢青仪器外框（文字始终用浅色高对比） */
-html[data-deck="1"][data-theme="titanium"] .sidebar .brand-name { color: #eef7fa !important; }
-html[data-deck="1"][data-theme="titanium"] .sidebar .brand-sub { color: #6f8ba3 !important; }
-html[data-deck="1"][data-theme="titanium"] .sidebar .nav-item { color: #b8cadb; }
-html[data-deck="1"][data-theme="titanium"] .sidebar .nav-item .nav-ico { color: #84a3ba; }
-html[data-deck="1"][data-theme="titanium"] .sidebar .nav-label { color: #6f8ba3; }
+/* titanium 侧栏：浅钛白银灰一体导轨（深墨蓝文字 + 光学青强调），与浅色工作台统一 */
+html[data-deck="1"][data-theme="titanium"] .sidebar {
+    background-color: #f7fafc !important;
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.92) 0%, rgba(240, 246, 251, 0.88) 100%) !important;
+    border-right: 1px solid rgba(16, 35, 56, 0.11) !important;
+}
+html[data-deck="1"][data-theme="titanium"] .sidebar-head { border-bottom-color: rgba(16, 35, 56, 0.09) !important; }
+html[data-deck="1"][data-theme="titanium"] .sidebar .brand { color: #0e1b29 !important; }
+html[data-deck="1"][data-theme="titanium"] .sidebar .brand-name { color: #0e1b29 !important; }
+html[data-deck="1"][data-theme="titanium"] .sidebar .brand-sub { color: #5b7288 !important; }
+html[data-deck="1"][data-theme="titanium"] .sidebar .brand-mark {
+    background: rgba(12, 132, 117, 0.07) !important;
+    border-color: rgba(12, 132, 117, 0.24) !important;
+}
+html[data-deck="1"][data-theme="titanium"] .sidebar-close {
+    color: #4b6278 !important;
+    border-color: rgba(16, 35, 56, 0.14) !important;
+}
+html[data-deck="1"][data-theme="titanium"] .sidebar-close:hover {
+    color: #09695e !important;
+    background-color: rgba(12, 132, 117, 0.08) !important;
+}
+html[data-deck="1"][data-theme="titanium"] .sidebar .nav-label { color: #5b7186 !important; }
+html[data-deck="1"][data-theme="titanium"] .sidebar .nav-label::after {
+    background: linear-gradient(90deg, rgba(16, 35, 56, 0.13), transparent);
+}
+html[data-deck="1"][data-theme="titanium"] .sidebar .nav-item { color: #2d445b !important; }
+html[data-deck="1"][data-theme="titanium"] .sidebar .nav-item:hover {
+    color: #09695e !important;
+    background-color: rgba(12, 132, 117, 0.07) !important;
+    border-color: rgba(12, 132, 117, 0.18) !important;
+}
+html[data-deck="1"][data-theme="titanium"] .sidebar .nav-item.active {
+    color: #09695e !important;
+    background-color: rgba(12, 132, 117, 0.11) !important;
+    border-color: rgba(12, 132, 117, 0.28) !important;
+}
+html[data-deck="1"][data-theme="titanium"] .sidebar .nav-item .nav-ico { color: #516c83 !important; }
+html[data-deck="1"][data-theme="titanium"] .sidebar .nav-item.active .nav-ico,
+html[data-deck="1"][data-theme="titanium"] .sidebar .nav-item:hover .nav-ico { color: #0c8475 !important; }
+html[data-deck="1"][data-theme="titanium"] .sidebar .nav-item.active::before {
+    box-shadow: none !important;
+}
+html[data-deck="1"][data-theme="titanium"] .sidebar .submenu {
+    border-left-color: rgba(12, 132, 117, 0.24) !important;
+}
+html[data-deck="1"][data-theme="titanium"] body.rail-collapsed .sidebar .nav-item {
+    background-color: rgba(255, 255, 255, 0.72) !important;
+    border-color: rgba(16, 35, 56, 0.09) !important;
+}
+html[data-deck="1"][data-theme="titanium"] body.rail-collapsed .sidebar .nav-item:hover {
+    background-color: rgba(12, 132, 117, 0.07) !important;
+    border-color: rgba(12, 132, 117, 0.18) !important;
+}
+html[data-deck="1"][data-theme="titanium"] body.rail-collapsed .sidebar .nav-item.active {
+    background-color: rgba(12, 132, 117, 0.11) !important;
+    border-color: rgba(12, 132, 117, 0.28) !important;
+}
+html[data-deck="1"][data-theme="titanium"] .side-status {
+    background-color: rgba(255, 255, 255, 0.72) !important;
+    border-color: rgba(16, 35, 56, 0.10) !important;
+}
 
 
 /* --------------------------------------------------------------------------

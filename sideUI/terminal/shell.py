@@ -291,7 +291,11 @@ class TerminalWindow(QMainWindow):
         self.mfa_pill.tapped.connect(self._open_other_verify)
         self.mfa_pill.setVisible(self._has_nonface_policies())
 
-        self._standby_overlay = StandbyOverlay(central)
+        self._standby_overlay = StandbyOverlay(
+            central,
+            anim_enabled=self.config.get_bool('Terminal', 'standby_anim', True),
+            anim_fps=self.config.get_float('Terminal', 'standby_anim_fps', 20.0),
+        )
         self._standby_overlay.wakeRequested.connect(self._exit_standby)
         self._standby_timer = QTimer(self)
         self._standby_timer.setInterval(500)
@@ -1437,6 +1441,11 @@ class TerminalWindow(QMainWindow):
             enter_sec=self.config.get_float('Terminal', 'standby_enter_sec', 30.0),
             fps=self.config.get_float('Terminal', 'standby_fps', 2.0),
         )
+        if getattr(self, '_standby_overlay', None) is not None:
+            self._standby_overlay.set_animation(
+                self.config.get_bool('Terminal', 'standby_anim', True),
+                self.config.get_float('Terminal', 'standby_anim_fps', 20.0),
+            )
         self._standby_sm.touch(time.time())
         self._tick_standby()
 

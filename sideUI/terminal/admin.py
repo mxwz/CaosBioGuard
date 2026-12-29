@@ -859,6 +859,11 @@ class AdminConsole(QWidget):
         self.standby_fps_spin.setValue(max(0.5, min(10.0, self.config.get_float('Terminal', 'standby_fps', 2.0))))
         grid.addWidget(QLabel('待机巡检推理帧率'), 2, 0)
         grid.addWidget(self.standby_fps_spin, 2, 1)
+
+        self.standby_anim_check = QCheckBox('屏保光轨微动效（低负载矢量光轨与呼吸光，关闭后切为静态时钟更省电）')
+        self.standby_anim_check.setChecked(self.config.get_bool('Terminal', 'standby_anim', True))
+        grid.addWidget(QLabel('屏保画面动效'), 3, 0)
+        grid.addWidget(self.standby_anim_check, 3, 1)
         layout.addLayout(grid)
 
         row = QHBoxLayout()
@@ -879,6 +884,8 @@ class AdminConsole(QWidget):
         self.config.set('Terminal', 'standby_mode', mode)
         self.config.set('Terminal', 'standby_enter_sec', str(secs))
         self.config.set('Terminal', 'standby_fps', f'{fps:.2f}')
+        self.config.set('Terminal', 'standby_anim',
+                        '1' if self.standby_anim_check.isChecked() else '0')
         self.standbyChanged.emit()
         self.message.emit(
             '已切换为「无待机」模式，屏保关闭' if mode == 'off'

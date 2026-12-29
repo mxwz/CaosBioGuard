@@ -47,6 +47,8 @@ TERMINAL_DEFAULTS = {
     'standby_mode': 'light',
     'standby_enter_sec': '30',
     'standby_fps': '2.0',
+    # 屏保光轨微动效：1 = 低负载 20fps 矢量光轨（默认），0 = 静态低功耗时钟
+    'standby_anim': '1',
 }
 
 
