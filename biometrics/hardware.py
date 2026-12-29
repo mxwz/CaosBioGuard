@@ -127,9 +127,16 @@ def _mac_names(kind: str) -> List[str]:
     return _cached(f'mac_{kind}', 60.0, fetch)
 
 
+_NON_CAMERA_V4L2_TOKENS = (
+    'pispbe', 'hevc-dec', 'hevc_dec', 'h264-dec', 'h264_dec', 'codec',
+    'rp1-cfe-fe_', 'fe_stats', 'fe_config', 'fe_image', 'embedded', 'metadata',
+)
+
+
 def _linux_video_names() -> List[str]:
     names = []
     seen = set()
+    csi_seen = False
     for path in sorted(glob.glob('/sys/class/video4linux/video*/name')):
         node = os.path.basename(os.path.dirname(path))
         try:
@@ -137,11 +144,24 @@ def _linux_video_names() -> List[str]:
                 name = fh.read().strip()
         except Exception:
             name = ''
-        key = name or node
+        low = (name or '').lower()
+        # 排除 ISP 后端(pispbe)、编解码器(rpi-hevc-dec/codec)、前端统计/配置(fe_*)与 embedded metadata 节点
+        if any(tok in low for tok in _NON_CAMERA_V4L2_TOKENS):
+            continue
+        # Pi 5 的 rp1-cfe-csi2 同一 CSI 接收器暴露多个 DMA 通道(ch0/ch2/ch3)，合并为一个摄像头接口避免虚报台数
+        if low.startswith('rp1-cfe-csi2_ch'):
+            if csi_seen:
+                continue
+            csi_seen = True
+            label = f'rp1-cfe CSI 摄像头接口 ({node})'
+            key = 'rp1-cfe-csi2'
+        else:
+            label = f'{name} ({node})' if name else node
+            key = name or node
         if key in seen:
             continue
         seen.add(key)
-        names.append(f'{name} ({node})' if name else node)
+        names.append(label)
     return names
 
 
@@ -556,8 +576,9 @@ def probe_camera_nodes() -> Dict[str, Any]:
     nodes = _camera_devices()
     return {
         'ok': bool(nodes), 'device': nodes[0] if nodes else '—', 'devices': nodes,
-        'detail': (f'检测到 {len(nodes)} 个视频输入节点（取景可能正被识别主进程占用）' if nodes
+        'detail': (f'检测到 {len(nodes)} 个摄像头采集接口（取景正被边缘识别主进程占用时显示节点仍在属正常）' if nodes
                    else '未检测到视频输入节点'),
+        'node_only': True,
     }
 
 
@@ -1139,15 +1160,17 @@ def runtime_metrics() -> Dict[str, Any]:
     return metrics
 
 
-def probe_all(config_manager: Any = None, refresh: bool = False) -> Dict[str, Any]:
+def probe_all(config_manager: Any = None, refresh: bool = False, *, open_camera: bool = False) -> Dict[str, Any]:
     """一次探完所有采集硬件（含扬声器、NFC），并给出每个模态是否具备采集条件。
 
     ``refresh=True`` 清空探测缓存立即重扫（供「重新检测硬件」按钮使用）。
+    默认 ``open_camera=False`` 只枚举摄像头节点、绝不打开 ``VideoCapture``，避免设备管理页轮询
+    ``/api/hardware/status`` 时抢占/干扰边缘识别主进程的摄像头画面。
     """
     if refresh:
         clear_probe_cache()
     results = {
-        'camera': probe_camera(),
+        'camera': probe_camera() if open_camera else probe_camera_nodes(),
         'microphone': probe_microphone(),
         'speaker': probe_speaker(),
         'fingerprint': probe_fingerprint(config_manager),
@@ -1435,7 +1458,7 @@ def edge_hardware_capability_bundle(
     因此高频刷新也不会抢占或干扰边缘端正在运行的人脸识别摄像头画面。
     """
     if include_camera_open_probe:
-        probe = probe_all(config_manager)
+        probe = probe_all(config_manager, open_camera=True)
     else:
         cam_nodes = _camera_devices()
         cam_present = bool(camera_ok) if camera_ok is not None else bool(cam_nodes)
@@ -1479,9 +1502,10 @@ def edge_hardware_capability_bundle(
             'detail': hardware['nfc'].get('detail', ''), 'devices': hardware['nfc'].get('devices', []),
         }
         probe = {'hardware': hardware, 'modalities': modalities, 'pointer_inputs': pi, 'platform': system_profile()}
+    cam_from_probe = bool((probe.get('hardware', {}).get('camera') or {}).get('ok'))
     caps = modality_capability_report(
-        config_manager, registry, camera_ok=(probe['hardware']['camera'].get('ok') if not include_camera_open_probe else camera_ok),
-        include_camera_open_probe=include_camera_open_probe,
+        config_manager, registry, camera_ok=cam_from_probe,
+        include_camera_open_probe=False,
     )
     mi = _machine_info() or {}
     host_info = {

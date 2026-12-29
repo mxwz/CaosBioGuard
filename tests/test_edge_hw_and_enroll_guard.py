@@ -630,3 +630,84 @@ def test_kiosk_multimodal_voiceprint_no_wav_import(qapp, env, monkeypatch):
         page.close()
         page.deleteLater()
         _flush_qt(qapp)
+
+
+def test_linux_video_names_filters_isp_and_codec_nodes(monkeypatch):
+    """Pi 5 的 pispbe/hevc-dec/fe_stats/embedded 等 V4L2 节点不能算作摄像头；CSI 多通道合并为一个接口。"""
+    import builtins
+    import io as _io
+
+    raw = {
+        'video0': 'rp1-cfe-csi2_ch0',
+        'video1': 'rp1-cfe-embedded',
+        'video2': 'rp1-cfe-csi2_ch2',
+        'video3': 'rp1-cfe-csi2_ch3',
+        'video4': 'rp1-cfe-fe_image0',
+        'video6': 'rp1-cfe-fe_stats',
+        'video7': 'rp1-cfe-fe_config',
+        'video19': 'rpi-hevc-dec',
+        'video20': 'pispbe-input',
+        'video23': 'pispbe-output0',
+        'video36': 'USB Camera: USB Camera',
+    }
+    table = {'/sys/class/video4linux/' + k + '/name': v for k, v in raw.items()}
+    orig_open = builtins.open
+
+    def fake_open(file, mode='r', *args, **kwargs):
+        if str(file) in table:
+            return _io.StringIO(table[str(file)])
+        return orig_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, 'open', fake_open)
+    monkeypatch.setattr(hw.glob, 'glob', lambda p: sorted(table.keys())
+                        if p == '/sys/class/video4linux/video*/name' else [])
+    monkeypatch.setattr(hw, '_is_windows', lambda: False)
+    monkeypatch.setattr(hw, '_is_macos', lambda: False)
+
+    names = hw._linux_video_names()
+    assert len(names) == 2, names
+    assert names[0] == 'rp1-cfe CSI 摄像头接口 (video0)'
+    assert 'USB Camera' in names[1]
+    joined = ' '.join(names).lower()
+    for bad in ('hevc', 'pispbe', 'fe_stats', 'fe_image', 'embedded'):
+        assert bad not in joined
+
+
+def test_probe_all_and_bundle_default_non_invasive_camera(monkeypatch):
+    """默认探测（含 /api/hardware/status 链路）绝不打开 VideoCapture 抢摄像头，仅显式要求时才打开。"""
+    spy_calls = []
+
+    def fake_open_cam(index=None, warmup=2):
+        spy_calls.append(index)
+        return {'ok': True, 'device': 'OPENED', 'detail': '640x480', 'devices': []}
+
+    monkeypatch.setattr(hw, 'probe_camera', fake_open_cam)
+    monkeypatch.setattr(hw, 'probe_camera_nodes', lambda: {
+        'ok': True, 'device': 'cam-node', 'detail': 'node only', 'devices': ['cam-node'], 'node_only': True})
+    monkeypatch.setattr(hw, 'clear_probe_cache', lambda: None)
+    for fn, key in (('probe_microphone', 'microphone'), ('probe_speaker', 'speaker'),
+                    ('probe_fingerprint', 'fingerprint'), ('probe_ir_camera', 'ir_camera'),
+                    ('probe_touch_panel', 'touch_panel'), ('probe_nfc_summary', 'nfc')):
+        monkeypatch.setattr(hw, fn, lambda *a, _k=key, **kw: {
+            'ok': False, 'device': '—', 'detail': '', 'devices': []})
+    monkeypatch.setattr(hw, 'probe_pointer_inputs', lambda: {
+        k: {'ok': k == 'mouse', 'detail': '', 'devices': []} for k in ('mouse', 'touchpad', 'touch', 'pen')})
+    monkeypatch.setattr(hw, 'system_profile', lambda: {})
+    monkeypatch.setattr(hw, '_hardware_section', lambda cm=None: {})
+
+    p_default = hw.probe_all()
+    assert spy_calls == []
+    assert p_default['hardware']['camera']['device'] == 'cam-node'
+    assert p_default['hardware']['camera']['node_only'] is True
+
+    b_default = hw.edge_hardware_capability_bundle()
+    assert spy_calls == []
+    assert b_default['hardware']['camera']['node_only'] is True
+
+    p_open = hw.probe_all(open_camera=True)
+    assert spy_calls == [None]
+    assert p_open['hardware']['camera']['device'] == 'OPENED'
+
+    b_open = hw.edge_hardware_capability_bundle(include_camera_open_probe=True)
+    assert spy_calls == [None, None]
+    assert b_open['hardware']['camera']['ok'] is True

@@ -137,7 +137,7 @@ Web 管理端默认采用 **Biometric Deck** 仪器视觉（默认「墨绿深�
 - **NFC 属持有物因子（非生物特征）**：支持 USB HID 键盘模式读卡器（读卡号）与 PN532 串口读卡器自动轮询读 UID 绑定 / 刷卡核验；配置时只认键盘读卡器或专用串口，CH340 等通用 `/dev/ttyUSB*` 不再被误判为指纹仪，也不与 NFC 串口抢端口。
 - **未接现场采集驱动的厂商模组禁入门禁策略**：指纹、掌纹、静脉、虹膜、视网膜、步态目前支持模板库管理与文件联调，但尚未接入现场实时取像驱动与门禁弹窗采集控件，统一标记为「文件联调·非实时采集」，`hardware_ok` 按真实硬件探针如实返回，`PolicyStore` 与 Web API 均拒绝将它们保存进门禁策略，防止配入「全部因子通过」后现场无控件可刷而锁死门禁。
 
-`biometrics/hardware.py` 的 `edge_hardware_capability_bundle()` 提供非侵入式边缘硬件盘点：默认只枚举 `/dev/video*` 节点与 Linux sysfs 输入设备能力位（区分真触屏 `INPUT_PROP_DIRECT`、触控板 `INPUT_PROP_POINTER`、鼠标、笔），**不主动打开摄像头**以免抢占 Qt 实时采集或改变预览状态；声纹探测用 `sounddevice` 查询输入设备，扬声器测试用原生支持采样率播放双音提示（兼容设备原生采样率回退 44100Hz 单声道与 `winsound` 备用）。
+`biometrics/hardware.py` 的 `edge_hardware_capability_bundle()` 与 `probe_all()` 默认提供非侵入式边缘硬件盘点（`/api/hardware/status` 等轮询接口亦走非侵入探测）：只枚举摄像头采集节点与 Linux sysfs 输入设备能力位（区分真触屏 `INPUT_PROP_DIRECT`、触控板 `INPUT_PROP_POINTER`、鼠标、笔），**默认绝不打开 `VideoCapture`** 以免抢占或干扰现场正在运行的人脸识别画面；Linux 视频节点会自动剔除 `pispbe-*`、`rpi-hevc-dec`、`rp1-cfe-fe_*`、`embedded` 等非摄像头 ISP/编解码节点并合并 `rp1-cfe-csi2` 多通道；声纹探测用 `sounddevice` 查询输入设备，扬声器测试用设备原生采样率播放双音提示（兼容 44100Hz 单声道回退与 `winsound` 备用，不向 `sounddevice.play` 传 `channels=` 关键字）。
 
 ## 系统架构
 
