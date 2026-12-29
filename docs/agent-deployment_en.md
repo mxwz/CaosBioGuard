@@ -117,7 +117,7 @@ Returns:
 {"ok":true,"service":"caos-web-admin","services":["cloud","edge"],"cloud_id":"caos-main-01"}
 ```
 
-`services` is reported by the **live process**, not read from configuration. A mismatch means configuration changed without a restart. Note: `version` comes from the environment variable `CAOS_VERSION` — for a source launch that does not inject it, `version` is `""`, which **is normal** (image builds inject `CAOS_VERSION`); check `services` and `cloud_id` for role verification. `/api/health` is login-free, whereas `/api/sync/stats` and `/api/biometrics/factors` **require a login session** and return 401 to bare curl — that is expected security, not a fault.
+`services` is reported by the **live process**, not read from configuration. A mismatch means configuration changed without a restart. Note: `version` comes from the environment variable `CAOS_VERSION` — for a source launch that does not inject it, `version` is `""`, which **is normal** (image builds inject `CAOS_VERSION`); check `services` and `cloud_id` for role verification. `/api/health` is login-free, whereas `/api/sync/stats` and `/api/biometrics/factors` **require a login session** — verified on bare curl: `/api/sync/stats` gets **302 -> `/login`** from the global login guard (using `-L` only lands on a 200 login HTML page, not stats data), and `/api/biometrics/factors` gets **401 JSON**. Neither exposes data; both are expected security, not faults.
 
 ### 2.3 Read the single-instance lock
 
@@ -694,7 +694,7 @@ tail -n 100 logs/web_admin.log | grep "\[sync\]"
 python -c "import sqlite3; c=sqlite3.connect('file:dd/sync_outbox.db?mode=ro', uri=True); print(c.execute('select status, count(*) from sync_outbox group by status').fetchall())" 2>/dev/null || true
 
 # 3) Verify auth guards reject anonymous access (expected 401)
-curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:6100/api/sync/stats        # expected 401 (needs login session — NOT a sync failure)
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:6100/api/sync/stats        # expected 302 (guard redirects to /login; do NOT use -L and mistake 200 login HTML for data access)
 curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:6100/api/biometrics/factors # expected 401 (needs login session)
 ```
 
@@ -705,7 +705,7 @@ curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:6100/api/biometrics/fa
 - **Command ownership isolation**: an edge only receives commands addressed to its allowed device labels; if device B acks a command for C, it gets `status: 'not_found'` without altering command/conflict state.
 
 **Never do this as an Agent**:
-- **Never curl `GET /api/sync/commands`** to test connectivity: ① without the device Ed25519 signature headers it returns 403; ② even with valid credentials, `take_commands()` **consumes `pending` commands into `delivered` (side effect)**, potentially starving the real edge poller! Read command states from the database/console instead.
+- **Never curl `GET /api/sync/commands`** to test connectivity: ① a bare curl without HMAC headers is first rejected by the HMAC gate with 401 (`签名校验失败`); even with valid HMAC, missing device Ed25519 signature headers returns 403 — both fire before any command is consumed; ② even with valid credentials, `take_commands()` **consumes `pending` commands into `delivered` (side effect)**, potentially starving the real edge poller! Read command states from the database/console instead.
 - Do not send test `POST /api/sync/events` to a production cloud without user confirmation (it writes real events). Use `/api/health` for read-only liveness.
 
 Preconditions: edge `Cloud.enabled=true`, network reachability to cloud, identical `Sync.secret`, clock skew within ±300 s, and device approved in cloud registry matching local `dd/identity/edge_key.pem`.
@@ -792,8 +792,8 @@ Never output:
 | Backend crash loop | last error in `logs/web_admin.log` | Fix the root cause; `wake.sh` clears the breaker |
 | Missing module after upgrade | only some files replaced | Deploy the whole source repository (`git pull` / `git merge --ff-only`), never just a few `.py` files |
 | `install.py` reports LFS pointer models / models ~131 bytes | Whether `.onnx` starts with `version https://git-lfs` | Missing Git LFS, or origin is Gitee free tier (no LFS support): `git lfs pull https://github.com/mxwz/CaosBioGuard.git main` or copy `models/` from an existing host |
-| `/api/sync/stats` or `factors` returns 401 | Missing admin session | Expected security behaviour, not a sync/hardware failure; use logs, logged-in pages or `/api/health` |
-| Curl to `/api/sync/commands` returns 403 | Missing approved-device Ed25519 signature headers | Expected security guard; **stop curling commands** (would consume pending items on success) |
+| `/api/sync/stats` returns 302 (or 401 at view layer) / `factors` returns 401 | Missing admin session | Expected security behaviour, not a sync/hardware failure; use logs, logged-in pages or `/api/health` |
+| Curl to `/api/sync/commands` returns 401 (no HMAC) or 403 (HMAC ok, no device signature) | Missing signature headers | Expected security guard; **stop curling commands** (would consume pending items on success) |
 | Edge voice unavailable / `probe_microphone` `ok=False` | Physical microphone present, `arecord -l` capture devices | HDMI outputs (`vc4hdmi*`) are playback-only, not microphones; never bypass by importing WAV on edge — attach a real USB mic |
 
 ---
@@ -809,7 +809,7 @@ Never output:
 | Mixed | One cloud only; unique `device_id` per edge; identical secret; offline catch-up; conflict ack |
 | Duplicate start | Second instance exits with code 3 and no second UI/camera grab |
 | Multiple clouds | Only one `services` contains `cloud`; all edges point at it |
-| Sync & signature security | Valid V2 -> 200; same nonce replay -> 401; tampered query/body -> 401; V1 default -> 401; anonymous `/api/sync/stats` & `/api/biometrics/factors` -> 401; HMAC-only commands pull without device signature -> 403 |
+| Sync & signature security | Valid V2 -> 200; same nonce replay -> 401; tampered query/body -> 401; V1 default -> 401; anonymous `/api/sync/stats` -> 302 to `/login` & `/api/biometrics/factors` -> 401; bare curl commands (no HMAC) -> 401; HMAC-only commands pull without device signature -> 403 |
 | Voice / NFC policy floor | Saving `voiceprint`, standalone `nfc`, or `any`+`nfc` via `POST /api/biometrics/policy` (admin+CSRF) or `PolicyStore.validate` is rejected (400 / non-empty error list); `all` combining `voice_challenge` with face/signature/password is accepted |
 | Edge live-mic boundary | No WAV import entry in edge UI or API; without a physical mic live capture reports unavailable instead of recording silence |
 

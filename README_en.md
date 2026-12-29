@@ -427,7 +427,7 @@ Wiring, serial parameters, Wiegand26 timing, and installation requirements are c
 |---|---|---|
 | Health | `GET /api/health` | Running service, version, and `services`; no login required |
 | Biometrics | `/api/biometrics/*` | Modality specs, subjects, quality, enrollment, 1:N verification |
-| Cloud-edge sync | `POST /api/sync/events` | HMAC verification and idempotent ingestion; `GET /api/sync/stats` for metrics |
+| Cloud-edge sync | `POST /api/sync/events` | HMAC verification and idempotent ingestion; `GET /api/sync/stats` for metrics (login session required) |
 | Mobile | `/api/mobile/*` | People, records, and capture endpoints for PWA, mini program, and APK |
 | Agent MCP | `POST /api/agent/mcp` | Stateless JSON; works with Claude Desktop, Cursor, Dify, and other MCP clients |
 | AI assistant | `/api/assistant/*` | Conversations, context management, model settings, chat, stop / resume, and file upload |

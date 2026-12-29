@@ -1183,13 +1183,9 @@ You should see outbox flush, `sent`, `acked` and similar records.
 
 **Check statistics in the cloud:**
 
-Log into the main machine's console → System settings → General settings → Cloud-edge sync to see receive statistics; or directly:
+Check the cloud `logs/web_admin.log` / sync records table, or open `http://<cloud-ip>:6100/api/sync/stats` **in a browser already logged in as an admin**.
 
-```bash
-curl -s -H "X-Sync-Timestamp: ..." ... http://127.0.0.1:6100/api/sync/stats
-```
-
-Ordinary users do not need to hand-sign requests; just use the page.
+Note: `/api/sync/stats` checks the login session only — **not** HMAC headers. A bare `curl http://127.0.0.1:6100/api/sync/stats` is answered with `302` redirect to `/login` by the global auth guard (or `401` at the view layer), and no statistics are exposed. That is expected security behaviour, not a sync failure. Ordinary users should just use the Web pages and logs.
 
 #### Step 5: offline drill
 

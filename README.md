@@ -509,7 +509,7 @@ CaosBioGuard/
 |---|---|---|
 | 健康检查 | `GET /api/health` | 运行服务、版本、`services`，无需登录 |
 | 多生物特征 | `/api/biometrics/*` | 模态规格、主体、质量评估、注册、1:N 验证 |
-| 云边同步 | `POST /api/sync/events` | HMAC 验签、幂等入库；`GET /api/sync/stats` 查看统计 |
+| 云边同步 | `POST /api/sync/events` | HMAC 验签、幂等入库；`GET /api/sync/stats` 查看统计（需登录 session） |
 | 移动端 | `/api/mobile/*` | PWA、小程序和 APK 的人员、记录、采集接口 |
 | Agent MCP | `POST /api/agent/mcp` | Stateless JSON，支持 Claude Desktop、Cursor、Dify 等 MCP 客户端 |
 | AI 助手 | `/api/assistant/*` | 会话与上下文管理、模型配置、对话、停止 / 续写与文件上传 |

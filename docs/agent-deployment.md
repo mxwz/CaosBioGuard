@@ -113,7 +113,7 @@ curl -s http://127.0.0.1:6100/api/health
 {"ok":true,"service":"caos-web-admin","services":["cloud","edge"],"cloud_id":"caos-main-01"}
 ```
 
-`services` 是**实际进程**自报，不是配置文件。两者不一致 = 改了配置没重启。注意：返回里的 `version` 取自环境变量 `CAOS_VERSION`——源码启动未注入时它是 `""`，**属正常**（镜像构建时才注入），角色核对看 `services` 与 `cloud_id`。`/api/health` 免登录；`/api/sync/stats` 与 `/api/biometrics/factors` 需登录 session，裸 curl 401 是正常拦截。
+`services` 是**实际进程**自报，不是配置文件。两者不一致 = 改了配置没重启。注意：返回里的 `version` 取自环境变量 `CAOS_VERSION`——源码启动未注入时它是 `""`，**属正常**（镜像构建时才注入），角色核对看 `services` 与 `cloud_id`。`/api/health` 免登录；`/api/sync/stats` 与 `/api/biometrics/factors` 需登录 session——裸 curl 实测 `/api/sync/stats` 首跳返回 **302 → `/login`**（全局登录守卫先拦截；若加 `-L` 跟随跳转拿到的是 200 登录页 HTML，不是统计数据）、`/api/biometrics/factors` 返回 **401 JSON**，均不泄露数据，属正常拦截。
 
 ### 2.3 读单实例锁
 
@@ -692,7 +692,7 @@ tail -n 100 logs/web_admin.log | grep "\[sync\]"
 python -c "import sqlite3; c=sqlite3.connect('file:dd/sync_outbox.db?mode=ro', uri=True); print(c.execute('select status, count(*) from sync_outbox group by status').fetchall())" 2>/dev/null || true
 
 # 3) 匿名调用受保护接口验证鉴权未被绕过（预期 401 或重定向）
-curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:6100/api/sync/stats        # 预期 401（需登录 session，不是同步坏了）
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:6100/api/sync/stats        # 预期 302（守卫跳 /login；不要加 -L，否则跟随到 200 登录页 HTML 会误判）
 curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:6100/api/biometrics/factors # 预期 401（需登录 session）
 ```
 
@@ -703,7 +703,7 @@ curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:6100/api/biometrics/fa
 - **命令归属隔离**：设备只能拉到发给本人的命令（按名单允许的 `device_id` 标签过滤），B 对发给 C 的命令做 ack 会返回 `status: 'not_found'` 且不改变命令/冲突状态。
 
 **Agent 绝对禁止的操作**：
-- **不要用 curl 去拉 `GET /api/sync/commands`**：① 它没有设备 Ed25519 私钥签名头，正常会返回 403；② 即便你用合法凭证调用成功，服务端 `take_commands()` 会**把 pending 命令消费成 delivered（有副作用）**，可能导致边缘真正轮询时漏拿指令！查命令状态只读查询数据库/后台页面。
+- **不要用 curl 去拉 `GET /api/sync/commands`**：① 裸 curl 连 HMAC 头都没有，先被 HMAC 门返回 401（签名校验失败）；即便带了合法 HMAC 但缺设备签名头也会返回 403，两者都在消费 pending 之前拦截；② 即便你用合法凭证调用成功，服务端 `take_commands()` 会**把 pending 命令消费成 delivered（有副作用）**，可能导致边缘真正轮询时漏拿指令！查命令状态只读查询数据库/后台页面。
 - 不要在未经用户确认时对真实生产 `device_id` 做写操作测试（POST `/api/sync/events` 会真的写入事件库！）。只读健康检查用 `/api/health`。
 
 前置条件：边缘 `Cloud.enabled=true`、能连通云端、`Sync.secret` 一致、系统时钟与云端偏差在 ±300 秒内、设备已在云端名单审批通过且本机 `dd/identity/edge_key.pem` 与登记公钥匹配。
@@ -791,7 +791,7 @@ python -m deploy.migrate push user@host --apply --target-dir /home/user/CaosBioG
 | 后台崩溃循环 | `logs/web_admin.log` 最后报错 | 修根因；`wake.sh` 清熔断 |
 | 升级后缺模块 | 只替换了部分文件 | 全量部署源码仓库（`git merge --ff-only`），不要只覆盖几个 py |
 | `install.py` 报「模型仍是 Git LFS 指针」或模型一百多字节 | `.onnx` 开头是否为 `version https://git-lfs` | 未装 LFS 或 origin 为 Gitee 免费仓库（不支持 LFS）：`git lfs pull https://github.com/mxwz/CaosBioGuard.git main` 或从已部署机器拷 `models/` |
-| `/api/sync/stats` / `factors` 401 或 curl `commands` 403 | 缺登录 session / 缺设备 Ed25519 签名头 | 均为正常安全拦截；**不要 curl `commands`**（成功会消费 pending 命令） |
+| `/api/sync/stats` 302（或视图层 401）/ `factors` 401 / curl `commands` 401（带 HMAC 缺设备签名则 403） | 缺登录 session / 缺签名头 | 均为正常安全拦截；**不要 curl `commands`**（成功会消费 pending 命令） |
 | 边缘声纹不可用 `ok=False` | 物理麦克风是否接入、`arecord -l` 采集设备 | HDMI（`vc4hdmi*`）是播放设备不是麦克风；边缘禁止导 WAV 绕过，须接真实麦克风 |
 
 ---
@@ -807,7 +807,7 @@ python -m deploy.migrate push user@host --apply --target-dir /home/user/CaosBioG
 | 混合 | 云端唯一；每台边缘 `device_id` 唯一；secret 一致；断网补传；冲突 ack |
 | 重复启动 | 第二个实例退出码 3，且不产生第二个 UI/相机占用 |
 | 多云端 | 只剩一个 `services` 含 `cloud`；所有边缘 endpoint 指向它 |
-| 同步与签名安全 | 合法 V2 返回 200；同 nonce 重放 401；篡改 query/body 401；默认 V1 401；匿名 `stats`/`factors` 401；纯 HMAC 拉 commands 403 |
+| 同步与签名安全 | 合法 V2 返回 200；同 nonce 重放 401；篡改 query/body 401；默认 V1 401；匿名 `stats` 302 跳登录页 / `factors` 401；裸 curl（无 HMAC）拉 `commands` 401；纯 HMAC 缺设备签名拉 `commands` 403 |
 | 声纹/NFC 策略底线 | 保存 `voiceprint`、单 `nfc`、`any`+`nfc` 均被拒（400/非空错误列表）；`voice_challenge` 组合生物因子 `all` 可通过 |
 | 边缘声纹实采边界 | 边缘 UI/API 无 WAV 导入；无物理麦时实采明确不可用而非录出静音假样本 |
 
