@@ -1279,7 +1279,7 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
     if (!modalEl) return;
     let stylePad = null;
     let styleSeq = 0;
-    const CHANNEL_LABELS = {mouse: '鼠标/触控板', touch: '触摸屏', pen: '触控笔/手写笔', default: '通用静态'};
+    const CHANNEL_LABELS = {mouse: '鼠标', touchpad: '触控板', touch: '触摸屏', pen: '触控笔/手写笔', default: '通用静态'};
 
     function scoreBar(label, val) {
         if (val == null) return '';
@@ -1374,7 +1374,7 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
     modalEl.addEventListener('shown.bs.modal', function () {
         if (!stylePad && window.CaosSignaturePad) {
             stylePad = new window.CaosSignaturePad(document.getElementById('fsStylePadHost'), {
-                allowed_channel: null, toolbar: true
+                allowed_channel: 'mouse', channel_selector: true, toolbar: true
             });
             window.fsStylePad = stylePad;
         } else if (stylePad) {

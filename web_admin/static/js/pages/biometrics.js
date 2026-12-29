@@ -6,7 +6,7 @@
     let verifyPad = null;
     let stylePad = null;
     let styleSeq = 0;
-    const CHANNEL_LABELS = {mouse: '鼠标/触控板', touch: '触摸屏', pen: '触控笔/手写笔', default: '通用静态'};
+    const CHANNEL_LABELS = {mouse: '鼠标', touchpad: '触控板', touch: '触摸屏', pen: '触控笔/手写笔', default: '通用静态'};
 
     function esc(s) {
         return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -78,7 +78,7 @@
         panel.classList.toggle('d-none', !isSig);
         if (isSig && !verifyPad && window.CaosSignaturePad) {
             verifyPad = new window.CaosSignaturePad(document.getElementById('verifySigPadHost'), {
-                allowed_channel: null, toolbar: true
+                allowed_channel: 'mouse', channel_selector: true, toolbar: true
             });
         }
     }
@@ -241,7 +241,7 @@
 
     /* ---------------- 签名风格校对（叠影） ---------------- */
     stylePad = new window.CaosSignaturePad(document.getElementById('stylePadHost'), {
-        allowed_channel: null, toolbar: true
+        allowed_channel: 'mouse', channel_selector: true, toolbar: true
     });
 
     function scoreBar(label, val) {

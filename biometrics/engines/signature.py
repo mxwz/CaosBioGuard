@@ -1,9 +1,10 @@
 """签名模态引擎：静态笔迹 + 动态书写过程双通道，按输入方式分通道建模。
 
-- **输入方式通道**：``mouse``（鼠标/触控板）、``touch``（触摸屏手指）、``pen``（数位笔/触控笔）。
+- **输入方式通道**：``mouse``（鼠标）、``touchpad``（触控板）、``touch``（触摸屏手指）、``pen``（数位笔/触控笔）。
   不同硬件的触点采样率、摩擦手感与压力分布不同，基准按通道独立保存，不混成一份平均轨迹。
-- **多基准库**：每种输入方式最多保留 3 份真实基准副本（Exemplar Bank），比对取前 2 名均值，
-  避免把不同次书写的坐标直接平均导致轮廓模糊。
+  注：触控板在浏览器 Pointer Events 中上报为 ``mouse``，必须由用户显式选择通道归档为 ``touchpad``。
+- **多基准库**：每种输入方式最多保留 3 份真实基准副本（Exemplar Bank），比对取 Top-2 加权
+  （0.65*最高分 + 0.35*次高分），避免把不同次书写的坐标直接平均导致轮廓模糊。
 - **静态**：墨迹相对纸面背景提取（透明底自动合成白底），保持宽高比缩放至 128×64；
   使用低阶 DCT、方向直方图交集、密度网格与小平移 NCC，不再套用相机曝光门控。
 - **动态**：按笔分段弧长重采样（抬笔不连线），位置 DTW 只算 x/y，笔序作为对齐约束；
@@ -40,25 +41,36 @@ SIGN_SPEC = ModalitySpec(
     name='signature',
     label='签名',
     kind='strokes',
-    description='静态字形 + 笔顺轨迹与书写节奏（笔序/停顿/速度），鼠标、触摸屏、触控板直接手写，压感笔可选。',
-    hardware='屏幕手写（鼠标/触摸屏/触控板/触控笔均可，无需数位板）',
+    description='静态字形 + 笔顺轨迹与落笔节奏（笔序/速度/净书写时长），鼠标、触控板、触摸屏、触控笔独立通道建模。',
+    hardware='屏幕手写（鼠标/触控板/触摸屏/触控笔均可，无需数位板）',
     supports_liveness=True,
     default_threshold=0.60,
     security_level=3,
 )
 
-CHANNEL_KEYS = ('mouse', 'touch', 'pen', 'default')
-INPUT_CHANNELS = ('mouse', 'touch', 'pen')
+CHANNEL_KEYS = ('mouse', 'touchpad', 'touch', 'pen', 'default')
+INPUT_CHANNELS = ('mouse', 'touchpad', 'touch', 'pen')
 MAX_EXEMPLARS_PER_CHANNEL = 3
 TEMPLATE_SCHEMA = 3
 MAX_RAW_POINTS = 12000
 
+# 12 维节奏向量：[0]=log(总跨度) [1]=log(落笔均速) [2]=速度CV [3]=p10比 [4]=p90比 [5]=log(均停时)
+# [6]=停顿占比 [7]=下行倾角 [8]=log(字形宽高比) [9]=笔数 [10]=平均笔纵向位移 [11]=log(净落笔时长)。
+# 总跨度(0)与抬笔停顿(5,6)易被犹豫、点撤销、找位置等墙钟间歇干扰，降权放宽；
+# 笔内速度(1)与净落笔时长(11)才是真正反映肌肉运动身份的节奏，保持高权重。
+# 12 维节奏向量容差与权重（顺序对应 _dynamic_v3_arrays 中 rhythm 的 12 项）：
+# 0=log总跨度 1=log笔内均速 2=速度CV 3=低速比 4=高速比 5=log停顿均值 6=停顿占比
+# 7=倾角 8=log形状纵横 9=笔数 10=平均笔画高差 11=log净落笔时长
+# 容差与权重依据类内/类间差分布（Fisher 判别比）校准：
+# - 抬笔停顿（5/6）与含停顿的墙钟总跨度（0）判别比低且易受思考/点撤销影响，大幅降权放宽，避免误判慢签者；
+# - 速度高阶矩 CV/p10/p90（2/3/4）对采样率抖动敏感、判别比接近 1，降权交给逐笔 sspeed 速度曲线对齐；
+# - 笔内均速（1）、倾角（7）、笔数（9）、笔画高差（10）、净落笔时长（11）对身份更敏感，承担主节奏权重。
 _RHY_SCALE = np.array(
-    [0.30, 0.30, 0.20, 0.25, 0.28, 0.35, 0.12, 0.22, 0.16, 1.0, 0.14, 0.30],
+    [1.20, 0.30, 0.45, 0.35, 0.35, 1.60, 0.35, 0.28, 0.25, 1.20, 0.08, 0.32],
     dtype=np.float64,
 )
 _RHY_WEIGHT = np.array(
-    [1.0, 1.0, 1.2, 0.6, 0.6, 0.8, 0.5, 1.2, 1.2, 1.8, 0.6, 0.8],
+    [0.08, 1.30, 0.35, 0.30, 0.30, 0.04, 0.06, 1.00, 0.50, 0.50, 0.90, 1.10],
     dtype=np.float64,
 )
 _EXEMPLAR_KEY_RE = re.compile(r'^([a-z0-9_]+)__(\d+)__(\w+)$')
@@ -67,7 +79,8 @@ _EXEMPLAR_KEY_RE = re.compile(r'^([a-z0-9_]+)__(\d+)__(\w+)$')
 def canonical_input_type(value: Any) -> str:
     text = str(value or '').strip().lower()
     mapping = {
-        'mouse': 'mouse', 'touchpad': 'mouse', 'trackpad': 'mouse',
+        'mouse': 'mouse',
+        'touchpad': 'touchpad', 'trackpad': 'touchpad',
         'touch': 'touch', 'finger': 'touch', 'touchscreen': 'touch',
         'pen': 'pen', 'stylus': 'pen', 'digitizer': 'pen', 'tablet': 'pen',
     }
@@ -83,6 +96,7 @@ def _ck_of(input_type: str) -> str:
 # 不能套用笔/触屏的 60s 硬拒与 6s 满分线，导致慢慢写反而被质量分压到不及格。
 _DURATION_PROFILES = {
     'mouse': (240.0, 0.6, 30.0, 1.2, 60.0),
+    'touchpad': (260.0, 0.6, 32.0, 1.2, 70.0),
     'touch': (120.0, 0.6, 15.0, 1.1, 60.0),
     'pen': (90.0, 0.5, 10.0, 0.9, 45.0),
 }
@@ -99,11 +113,12 @@ def _plateau(value: float, lo: float, hi: float, decay: float) -> float:
 @dataclass
 class _ParsedPoints:
     arr: np.ndarray               # (N,5): x, y, t(s), pressure, sequential_stroke_id
-    input_type: str               # mouse / touch / pen / ''
+    input_type: str               # mouse / touchpad / touch / pen / ''
     mixed_pointer_types: bool
     pressure_supplied: bool
     canvas_w: Optional[float]
     canvas_h: Optional[float]
+    radii: Optional[np.ndarray] = None  # (N,) 触屏接触半径（逻辑像素，未提供为 0）
 
 
 class SignatureEngine(ImageEngine):
@@ -161,6 +176,7 @@ class SignatureEngine(ImageEngine):
 
         sequences = raw if nested else [raw]
         rows: List[List[float]] = []
+        radius_vals: List[float] = []
         point_types: List[str] = []
         pressure_supplied = False
         for s_idx, seq in enumerate(sequences):
@@ -171,6 +187,7 @@ class SignatureEngine(ImageEngine):
             for p in seq:
                 pointer_type = ''
                 pressure = 0.5
+                radius = 0.0
                 t_val = None
                 stroke_id = float(s_idx)
                 if isinstance(p, dict):
@@ -188,6 +205,14 @@ class SignatureEngine(ImageEngine):
                             pressure_supplied = True
                         except Exception:
                             pressure = 0.5
+                    try:
+                        raw_r = p.get('r', p.get('radius'))
+                        if raw_r is not None:
+                            radius = float(raw_r)
+                            if not math.isfinite(radius):
+                                radius = 0.0
+                    except Exception:
+                        radius = 0.0
                     pointer_type = canonical_input_type(
                         p.get('input_type', p.get('pointerType', p.get('pointer_type', ''))))
                     if 'stroke' in p and not nested:
@@ -220,11 +245,19 @@ class SignatureEngine(ImageEngine):
                             stroke_id = float(seq_p[4])
                         except Exception:
                             pass
+                    if len(seq_p) > 5:
+                        try:
+                            radius = float(seq_p[5])
+                            if not math.isfinite(radius):
+                                radius = 0.0
+                        except Exception:
+                            radius = 0.0
                 if not all(math.isfinite(v) for v in (x_val, y_val, t_val, pressure)):
                     continue
                 if len(rows) >= MAX_RAW_POINTS:
                     break
                 rows.append([x_val, y_val, t_val, min(max(pressure, 0.0), 1.0), stroke_id])
+                radius_vals.append(min(max(radius, 0.0), 500.0))
                 if pointer_type:
                     point_types.append(pointer_type)
             if len(rows) >= MAX_RAW_POINTS:
@@ -270,8 +303,10 @@ class SignatureEngine(ImageEngine):
         mixed = len(distinct_types) > 1
         sample_it = canonical_input_type(meta.get('input_type') or data.get('input_type'))
         input_type = sample_it or (Counter(point_types).most_common(1)[0][0] if point_types else '')
+        radii_arr = np.asarray(radius_vals, dtype=np.float64) if any(v > 0 for v in radius_vals) else None
         return _ParsedPoints(arr=arr, input_type=input_type, mixed_pointer_types=mixed,
-                            pressure_supplied=pressure_supplied, canvas_w=canvas_w, canvas_h=canvas_h)
+                            pressure_supplied=pressure_supplied, canvas_w=canvas_w, canvas_h=canvas_h,
+                            radii=radii_arr)
 
     @staticmethod
     def _pressure_effective(parsed: _ParsedPoints, sample: BioSample) -> bool:
@@ -282,6 +317,27 @@ class SignatureEngine(ImageEngine):
             return False
         pr = parsed.arr[:, 3]
         return bool(float(pr.max() - pr.min()) >= 0.05 and float(pr.std()) >= 0.015)
+
+    @staticmethod
+    def _area_effective(parsed: _ParsedPoints) -> bool:
+        """触屏接触面积（半径）有效性：仅触摸屏通道、足够点数且面积随运笔有真实起伏才启用。
+
+        鼠标/触控板恒无 radius；部分浏览器触屏也给固定占位半径，这种无变化数据不纳入特征，
+        且仅当比对双方都满足有效条件时才以小权重参与融合。
+        """
+        if parsed.input_type != 'touch' or parsed.radii is None:
+            return False
+        r = parsed.radii
+        n_valid = int(np.count_nonzero(r > 0))
+        if n_valid < 20 or n_valid < int(0.35 * len(r)):
+            return False
+        rv = r[r > 0]
+        mean_r = float(rv.mean())
+        if mean_r < 0.5 or mean_r > 200.0:
+            return False
+        cv = float(rv.std() / mean_r)
+        span = float(rv.max() - rv.min()) / mean_r
+        return bool(cv >= 0.025 and span >= 0.10)
 
     @staticmethod
     def _points(sample: BioSample) -> Optional[np.ndarray]:
@@ -505,10 +561,13 @@ class SignatureEngine(ImageEngine):
 
         traj_rows: List[List[float]] = []
         stroke_speeds: List[np.ndarray] = []
+        stroke_speed_mat_rows: List[np.ndarray] = []
         pause_times: List[float] = []
         stroke_durations: List[float] = []
         stroke_dy: List[float] = []
         down_slopes: List[float] = []
+        area_ok = self._area_effective(parsed)
+        area_stroke_pts: List[Tuple[np.ndarray, np.ndarray]] = []
 
         for sv in range(K):
             m = sid == sv
@@ -541,9 +600,23 @@ class SignatureEngine(ImageEngine):
                 seg_speed = (total_s / 16.0) / seg_dt
             else:
                 seg_speed = np.array([0.0])
+            seg_arr = np.asarray(seg_speed, dtype=np.float64).reshape(-1)
+            if seg_arr.size != 16:
+                seg_arr = np.interp(np.linspace(0.0, 1.0, 16),
+                                    np.linspace(0.0, 1.0, max(int(seg_arr.size), 1)), seg_arr)
+            stroke_speed_mat_rows.append(seg_arr)
             stroke_speeds.append(seg_speed)
             stroke_durations.append(max(float(tt[-1] - tt[0]), 0.0))
             stroke_dy.append(float(yy[-1] - yy[0]))
+            if area_ok and parsed.radii is not None:
+                r_sub = np.maximum(parsed.radii[m], 0.0)
+                if len(r_sub) >= 2 and float(r_sub.max()) > 0:
+                    s_r = np.r_[0.0, np.cumsum(arc_d)]
+                    s_tot = max(float(s_r[-1]), 1e-6)
+                    r_interp = np.interp(np.linspace(0.0, s_tot, int(alloc[sv])), s_r, r_sub)
+                else:
+                    r_interp = np.full(int(alloc[sv]), float(r_sub.mean()) if len(r_sub) else 0.0)
+                area_stroke_pts.append(r_interp)
             if sv < K - 1:
                 next_idx = int(np.where(sid == sv + 1)[0][0])
                 pause_times.append(max(0.0, float(t[next_idx] - t[idx_all[-1]])))
@@ -581,7 +654,19 @@ class SignatureEngine(ImageEngine):
                                speeds / (mean_speed + 1e-6)).astype(np.float32)
         arrays: Dict[str, np.ndarray] = {
             'traj': traj, 'rhythm': rhythm, 'speed': speed_prof,
+            # 每笔 16 段弧长速度曲线矩阵（除以整体笔内均速消除快慢漂移），用于逐笔对齐比对
+            'sspeed': (np.asarray(stroke_speed_mat_rows, dtype=np.float32)
+                       / max(mean_speed, 1e-6)),
         }
+        if area_ok and len(area_stroke_pts) == K:
+            area_all = np.concatenate(area_stroke_pts) if area_stroke_pts else np.array([], dtype=np.float64)
+            mean_a = float(area_all.mean()) if area_all.size else 0.0
+            if area_all.size >= 4 and mean_a > 0.5:
+                arrays['area'] = np.interp(
+                    np.linspace(0, len(area_all) - 1, 24),
+                    np.linspace(0, len(area_all) - 1, len(area_all)),
+                    area_all / mean_a,
+                ).astype(np.float32)
         if has_pressure:
             p_prof = np.interp(np.linspace(0, 1, 16), np.linspace(0, len(pr) - 1, len(pr)), pr)
             arrays['pressure'] = np.asarray(p_prof, dtype=np.float32)
@@ -728,7 +813,7 @@ class SignatureEngine(ImageEngine):
             if dstat['duration'] < 0.22:
                 issues.append('书写时长过短')
             elif dstat['duration'] > max_dur:
-                ch_label = {'mouse': '鼠标/触控板', 'touch': '手指触控', 'pen': '触控笔'}.get(
+                ch_label = {'mouse': '鼠标', 'touchpad': '触控板', 'touch': '手指触控', 'pen': '触控笔'}.get(
                     parsed.input_type, '当前方式')
                 issues.append(
                     f'{ch_label}书写用时过长（超过 {int(max_dur)} 秒），可分笔从容写但请尽量一次完整写完')
@@ -973,6 +1058,87 @@ class SignatureEngine(ImageEngine):
         s_aspect = math.exp(-abs(math.log(asp_a / asp_b)) / 0.18)
         return clip01(0.25 * s_dct + 0.20 * s_hog + 0.15 * s_grid + 0.30 * s_ncc + 0.10 * s_aspect)
 
+    @staticmethod
+    def _stroke_speed_score(ma: np.ndarray, mb: np.ndarray) -> float:
+        """逐笔速度剖面单调对齐比对（DP 序列对齐，允许相邻笔画合并/拆分导致笔数差 1~2）。
+
+        ``ma``/``mb`` 形状为 ``(K, 16)``，已按各自整体落笔均速归一化，消除跨笔拼接错位问题。
+        """
+        a = np.asarray(ma, dtype=np.float64)
+        b = np.asarray(mb, dtype=np.float64)
+        if a.ndim != 2 or b.ndim != 2 or a.shape[0] == 0 or b.shape[0] == 0:
+            return 0.5
+        w = min(a.shape[1], b.shape[1])
+        if w <= 0:
+            return 0.5
+        a, b = a[:, :w], b[:, :w]
+        ka, kb = a.shape[0], b.shape[0]
+        if ka * kb > 2500:
+            return 0.4
+        d_mat = np.abs(a[:, None, :] - b[None, :, :]).mean(axis=2)
+        gap = 0.42
+        dp = np.full((ka + 1, kb + 1), np.inf, dtype=np.float64)
+        cnt = np.zeros((ka + 1, kb + 1), dtype=np.int32)
+        dp[0, 0] = 0.0
+        for i in range(1, ka + 1):
+            dp[i, 0] = i * gap
+        for j in range(1, kb + 1):
+            dp[0, j] = j * gap
+        for i in range(1, ka + 1):
+            row_dp = dp[i]
+            prev_dp = dp[i - 1]
+            row_cnt = cnt[i]
+            prev_cnt = cnt[i - 1]
+            d_row = d_mat[i - 1]
+            for j in range(1, kb + 1):
+                c_diag = prev_dp[j - 1] + float(d_row[j - 1])
+                c_up = prev_dp[j] + gap
+                c_left = row_dp[j - 1] + gap
+                if c_diag <= c_up and c_diag <= c_left:
+                    row_dp[j] = c_diag
+                    row_cnt[j] = prev_cnt[j - 1] + 1
+                elif c_up <= c_left:
+                    row_dp[j] = c_up
+                    row_cnt[j] = prev_cnt[j]
+                else:
+                    row_dp[j] = c_left
+                    row_cnt[j] = row_cnt[j - 1]
+        m = max(int(cnt[ka, kb]), 1)
+        total_match_d = max(float(dp[ka, kb]) - gap * float((ka + kb - 2 * m)), 0.0)
+        mean_d = total_match_d / m
+        s_speed = math.exp(-mean_d / 0.34)
+        align_ratio = m / max(ka, kb)
+        return clip01(0.85 * s_speed + 0.15 * align_ratio)
+
+    @staticmethod
+    def _area_profile_score(a: np.ndarray, b: np.ndarray, band: int = 5) -> float:
+        """24 点触屏接触面积剖面的窄带 DTW 距离转相似度（容忍局部笔画边界小漂移）。"""
+        aa = np.asarray(a, dtype=np.float64).reshape(-1)
+        bb = np.asarray(b, dtype=np.float64).reshape(-1)
+        n, m = len(aa), len(bb)
+        if n == 0 or m == 0:
+            return 0.5
+        inf = float('inf')
+        dp = [[inf] * (m + 1) for _ in range(n + 1)]
+        cnt = [[0] * (m + 1) for _ in range(n + 1)]
+        dp[0][0] = 0.0
+        for i in range(1, n + 1):
+            j_lo = max(1, i - band - 2)
+            j_hi = min(m, i + band + 2)
+            for j in range(j_lo, j_hi + 1):
+                step_d = abs(float(aa[i - 1] - bb[j - 1]))
+                best_c, best_n = inf, 0
+                for pi, pj, extra in ((i - 1, j - 1, 0), (i - 1, j, 1), (i, j - 1, 1)):
+                    if dp[pi][pj] < inf:
+                        c = dp[pi][pj] + step_d + extra * 0.02
+                        if c < best_c:
+                            best_c, best_n = c, cnt[pi][pj] + 1
+                dp[i][j], cnt[i][j] = best_c, best_n
+        if dp[n][m] == inf:
+            return 0.5
+        mean_d = float(dp[n][m]) / max(int(cnt[n][m]), 1)
+        return clip01(math.exp(-mean_d / 0.14))
+
     def _pair_v3_detail(self, ea: Dict[str, np.ndarray], eb: Dict[str, np.ndarray]) -> Dict[str, Any]:
         static_s = self._static_v3_score(ea, eb)
         dynamic_ok = all(k in ea and k in eb for k in ('traj', 'rhythm', 'speed'))
@@ -980,7 +1146,7 @@ class SignatureEngine(ImageEngine):
             return {
                 'score': round(static_s, 6), 'mode': 'static_only',
                 'static_score': round(static_s, 4), 'traj_score': None,
-                'rhythm_score': None, 'pressure_score': None,
+                'rhythm_score': None, 'pressure_score': None, 'area_score': None,
             }
 
         ta, tb = ea['traj'], eb['traj']
@@ -1013,22 +1179,31 @@ class SignatureEngine(ImageEngine):
         z = math.sqrt(float(np.sum(_RHY_WEIGHT * np.minimum(((ra - rb) / _RHY_SCALE) ** 2, 9.0))
                             / np.sum(_RHY_WEIGHT)))
         s_rhythm_stats = math.exp(-1.25 * z)
-        s_speed = math.exp(-float(np.mean(np.abs(ea['speed'].reshape(-1) - eb['speed'].reshape(-1)))) / 0.42)
-        s_rhythm = clip01(0.65 * s_rhythm_stats + 0.35 * s_speed)
+        if 'sspeed' in ea and 'sspeed' in eb:
+            s_speed = self._stroke_speed_score(ea['sspeed'], eb['sspeed'])
+        else:
+            # 旧模板无逐笔速度矩阵时回退兼容比对
+            s_speed = math.exp(-float(np.mean(np.abs(ea['speed'].reshape(-1) - eb['speed'].reshape(-1)))) / 0.42)
+        s_rhythm = clip01(0.62 * s_rhythm_stats + 0.38 * s_speed)
 
+        area_s = None
         pressure_s = None
-        if 'pressure' in ea and 'pressure' in eb:
+        if 'area' in ea and 'area' in eb:
+            area_s = self._area_profile_score(ea['area'], eb['area'])
+            score = 0.32 * static_s + 0.35 * traj_s + 0.25 * s_rhythm + 0.08 * area_s
+        elif 'pressure' in ea and 'pressure' in eb:
             pa, pb = ea['pressure'].reshape(-1), eb['pressure'].reshape(-1)
             pressure_s = math.exp(-(float(np.mean(np.abs(pa - pb))) / 0.18
                                     + abs(float(pa.std() - pb.std())) / 0.12))
-            score = 0.36 * static_s + 0.32 * traj_s + 0.24 * s_rhythm + 0.08 * pressure_s
+            score = 0.32 * static_s + 0.35 * traj_s + 0.25 * s_rhythm + 0.08 * pressure_s
         else:
-            score = 0.38 * static_s + 0.34 * traj_s + 0.28 * s_rhythm
+            score = 0.34 * static_s + 0.38 * traj_s + 0.28 * s_rhythm
         return {
             'score': round(clip01(score), 6), 'mode': 'dynamic',
             'static_score': round(static_s, 4), 'traj_score': round(clip01(traj_s), 4),
             'rhythm_score': round(s_rhythm, 4),
             'pressure_score': round(pressure_s, 4) if pressure_s is not None else None,
+            'area_score': round(area_s, 4) if area_s is not None else None,
         }
 
     @staticmethod
@@ -1064,7 +1239,7 @@ class SignatureEngine(ImageEngine):
             'static_score': round(static_s, 4) if static_s is not None else None,
             'traj_score': round(traj_s, 4) if traj_s is not None else None,
             'rhythm_score': round(scores[0], 4) if is_dyn and static_s is not None else None,
-            'pressure_score': None,
+            'pressure_score': None, 'area_score': None,
         }
 
     def _all_sources(self, t: BioTemplate) -> List[Tuple[str, Dict[str, np.ndarray], bool]]:
@@ -1094,14 +1269,19 @@ class SignatureEngine(ImageEngine):
             item['_r_ex'] = r_ex
             pair_results.append(item)
         if not pair_results:
-            return {'score': 0.0, 'mode': 'none', 'matched_channel': group_ck}
+            return {'score': 0.0, 'mode': 'none', 'matched_channel': group_ck, 'area_score': None}
         ordered = sorted(pair_results, key=lambda x: x['score'], reverse=True)
         top = ordered[:min(2, len(ordered))]
-        avg_score = float(np.mean([x['score'] for x in top]))
-        best = ordered[0]
-        for k in ('static_score', 'traj_score', 'rhythm_score', 'pressure_score'):
-            vals = [x[k] for x in top if x.get(k) is not None]
-            best[k] = round(float(np.mean(vals)), 4) if vals else None
+        weights = [0.65, 0.35] if len(top) >= 2 else [1.0]
+        avg_score = float(sum(w * x['score'] for w, x in zip(weights, top)))
+        best = dict(ordered[0])
+        for k in ('static_score', 'traj_score', 'rhythm_score', 'pressure_score', 'area_score'):
+            pairs = [(w, x[k]) for w, x in zip(weights, top) if x.get(k) is not None]
+            if pairs:
+                wsum = sum(w for w, _ in pairs)
+                best[k] = round(sum(w * v for w, v in pairs) / wsum, 4)
+            else:
+                best[k] = None
         best['score'] = round(clip01(avg_score), 6)
         return best
 
@@ -1113,19 +1293,20 @@ class SignatureEngine(ImageEngine):
             pr = p_ex_item['rhythm'].reshape(-1)
             rr = r_ex_item['rhythm'].reshape(-1)
             pk, rk = int(round(float(pr[9]))), int(round(float(rr[9])))
-            pdur, rdur = math.exp(float(pr[0])), math.exp(float(rr[0]))
+            pc_dur, rc_dur = math.exp(float(pr[11])), math.exp(float(rr[11]))
             if pk != rk:
                 out.append(f'抬笔分段与基准不同（本次 {pk} 笔，基准 {rk} 笔），连笔习惯差异较大')
             if abs(float(pr[8] - rr[8])) > 0.18:
                 out.append('整体高宽比例与基准偏差偏大，请按平时的字形比例书写')
-            if abs(float(pr[0] - rr[0])) > 0.32:
-                pct = int(round(abs(pdur - rdur) / max(rdur, 1e-3) * 100))
-                direction = '偏快' if pdur < rdur else '偏慢'
-                out.append(f'书写速度{direction}（用时约 {pdur:.1f} 秒，基准约 {rdur:.1f} 秒，相差约 {pct}%）')
+            # 用净落笔时长（不含抬笔停顿、点撤销）反馈书写速度，避免误判慢慢想/中途停笔的人
+            if abs(float(pr[11] - rr[11])) > 0.40:
+                pct = int(round(abs(pc_dur - rc_dur) / max(rc_dur, 1e-3) * 100))
+                direction = '偏快' if pc_dur < rc_dur else '偏慢'
+                out.append(f'落笔运笔{direction}（净书写用时约 {pc_dur:.1f} 秒，基准约 {rc_dur:.1f} 秒，相差约 {pct}%）')
             elif abs(float(pr[7] - rr[7])) > 0.24:
                 out.append('下行笔画倾斜角度与基准偏差较大，注意执笔姿势与手腕角度')
-            elif abs(float(pr[5] - rr[5])) > 0.65 and float(pr[6]) > 0.01 and float(rr[6]) > 0.01:
-                out.append('笔间停顿节奏与基准差异较明显')
+            elif abs(float(pr[5] - rr[5])) > 1.25 and float(pr[6]) > 0.05 and float(rr[6]) > 0.05:
+                out.append('抬笔间隔较基准略有不同（不影响字形与笔序比对）')
         static_s = detail.get('static_score')
         traj_s = detail.get('traj_score')
         if static_s is not None and static_s < 0.38 and len(out) < 3:
@@ -1139,7 +1320,7 @@ class SignatureEngine(ImageEngine):
         ref_sources = self._all_sources(ref)
         if not probe_sources or not ref_sources:
             return {'score': 0.0, 'mode': 'none', 'static_score': None, 'traj_score': None,
-                    'rhythm_score': None, 'pressure_score': None, 'matched_channel': '',
+                    'rhythm_score': None, 'pressure_score': None, 'area_score': None, 'matched_channel': '',
                     'cross_channel': False, 'feedback': ['缺少可比对的签名特征']}
 
         probe_groups: Dict[str, List[Tuple[Dict[str, np.ndarray], bool]]] = {}
@@ -1188,6 +1369,7 @@ class SignatureEngine(ImageEngine):
             'traj_score': chosen.get('traj_score'),
             'rhythm_score': chosen.get('rhythm_score'),
             'pressure_score': chosen.get('pressure_score'),
+            'area_score': chosen.get('area_score'),
             'matched_channel': chosen.get('matched_channel', ''),
             'cross_channel': bool(chosen.get('cross_channel', False)),
             'feedback': feedback[:3],
@@ -1195,6 +1377,50 @@ class SignatureEngine(ImageEngine):
 
     def compare(self, a: BioTemplate, b: BioTemplate) -> float:
         return float(self.compare_detail(a, b)['score'])
+
+    def personal_threshold(self, template: Optional[BioTemplate],
+                           base_threshold: Optional[float] = None,
+                           allow_relax: bool = True) -> float:
+        """按个人签名基准自一致水平分段微调核验阈值（高自一致积极收紧防冒签，低自一致有条件小幅下探）。
+
+        设计依据（3 样本基准 × 独立验证探针仿真）：基准均值已达 0.70+ 的人在基础阈值下通过率本就极高，
+        对他们放宽阈值只会白增异人误过；相反，对高一致性基准收紧阈值能在几乎不损本人通过率下大幅压低误过率。
+        规则：
+        - 仅统计样本数 ≥2 的健康通道；要求组内最低两两相似度 ``pairwise_min >= 0.56`` 才允许下探；
+        - 分段映射（基准均值 m）：
+          ``m >= 0.78`` 收紧 0.04~0.08；``0.70 <= m < 0.78`` 微调 0~0.04；``m < 0.70`` 下探最多 -0.035；
+        - 硬区间 ``[max(0.56, base-0.035), min(0.70, base+0.08)]``（绝不跌破 0.56）；跨通道比对
+          （``allow_relax=False``）或基准一致性不可靠时直接返回 ``base_threshold``。
+        """
+        base = float(self.threshold if base_threshold is None else base_threshold)
+        if not allow_relax or template is None or not isinstance(template.meta, dict):
+            return round(base, 4)
+        channels = template.meta.get('channels')
+        if not isinstance(channels, dict):
+            return round(base, 4)
+        means: List[float] = []
+        for entry in channels.values():
+            if not isinstance(entry, dict):
+                continue
+            cnt = int(entry.get('count') or 0)
+            pm = entry.get('pairwise_mean')
+            pmin = entry.get('pairwise_min')
+            if cnt >= 2 and pm is not None and pmin is not None and float(pmin) >= 0.56:
+                means.append(float(pm))
+        if not means:
+            return round(base, 4)
+        m = float(np.mean(means))
+        if m >= 0.78:
+            offset = 0.04 + (m - 0.78) * (0.04 / 0.14)
+        elif m >= 0.70:
+            offset = (m - 0.70) * 0.5
+        else:
+            offset = -0.035 * min(1.0, (0.70 - m) / 0.10)
+        lo = max(0.56, round(base - 0.035, 4))
+        hi = min(0.70, round(base + 0.08, 4))
+        if lo > hi:
+            return round(base, 4)
+        return round(float(min(max(base + offset, lo), hi)), 4)
 
     # ------------------------------------------------------------------
     # 动态合理性检查（启发式，不冒充硬件生物活体证明）

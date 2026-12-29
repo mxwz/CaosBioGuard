@@ -52,6 +52,45 @@
 .caos-sig-status.is-error { color: var(--danger, #dc2626); }
 .caos-sig-status.is-ok { color: var(--success, #15803d); }
 
+/* 签名输入方式切换器（鼠标/触控板/触摸屏/触控笔），全部走主题变量，兼容深浅三套主题 */
+.caos-sig-ch-switch {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .35rem;
+    margin: 0 0 .45rem;
+}
+
+.caos-sig-ch-btn {
+    border: 1px solid var(--border-strong, rgba(148, 163, 184, 0.4));
+    background: var(--surface-2, rgba(148, 163, 184, 0.08));
+    color: inherit;
+    border-radius: 6px;
+    padding: .2rem .62rem;
+    font-size: .78rem;
+    line-height: 1.5;
+    cursor: pointer;
+    transition: background-color .15s ease, border-color .15s ease, color .15s ease;
+}
+
+.caos-sig-ch-btn:hover {
+    border-color: var(--accent, #2563eb);
+}
+
+.caos-sig-ch-btn.is-active {
+    background: var(--accent-soft, rgba(37, 99, 235, 0.12));
+    border-color: var(--accent, #2563eb);
+    color: var(--accent, #2563eb);
+    font-weight: 600;
+}
+
+.caos-sig-ch-hint {
+    font-size: .76rem;
+    line-height: 1.45;
+    color: var(--text-muted, #64748b);
+    margin: 0 0 .45rem;
+}
+
 .caos-sig-badge-inline {
     display: inline-flex;
     align-items: center;
@@ -212,6 +251,19 @@
     justify-content: space-between;
     align-items: center;
     gap: .3rem;
+}
+
+.caos-wiz-sample.is-outlier {
+    border-color: rgba(217, 119, 6, 0.65);
+    background: rgba(217, 119, 6, 0.06);
+}
+
+.caos-wiz-outlier-tip {
+    margin-top: .2rem;
+    color: var(--warning, #b45309);
+    font-weight: 600;
+    font-size: .73rem;
+    line-height: 1.35;
 }
 
 .caos-wiz-empty {

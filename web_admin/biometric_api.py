@@ -874,7 +874,12 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         except Exception as exc:
             return _err(f'签名特征提取失败: {exc}', 400)
         score = float(comparison['score'])
-        passed = bool(qr.passed and score >= threshold)
+        eff_th = float(threshold)
+        if hasattr(base_engine, 'personal_threshold'):
+            eff_th = float(base_engine.personal_threshold(
+                ref_t, base_threshold=threshold,
+                allow_relax=not comparison.get('cross_channel')))
+        passed = bool(qr.passed and score >= eff_th)
         feedback = list(comparison.get('feedback') or [])
         if not qr.passed:
             feedback = list(qr.issues or []) + feedback
@@ -882,7 +887,8 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         return jsonify({
             'status': 'ok', 'ok': True, 'passed': passed,
             'subject': target_subject,
-            'score': round(score, 4), 'threshold': round(threshold, 4),
+            'score': round(score, 4), 'threshold': round(eff_th, 4),
+            'base_threshold': round(threshold, 4),
             'quality': qr.to_dict(),
             'comparison': comparison,
             'feedback': feedback,

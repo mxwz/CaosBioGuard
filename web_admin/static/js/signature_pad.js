@@ -7,24 +7,48 @@
 
     var LOGICAL_W = 1000;
     var LOGICAL_H = 400;
+    var CHANNEL_LIST = ['mouse', 'touchpad', 'touch', 'pen'];
     var CHANNEL_LABELS = {
-        mouse: '鼠标 / 触控板',
+        mouse: '鼠标',
+        touchpad: '触控板',
         touch: '触摸屏（手指）',
         pen: '触控笔 / 手写笔'
     };
-    var CHANNEL_SHORT = { mouse: '鼠标/触控板', touch: '触摸屏', pen: '触控笔' };
+    var CHANNEL_SHORT = { mouse: '鼠标', touchpad: '触控板', touch: '触摸屏', pen: '触控笔' };
     var CHANNEL_INSTRUCTIONS = {
-        mouse: '请只用鼠标或笔记本触控板签名。本通道会自动忽略手指触摸与触控笔事件。',
-        touch: '请只用手指在触摸屏上签名。本通道会自动忽略鼠标点击与掌触污染。',
+        mouse: '当前为鼠标通道：请只用鼠标在米字框内书写（笔记本触控板请切到「触控板」单独录入）。自动忽略手指触摸与触控笔。',
+        touchpad: '当前为触控板通道：请只用笔记本触控板书写（浏览器会把触控板识别为鼠标指针，本通道自动按触控板归档）。请勿用外接鼠标或手指代替。',
+        touch: '请只用手指在触摸屏上签名。本通道会自动忽略鼠标点击与掌触污染，并在浏览器支持时采集触点接触面积。',
         pen: '请用屏幕触控笔或手写压感笔签名（数位板压感笔同样兼容，非必需）。本通道会自动忽略手指与鼠标事件。'
     };
 
     function canonicalInputType(raw) {
         var s = String(raw || '').toLowerCase().trim();
-        if (s === 'mouse' || s === 'trackpad' || s === 'touchpad') return 'mouse';
+        if (s === 'touchpad' || s === 'trackpad') return 'touchpad';
+        if (s === 'mouse') return 'mouse';
         if (s === 'touch' || s === 'finger' || s === 'touchscreen') return 'touch';
         if (s === 'pen' || s === 'stylus' || s === 'digitizer' || s === 'tablet') return 'pen';
         return s ? '' : 'mouse';
+    }
+
+    // 通道对应的浏览器物理指针类型：触控板硬件在 Pointer Events 中上报为 mouse，
+    // 所以触控板通道放行物理 mouse 指针但归档到 touchpad 通道；鼠标通道同样接收物理 mouse。
+    function physicalTypesForChannel(ch) {
+        if (ch === 'mouse' || ch === 'touchpad') return ['mouse'];
+        if (ch === 'touch') return ['touch'];
+        if (ch === 'pen') return ['pen'];
+        return ['mouse', 'touch', 'pen'];
+    }
+
+    // 校准摘要色调统一映射：只有真正通过绿灯线的才显示 ok（绿）；warning/低一致性黄灯/提示再补样本。
+    function summaryTone(sum) {
+        if (!sum) return 'info';
+        if (sum.warning || sum.level === 'warning') return 'warn';
+        if (sum.can_finish) {
+            if (sum.recommended_more && sum.level !== 'provisional_single') return 'warn';
+            return 'ok';
+        }
+        return (sum.level === 'inconsistent' || sum.level === 'need_samples') ? 'warn' : 'info';
     }
 
     function el(tag, cls, text) {
@@ -86,7 +110,8 @@
     /* ====================================================================
      * CaosSignaturePad —— 单层米字签名板
      * options:
-     *   allowed_channel: 'mouse' | 'touch' | 'pen' | null
+     *   allowed_channel: 'mouse' | 'touchpad' | 'touch' | 'pen' | null
+     *   channel_selector: 是否在签名框上方渲染 鼠标/触控板/触摸屏/触控笔 切换按钮（默认 false）
      *   toolbar: 是否渲染撤销/清除/辅助线工具条（默认 true）
      *   on_event(type, detail): 'change' | 'reject' | 'channel'
      * ==================================================================== */
@@ -94,13 +119,17 @@
         if (!container) throw new Error('CaosSignaturePad 需要容器元素');
         this.container = typeof container === 'string' ? document.querySelector(container) : container;
         this.options = options || {};
-        this.allowed_channel = this.options.allowed_channel || null;
+        var initCh = this.options.allowed_channel;
+        this.allowed_channel = (initCh && CHANNEL_LABELS[initCh]) ? initCh : null;
+        this.channel_selector = !!this.options.channel_selector;
+        if (this.channel_selector && !this.allowed_channel) this.allowed_channel = 'mouse';
         this.guide_visible = true;
-        this.strokes = [];           // 每点 {x, y, t, stroke, pressure?}
+        this.strokes = [];           // 每点 {x, y, t, stroke, pressure?, r?}
         this.stroke_ids = [];        // 与 strokes 对齐的原始连续笔序号
         this._next_stroke = 0;
         this._t0 = null;
         this.lock_channel = this.allowed_channel || null;
+        this.lock_pointer_type = null;  // 当前笔迹锁定的物理指针类型（mouse/touch/pen）
         this._active_pointer = null;
         this._drawing = false;
         this._tip_pos = null;   // 屏幕笔尖定位环位置（逻辑坐标），不写入导出图
@@ -116,6 +145,25 @@
 
     CaosSignaturePad.prototype._buildDom = function () {
         var root = el('div', 'caos-sig-wrap');
+        if (this.channel_selector) {
+            var chBar = el('div', 'caos-sig-ch-switch');
+            chBar.setAttribute('role', 'group');
+            chBar.setAttribute('aria-label', '签名输入方式切换');
+            this.chButtons = {};
+            for (var ci = 0; ci < CHANNEL_LIST.length; ci++) {
+                var ck0 = CHANNEL_LIST[ci];
+                var cb = button('caos-sig-ch-btn', CHANNEL_SHORT[ck0], CHANNEL_INSTRUCTIONS[ck0]);
+                cb.setAttribute('data-channel', ck0);
+                cb.setAttribute('aria-pressed', 'false');
+                chBar.appendChild(cb);
+                this.chButtons[ck0] = cb;
+            }
+            root.appendChild(chBar);
+            this.chSwitchEl = chBar;
+            this.chHintEl = el('div', 'caos-sig-ch-hint', '');
+            root.appendChild(this.chHintEl);
+            this._renderChannelSwitch();
+        }
         var stage = el('div', 'caos-sig-stage');
         stage.setAttribute('role', 'application');
         stage.setAttribute('aria-label', '米字格手写签名区域');
@@ -149,6 +197,17 @@
 
     CaosSignaturePad.prototype._bindEvents = function () {
         var self = this;
+        if (this.chSwitchEl) {
+            this.chSwitchEl.addEventListener('click', function (ev) {
+                var node = ev.target;
+                while (node && node !== self.chSwitchEl && !(node.getAttribute && node.getAttribute('data-channel'))) {
+                    node = node.parentNode;
+                }
+                if (!node || node === self.chSwitchEl) return;
+                var ch = node.getAttribute('data-channel');
+                if (ch && CHANNEL_LABELS[ch]) self.set_allowed_channel(ch);
+            });
+        }
         if (this.undoBtn) {
             this.undoBtn.addEventListener('click', function () { self.undo(); });
             this.clearBtn.addEventListener('click', function () { self.clear(); });
@@ -340,17 +399,55 @@
 
     CaosSignaturePad.prototype._allowedForPointer = function (pt) {
         if (this.allowed_channel) {
-            if (pt !== this.allowed_channel) {
+            var allowedPhys = physicalTypesForChannel(this.allowed_channel);
+            if (allowedPhys.indexOf(pt) === -1) {
+                if (this.allowed_channel === 'touchpad') {
+                    return '当前为「触控板」通道：请只用笔记本触控板书写（触控板在浏览器中上报为鼠标指针，' +
+                        '本通道自动拦截手指与触控笔，但外接鼠标与触控板同为 mouse 事件无法硬件区分，请勿混用鼠标）';
+                }
                 return '当前通道限定使用「' + CHANNEL_SHORT[this.allowed_channel] +
                     '」，检测到「' + (CHANNEL_SHORT[pt] || pt) + '」，已忽略本次落笔';
             }
             return '';
         }
-        if (this.lock_channel && this.lock_channel !== pt) {
-            return '本次签名已开始用「' + CHANNEL_SHORT[this.lock_channel] +
+        // 未固定通道（自动模式）按物理指针类型防混写（防掌触污染）
+        if (this.lock_pointer_type && this.lock_pointer_type !== pt) {
+            return '本次签名已开始用「' + CHANNEL_SHORT[this.lock_channel || pt] +
                 '」书写，请勿混入「' + (CHANNEL_SHORT[pt] || pt) + '」（防掌触污染）；可点「清除」后换方式';
         }
         return '';
+    };
+
+    CaosSignaturePad.prototype._logicalRadius = function (ev, pt) {
+        if (pt !== 'touch') return 0;
+        // W3C PointerEvent 标准是 width/height（接触椭圆直径，CSS 像素）；部分 Touch 接口用 radiusX/radiusY
+        var wCss = Number(ev.width || 0), hCss = Number(ev.height || 0);
+        var avg = 0;
+        if (wCss > 0 && hCss > 0) {
+            avg = (wCss + hCss) / 4;  // 两个直径各折半后再平均
+        } else if (wCss > 0 || hCss > 0) {
+            avg = Math.max(wCss, hCss) / 2;
+        } else {
+            var rx = Number(ev.radiusX || 0), ry = Number(ev.radiusY || 0);
+            avg = (rx > 0 && ry > 0) ? (rx + ry) / 2 : Math.max(rx, ry);
+        }
+        if (!(avg > 0) || !isFinite(avg)) return 0;
+        var w = this.stage.getBoundingClientRect().width;
+        return avg * (LOGICAL_W / Math.max(w, 1));
+    };
+
+    CaosSignaturePad.prototype._renderChannelSwitch = function () {
+        if (!this.channel_selector || !this.chButtons) return;
+        var activeCh = this.allowed_channel || 'mouse';
+        for (var i = 0; i < CHANNEL_LIST.length; i++) {
+            var ck = CHANNEL_LIST[i];
+            var b = this.chButtons[ck];
+            if (!b) continue;
+            var on = ck === activeCh;
+            b.className = on ? 'caos-sig-ch-btn is-active' : 'caos-sig-ch-btn';
+            b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        }
+        if (this.chHintEl) this.chHintEl.textContent = CHANNEL_INSTRUCTIONS[activeCh] || '';
     };
 
     CaosSignaturePad.prototype._onDown = function (ev) {
@@ -369,12 +466,13 @@
             return;
         }
         ev.preventDefault();
-        if (!this.lock_channel) this.lock_channel = pt;
+        if (!this.lock_channel) this.lock_channel = this.allowed_channel || pt;
+        if (this.lock_pointer_type === null) this.lock_pointer_type = pt;
         if (this._t0 === null) this._t0 = ev.timeStamp;
         this._drawing = true;
         this._active_pointer = ev.pointerId;
         try { this.inkCanvas.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
-        this._emit('channel', { input_type: pt });
+        this._emit('channel', { input_type: this.lock_channel, pointer_type: pt });
 
         var lp = this._logicalPoint(ev);
         this._tip_pos = { x: lp.x, y: lp.y };
@@ -384,6 +482,8 @@
             stroke: this._next_stroke
         };
         if (pt === 'pen') item.pressure = Math.min(1, Math.max(0, ev.pressure || 0));
+        var r0 = this._logicalRadius(ev, pt);
+        if (r0 > 0) item.r = Math.round(r0 * 10) / 10;
         var stroke = [item];
         this.strokes.push(stroke);
         this.stroke_ids.push(pt);
@@ -406,7 +506,7 @@
         var stroke = this.strokes[this.strokes.length - 1];
         if (!stroke) return;
         var pt = canonicalInputType(ev.pointerType || 'mouse') || 'mouse';
-        if (pt !== this.lock_channel) return;
+        if (this.lock_pointer_type && pt !== this.lock_pointer_type) return;
         for (var i = 0; i < list.length; i++) {
             var ce = list[i];
             var lp = this._logicalPoint(ce);
@@ -418,6 +518,8 @@
             if (prev && t <= prev.t) t = prev.t + 0.0005;
             var item = { x: lp.x, y: lp.y, t: t, stroke: this._next_stroke };
             if (pt === 'pen') item.pressure = Math.min(1, Math.max(0, ce.pressure || 0));
+            var rr = this._logicalRadius(ce, pt);
+            if (rr > 0) item.r = Math.round(rr * 10) / 10;
             stroke.push(item);
         }
         this._renderInk();
@@ -448,6 +550,7 @@
         }
         if (!this.strokes.length) {
             this._t0 = null;
+            this.lock_pointer_type = null;
             if (!this.allowed_channel) this.lock_channel = null;
         }
         this._renderAll();
@@ -462,6 +565,7 @@
         this._active_pointer = null;
         if (!this.strokes.length) {
             this._t0 = null;
+            this.lock_pointer_type = null;
             if (!this.allowed_channel) this.lock_channel = null;
         }
         this._renderAll();
@@ -477,6 +581,7 @@
         this._active_pointer = null;
         this._t0 = null;
         this.lock_channel = this.allowed_channel || null;
+        this.lock_pointer_type = null;
         this.reference_traces = null;
         this._renderAll();
         this._emit('change', { point_count: 0, stroke_count: 0, reason: 'clear' });
@@ -495,7 +600,10 @@
         var ch = channel && CHANNEL_LABELS[channel] ? channel : null;
         this.allowed_channel = ch;
         this.lock_channel = ch || null;
+        this.lock_pointer_type = null;
         this.clear();
+        this._renderChannelSwitch();
+        this._emit('channel', { input_type: ch || '', switched: true });
     };
 
     CaosSignaturePad.prototype.clear_ink = function (keepReference) {
@@ -583,6 +691,7 @@
                     item.pressure = Math.round(p.pressure * 1000) / 1000;
                     pressureVals.push(item.pressure);
                 }
+                if (typeof p.r === 'number' && p.r > 0) item.r = Math.round(p.r * 10) / 10;
                 flat.push(item);
             }
             var lastP = st[st.length - 1];
@@ -595,6 +704,7 @@
                     tail.pressure = Math.round(lastP.pressure * 1000) / 1000;
                     pressureVals.push(tail.pressure);
                 }
+                if (typeof lastP.r === 'number' && lastP.r > 0) tail.r = Math.round(lastP.r * 10) / 10;
                 flat.push(tail);
             }
             strokeNo += 1;
@@ -639,19 +749,26 @@
         var hasTouch = (typeof navigator !== 'undefined' && (navigator.maxTouchPoints || 0) > 0);
         this.channels = {
             mouse: { enabled: true, samples: [], summary: null, pending: false },
+            touchpad: { enabled: false, samples: [], summary: null, pending: false },
             touch: { enabled: hasTouch, samples: [], summary: null, pending: false },
             pen: { enabled: false, samples: [], summary: null, pending: false }
         };
         if (Array.isArray(this.options.initial_channels) && this.options.initial_channels.length) {
             var initSet = {};
             this.options.initial_channels.forEach(function (k) { initSet[k] = true; });
-            ['mouse', 'touch', 'pen'].forEach(function (k) { this.channels[k].enabled = !!initSet[k]; }, this);
+            CHANNEL_LIST.forEach(function (k) { this.channels[k].enabled = !!initSet[k]; }, this);
         }
         this.active_channel = this._firstEnabled();
         this._policy_epoch = 0;
-        this._channel_epoch = { mouse: 0, touch: 0, pen: 0 };
-        this._busy_channels = { mouse: false, touch: false, pen: false };
-        this._needs_new_stroke = { mouse: false, touch: false, pen: false };
+        this._channel_epoch = {};
+        this._busy_channels = {};
+        this._needs_new_stroke = {};
+        for (var ci = 0; ci < CHANNEL_LIST.length; ci++) {
+            var ck0 = CHANNEL_LIST[ci];
+            this._channel_epoch[ck0] = 0;
+            this._busy_channels[ck0] = false;
+            this._needs_new_stroke[ck0] = false;
+        }
         this._policy_pending = false;
         this._destroyed = false;
 
@@ -665,13 +782,13 @@
 
     CaosSignatureWizard.prototype._firstEnabled = function () {
         var self = this;
-        var keys = ['mouse', 'touch', 'pen'].filter(function (k) { return self.channels[k].enabled; });
+        var keys = CHANNEL_LIST.filter(function (k) { return self.channels[k].enabled; });
         return keys[0] || 'mouse';
     };
 
     CaosSignatureWizard.prototype._enabledKeys = function () {
         var self = this;
-        return ['mouse', 'touch', 'pen'].filter(function (k) { return self.channels[k].enabled; });
+        return CHANNEL_LIST.filter(function (k) { return self.channels[k].enabled; });
     };
 
     CaosSignatureWizard.prototype._buildDom = function () {
@@ -679,7 +796,7 @@
         var head = el('div', 'caos-wiz-head');
         var title = el('div', 'fw-semibold', '分通道签名录入');
         title.style.fontSize = '.9rem';
-        var sub = el('div', 'text-muted small', '有哪几种输入方式就分别校准哪几种（每种目标 3 次，智能策略允许达标提前完成）');
+        var sub = el('div', 'text-muted small', '鼠标与触控板独立建模、互不混样；勾选常用的方式分别校准（每种目标 3 次，智能策略达标可提前完成）');
         sub.style.fontSize = '.78rem';
         head.appendChild(title);
         head.appendChild(sub);
@@ -689,7 +806,8 @@
         chRow.setAttribute('role', 'group');
         chRow.setAttribute('aria-label', '选择要校准的输入方式');
         var labelsMeta = [
-            { k: 'mouse', label: '鼠标 / 触控板', tag: '默认可用' },
+            { k: 'mouse', label: '鼠标', tag: '外接/主控鼠标' },
+            { k: 'touchpad', label: '触控板', tag: '笔记本触控板，手动勾选' },
             { k: 'touch', label: '触摸屏', tag: (navigator.maxTouchPoints || 0) > 0 ? '检测到触屏' : '可手动勾选' },
             { k: 'pen', label: '触控笔 / 手写笔', tag: '可勾选或用笔触发' }
         ];
@@ -771,7 +889,7 @@
         this.bannerEl = el('div', 'caos-wiz-banner is-info');
         this.bannerEl.setAttribute('role', 'status');
         this.bannerEl.setAttribute('aria-live', 'polite');
-        this.bannerEl.textContent = '先用鼠标签下第 1 次；系统会告诉你能否提前完成，还是建议再签几次。';
+        this.bannerEl.textContent = '先用鼠标签下第 1 次；如需用触控板登录请勾选「触控板」分开采集。系统会告诉你能否提前完成。';
         root.appendChild(this.bannerEl);
 
         this.samplesEl = el('div', 'caos-wiz-samples');
@@ -937,7 +1055,7 @@
         this._renderSamples();
         var sum = this.channels[ck].summary;
         if (sum) {
-            this._setBanner(sum.message, sum.can_finish ? 'ok' : 'info');
+            this._setBanner(sum.message, summaryTone(sum));
         } else {
             this._setBanner('已切换到「' + CHANNEL_LABELS[ck] + '」，请在该通道签名后点击「采集本次并校准」。', 'info');
         }
@@ -1034,7 +1152,7 @@
                 self._renderTabs();
                 self._renderSamples();
                 self._renderOverall();
-                var tone = data.channel_summary && data.channel_summary.can_finish ? 'ok' : 'info';
+                var tone = summaryTone(data.channel_summary);
                 var extra = (data.channel_summary && data.channel_summary.tips && data.channel_summary.tips.length)
                     ? (' 小提示：' + data.channel_summary.tips.join('；')) : '';
                 self._setBanner(data.channel_summary.message + extra, tone);
@@ -1109,7 +1227,7 @@
             self._renderTabs();
             self._renderSamples();
             self._renderOverall();
-            self._setBanner('已删除并重新评估：' + (sum ? sum.message : ''), sum && sum.can_finish ? 'ok' : 'info');
+            self._setBanner('已删除并重新评估：' + (sum ? sum.message : ''), summaryTone(sum));
         }).catch(function (err) {
             if (self._destroyed || self._channel_epoch[ck] !== epoch || self._policy_epoch !== polEpoch) return;
             ch.pending = false;
@@ -1132,7 +1250,9 @@
             return;
         }
         ch.samples.forEach(function (s, idx) {
-            var card = el('div', 'caos-wiz-sample');
+            var isOutlier = !!(ch.summary && typeof ch.summary.outlier_index === 'number'
+                && ch.summary.outlier_index === idx);
+            var card = el('div', isOutlier ? 'caos-wiz-sample is-outlier' : 'caos-wiz-sample');
             var top = el('div', 'row-top');
             top.appendChild(el('strong', null, '第 ' + (idx + 1) + ' 次'));
             var delBtn = button('btn btn-sm btn-link text-danger p-0', '删除');
@@ -1150,6 +1270,10 @@
             if (ch.summary && ch.summary.min_pairwise != null && ch.samples.length > 1) {
                 card.appendChild(el('div', 'text-muted', '最低两两 ' + Number(ch.summary.min_pairwise).toFixed(2)));
             }
+            if (isOutlier) {
+                var tag = el('div', 'caos-wiz-outlier-tip', '与其他样本偏差较大，建议删除');
+                card.appendChild(tag);
+            }
             self.samplesEl.appendChild(card);
         });
     };
@@ -1157,7 +1281,8 @@
     CaosSignatureWizard.prototype.canSubmit = function () {
         if (this._policy_pending) return { ok: false, message: '正在按新策略重新评估已采集样本，请稍候' };
         var keys = this._enabledKeys();
-        if (!keys.length) return { ok: false, message: '请至少勾选一种输入方式（鼠标、触摸屏或数位笔）' };
+        if (!keys.length) return { ok: false, message: '请至少勾选一种输入方式（鼠标、触控板、触摸屏或触控笔）' };
+        var warnChannels = [];
         for (var i = 0; i < keys.length; i++) {
             var ck = keys[i];
             var ch = this.channels[ck];
@@ -1168,16 +1293,28 @@
                 var detail = ch.summary && ch.summary.message ? ch.summary.message : ('已采 ' + ch.samples.length + ' 次');
                 return { ok: false, message: '「' + CHANNEL_LABELS[ck] + '」尚未满足校准条件：' + detail };
             }
+            if (ch.summary.warning || ch.summary.level === 'warning') warnChannels.push(CHANNEL_SHORT[ck]);
         }
-        return { ok: true, message: '所有已勾选通道均满足校准要求' };
+        if (warnChannels.length) {
+            return {
+                ok: true, warn: true,
+                message: '「' + warnChannels.join('、') + '」为一致性警告档（可提交但登录容错小，建议先修正）'
+            };
+        }
+        return { ok: true, warn: false, message: '所有已勾选通道均满足校准要求' };
     };
 
     CaosSignatureWizard.prototype._renderOverall = function () {
         if (!this.overallEl) return;
         var check = this.canSubmit();
-        this.overallEl.textContent = check.ok
-            ? ('✓ ' + check.message + '，可以提交保存')
-            : check.message;
+        if (check.ok) {
+            this.overallEl.textContent = (check.warn ? '⚠ ' : '✓ ') +
+                check.message + (check.warn ? '' : '，可以提交保存');
+            this.overallEl.className = check.warn ? 'text-warning fw-semibold' : 'text-muted';
+        } else {
+            this.overallEl.textContent = check.message;
+            this.overallEl.className = 'text-muted';
+        }
         this._renderCollectButton();
     };
 
@@ -1201,9 +1338,10 @@
     CaosSignatureWizard.prototype.destroy = function () {
         this._destroyed = true;
         this._policy_epoch += 1;
-        this._channel_epoch.mouse += 1;
-        this._channel_epoch.touch += 1;
-        this._channel_epoch.pen += 1;
+        for (var di = 0; di < CHANNEL_LIST.length; di++) {
+            var k = CHANNEL_LIST[di];
+            if (typeof this._channel_epoch[k] === 'number') this._channel_epoch[k] += 1;
+        }
         if (this._docPointerHandler) {
             document.removeEventListener('pointerdown', this._docPointerHandler, true);
             this._docPointerHandler = null;
@@ -1214,5 +1352,4 @@
 
     window.CaosSignaturePad = CaosSignaturePad;
     window.CaosSignatureWizard = CaosSignatureWizard;
-    window.CaosSignatureChannels = CHANNEL_SHORT;
-})();
+    window.CaosSignatureChannels = CHANNEL_SHORT;})();

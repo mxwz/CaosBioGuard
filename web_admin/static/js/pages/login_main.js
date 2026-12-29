@@ -270,11 +270,20 @@
         var loginSigPad = null;
         if (sigHost && window.CaosSignaturePad) {
             loginSigPad = new window.CaosSignaturePad(sigHost, {
-                allowed_channel: null,
+                allowed_channel: 'mouse',
+                channel_selector: true,
                 toolbar: false,
                 on_event: function (type, detail) {
                     if (type === 'reject') {
                         setStatus(signatureStatus, detail.message, 'error');
+                    } else if (type === 'channel' && detail.switched) {
+                        var hints = {
+                            mouse: '已选择「鼠标」：请用鼠标在米字框内签名（若用触控板请先切到「触控板」）',
+                            touchpad: '已选择「触控板」：请用笔记本触控板签名，不要混用外接鼠标',
+                            touch: '已选择「触摸屏」：请用手指在屏幕上直接签名',
+                            pen: '已选择「触控笔」：请用手写笔/触控笔在屏幕上签名'
+                        };
+                        setStatus(signatureStatus, hints[detail.input_type] || '先手写签名，再提交', '');
                     } else if (type === 'change' && signatureStatus) {
                         if (detail.point_count === 0) setStatus(signatureStatus, '先手写签名，再提交');
                         else setStatus(signatureStatus, '已书写 ' + detail.stroke_count + ' 笔，可提交签名');

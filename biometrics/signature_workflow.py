@@ -1,7 +1,8 @@
 """签名校准与输入方式工作流：供 Web 登录、人员特征录入、多模态 API 共用。
 
 策略原则（按用户确认的规则）：
-- 鼠标/触控板（``mouse``）、触摸屏（``touch``）、数位板/触控笔（``pen``）按硬件通道分开建模；
+- 鼠标（``mouse``）、触控板（``touchpad``）、触摸屏（``touch``）、触控笔/数位笔（``pen``）按独立通道分开建模
+  （触控板在浏览器 Pointer Events 中上报 ``pointerType=mouse``，由用户手动选定「触控板」通道后按 touchpad 归档，不与鼠标混样）；
   浏览器 ``pointerType`` 与笔内点类型双重核对，防止鼠标轨迹混进触摸屏基准。
 - 每种方式目标 3 次，默认 ``smart`` 智能校准而非盲目强制三次：
   * 1 次高质量样本允许先完成，但明确告知“尚未测量跨次书写波动”；
@@ -29,15 +30,17 @@ from .types import BioSample, BioTemplate
 
 
 CHANNEL_LABELS = {
-    'mouse': '鼠标 / 触控板',
+    'mouse': '鼠标',
+    'touchpad': '触控板',
     'touch': '触摸屏（手指/触控）',
     'pen': '触控笔 / 手写笔',
 }
 
 CHANNEL_INSTRUCTIONS = {
-    'mouse': '请使用鼠标或笔记本触控板在框内按平时习惯签名；触控笔与手指在本通道会被忽略。',
+    'mouse': '请使用鼠标在米字框内按平时习惯签名；笔记本触控板请切到「触控板」单独建模，不要混在一起。',
+    'touchpad': '请使用笔记本触控板在米字框内签名（触控板在浏览器中上报为鼠标指针，本通道会自动归档为触控板基准；请别用外接鼠标代替）。',
     'touch': '请用手指直接触摸屏幕签名；鼠标与电容笔事件在本通道会被忽略。',
-    'pen': '请使用屏幕触控笔或手写压感笔书写（数位板压感笔同样兼容，非必需）；浏览器不预枚举硬件，检测到笔事件也可自动添加通道。',
+    'pen': '请使用屏幕触控笔或手写压感笔书写（数位板压感笔同样兼容，非必需）；检测到笔事件也可自动添加通道。',
 }
 
 
@@ -196,31 +199,73 @@ def _channel_summary(base_engine: SignatureEngine, channel: str, samples: Sequen
     mean_pair = round(float(np.mean(pairs)), 4) if pairs else None
 
     stable_line = float(settings['stable_score'])
-    strict_floor = max(0.45, round(stable_line - 0.20, 4))
+    base_th = float(settings['threshold'])
     label = CHANNEL_LABELS.get(channel, channel)
+
+    # 统一绿灯线（2 次与 3 次共用同一安全底线，杜绝 3 次反而放宽到 strict_floor 0.48 的旧漏洞）：
+    # 组内平均 >= stable_score(0.68)，且最低两两相似度不低于登录基础阈值下方 0.02（默认 0.58）。
+    green_min_floor = max(0.58, round(base_th - 0.02, 4))
+    # 琥珀警告线（允许提交但明确黄灯警告）：平均不低于登录基础阈值，最低不低于 base_th - 0.06（默认 0.54）。
+    amber_mean_floor = max(0.60, round(base_th, 4))
+    amber_min_floor = max(0.50, round(base_th - 0.06, 4))
+    green_ok = bool(mean_pair is not None and mean_pair >= stable_line
+                    and min_pair is not None and min_pair >= green_min_floor)
+    amber_ok = bool(mean_pair is not None and mean_pair >= amber_mean_floor
+                    and min_pair is not None and min_pair >= amber_min_floor)
+
+    # 离群样本识别（count>=3 才有统计意义，count=2 双向对称不冤枉某一次）：
+    # 对第 i 次，若「其余样本两两平均相似度」比「第 i 次与其余样本平均相似度」高出 >=0.12，且第 i 次留一均值低于稳定线，判为离群。
+    outlier_index: Optional[int] = None
+    if count >= 3 and min_pair is not None:
+        sim = np.eye(count, dtype=np.float64)
+        k = 0
+        for i in range(count):
+            for j in range(i + 1, count):
+                sim[i, j] = sim[j, i] = pairs[k]
+                k += 1
+        best_gap = 0.0
+        for i in range(count):
+            others = [j for j in range(count) if j != i]
+            loo_mean = float(np.mean([sim[i, j] for j in others]))
+            other_pairs = [sim[a, b] for idx_a, a in enumerate(others) for b in others[idx_a + 1:]]
+            other_mean = float(np.mean(other_pairs)) if other_pairs else loo_mean
+            gap = other_mean - loo_mean
+            if gap >= 0.12 and loo_mean < stable_line and gap > best_gap:
+                best_gap = gap
+                outlier_index = i
+
+    outlier_tip = ''
+    if outlier_index is not None:
+        outlier_tip = f'第 {outlier_index + 1} 次与其他样本偏差较大（建议点该次样本右上角删除后补签）'
+
+    min_req = int(settings['min_samples'])
+    level = 'need_samples'
+    warning_flag = False
 
     if policy == 'strict':
         min_req = max(3, int(settings['min_samples']))
-        enough = count >= min_req
-        consistent = (min_pair is None) or (min_pair >= strict_floor)
-        can_finish = bool(enough and consistent)
-        recommended_more = bool(not can_finish)
-        if not enough:
+        if count < min_req:
+            can_finish = False
+            recommended_more = True
             level = 'strict_pending'
             message = f'严格三次校准：{label}已签 {count}/3 次，还需再签 {min_req - count} 次'
-        elif not consistent:
+        elif not green_ok:
+            can_finish = False
+            recommended_more = True
             level = 'inconsistent'
-            message = (f'{label}已满 3 次，但最低两两相似度 {min_pair:.2f} 低于 {strict_floor:.2f}，'
-                       '请删除偏差最大的一次后补签')
+            message = (f'{label}已满 3 次但未达严格一致性（要求平均 ≥{stable_line:.2f} 且最低 ≥{green_min_floor:.2f}；'
+                       f'当前平均 {mean_pair:.2f}、最低 {min_pair:.2f}）。'
+                       + (outlier_tip or '请删除偏差最大的一次后补签'))
         else:
+            can_finish = True
+            recommended_more = False
             level = 'calibrated'
-            message = f'{label}严格三次校准完成（最低两两相似度 {min_pair:.2f}）'
+            message = f'{label}严格三次校准完成（平均 {mean_pair:.2f}、最低 {min_pair:.2f}）'
     else:
-        min_req = int(settings['min_samples'])
         single_q = quality_vals[0] if quality_vals else 0.0
         single_ok = single_q >= float(settings['single_quality'])
-        can_finish = count >= min_req and (count > 1 or single_ok)
-        if not can_finish:
+        if count < min_req or (count == 1 and not single_ok):
+            can_finish = False
             recommended_more = True
             level = 'need_samples'
             if count == 1 and not single_ok:
@@ -229,30 +274,51 @@ def _channel_summary(base_engine: SignatureEngine, channel: str, samples: Sequen
             else:
                 message = f'{label}已签 {count} 次，尚未达到最小样本要求（{min_req} 次）'
         elif count == 1:
+            can_finish = True
             recommended_more = True
             level = 'provisional_single'
             message = (f'{label}可通过单样本质量线先按 1 次完成（尚未测量跨次书写波动），'
                        '建议再签 1～2 次提高校准精度')
-        elif count == 2 and min_pair is not None and min_pair >= stable_line:
-            recommended_more = False
-            level = 'stable_pair'
-            message = (f'{label}两次书写一致性达标（{min_pair:.2f} ≥ {stable_line:.2f}），'
-                       '可免第 3 次完成本方式；也可再签 1 次进一步校准')
-        elif count == 2:
-            recommended_more = True
-            level = 'needs_third_advised'
-            message = (f'{label}允许按当前 2 次完成，但两次一致性 {min_pair:.2f} 低于稳定线 {stable_line:.2f}，'
-                       '建议再签第 3 次或删除偏差样本重写')
-        else:
-            recommended_more = False
-            if min_pair is not None and min_pair < strict_floor:
-                level = 'calibrated_with_outlier'
-                message = (f'{label}已满 3 次，但最低两两相似度 {min_pair:.2f} 偏低，'
-                           '建议删除偏差最大的一次后补签；也可确认按当前样本提交')
+        elif green_ok:
+            can_finish = True
+            if count == 2 and min_pair >= stable_line:
+                recommended_more = False
+                level = 'stable_pair'
+                message = (f'{label}两次书写一致性达标（平均 {mean_pair:.2f}、最低 {min_pair:.2f} ≥ {stable_line:.2f}），'
+                           '可免第 3 次完成本方式；也可再签 1 次进一步校准')
+            elif count == 2:
+                recommended_more = True
+                level = 'warning'
+                warning_flag = True
+                message = (f'{label}平均一致性 {mean_pair:.2f} 达标，但最低一次对 {min_pair:.2f} 低于稳定线 {stable_line:.2f}，'
+                           '建议再签第 3 次校准或检查两次是否用了同一种输入设备')
+                if outlier_tip:
+                    message += '；' + outlier_tip
             else:
+                recommended_more = False
                 level = 'calibrated'
-                msg_pair = f'，组内平均相似度 {mean_pair:.2f}' if mean_pair is not None else ''
-                message = f'{label}3 次基准校准完成{msg_pair}，可提交'
+                message = f'{label} {count} 次基准校准完成（平均相似度 {mean_pair:.2f}、最低 {min_pair:.2f}），可提交'
+        elif amber_ok:
+            can_finish = True
+            recommended_more = True
+            level = 'warning'
+            warning_flag = True
+            near = (f'最低两两相似度 {min_pair:.2f} 已低于基础登录阈值 {base_th:.2f}，登录很可能失败'
+                    if min_pair is not None and min_pair < base_th
+                    else f'贴近基础登录阈值 {base_th:.2f}，容错余量很小')
+            message = f'{label}一致性偏低（平均 {mean_pair:.2f}、最低 {min_pair:.2f}）：{near}。'
+            if outlier_tip:
+                message += outlier_tip + '（可能混入了不同输入设备，例如鼠标与触控板混录）'
+            else:
+                message += '请确认各次使用同一种输入设备；建议删除偏差样本重写或再补签 1 次提高一致性'
+        else:
+            can_finish = False
+            recommended_more = True
+            level = 'inconsistent'
+            message = (f'{label}组内一致性不足（平均 {mean_pair:.2f}、最低 {min_pair:.2f}），'
+                       '按此提交会导致登录频繁拒绝。'
+                       + (outlier_tip + '，请删除该次后重新签' if outlier_tip
+                          else '请确认两次/各次均使用同一种输入设备（鼠标与触控板请分通道），删除偏差样本后重新签'))
 
     return {
         'channel': channel,
@@ -263,10 +329,14 @@ def _channel_summary(base_engine: SignatureEngine, channel: str, samples: Sequen
         'policy': policy,
         'can_finish': bool(can_finish),
         'recommended_more': bool(recommended_more),
+        'warning': bool(warning_flag),
         'level': level,
         'quality_mean': round(float(np.mean(quality_vals)), 4) if quality_vals else 0.0,
         'min_pairwise': min_pair,
         'mean_pairwise': mean_pair,
+        'outlier_index': outlier_index,
+        'outlier_no': (outlier_index + 1) if outlier_index is not None else None,
+        'base_threshold': round(base_th, 4),
         'message': message,
     }
 
@@ -279,7 +349,7 @@ def evaluate_signature_candidate(engine: Any, channel: str, existing: Sequence[B
     channel_clean = canonical_input_type(channel)
     if channel_clean not in INPUT_CHANNELS:
         return {
-            'ok': False, 'candidate_ok': False, 'issues': ['不支持的输入方式通道（仅支持 mouse/touch/pen）'],
+            'ok': False, 'candidate_ok': False, 'issues': [f'不支持的输入方式通道（支持 {"/".join(INPUT_CHANNELS)}）'],
             'candidate': {}, 'channel_summary': {},
         }
     base_engine = base_signature_engine(engine)
@@ -324,15 +394,26 @@ def evaluate_signature_candidate(engine: Any, channel: str, existing: Sequence[B
     summary = _channel_summary(base_engine, channel_clean, combined, policy_norm, settings)
     tips: List[str] = []
     if existing_list:
+        # 参照基准用组内 medoid（与其他样本平均最像的代表样本），不再拿最不像的那次离群样本对比用户。
         cand_t = base_engine.extract(candidate)
-        pair_infos = []
-        for ex_s in existing_list:
-            ex_t = base_engine.extract(ex_s)
-            pair_infos.append((base_engine.compare(cand_t, ex_t), ex_t))
-        pair_infos.sort(key=lambda x: x[0])
-        worst_score, worst_t = pair_infos[0]
-        if worst_score < float(settings['stable_score']):
-            tips = base_engine.compare_detail(cand_t, worst_t)['feedback']
+        existing_ts = [base_engine.extract(ex_s) for ex_s in existing_list]
+        ex_pair_sims: List[List[float]] = []
+        for i in range(len(existing_ts)):
+            row: List[float] = []
+            for j in range(len(existing_ts)):
+                row.append(1.0 if i == j else float(base_engine.compare(existing_ts[i], existing_ts[j])))
+            ex_pair_sims.append(row)
+        if len(existing_ts) > 1:
+            medoid_idx = max(range(len(existing_ts)),
+                             key=lambda i: sum(ex_pair_sims[i][j] for j in range(len(existing_ts)) if j != i))
+        else:
+            medoid_idx = 0
+        med_detail = base_engine.compare_detail(cand_t, existing_ts[medoid_idx])
+        med_score = float(med_detail.get('score') or 0.0)
+        summary['medoid_index'] = medoid_idx
+        summary['candidate_to_medoid'] = round(med_score, 4)
+        if med_score < float(settings['stable_score']) or summary.get('warning') or not summary.get('can_finish'):
+            tips = med_detail.get('feedback') or []
             tips = [t for t in tips if '保持一致' not in t][:2]
 
     summary['tips'] = tips
@@ -354,7 +435,7 @@ def validate_and_build_signature_bundle(bundle: Any,
         raise ValueError('签名分通道数据必须是对象')
     raw_channels = bundle.get('channels')
     if not isinstance(raw_channels, dict) or not raw_channels:
-        raise ValueError('请至少选择一种输入方式（鼠标、触摸屏或数位笔）并采集样本')
+        raise ValueError('请至少选择一种输入方式（鼠标、触控板、触摸屏或触控笔）并采集样本')
 
     settings = signature_calibration_settings(config_manager)
     policy = _policy_name(bundle.get('policy'), settings)

@@ -184,7 +184,7 @@ class TestMouseSignatureDuration:
         very_slow = _slow_sample(style=2, pause_s=110.0, input_type='mouse')
         qr = eng.quality(very_slow)
         assert qr.passed is False
-        assert any('鼠标/触控板书写用时过长' in m for m in qr.issues), qr.issues
+        assert any('鼠标书写用时过长' in m for m in qr.issues), qr.issues
         assert not any('请一次连贯完成' in m for m in qr.issues)
 
         # 同样约 75~120s 时长：鼠标满分平台内（30s 之后轻微衰减但仍可及格），

@@ -493,13 +493,13 @@
     /* ---------- 签名录入 ---------- */
     function ensureSigPad() {
         if (state.sigPad || !window.CaosSignaturePad) return;
-        state.sigPad = new window.CaosSignaturePad($('mfaSigPadBox'), {});
+        state.sigPad = new window.CaosSignaturePad($('mfaSigPadBox'), { allowed_channel: 'mouse', channel_selector: true });
         if (state.sigPad && state.sigPad._resize) state.sigPad._resize();
     }
 
     function ensureVerifySigPad() {
         if (state.verifySigPad || !window.CaosSignaturePad) return;
-        state.verifySigPad = new window.CaosSignaturePad($('mfaVerifySigBox'), {});
+        state.verifySigPad = new window.CaosSignaturePad($('mfaVerifySigBox'), { allowed_channel: 'mouse', channel_selector: true });
         if (state.verifySigPad && state.verifySigPad._resize) state.verifySigPad._resize();
     }
 

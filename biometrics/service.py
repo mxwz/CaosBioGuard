@@ -200,6 +200,20 @@ class BiometricService:
                         result.details['style_feedback'] = list(comparison.get('feedback') or [])
                         result.details['matched_channel'] = comparison.get('matched_channel', '')
                         result.details['cross_channel'] = bool(comparison.get('cross_channel', False))
+                        # 个人化自适应阈值：仅对签名且基准自一致可靠时微调，跨通道绝不放宽，
+                        # 并始终保留 1:N 第二名 margin 防误放行门控。
+                        if hasattr(base_engine, 'personal_threshold'):
+                            base_th = float(result.threshold)
+                            p_th = float(base_engine.personal_threshold(
+                                matched_tmpl, base_threshold=base_th,
+                                allow_relax=not comparison.get('cross_channel')))
+                            margin_thr = 0.05 if candidates is None else 0.04
+                            margin_ok = bool(result.margin >= margin_thr)
+                            result.details['base_threshold'] = round(base_th, 4)
+                            result.details['personal_threshold'] = round(p_th, 4)
+                            result.details['personal_threshold_applied'] = bool(abs(p_th - base_th) > 1e-6)
+                            result.threshold = p_th
+                            result.passed = bool(float(result.score) >= p_th and margin_ok)
             except Exception as exc:
                 result.details['style_feedback_error'] = str(exc)
         return result

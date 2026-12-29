@@ -232,7 +232,7 @@ class MultimodalPage(QWidget):
         if self._current != 'signature':
             return
         self._sample = None
-        channels = {'mouse': '鼠标/触控板', 'touch': '触摸屏', 'pen': '触控笔'}
+        channels = {'mouse': '鼠标', 'touchpad': '触控板', 'touch': '触摸屏', 'pen': '触控笔'}
         self.sample_meta.setText(
             f'书写中 · {self.sign_pad.point_count} 点 · '
             f'通道 {channels.get(self.sign_pad.input_type, self.sign_pad.input_type)}'
