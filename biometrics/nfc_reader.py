@@ -18,7 +18,9 @@ from __future__ import annotations
 import glob
 import os
 import platform
+import re
 import select
+import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -173,6 +175,160 @@ def nfc_config(config_manager: Any = None) -> Dict[str, Any]:
         'backend': backend, 'uart_port': port, 'baudrate': baud,
         'reader_name': str(low.get('reader_name') or '').strip(),
     }
+
+
+# ---------------------------------------------------------------------------
+# PN532 串口冲突与外部进程占用防抢占预检（与 presence.py 对齐）
+# ---------------------------------------------------------------------------
+
+def _norm_serial_key(port: str) -> str:
+    raw = str(port or '').strip()
+    if not raw:
+        return ''
+    try:
+        norm = os.path.normpath(os.path.realpath(raw))
+    except Exception:
+        norm = os.path.normpath(raw)
+    return norm.upper() if os.name == 'nt' else norm
+
+
+def _ini_section_dict(config_manager: Any, section: str, keys: Sequence[str] = ()) -> Dict[str, Any]:
+    if config_manager is None:
+        return {}
+    try:
+        if hasattr(config_manager, 'get_section'):
+            return {str(k).lower(): v for k, v in dict(config_manager.get_section(section) or {}).items()}
+    except Exception:
+        return {}
+    out: Dict[str, Any] = {}
+    for k in keys:
+        try:
+            if hasattr(config_manager, 'get'):
+                v = config_manager.get(section, k, '')
+                if v not in (None, ''):
+                    out[k.lower()] = v
+        except Exception:
+            continue
+    return out
+
+
+def nfc_other_serial_ports(config_manager: Any = None) -> List[Tuple[str, str, str]]:
+    """收集 ini 中**其他子系统**配置的串口，返回 ``(来源标签, realpath归一, 原始normpath归一)`` 列表。"""
+    out: List[Tuple[str, str, str]] = []
+    specs = (
+        ('Presence', ('port', 'serial_port')),
+        ('Fingerprint', ('port', 'serial_port')),
+        ('X2000', ('port', 'serial_port')),
+        ('Hardware', ('presence_port', 'fingerprint_port', 'fingerprint_uart_port',
+                      'x2000_port', 'door_uart_port', 'gps_port', 'rs485_port')),
+    )
+    for section, keys in specs:
+        sec = _ini_section_dict(config_manager, section, keys)
+        for k in keys:
+            val = str(sec.get(k) or '').strip()
+            if val:
+                out.append((f'[{section}] {k}', _norm_serial_key(val), os.path.normpath(val)))
+    # 兜底扫描 Hardware / Serial / Peripherals 下所有指向 /dev/tty* 的键，但跳过任何 NFC 自身的键
+    for section in ('Hardware', 'Serial', 'Peripherals'):
+        sec = _ini_section_dict(config_manager, section)
+        for k, v in sec.items():
+            kl = str(k).lower()
+            sval = str(v or '').strip()
+            if not sval or 'nfc' in kl:
+                continue
+            if (sval.startswith('/dev/') and ('tty' in sval or 'serial' in sval)) or re.fullmatch(r'(?i)COM\d{1,3}', sval):
+                out.append((f'[{section}] {k}', _norm_serial_key(sval), os.path.normpath(sval)))
+    return out
+
+
+def other_process_serial_pids(port: str, proc_root: str = '/proc') -> List[int]:
+    """Linux：列出当前**打开了目标串口 fd 的其他进程** PID（忽略本进程自身与不可读 proc 项）。"""
+    pids: List[int] = []
+    if not (sys.platform.startswith('linux') or proc_root != '/proc'):
+        return pids
+    if not os.path.isdir(proc_root):
+        return pids
+    target_real = os.path.realpath(port)
+    self_pid = os.getpid()
+    try:
+        entries = os.listdir(proc_root)
+    except Exception:
+        return pids
+    for name in entries:
+        if not str(name).isdigit():
+            continue
+        pid = int(name)
+        if pid == self_pid:
+            continue
+        fd_dir = os.path.join(proc_root, str(pid), 'fd')
+        try:
+            fds = os.listdir(fd_dir)
+        except Exception:
+            continue  # root 或其他用户进程 fd 目录权限不可读时跳过，不误判 fail-closed
+        for fd in fds:
+            try:
+                link = os.readlink(os.path.join(fd_dir, fd))
+            except Exception:
+                continue
+            try:
+                if os.path.realpath(link) == target_real and pid not in pids:
+                    pids.append(pid)
+                    break
+            except Exception:
+                continue
+    return sorted(pids)
+
+
+def validate_nfc_serial_port(
+    port: str,
+    config_manager: Any = None,
+    *,
+    check_open_fds: bool = True,
+    proc_root: str = '/proc',
+) -> Dict[str, Any]:
+    """PN532 串口打开前的统一安全预检（不打开串口设备本身）。
+
+    依次检查：1) 路径合法性（禁止空格/控制字符/`..` 路径段）；
+    2) 与 ini 中雷达/指纹等其他外设串口配置冲突；
+    3) Linux `/proc/<pid>/fd` 外部进程占用（拦截抢占智行领航、第三方服务或其他终端打开的串口）。
+    """
+    raw_in = str(port or '')
+    raw = raw_in.strip()
+    base = {'ok': True, 'error_code': '', 'error': '', 'other_pids': [], 'conflict_with': ''}
+    if not raw:
+        return dict(base, ok=False, error_code='no_port',
+                    error='未配置 PN532 串口（请在 [NFC] 段设置 uart_port，如 /dev/ttyUSB0 或 /dev/serial/by-id/...）')
+    # 在 strip 之前检查控制字符与首尾空白，拒绝带换行/制表符的路径被静默清洗成合法串口名
+    if (len(raw_in) > 128 or raw_in != raw
+            or any(ch in raw_in for ch in ('\x00', '\n', '\r', ' ', '\t'))):
+        return dict(base, ok=False, error_code='invalid_port_path',
+                    error=f'串口路径格式非法（含空格、换行等控制字符、首尾空白或超长）：{raw_in[:40]!r}')
+    is_posix_abs = raw.startswith('/') and ('\\' not in raw)
+    is_win_com = bool(re.fullmatch(r'(?i)COM\d{1,3}', raw)) or (raw.startswith('\\\\.\\COM') and '\\' in raw and '..' not in raw)
+    if '..' in raw or not (is_posix_abs or is_win_com):
+        return dict(base, ok=False, error_code='invalid_port_path',
+                    error=f'串口路径应形如 /dev/ttyUSB0、/dev/serial/by-id/... 或 COM3（禁止 .. 路径段）：{raw[:60]}')
+
+    norm_self = _norm_serial_key(raw)
+    raw_norm = os.path.normpath(raw)
+    for label, other_real, other_raw_norm in nfc_other_serial_ports(config_manager):
+        if (other_real and other_real == norm_self) or (other_raw_norm and other_raw_norm == raw_norm):
+            return dict(
+                base, ok=False, error_code='port_config_conflict', conflict_with=label,
+                error=(f'NFC 串口 {raw} 与配置项 {label} 配置的串口冲突（同一物理串口不能同时分配给 NFC 和其他外设），'
+                       '已拒绝打开；请为 PN532 换用独立的 USB 转 TTL 串口或修改 [NFC] uart_port'),
+            )
+
+    if check_open_fds:
+        pids = other_process_serial_pids(raw, proc_root=proc_root)
+        if pids:
+            shown = ', '.join(str(p) for p in pids[:3]) + ('…' if len(pids) > 3 else '')
+            return dict(
+                base, ok=False, error_code='port_occupied', other_pids=pids[:8],
+                error=(f'串口 {port} 正被其他进程占用（PID {shown}），已拒绝抢占打开以免双方抢帧或干扰通信；'
+                       '请检查是否误配了其他外设/服务占用的串口，或退出占用该口的程序后再试'),
+            )
+    return base
 
 
 def _probe_pcsc_names(reader_name: str = '') -> Dict[str, Any]:
@@ -424,11 +580,16 @@ def _drain_until_ack(io: Any, timeout: float = 0.35) -> bool:
     return False
 
 
-def _read_pn532_uart_once(port: str, baudrate: int, timeout_sec: float) -> Dict[str, Any]:
+def _read_pn532_uart_once(port: str, baudrate: int, timeout_sec: float,
+                          *, config_manager: Any = None) -> Dict[str, Any]:
     if not port:
         return {'ok': False, 'error_code': 'no_port',
                 'error': '未配置 PN532 串口（请在 [NFC] 段设置 uart_port，如 /dev/ttyAMA0）',
                 'backend': 'pn532_uart'}
+    chk = validate_nfc_serial_port(port, config_manager, check_open_fds=True)
+    if not chk.get('ok'):
+        return {'ok': False, 'error_code': chk.get('error_code') or 'port_invalid',
+                'error': str(chk.get('error') or '串口预检未通过'), 'backend': 'pn532_uart', 'reader': port}
     io = None
     try:
         io = _open_serial(port, baudrate)
@@ -513,7 +674,7 @@ def read_card_once(timeout_sec: float = 8.0, config_manager: Any = None,
         baud = cfg['baudrate']
         try:
             if mode == 'pn532_uart':
-                return _read_pn532_uart_once(use_port, baud, timeout)
+                return _read_pn532_uart_once(use_port, baud, timeout, config_manager=config_manager)
             if mode == 'pcsc':
                 return _read_pcsc_once(timeout, cfg['reader_name'])
             # auto：优先 PC/SC（无库/无读卡器时才回退到显式配置的串口，绝不占用无关串口）
@@ -521,7 +682,7 @@ def read_card_once(timeout_sec: float = 8.0, config_manager: Any = None,
             if pc.get('ok'):
                 return pc
             if pc.get('error_code') in ('no_pyscard', 'no_reader') and use_port:
-                return _read_pn532_uart_once(use_port, baud, timeout)
+                return _read_pn532_uart_once(use_port, baud, timeout, config_manager=config_manager)
             return pc
         except Exception as exc:
             return {'ok': False, 'error_code': 'exception', 'error': f'读卡异常：{exc}', 'backend': mode}
@@ -533,4 +694,5 @@ __all__ = [
     'PCSC_UID_APDU', 'pn532_build_frame', 'pn532_parse_inlist_response',
     'card_kind_from_sak', 'card_kind_from_atr', 'mask_uid',
     'nfc_config', 'probe_nfc', 'probe_nfc_cached', 'read_card_once',
+    'validate_nfc_serial_port', 'nfc_other_serial_ports', 'other_process_serial_pids',
 ]

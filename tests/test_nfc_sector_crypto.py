@@ -47,14 +47,102 @@ ACK = b'\x00\x00\xff\x00\xff\x00'
 # 仿真 MIFARE Classic S50 卡与 PC/SC / PN532 传输层（模拟真实硬件规则）
 # ===========================================================================
 
+# NXP MF1S50yyX 官方访问条件表（code = (C1<<2) | (C2<<1) | C3）
+# 数据块读/写允许使用的密钥类型集合（空集 = never；普通块写 0xA0/FF D6 权限取 write 列）
+_M1_DATA_READ = {
+    0: frozenset({'A', 'B'}),  # 000 key A|B
+    2: frozenset({'A', 'B'}),  # 010 key A|B
+    4: frozenset({'A', 'B'}),  # 100 key A|B
+    6: frozenset({'A', 'B'}),  # 110 key A|B
+    1: frozenset({'A', 'B'}),  # 001 key A|B
+    3: frozenset({'B'}),       # 011 key B
+    5: frozenset({'B'}),       # 101 key B
+    7: frozenset(),            # 111 never
+}
+_M1_DATA_WRITE = {
+    0: frozenset({'A', 'B'}),  # 000 key A|B
+    2: frozenset(),            # 010 never
+    4: frozenset({'B'}),       # 100 key B
+    6: frozenset({'B'}),       # 110 key B（值块，普通写仅 KeyB；增减/转存命令另表）
+    1: frozenset(),            # 001 never（值块普通块写拒绝，增减/转存走专用命令）
+    3: frozenset({'B'}),       # 011 key B
+    5: frozenset(),            # 101 never
+    7: frozenset(),            # 111 never
+}
+# 尾块子字段权限：(KeyA写, 访问位读, 访问位写, KeyB读, KeyB写)
+_M1_TRAILER_RULES = {
+    0: (frozenset({'A'}), frozenset({'A'}), frozenset(), frozenset({'A'}), frozenset({'A'})),       # 000
+    2: (frozenset(), frozenset({'A'}), frozenset(), frozenset({'A'}), frozenset()),                  # 010
+    4: (frozenset(), frozenset({'A', 'B'}), frozenset(), frozenset(), frozenset({'B'})),             # 100（KeyA 不可写）
+    6: (frozenset(), frozenset({'A', 'B'}), frozenset(), frozenset(), frozenset()),                  # 110
+    1: (frozenset({'A'}), frozenset({'A'}), frozenset({'A'}), frozenset({'A'}), frozenset({'A'})),  # 001 = FF 07 80 传输配置
+    3: (frozenset(), frozenset({'A', 'B'}), frozenset({'B'}), frozenset(), frozenset({'B'})),        # 011（KeyA 不可写）
+    5: (frozenset(), frozenset({'A', 'B'}), frozenset({'B'}), frozenset(), frozenset()),             # 101
+    7: (frozenset(), frozenset({'A', 'B'}), frozenset(), frozenset(), frozenset()),                  # 111
+}
+# 官方表脚注 1：这三档尾块允许读取 KeyB（KeyB 可读 → 芯片禁止用 KeyB 作为认证密钥！）
+_M1_KEYB_READABLE_TRAILER_CODES = frozenset({0, 2, 1})
+
+
+def m1_encode_access_bytes(codes: Dict[int, int]) -> bytes:
+    """将扇区 4 个块（键 0..3 = 块内偏移，值 0..7 = (C1<<2)|(C2<<1)|C3）编码为 NXP 3 字节访问位（含全部反码位）。"""
+    c1 = c2 = c3 = 0
+    for idx in range(4):
+        code = int(codes.get(idx, 0)) & 0x07
+        if (code >> 2) & 1:
+            c1 |= (1 << idx)
+        if (code >> 1) & 1:
+            c2 |= (1 << idx)
+        if code & 1:
+            c3 |= (1 << idx)
+    b6 = b7 = b8 = 0
+    for j in range(4):
+        b = 3 - j
+        bit_c1 = (c1 >> b) & 1
+        bit_c2 = (c2 >> b) & 1
+        bit_c3 = (c3 >> b) & 1
+        if not bit_c2:      # byte6 b(7-j)=~C2_b，byte7 b(7-j)=C2_b
+            b6 |= (1 << (7 - j))
+        else:
+            b7 |= (1 << (7 - j))
+        if not bit_c1:      # byte6 b(3-j)=~C1_b，byte8 b(3-j)=C1_b
+            b6 |= (1 << (3 - j))
+        else:
+            b8 |= (1 << (3 - j))
+        if bit_c3:          # byte8 b(7-j)=C3_b，byte7 b(3-j)=~C3_b
+            b8 |= (1 << (7 - j))
+        else:
+            b7 |= (1 << (3 - j))
+    return bytes([b6, b7, b8])
+
+
+def m1_decode_access_bytes(raw3: bytes) -> Optional[Dict[int, int]]:
+    """严格校验 12 组 C/~C 反码互补关系（NXP 非法访问位判据），返回 {块内序号0..3: code}；非法返回 None。"""
+    if raw3 is None or len(raw3) != 3:
+        return None
+    b6, b7, b8 = raw3
+    codes: Dict[int, int] = {}
+    for j in range(4):
+        s_hi, s_lo = 7 - j, 3 - j
+        bit_c2, bit_nc2 = (b7 >> s_hi) & 1, (b6 >> s_hi) & 1
+        bit_c1, bit_nc1 = (b8 >> s_lo) & 1, (b6 >> s_lo) & 1
+        bit_c3, bit_nc3 = (b8 >> s_hi) & 1, (b7 >> s_lo) & 1
+        if bit_c2 == bit_nc2 or bit_c1 == bit_nc1 or bit_c3 == bit_nc3:
+            return None  # 任一对非互补即格式非法
+        codes[3 - j] = (bit_c1 << 2) | (bit_c2 << 1) | bit_c3
+    return codes
+
+
 class FakeM1Card:
+    """按 NXP MF1S50yyX 官方访问条件表建模的 M1 卡仿真（含 KeyB 禁认证规则与非法访问位永久锁区）。"""
+
     def __init__(self, uid_hex: str = UID1) -> None:
         self.uid = bytes.fromhex(uid_hex)
         self.blocks: List[bytearray] = [bytearray(16) for _ in range(64)]
         for s in range(16):
             for k in range(3):
                 self.blocks[s * 4 + k] = bytearray(16)  # 出厂数据块全 0x00
-            trailer = bytearray(FACTORY_KEY + b'\xff\x07\x80\x69' + FACTORY_KEY)  # 6 + 4 + 6 = 16 字节
+            trailer = bytearray(6) + bytearray(b'\xff\x07\x80\x69') + bytearray(FACTORY_KEY)
             assert len(trailer) == 16
             self.blocks[s * 4 + 3] = trailer
         self.key_a: List[bytes] = [FACTORY_KEY for _ in range(16)]
@@ -62,48 +150,95 @@ class FakeM1Card:
         # 0 扇区块 0 厂商卡号块
         self.blocks[0][0:len(self.uid)] = self.uid
         self.auth_sector: Optional[int] = None
+        self.auth_key_type: Optional[str] = None
+        self.locked_sectors: set[int] = set()  # 非法访问位写入导致的不可逆锁死扇区
 
     def reset_crypto(self) -> None:
         self.auth_sector = None
+        self.auth_key_type = None
+
+    def _access_map(self, sec: int) -> Optional[Dict[int, int]]:
+        return m1_decode_access_bytes(bytes(self.blocks[sec * 4 + 3][6:9]))
 
     def auth(self, block: int, key6: bytes, key_type: str = 'A') -> bool:
-        if block < 0 or block >= 64:
-            self.auth_sector = None
+        # 发起新一次认证先清空上一次认证态（NXP 硬件状态机规则）
+        self.reset_crypto()
+        if block < 0 or block >= 64 or key_type not in ('A', 'B'):
             return False
         sec = block // 4
-        expect = self.key_a[sec] if key_type == 'A' else self.key_b[sec]
+        if sec in self.locked_sectors:
+            return False
+        ac = self._access_map(sec)
+        if ac is None:
+            self.locked_sectors.add(sec)
+            return False
+        if key_type == 'B':
+            # 尾块允许读取 KeyB 时，芯片禁止使用 KeyB 认证（即使密钥字节完全正确也拒绝！）
+            if ac[3] in _M1_KEYB_READABLE_TRAILER_CODES:
+                return False
+            expect = self.key_b[sec]
+        else:
+            expect = self.key_a[sec]
         if bytes(key6) == expect:
             self.auth_sector = sec
+            self.auth_key_type = key_type
             return True
-        self.auth_sector = None
+        self.reset_crypto()
         return False
 
     def read(self, block: int) -> Optional[bytes]:
         if block < 0 or block >= 64:
             return None
-        if block != 0 and self.auth_sector != block // 4:
+        if block == 0:
+            return bytes(self.blocks[0])  # 厂商 UID 块明文可读
+        sec = block // 4
+        if sec in self.locked_sectors or self.auth_sector != sec or self.auth_key_type is None:
             return None
-        if block % 4 == 3:
-            # M1 物理特性：KeyA 不可回读（读回全 0），只回访问位+GPB+KeyB
-            tail = self.blocks[block]
-            return bytes(6) + bytes(tail[6:16])
-        return bytes(self.blocks[block])
+        ac = self._access_map(sec)
+        if ac is None:
+            return None
+        kt = self.auth_key_type
+        if block % 4 != 3:
+            if kt not in _M1_DATA_READ[ac[block % 4]]:
+                return None
+            return bytes(self.blocks[block])
+        # 尾块：KeyA 物理不可读恒为 0；访问位与 KeyB 按各自读权限决定是否返回明文
+        tail = self.blocks[block]
+        ka_wr, ac_r, _ac_w, kb_r, _kb_w = _M1_TRAILER_RULES[ac[3]]
+        _ = ka_wr
+        ac_part = bytes(tail[6:10]) if kt in ac_r else (b'\x00\x00\x00' + bytes([tail[9]]))
+        kb_part = bytes(self.key_b[sec]) if kt in kb_r else bytes(6)
+        return bytes(6) + ac_part + kb_part
 
     def write(self, block: int, data16: bytes) -> bool:
         if block <= 0 or block >= 64 or len(data16) != 16:
             return False
         sec = block // 4
-        if self.auth_sector != sec:
+        if sec in self.locked_sectors or self.auth_sector != sec or self.auth_key_type is None:
             return False
-        # FF 07 80 访问位：KeyA 可写数据块与尾块（KeyA/KeyB）
-        if block % 4 == 3:
-            self.key_a[sec] = bytes(data16[0:6])
-            self.blocks[block][6:16] = data16[6:16]
-            # 访问位 [6:9] 由本会话只写固定 FF 07 80，保持原样或更新
-            self.blocks[block][6:9] = data16[6:9]
-            self.key_b[sec] = bytes(data16[10:16])
-        else:
+        ac = self._access_map(sec)
+        if ac is None:
+            return False
+        kt = self.auth_key_type
+        data16 = bytes(data16)
+        if block % 4 != 3:
+            if kt not in _M1_DATA_WRITE[ac[block % 4]]:
+                return False
             self.blocks[block][:] = data16
+            return True
+
+        # 尾块整块 16B 写入：要求 KeyA/访问位/KeyB 三个区域的写权限在当前密钥类型下全部允许，否则芯片 NACK 拒绝
+        ka_w, _ac_r, ac_w, _kb_r, kb_w = _M1_TRAILER_RULES[ac[3]]
+        if kt not in ka_w or kt not in ac_w or kt not in kb_w:
+            return False
+        self.key_a[sec] = bytes(data16[0:6])
+        self.key_b[sec] = bytes(data16[10:16])
+        self.blocks[block][0:6] = bytes(6)
+        self.blocks[block][6:16] = data16[6:16]
+        # NXP 官方警告：写入格式非法（反码不互补）的访问位会使整个扇区永久不可逆锁死
+        if m1_decode_access_bytes(data16[6:9]) is None:
+            self.locked_sectors.add(sec)
+            self.reset_crypto()
         return True
 
 
@@ -922,3 +1057,177 @@ def test_frontend_csp_and_no_secret_in_client_post():
     seg = js[js.index('post(\'/api/biometrics/nfc/sector/bind\''):]
     seg = seg[:seg.index('}).then') + 3]
     assert 'sector_key_hex' not in seg and 'card_secret' not in seg
+
+
+# ===========================================================================
+# 7. NXP MF1S50 官方访问位与 KeyB 防滥用保真测试
+# ===========================================================================
+
+def test_access_bits_codec_exhaustive_and_single_bit_detection():
+    # 出厂金标准：数据块全 000、尾块 001 → FF 07 80
+    assert m1_encode_access_bytes({0: 0, 1: 0, 2: 0, 3: 1}) == b'\xff\x07\x80'
+    # 全组合遍历 8^4 = 4096 种访问位组合：编码后必须能原样解码
+    for c0 in range(8):
+        for c1 in range(8):
+            for c2 in range(8):
+                for c3 in range(8):
+                    codes = {0: c0, 1: c1, 2: c2, 3: c3}
+                    enc = m1_encode_access_bytes(codes)
+                    assert m1_decode_access_bytes(enc) == codes
+                    # 任意翻转 24 位中的任意 1 个比特 → 必然破坏某一组 C/~C 互补关系而被判非法！
+                    for bit_idx in range(24):
+                        corrupted = bytearray(enc)
+                        corrupted[bit_idx // 8] ^= (1 << (bit_idx % 8))
+                        assert m1_decode_access_bytes(bytes(corrupted)) is None, (codes, bit_idx)
+
+
+def test_ff0780_keyb_auth_refused_across_pcsc_pn532_and_config(cm_env):
+    card = FakeM1Card(UID1)
+    # 1) 直接在 FF 07 80 尾块下用默认 KeyB（与出厂 KeyA 同为 FFFFFFFFFFFF）认证 → 芯片必须拒绝
+    assert card.auth(5, FACTORY_KEY, 'A') is True
+    card.reset_crypto()
+    assert card.auth(5, FACTORY_KEY, 'B') is False
+    assert card.read(5) is None and card.write(5, b'\x99' * 16) is False
+
+    # 2) PC/SC APDU 路径：Load Key 装 KeyB + FF 86 kc=0x61 认证必须返回非 9000 且读不到数据块
+    pcsc_conn = FakePCSCConnection(card)
+    pcsc_conn.connect()
+    pcsc_conn.transmit(nc.pcsc_apdu_load_key(FACTORY_KEY, 0))
+    kt_a, sw1, _ = pcsc_conn.transmit(nc.pcsc_apdu_auth(5, 0x60, 0))  # KeyA 可过
+    assert sw1 == 0x90 and kt_a == []
+    pcsc_conn.transmit([0xFF, 0x82, 0x00, 0x01, 0x06] + list(FACTORY_KEY))
+    _, sw_kb, _ = pcsc_conn.transmit(nc.pcsc_apdu_auth(5, 0x61, 1))
+    assert sw_kb != 0x90, 'FF 07 80 下 KeyB 认证必须失败'
+    _d, r_sw, _ = pcsc_conn.transmit(nc.pcsc_apdu_read_block(5))
+    assert r_sw != 0x90
+
+    # 3) 若有人企图在配置里把 auth_key_type 改成 'B' 利用卡内默认 KeyB 绕过私有 KeyA：初始化/绑定必须失败且不动卡
+    # 3a. 卡在出厂 FF 07 80，配置 auth_key_type='B' + init_blank_key=True：即便回退试出厂传输密钥也强制用 KeyB → 芯片拒绝
+    #     （sector_key_hex 用非黑名单密钥避免先被弱密钥黑名单拦截）
+    cm_env['cm'].set_section('NFC', {'auth_key_type': 'B', 'sector_key_hex': PRIVATE_KEY_HEX})
+    sf_pn = _pn532_session_factory(card, cm_env['cm'])
+    r_b = nc.provision_card_secret_on_reader(
+        cm_env['cm'], init_blank_key=True, allow_overwrite=True, timeout_sec=1.0, session_factory=sf_pn)
+    assert r_b['ok'] is False and r_b['error_code'] == 'init_requires_key_a'
+    assert card.key_a[1] == FACTORY_KEY  # 尾块 KeyA 未被升级
+
+    # 3b. 卡已升级私有 KeyA（KeyB 不可读），init_blank_key=False + auth_key_type='B' → KeyB 认证被芯片拒绝 sector_auth_failed
+    assert card.auth(7, FACTORY_KEY, 'A') is True
+    assert card.write(7, PRIVATE_KEY + nc.TRAILER_ACCESS_BITS + b'\x69' + FACTORY_KEY) is True
+    r_b2 = nc.provision_card_secret_on_reader(
+        cm_env['cm'], init_blank_key=False, allow_overwrite=True, timeout_sec=1.0, session_factory=sf_pn)
+    assert r_b2['ok'] is False and r_b2['error_code'] == 'sector_auth_failed'
+    assert 'card_secret' not in r_b and 'card_secret' not in r_b2
+    # 卡内数据块仍未写入秘密且未发生非法访问位锁死，KeyA 保持 3b 刚升级的 PRIVATE_KEY 未被失败操作篡改
+    assert card.auth(7, PRIVATE_KEY, 'A') is True and card.read(5) == bytes(16)
+    card.reset_crypto()
+    assert 1 not in card.locked_sectors
+    assert card.key_a[1] == PRIVATE_KEY
+
+
+def test_keyb_usable_only_when_unreadable_and_data_block_keytype_rules():
+    card = FakeM1Card(UID1)
+    sec = 2
+    tblk = sec * 4 + 3  # 11
+    b0, b1 = sec * 4, sec * 4 + 1  # 8, 9
+    ka2 = bytes.fromhex('112233445566')
+    kb2 = bytes.fromhex('A1B2C3D4E5F6')
+
+    # 从出厂 FF 07 80（尾块 AC 写允许 KeyA）一次性原子写入：
+    #   块内偏移 0（块 8）访问位 code=3 (011: 读写仅 KeyB)，块内偏移 1（块 9）code=0 (000)，尾块 code=4 (100: KeyB 不可读)
+    new_tail = ka2 + m1_encode_access_bytes({0: 3, 1: 0, 2: 0, 3: 4}) + b'\x69' + kb2
+    assert card.auth(tblk, FACTORY_KEY, 'A') is True
+    assert card.write(tblk, new_tail) is True
+    assert sec not in card.locked_sectors
+    card.reset_crypto()
+
+    # KeyB 不可读（tcode=4）→ KeyB 现在被允许用于认证
+    assert card.auth(b0, kb2, 'B') is True, '尾块 KeyB 不可读时 KeyB 应可作为认证密钥'
+    # 块 8 是 code=3：KeyB 可读可写
+    assert card.read(b0) == bytes(16)
+    assert card.write(b0, b'\x55' * 16) is True
+    # 尾块 tcode=4 下 KeyB 读权限是 never → 即便用 KeyB 认证成功，回读尾块也拿不到 KeyB 明文（返回全 0）
+    t_view = card.read(tblk)
+    assert t_view is not None and t_view[0:6] == bytes(6) and t_view[10:16] == bytes(6)
+
+    # 改用 KeyA 认证：KeyA 合法，但块 8（code=3）读写仅允许 KeyB → KeyA 读/写均须拒绝
+    assert card.auth(b0, ka2, 'A') is True
+    assert card.read(b0) is None
+    assert card.write(b0, b'\x66' * 16) is False
+
+    # tcode=4 下尾块 AC 写权限为 never → 即便用正确的 KeyB 通过认证，写尾块仍被芯片拒绝
+    assert card.auth(tblk, kb2, 'B') is True and card.write(tblk, new_tail) is False
+
+    # 再验证 code=7（111 never）数据块：即便 KeyA 认证通过也不可读不可写（扇区 3：数据块 12/13/14，尾块 15）
+    card2_tail_s3 = FACTORY_KEY + m1_encode_access_bytes({0: 0, 1: 7, 2: 0, 3: 1}) + b'\x69' + FACTORY_KEY
+    assert card.auth(15, FACTORY_KEY, 'A') is True and card.write(15, card2_tail_s3) is True
+    assert card.auth(13, FACTORY_KEY, 'A') is True
+    assert card.read(13) is None and card.write(13, b'\x77' * 16) is False
+    # 同扇区块 12（code=0）不受影响，正常 KeyA 读写
+    assert card.write(12, b'\x42' * 16) is True and card.read(12) == b'\x42' * 16
+
+
+def test_invalid_access_bits_write_permanently_locks_sector():
+    card = FakeM1Card(UID1)
+    tblk = 7  # sector 1 trailer
+    assert card.auth(tblk, FACTORY_KEY, 'A') is True
+    # 写入全 0 访问位（12 组反码全部不互补）→ 模拟 NXP 芯片格式非法永久锁死扇区
+    bad_tail = FACTORY_KEY + b'\x00\x00\x00' + b'\x69' + FACTORY_KEY
+    assert card.write(tblk, bad_tail) is True
+    assert 1 in card.locked_sectors
+    card.reset_crypto()
+    assert card.auth(5, FACTORY_KEY, 'A') is False
+    assert card.read(5) is None and card.write(5, b'\x11' * 16) is False
+    assert card.auth(tblk, FACTORY_KEY, 'A') is False
+    # 其它扇区完全不受影响
+    assert card.auth(9, FACTORY_KEY, 'A') is True and card.read(9) == bytes(16)
+
+
+def test_production_trailer_upgrade_never_triggers_invalid_access_lock():
+    card = FakeM1Card(UID1)
+    cfg_cm = None
+
+    class _CM:
+        def get_section(self, name):
+            return {'sector_key_hex': PRIVATE_KEY_HEX, 'sector': '1', 'block': '5'} if name == 'NFC' else {}
+
+    cfg_cm = _CM()
+    sf = _pn532_session_factory(card, cfg_cm)
+    out = nc.provision_card_secret_on_reader(
+        cfg_cm, init_blank_key=True, allow_overwrite=False, timeout_sec=1.0, session_factory=sf)
+    assert out['ok'] is True and out['sector_key_upgraded'] is True
+    assert 1 not in card.locked_sectors
+    assert card._access_map(1) == {0: 0, 1: 0, 2: 0, 3: 1}
+
+
+def test_http_sector_bind_cannot_bypass_serial_occupancy(http_env, monkeypatch):
+    card = http_env['card']
+    # 构造走“真实串口分支”（serial_factory=None）的会话，串口底层用 _open_serial 接缝拦截
+    monkeypatch.setattr(
+        nc, '_make_session',
+        lambda config_manager, **kw: nc.SectorCardSession(
+            http_env['cm'], backend='pn532_uart', port=str(kw.get('port') or '/dev/ttyUSB0')),
+    )
+    monkeypatch.setattr(nfc_reader, 'other_process_serial_pids', lambda port, proc_root='/proc': [4242])
+
+    def _forbid_serial_open(port, baud):
+        raise AssertionError(f'串口已被外部进程占用时不应调用 _open_serial 打开 {port}')
+
+    monkeypatch.setattr(nfc_reader, '_open_serial', _forbid_serial_open)
+
+    client = http_env['app'].test_client()
+    _login(client, 'admin')
+    # 攻击者/误调用方在 HTTP JSON 里显式传 check_open_fds=False / force=True 企图关闭占用检查 → 必须被忽略
+    r = client.post('/api/biometrics/nfc/sector/bind', json={
+        'subject': '张三', 'backend': 'pn532_uart', 'port': '/dev/ttyUSB0',
+        'init_blank_key': True, 'allow_overwrite': True,
+        'check_open_fds': False, 'force': True,
+    })
+    assert r.status_code == 400
+    body = r.get_json()
+    assert body.get('error_code') == 'port_occupied'
+    assert '4242' in str(body.get('error')) and 'card_secret' not in r.get_data(as_text=True)
+    # 库中 0 绑定、卡内 0 改动
+    store = BioTemplateStore(str(http_env['tmp'] / 'dd' / 'biometrics.db'), config_manager=http_env['cm'])
+    assert nfc_mod.list_nfc_cards(store, '张三') == []
+    assert card.key_a[1] == FACTORY_KEY and 1 not in card.locked_sectors

@@ -534,6 +534,13 @@ class SectorCardSession:
         if not port:
             return {'ok': False, 'error_code': 'no_port',
                     'error': '未配置 PN532 串口（请在 [NFC] 段设置 uart_port，如 /dev/ttyUSB0）'}
+        # 仅在真实系统串口打开（未注入测试 serial_factory）时做外部进程占用与配置冲突预检；
+        # HTTP 调用方无法通过参数关闭该预检，防抢占智行领航/雷达/其他服务串口。
+        if self.serial_factory is None:
+            chk = nfc_reader.validate_nfc_serial_port(port, self.config_manager, check_open_fds=True)
+            if not chk.get('ok'):
+                return {'ok': False, 'error_code': chk.get('error_code') or 'port_invalid',
+                        'error': str(chk.get('error') or '串口预检未通过'), 'backend': 'pn532_uart'}
         try:
             io = (self.serial_factory(port, self.cfg['baudrate'])
                   if self.serial_factory else nfc_reader._open_serial(port, self.cfg['baudrate']))

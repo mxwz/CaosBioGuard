@@ -305,6 +305,7 @@ purpose = attendance
 14. **串口防抢占**：故意把 `[Presence] port` 填成已被第三方进程（如门禁/智行领航服务）或其他 ini 外设占用的串口，探测应返回占用/冲突原因且**绝不打开该口**，被占用业务通信不受影响。
 15. **背光适配**：无 `/sys/class/backlight` 的普通 HDMI 屏上，硬件面板「屏幕背光控制」显示不支持/不可控但不报错，屏保正常覆盖；有背光节点的适配屏上，浅待机和深待机关屏后，唤醒、切模式、进管理台均恢复到原亮度。
 16. **NFC 加密卡硬规则与防降级**（需 PC/SC 或 PN532 + M1 S50 卡）：出厂弱密钥拒绝保存；非空数据块未勾选覆盖时不改卡字节；普通 `uid` 绑定不能降级已加密卡（409）；伪造 `_card_secret` / `nfc_live_secret` 的 HTTP 请求不能绑定或核验通过；单 `nfc` 或 `any` 含 `nfc` 策略保存仍返回 400，运行期 `override=False` 纯 NFC 核验即使密钥正确也不放行。
+17. **PN532 串口防抢占与误配拦截**（v0.10.41-dev 起）：把 `[NFC] uart_port` 故意填成 `[Presence]`/`[Fingerprint]` 已占用串口（含指向同一 tty 的 `by-id` 路径）或其他进程已打开的 `/dev/ttyUSB*` → 读卡与写卡均返回 `port_config_conflict` 或 `port_occupied` 且不打开串口、不影响对方通信；HTTP 传 `check_open_fds=false`/`force=true` 仍不能绕过。丢卡验证：解绑旧卡后旧卡核验立即失败，再补录新卡正常。
 
 ## 8. 当前落地状态
 
