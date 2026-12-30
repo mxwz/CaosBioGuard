@@ -124,6 +124,15 @@ class TerminalWindow(QMainWindow):
         self._in_preview_dialog = False
         # 进入管理台时主摄像头会被释放；记录恢复方式，避免退出后台后错误地拉起演示流
         self._admin_camera_mode = 'camera'
+        # 演示兜底自动恢复状态：演示只是临时垫场，摄像头被释放后必须能自动回到真实画面
+        self._retired_threads: set = set()
+        self._last_live_camera_key: Optional[tuple] = None
+        self._camera_retry_base = 5.0
+        self._camera_retry_interval = 5.0
+        self._camera_retry_max = 30.0
+        self._camera_next_retry_ts = 0.0
+        self._camera_attempt_ts = 0.0
+        self._camera_fail_streak = 0
         self._shutting_down = False
         # 深待机（毫米波人体存在传感器）与背光控制状态：
         # 注意绝不能用 _suspended 表示深待机（_is_standby_suppressed 会把 _suspended=True 视为立即唤醒）
@@ -172,6 +181,11 @@ class TerminalWindow(QMainWindow):
         self._demo_kick = QTimer(self)
         self._demo_kick.setSingleShot(True)
         self._demo_kick.timeout.connect(self._start_demo)
+        # 演示兜底期间每 2s 检查一次是否到期，到期则后台静默重开真实摄像头（演示画面不中断）
+        self._camera_retry_timer = QTimer(self)
+        self._camera_retry_timer.setInterval(2000)
+        self._camera_retry_timer.timeout.connect(self._tick_camera_retry)
+        self._camera_retry_timer.start()
 
         if not self.preview:
             if self.config.get_bool('Hardware', 'enabled', True):
@@ -285,6 +299,8 @@ class TerminalWindow(QMainWindow):
             self.console.cloudStatus.connect(self._on_cloud_status)
             self.console.pool = self._pool
             self.console.model_provider = lambda: getattr(self._inference, '_model', None)
+            self.console.camera_key_provider = self._preferred_camera_key
+            self.console.main_stream_running_provider = self._is_main_stream_running
             # 管理台各页有自己的最小高度（约 664px），若不忽略会被 QStackedWidget
             # 当成本页的最小尺寸，把整个窗口撑到 664 高，1024×600 小屏下底部会被裁掉。
             self.console.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
@@ -502,27 +518,9 @@ class TerminalWindow(QMainWindow):
         mode = 'demo' if self._demo is not None else 'camera'
         self._demo_kick.stop()
         self._demo_fallback.stop()
-        demo = self._demo
-        self._demo = None
-        if demo is not None:
-            try:
-                demo.frameReady.disconnect()
-                demo.statusChanged.disconnect()
-            except Exception:
-                pass
-            demo.stop()
-            demo.wait(900)
-        camera = self._camera
-        self._camera = None
-        if camera is not None:
-            try:
-                camera.frameReady.disconnect()
-                camera.statusChanged.disconnect()
-            except Exception:
-                pass
-            camera.stop()
-            if not camera.wait(3000):
-                print('[camera] 管理台释放摄像头超时，录入弹窗可能打不开设备', flush=True)
+        self._stop_demo_worker(900)
+        if not self._stop_camera_worker(3000):
+            print('[camera] 管理台释放摄像头超时，录入弹窗可能打不开设备', flush=True)
         self._last_frame = None
         self._frame_count = 0
         self._last_fps_count = 0
@@ -532,13 +530,111 @@ class TerminalWindow(QMainWindow):
             self._live_feed.clear()
         return mode
 
+    def _retire_thread(self, worker, wait_ms: int = 800) -> bool:
+        """安全停止并回收子线程；若超时未退出则保活到 finished 后再 deleteLater。
+
+        绝不让一个仍在运行的 QThread 失去最后一个 Python 引用（会触发 Qt C++ 层
+        ``QThread: Destroyed while thread is still running`` 直接 abort）。
+        返回 True 表示调用返回前线程已经结束。
+        """
+        if worker is None:
+            return True
+        for signal_name in ('frameReady', 'statusChanged', 'resultReady'):
+            try:
+                import warnings
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', RuntimeWarning)
+                    getattr(worker, signal_name).disconnect()
+            except Exception:
+                pass
+        try:
+            worker.stop()
+        except Exception:
+            pass
+        try:
+            if worker.wait(wait_ms):
+                try:
+                    worker.deleteLater()
+                except Exception:
+                    pass
+                return True
+        except Exception:
+            pass
+        retired = getattr(self, '_retired_threads', None)
+        if retired is None:
+            retired = self._retired_threads = set()
+        retired.add(worker)
+
+        def _done(w=worker):
+            cur = getattr(self, '_retired_threads', None)
+            if cur is not None:
+                cur.discard(w)
+            try:
+                w.deleteLater()
+            except Exception:
+                pass
+
+        try:
+            worker.finished.connect(_done)
+        except Exception:
+            pass
+        try:
+            if worker.isFinished():
+                _done()
+        except Exception:
+            pass
+        return False
+
+    def _stop_demo_worker(self, wait_ms: int = 800) -> None:
+        demo = self._demo
+        self._demo = None
+        if demo is not None:
+            self._retire_thread(demo, wait_ms)
+
+    def _stop_camera_worker(self, wait_ms: int = 1200) -> bool:
+        camera = self._camera
+        self._camera = None
+        if camera is not None:
+            return self._retire_thread(camera, wait_ms)
+        return True
+
+    def _preferred_camera_key(self) -> tuple:
+        """当前配置下应优先打开的真实机位键（``auto`` 在纯 CSI 树莓派上解为 ``('csi', 0)``）。"""
+        backend = (self.config.get('Camera', 'backend', 'auto') or 'auto').strip().lower()
+        index = self.config.get_int(
+            'Camera', 'index', self.config.get_int('Kiosk', 'camera_index', 0))
+        if backend == 'csi':
+            return ('csi', 0)
+        if backend in ('usb', 'gstreamer'):
+            return ('usb', int(index))
+        last = getattr(self, '_last_live_camera_key', None)
+        if last and last[0] == 'csi':
+            return last
+        try:
+            from platform_utils import IS_LINUX
+            from sideUI.kiosk.camera import _picamera2_available, real_video_devices
+            if IS_LINUX and _picamera2_available() and not real_video_devices():
+                return ('csi', 0)
+        except Exception:
+            pass
+        return ('usb', int(index))
+
+    def _is_main_stream_running(self) -> bool:
+        """主识别流是否真的在出真实画面（演示兜底、管理台释放状态都返回 False）。"""
+        return bool(not getattr(self, '_suspended', False)
+                    and self._demo is None
+                    and self._camera is not None
+                    and self._camera.isRunning()
+                    and self._frame_count > 0)
+
     def _resume_camera_after_admin(self) -> None:
         if self.preview or self.recognize_source == 'x2000':
             return
-        if self._admin_camera_mode == 'demo':
-            self._start_demo()
-        else:
-            self._restart_camera(*self._camera_key)
+        # 进管理台时可能正处于演示兜底；退出时必须重新尝试真实摄像头（用户在管理台里
+        # 可能已释放了被占设备，或点过「应用此摄像头」），失败再由演示+自动重试接管。
+        self._camera_fail_streak = 0
+        self._camera_retry_interval = self._camera_retry_base
+        self._restart_camera(*self._preferred_camera_key())
 
     def _verify_admin_face(self) -> None:
         if self.sheet is None:
@@ -597,12 +693,9 @@ class TerminalWindow(QMainWindow):
         self._camera.frameReady.connect(self._on_frame)
         self._camera.statusChanged.connect(self._on_camera_status)
         self._camera.start()
+        self._camera_key = self._preferred_camera_key()
         if self._live_feed is not None:
-            backend = (self.config.get('Camera', 'backend', 'auto') or 'auto').strip().lower()
-            index = self.config.get_int('Camera', 'index',
-                                        self.config.get_int('Kiosk', 'camera_index', 0))
-            self._live_feed.set_camera('csi' if backend == 'csi' else 'usb', index)
-            self._camera_key = ('csi' if backend == 'csi' else 'usb', int(index))
+            self._live_feed.set_camera(self._camera_key[0], self._camera_key[1])
         self._remote_cmd_timer.start()
         if not self.preview:
             try:
@@ -941,26 +1034,8 @@ class TerminalWindow(QMainWindow):
             # --preview 演示模式本来就不跑采集线程，切机位只落配置，别把真设备拉起来
             print(f'[camera] 预览模式：仅写入配置 backend={backend} index={index}', flush=True)
             return
-        demo = self._demo
-        if demo is not None:
-            self._demo = None
-            try:
-                demo.frameReady.disconnect()
-                demo.statusChanged.disconnect()
-            except Exception:
-                pass
-            demo.stop()
-            demo.wait(600)
-        old = self._camera
-        self._camera = None
-        if old is not None:
-            try:
-                old.frameReady.disconnect()
-                old.statusChanged.disconnect()
-            except Exception:
-                pass
-            old.stop()
-            old.wait(900)
+        self._stop_demo_worker(600)
+        self._stop_camera_worker(1200)
         self._last_frame = None
         self._frame_count = 0
         self._last_fps_count = 0
@@ -973,37 +1048,129 @@ class TerminalWindow(QMainWindow):
             self._live_feed.set_camera('csi' if backend == 'csi' else 'usb', int(index))
         self._camera_key = ('csi' if backend == 'csi' else 'usb', int(index))
         print(f'[camera] 管理台切换机位 backend={backend} index={index}，重启采集线程', flush=True)
+        self._camera_attempt_ts = time.time()
         self._camera = CameraWorker(int(index), config=self.config)
         self._camera.frameReady.connect(self._on_frame)
         self._camera.statusChanged.connect(self._on_camera_status)
         self._camera.start()
-        # 不重新 arm 兜底定时器：CSI 首帧可能要 2s+，按时间判死会误杀刚接上的机位。
-        # 真打开失败时 CameraWorker 会发「摄像头不可用/中断」，_on_camera_status 里有 _demo_kick。
 
     def _start_demo(self) -> None:
-        if self._deep_standby_camera_stopped:
+        if self._deep_standby_camera_stopped or self._shutting_down or self._suspended:
             return
         if self._demo is not None:
             return
-        if self._camera is not None:
-            try:
-                self._camera.frameReady.disconnect()
-                self._camera.statusChanged.disconnect()
-                self._camera.stop()
-            except Exception:
-                pass
-            self._camera = None
+        self._demo_kick.stop()
+        self._stop_camera_worker(1000)
         if self._live_feed is not None:
-            # 演示画面不是真实摄像头画面：让云端知道当前是 demo，别把它当成 live 快照
+            # 演示画面不是真实摄像头画面：让云端知道当前是 demo，别把它当成 live 快照；
+            # 同时记录目标机位，云端机位下拉能显示真实的 CSI/USB 而不是误猜的 USB #0。
+            target = self._camera_key if self._camera_key else self._preferred_camera_key()
+            self._live_feed.set_camera(target[0], target[1])
             self._live_feed.set_mode('demo')
-        self._demo = DemoStreamWorker()
-        self._demo.frameReady.connect(self._on_frame)
-        self._demo.statusChanged.connect(self._on_camera_status)
-        self._demo.start()
-        print('[camera] 未获取到摄像头画面，切换到演示流', flush=True)
+            self._live_feed.announce(min_interval=0)
+        self._last_frame = None
+        self._frame_count = 0
+        demo = DemoStreamWorker()
+        demo.frameReady.connect(self._on_demo_frame)
+        demo.statusChanged.connect(self._on_demo_status)
+        self._demo = demo
+        demo.start()
+        print('[camera] 未获取到摄像头画面，切换到演示流（后台将自动重试真实摄像头）', flush=True)
+        self.view.set_camera_status('未连接摄像头 · 演示画面（自动重试）', 'idle')
+        self.view.set_guide('未连接摄像头 · 当前为演示画面', 'warn')
+        if self.console is not None:
+            self.console.set_camera_status('未连接摄像头 · 演示画面（自动重试）', 'idle')
+        if self._camera_next_retry_ts <= time.time():
+            self._camera_next_retry_ts = time.time() + max(2.0, self._camera_retry_interval)
         if self._loading is not None:
             self._set_loading_status('未检测到摄像头 · 使用演示画面')
             QTimer.singleShot(700, self._finish_loading)
+
+    def _on_demo_frame(self, frame: np.ndarray) -> None:
+        """演示帧只填充监控背景：不进推理、不更新人脸框/活体分数、不写 ``_last_frame``。
+
+        ``_last_frame`` 留给真实摄像头帧（管理台人脸验证等场景绝不能拿合成演示图去比对）。
+        """
+        if self._shutting_down or self._suspended or self._deep_standby_camera_stopped:
+            return
+        sender = self.sender()
+        if sender is not None and sender is not self._demo:
+            return
+        if self._demo is None:
+            return
+        self.view.set_frame(frame)
+        self._frame_count += 1
+
+    def _on_demo_status(self, text: str, ok) -> None:
+        """演示流状态永远代表“当前没有真实摄像头画面”，绝不能把状态灯标绿。"""
+        sender = self.sender()
+        if sender is not None and sender is not self._demo:
+            return
+        if self._demo is None or self._suspended or self._deep_standby_camera_stopped:
+            return
+        self.view.set_camera_status('未连接摄像头 · 演示画面（自动重试）', 'idle')
+        self.view.set_guide('未连接摄像头 · 当前为演示画面', 'warn')
+
+    def _tick_camera_retry(self) -> None:
+        self._recover_camera_step(force=False)
+
+    def _recover_camera_step(self, force: bool = False) -> None:
+        """演示兜底期间后台尝试恢复真实摄像头。
+
+        关键原则：**重试期间不先杀演示流**——真实 ``CameraWorker`` 出第一帧后才撤掉演示，
+        因此重试失败时屏幕平滑保持演示画面，绝不每隔几秒黑屏闪一下。
+        """
+        if (self._shutting_down or self.preview or self.recognize_source == 'x2000'
+                or self._suspended or self._deep_standby_camera_stopped
+                or getattr(self, '_in_preview_dialog', False)):
+            return
+        if self.console is not None and self.stack.currentWidget() is self.console:
+            return
+        if self.console is not None and (
+                getattr(self.console, '_enroll_host', None) is not None
+                or getattr(self.console, '_cam_preview', None) is not None
+                or getattr(self.console, '_probe', None) is not None):
+            # 管理台预览/探测/录入弹窗独占设备，后台重试绝不与它们抢摄像头
+            return
+        if self._demo is None:
+            return
+        now = time.time()
+        if now < getattr(self, '_deep_resume_grace_until', 0.0):
+            return
+        if self._camera is not None:
+            if self._camera.isRunning():
+                # 卡死保护：单次尝试超过 22s 还没结果则回收本轮，稍后再试
+                if now - self._camera_attempt_ts > 22.0:
+                    print('[camera] 后台重试摄像头超时未就绪，回收本轮尝试', flush=True)
+                    self._stop_camera_worker(0)
+                    self._camera_fail_streak += 1
+                    self._camera_retry_interval = min(
+                        self._camera_retry_max,
+                        self._camera_retry_base * (2 ** min(self._camera_fail_streak, 3)))
+                    self._camera_next_retry_ts = now + self._camera_retry_interval
+                return
+            self._stop_camera_worker(1000)
+            if self._demo is None:
+                return
+        if not force and now < self._camera_next_retry_ts:
+            return
+        target = self._preferred_camera_key()
+        self._camera_key = target
+        self._camera_attempt_ts = now
+        print(f'[camera] 演示兜底中，后台尝试恢复真实摄像头 {target[0]} #{target[1]}', flush=True)
+        cam = CameraWorker(int(target[1]), config=self.config)
+        cam.frameReady.connect(self._on_frame)
+        cam.statusChanged.connect(self._on_camera_status)
+        self._camera = cam
+        self._camera_next_retry_ts = now + self._camera_retry_interval
+        cam.start()
+
+    def _schedule_camera_retry_backoff(self) -> None:
+        self._camera_fail_streak = int(getattr(self, '_camera_fail_streak', 0)) + 1
+        self._camera_retry_interval = min(
+            self._camera_retry_max,
+            self._camera_retry_base * (2 ** min(self._camera_fail_streak - 1, 3)))
+        self._camera_next_retry_ts = time.time() + self._camera_retry_interval
 
     def _fallback_demo(self) -> None:
         if self._frame_count > 0:
@@ -1024,10 +1191,16 @@ class TerminalWindow(QMainWindow):
         self._start_demo()
 
     def _on_camera_status(self, text: str, ok) -> None:
+        sender = self.sender()
+        if sender is self._demo:
+            self._on_demo_status(text, ok)
+            return
+        # 已经被回收/替换的旧采集线程迟到状态一律忽略，不能覆盖新线程或演示状态
+        if sender is not None and sender is not self._camera:
+            return
         if self._suspended or self._deep_standby_camera_stopped:
             # 管理台/深待机已经主动释放摄像头，停止/中断信号不应再触发演示流兜底
             return
-        sender = self.sender()
         if sender is self._camera and self._demo is not None and not ok and '停止' in text:
             return
         if ok and sender is self._camera:
@@ -1041,13 +1214,38 @@ class TerminalWindow(QMainWindow):
                     self._live_feed.set_camera(actual, index)
                     self._live_feed.set_mode('live')
                 self._camera_key = (actual, index)
-        if sender is self._camera:
-            print(f'[camera] {"OK" if ok else "FAIL"} {text}', flush=True)
-        if ok:
-            state = 'ok'
-        else:
-            detected = getattr(sender, 'detected', None)
+                self._last_live_camera_key = (actual, index)
+            self._camera_fail_streak = 0
+            self._camera_retry_interval = self._camera_retry_base
+            print(f'[camera] OK {text}', flush=True)
+            if self._demo is None:
+                self.view.set_camera_status(text, 'ok')
+                if self.console is not None:
+                    self.console.set_camera_status(text, 'ok')
+                if self._loading is not None:
+                    self._set_loading_status('摄像头已连接，正在获取画面…')
+            # 若演示还在垫场，保持演示不闪屏，等 _on_frame 第一帧真实画面到达再撤演示
+            return
+
+        # not ok：采集线程报错/中断
+        if sender is self._camera or sender is None:
+            print(f'[camera] FAIL {text}', flush=True)
+        if self._demo is not None:
+            # 演示仍在垫场：只清理失败的后台尝试并安排退避重试，屏幕继续平滑显示演示
+            if self._camera is not None and (sender is self._camera or sender is None):
+                self._stop_camera_worker(0)
+            detected = getattr(sender, 'detected', None) if sender is not None else None
             state = 'idle' if detected is False else 'warn'
+            self.view.set_camera_status('未连接摄像头 · 演示画面（自动重试）', state)
+            self.view.set_guide('未连接摄像头 · 当前为演示画面', 'warn')
+            self._schedule_camera_retry_backoff()
+            if self._loading is not None:
+                self._set_loading_status('未检测到摄像头 · 使用演示画面')
+                QTimer.singleShot(700, self._finish_loading)
+            return
+
+        detected = getattr(sender, 'detected', None) if sender is not None else None
+        state = 'idle' if detected is False else 'warn'
         self.view.set_camera_status(text, state)
         if self.console is not None:
             self.console.set_camera_status(text, state)
@@ -1067,10 +1265,25 @@ class TerminalWindow(QMainWindow):
             self._set_loading_status('人脸引擎就绪，正在等待画面…')
 
     def _on_frame(self, frame: np.ndarray) -> None:
+        sender = self.sender()
+        if sender is not None and sender is not self._camera:
+            # 忽略已回收旧摄像头线程迟到的排队帧
+            return
         if self._shutting_down or self._suspended or self._deep_standby_camera_stopped:
             # 管理台/录入弹窗/深待机期间主采集线程已经释放；残留的排队帧也不能再画检测界面
             return
-        first = self._frame_count == 0
+        if self._demo is not None:
+            # 第一帧真实摄像头画面到达：此刻才撤演示，状态转绿、引导恢复“请正对屏幕”
+            self._stop_demo_worker(600)
+            self._camera_fail_streak = 0
+            self._camera_retry_interval = self._camera_retry_base
+            self.view.set_camera_status('摄像头已连接', 'ok')
+            if self.console is not None:
+                self.console.set_camera_status('摄像头已连接', 'ok')
+            self.view.reset_result()
+            if self._live_feed is not None:
+                self._live_feed.set_mode('live')
+            print('[camera] 真实摄像头画面已恢复，退出演示流', flush=True)
         self._frame_count += 1
         self._seq += 1
         seq = self._seq
@@ -1081,7 +1294,7 @@ class TerminalWindow(QMainWindow):
         # 跟踪在独立线程：这里只投最新帧，不等它算完，重绘不会被模板匹配拖住
         if not self._suspended:
             self._tracker.push(frame, seq, time.time())
-        if first and self._loading is not None:
+        if self._loading is not None:
             self._set_loading_status('画面已就绪')
             QTimer.singleShot(180, self._finish_loading)
         if self.console is not None and self.console.isVisible() and self._frame_count % 3 == 0:
@@ -1656,10 +1869,10 @@ class TerminalWindow(QMainWindow):
         self._deep_resume_count = int(getattr(self, '_deep_resume_count', 0)) + 1
         if not self._shutting_down and not self._suspended and not self.preview and self.recognize_source != 'x2000':
             try:
-                if self._deep_camera_mode == 'demo':
-                    self._start_demo()
-                else:
-                    self._restart_camera(*self._camera_key)
+                # 即使进深待机前处于演示兜底，唤醒时也重新尝试真实摄像头（释放后可直接恢复）
+                self._camera_fail_streak = 0
+                self._camera_retry_interval = self._camera_retry_base
+                self._restart_camera(*self._preferred_camera_key())
             except Exception as exc:
                 print(f'[standby] 深待机恢复摄像头异常：{exc}', flush=True)
         print(f'[standby] 已恢复摄像头与背光（{reason}）', flush=True)
@@ -1821,6 +2034,10 @@ class TerminalWindow(QMainWindow):
                 pass
             if was:
                 print(f'[standby] {reason}', flush=True)
+        # 浅待机本身不释放摄像头；若待机期间处于演示兜底，人一回来立即触发一次真实摄像头重试
+        if (self._demo is not None and not self._suspended
+                and not self._deep_standby_camera_stopped and not self.preview):
+            self._recover_camera_step(force=True)
         return was
 
     def _on_app_about_to_quit(self) -> None:
@@ -1847,6 +2064,13 @@ class TerminalWindow(QMainWindow):
 
     def _tick_clock(self) -> None:
         self.view.tick_clock()
+        # 演示模式没有 publish 帧写 meta：靠时钟定期 announce 保持 active.json 新鲜，
+        # 云端 Web 的「机位」页才不会 12 秒后把演示误报成普通 live 无快照。
+        if self._demo is not None and self._live_feed is not None and not self._shutting_down:
+            try:
+                self._live_feed.announce()
+            except Exception:
+                pass
         device = self.config.get('Kiosk', 'device_id', 'EDGE-KIOSK-01')
         company = self.config.get('Kiosk', 'company', 'Caos BioGuard')
         mode = '考勤模式' if self.purpose == 'attendance' else '本地模式'
@@ -1931,6 +2155,7 @@ class TerminalWindow(QMainWindow):
         if self._live_feed is not None:
             self._live_feed.close()
         for timer in (getattr(self, '_demo_fallback', None), getattr(self, '_demo_kick', None),
+                      getattr(self, '_camera_retry_timer', None),
                       getattr(self, '_remote_cmd_timer', None), getattr(self, '_standby_timer', None),
                       getattr(self, '_stats_timer', None), getattr(self, '_fps_timer', None),
                       getattr(self, '_clock', None), getattr(self, '_cloud_timer', None)):

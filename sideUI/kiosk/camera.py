@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import glob
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
@@ -282,6 +283,139 @@ def _skin_fraction(frame: np.ndarray) -> float:
     return float(mask.mean())
 
 
+# picamera2 的全局 CameraManager（Picamera2._cm）不是多线程安全的：
+# 两个线程同时 new Picamera2() 会在 _cm.cameras[同一 index] 上互相覆盖，close 时
+# 还会互相 del 对方的键。这里把 CSI 的打开/关闭串行化（只包初始化与释放，不包 read 循环）。
+_CSI_OPEN_LOCK = threading.RLock()
+
+
+def _dispose_picam(picam) -> None:
+    """彻底释放 ``Picamera2``（含半初始化失败实例），绝不抛异常、绝不误删新实例。
+
+    背景（树莓派实测根因）：
+    - ``Picamera2.__init__`` 先 ``_cm.add(idx, self)`` 把自己塞进全局 ``_cm.cameras``
+      并启动 ``listen`` 线程，随后 ``acquire`` 失败抛
+      ``Camera __init__ sequence did not complete`` 时**不会移除自己、也不关 notifyme 管道**；
+    - 官方 ``picam.close()`` 看到 ``self.is_open is False`` 会**直接 return**，跳过
+      ``camera.release()`` / ``_cm.cleanup()`` / 关闭管道；
+    - 后果是 ``_cm.cameras`` 永远非空 → ``listen`` 线程永不退出、半初始化对象被全局字典
+      强引用，后续同槽位实例 ``close()`` 还会误删新实例的键或抛 ``KeyError``。
+
+    因此这里除了 best-effort 调 ``stop()/close()``，还显式按**实例身份**清理 ``_cm.cameras``
+    中属于本实例的残留项，并用实例属性置空保证重复调用绝不二次 close 同一个 fd。
+    """
+    if picam is None:
+        return
+    try:
+        picam.stop()
+    except Exception:
+        pass
+    try:
+        picam.close()
+    except Exception:
+        pass
+
+    # 半初始化（is_open=False）时 close() 提前返回，camera 若已 grab 仍可能未 release
+    try:
+        cam_obj = getattr(picam, 'camera', None)
+        if cam_obj is not None:
+            try:
+                cam_obj.release()
+            except Exception:
+                pass
+            try:
+                picam.camera = None
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # 按身份清理全局注册表项：只有当前槽位里放的还是本实例才删，绝不误伤同 index 的新实例
+    cm_mgr = getattr(picam, '_cm', None)
+    idx = getattr(picam, 'camera_idx', None)
+    if cm_mgr is not None and idx is not None:
+        stop_thread = False
+        try:
+            lock = getattr(cm_mgr, '_lock', None)
+            if lock is not None:
+                with lock:
+                    if getattr(cm_mgr, 'cameras', {}).get(idx) is picam:
+                        del cm_mgr.cameras[idx]
+                    if not getattr(cm_mgr, 'cameras', {}) and getattr(cm_mgr, 'running', False):
+                        cm_mgr.running = False
+                        stop_thread = True
+            else:
+                # 旧版/替身没有 _lock：退化为带身份复核的 cleanup
+                if getattr(cm_mgr, 'cameras', {}).get(idx) is picam:
+                    try:
+                        cm_mgr.cleanup(idx)
+                    except Exception:
+                        pass
+            if stop_thread:
+                th = getattr(cm_mgr, 'thread', None)
+                if (th is not None and th.is_alive()
+                        and th is not threading.current_thread()):
+                    try:
+                        th.join(timeout=2.0)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    # 关闭 notifyme 管道：文件对象 close 幂等，整型 fd 用属性置空防二次 close 复用 fd
+    nr = getattr(picam, 'notifymeread', None)
+    if nr is not None:
+        try:
+            nr.close()
+        except Exception:
+            pass
+        try:
+            picam.notifymeread = None
+        except Exception:
+            pass
+    else:
+        raw_r = getattr(picam, 'notifyme_r', None)
+        if raw_r is not None:
+            try:
+                os.close(int(raw_r))
+            except Exception:
+                pass
+            try:
+                picam.notifyme_r = None
+            except Exception:
+                pass
+    nw = getattr(picam, 'notifyme_w', None)
+    if nw is not None:
+        try:
+            os.close(int(nw))
+        except Exception:
+            pass
+        try:
+            picam.notifyme_w = None
+        except Exception:
+            pass
+
+
+def _cleanup_failed_picam_init(picam_cls, before_ids: set) -> None:
+    """清理本次 ``Picamera2()`` 构造失败新塞进全局 ``_cm.cameras`` 的半初始化对象。"""
+    cm_mgr = getattr(picam_cls, '_cm', None)
+    if cm_mgr is None:
+        return
+    try:
+        entries = list(getattr(cm_mgr, 'cameras', {}).items())
+    except Exception:
+        return
+    for _idx, inst in entries:
+        try:
+            if id(inst) in before_ids:
+                continue
+            if getattr(inst, 'is_open', False):
+                continue
+            _dispose_picam(inst)
+        except Exception:
+            continue
+
+
 class CSISource(BaseSource):
     """树莓派 CSI 摄像头：picamera2。
 
@@ -293,34 +427,52 @@ class CSISource(BaseSource):
     def __init__(self, width: int, height: int, color: str = 'bgr') -> None:
         from picamera2 import Picamera2  # type: ignore  # 仅树莓派系统自带
 
-        self._picam = Picamera2()
-        fmt = 'BGR888'
-        try:
-            config = self._picam.create_preview_configuration(
-                main={'size': (int(width), int(height)), 'format': fmt})
-            self._picam.configure(config)
-        except Exception:
-            fmt = 'RGB888'
-            config = self._picam.create_preview_configuration(
-                main={'size': (int(width), int(height)), 'format': fmt})
-            self._picam.configure(config)
-        self._picam.start()
-        time.sleep(0.4)  # 首帧曝光需要稳定时间，否则第一帧全黑
-        # picamera2 的格式名和内存字节序是反的：要 "BGR888" 实际拿到的是 RGB 字节，
-        # 要 "RGB888" 才是 BGR 字节。默认按这个规律给，避免开机第一帧就“蓝脸”。
-        self._default_color = 'rgb' if fmt == 'BGR888' else 'bgr'
-        self._color = self._default_color
-        self._auto = (color or 'auto').lower() not in ('bgr', 'rgb', 'gray')
-        self._auto_locked = not self._auto
-        self._auto_frames = 0
-        auto_note = ''
-        if self._auto:
-            self._color, auto_note = self._detect_color()
-        else:
-            self._color = color.lower()
-        self.info = CameraInfo(backend='csi', color=self._color, width=int(width),
-                               height=int(height),
-                               detail=f'picamera2 {fmt}{auto_note}')
+        self._picam = None
+        self._released = False
+        with _CSI_OPEN_LOCK:
+            cm_mgr = getattr(Picamera2, '_cm', None)
+            try:
+                before_ids = {id(v) for v in list(getattr(cm_mgr, 'cameras', {}).values())}
+            except Exception:
+                before_ids = set()
+            try:
+                self._picam = Picamera2()
+            except Exception:
+                # Picamera2.__init__ 内部失败不会清理自己注册进 _cm 的半初始化实例
+                _cleanup_failed_picam_init(Picamera2, before_ids)
+                raise
+            try:
+                fmt = 'BGR888'
+                try:
+                    config = self._picam.create_preview_configuration(
+                        main={'size': (int(width), int(height)), 'format': fmt})
+                    self._picam.configure(config)
+                except Exception:
+                    fmt = 'RGB888'
+                    config = self._picam.create_preview_configuration(
+                        main={'size': (int(width), int(height)), 'format': fmt})
+                    self._picam.configure(config)
+                self._picam.start()
+                time.sleep(0.4)  # 首帧曝光需要稳定时间，否则第一帧全黑
+                # picamera2 的格式名和内存字节序是反的：要 "BGR888" 实际拿到的是 RGB 字节，
+                # 要 "RGB888" 才是 BGR 字节。默认按这个规律给，避免开机第一帧就“蓝脸”。
+                self._default_color = 'rgb' if fmt == 'BGR888' else 'bgr'
+                self._color = self._default_color
+                self._auto = (color or 'auto').lower() not in ('bgr', 'rgb', 'gray')
+                self._auto_locked = not self._auto
+                self._auto_frames = 0
+                auto_note = ''
+                if self._auto:
+                    self._color, auto_note = self._detect_color()
+                else:
+                    self._color = color.lower()
+                self.info = CameraInfo(backend='csi', color=self._color, width=int(width),
+                                       height=int(height),
+                                       detail=f'picamera2 {fmt}{auto_note}')
+            except Exception:
+                _dispose_picam(self._picam)
+                self._picam = None
+                raise
 
     def _detect_color(self, probe=None) -> Tuple[str, str]:
         """用肤色占比判通道序；判不出来就先保持默认，之后每 10 帧再试。"""
@@ -374,11 +526,14 @@ class CSISource(BaseSource):
         return _to_bgr(frame, self._color)
 
     def release(self) -> None:
-        try:
-            self._picam.stop()
-            self._picam.close()
-        except Exception:
-            pass
+        if getattr(self, '_released', False):
+            return
+        self._released = True
+        picam = self._picam
+        self._picam = None
+        if picam is not None:
+            with _CSI_OPEN_LOCK:
+                _dispose_picam(picam)
 
 
 class GStreamerSource(BaseSource):
@@ -473,11 +628,15 @@ def open_camera(backend: str = 'auto', index: int = 0, width: int = 1280, height
         # 树莓派常见形态：只接 CSI（system 里一堆 ISP 虚拟节点，没有真 V4L2 摄像头）。
         # 这种机器先走 picamera2，能省掉几十秒的无效 V4L2 扫描。
         has_real_v4l = bool(real_video_devices())
+        csi_tried = False
         if _picamera2_available() and not has_real_v4l:
+            csi_tried = True
             source = _try_csi()
         if source is None:
             source = _try_cv(scan=True)
-        if source is None:
+        # 本轮已经试过 CSI 就不要紧接着再开一次 Picamera2（失败两次纯属叠加延迟与风险）；
+        # 若先走的是 USB，USB 失败后再补一次 CSI 兜底。
+        if source is None and not csi_tried:
             source = _try_csi()
         if source is None:
             source = _try_gst()

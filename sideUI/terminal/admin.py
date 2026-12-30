@@ -33,6 +33,55 @@ from sideUI.cloud_sync import CloudSyncClient
 
 from .auth import AdminAuth, AdminSession, face_template
 from .camera import CameraOption, CameraPreviewWorker, CameraProbeWorker
+
+# 慢退出的采集/探测线程强引用集合：防止 Python 侧提前丢引用导致
+# Qt 在子线程仍运行时析构 QThread（QThread: Destroyed while thread is still running 崩溃）
+_RETIRED_THREADS: set = set()
+_RETIRED_LOCK = threading.Lock()
+
+
+def _retire_qthread(worker, wait_ms: int = 800) -> None:
+    """停止并回收 QThread；超时未退出则保活到 finished 再 deleteLater，绝不半途中析构。"""
+    if worker is None:
+        return
+    for signal_name in ('frameReady', 'statusChanged', 'probed'):
+        try:
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)
+                getattr(worker, signal_name).disconnect()
+        except Exception:
+            pass
+    try:
+        worker.stop()
+    except Exception:
+        pass
+    try:
+        if worker.wait(wait_ms):
+            worker.deleteLater()
+            return
+    except Exception:
+        pass
+    with _RETIRED_LOCK:
+        _RETIRED_THREADS.add(worker)
+
+    def _done(w=worker):
+        with _RETIRED_LOCK:
+            _RETIRED_THREADS.discard(w)
+        try:
+            w.deleteLater()
+        except Exception:
+            pass
+
+    try:
+        worker.finished.connect(_done)
+    except Exception:
+        pass
+    try:
+        if worker.isFinished():
+            _done()
+    except Exception:
+        pass
 from .tokens import LAYOUT_LABELS, EXPOSURE_LABELS, admin_metrics
 from .widgets import CameraPreview, RailButton, _c, _font, _rgba
 
@@ -138,6 +187,9 @@ class AdminConsole(QWidget):
         self._cam_preview_active = False
         # --preview 演示模式没有真实采集线程，管理台也不该去抢设备
         self._hardware_live = not bool(getattr(parent, 'preview', True))
+        # 由 shell 注入：当前主识别视频流是否真的在采集、以及首选机位键（auto 下树莓派应解到 CSI）
+        self.camera_key_provider = None
+        self.main_stream_running_provider = None
         self._enroll_host: Optional[QWidget] = None
         self._enroll_panel: Optional['EnrollPanel'] = None
         self._mfa_modal_host: Optional[QWidget] = None
@@ -1103,18 +1155,50 @@ class AdminConsole(QWidget):
                     return (m_backend or 'usb', m_index)
         except Exception:
             pass
+        fn = getattr(self, 'camera_key_provider', None)
+        if callable(fn):
+            try:
+                key = fn()
+                if key and str(key[0]) in ('csi', 'usb'):
+                    return ('csi', 0) if str(key[0]) == 'csi' else ('usb', int(key[1]))
+            except Exception:
+                pass
         backend = (self.config.get('Camera', 'backend', 'auto') or 'auto').strip().lower()
         index = self.config.get_int('Camera', 'index',
                                     self.config.get_int('Kiosk', 'camera_index', 0))
         if backend == 'csi':
             return ('csi', 0)
+        if backend in ('auto', ''):
+            # 纯 auto 且没有活跃 live 元数据时：树莓派只有 CSI（无真实 V4L2 USB 节点）应判为 CSI，
+            # 不能想当然当成 USB #0（否则会插一条假的「USB #0 · 使用中」到下拉框里）。
+            try:
+                from platform_utils import IS_LINUX
+                from sideUI.kiosk.camera import _picamera2_available, real_video_devices
+                if IS_LINUX and _picamera2_available() and not real_video_devices():
+                    return ('csi', 0)
+            except Exception:
+                pass
         if backend in ('usb', 'gstreamer', 'auto', ''):
             return ('usb', int(index))
         return None
 
+    def _main_stream_running(self) -> bool:
+        """主识别视频流当前是否真的在采集并可供「当前机位」借用预览帧。
+
+        管理台 ``enter_admin`` 会主动停掉主采集线程；演示兜底时主摄像头也是停的。
+        这两种情况下绝不能走「借用主视频流帧」分支，否则预览区永远是黑的。
+        """
+        fn = getattr(self, 'main_stream_running_provider', None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                return False
+        return bool(self._hardware_live and self._frame is not None)
+
     def _scan_cameras(self, force: bool = False) -> None:
         """异步枚举；只在进入参数页时自动跑一次，之后靠「重新检测」手动触发。"""
-        if not self._hardware_live:
+        if not self._hardware_live or getattr(self, '_enroll_host', None) is not None:
             self._camera_options = []
             self._camera_scanned = False
             self.camera_combo.blockSignals(True)
@@ -1138,8 +1222,10 @@ class AdminConsole(QWidget):
         self.camera_combo.addItem('检测中…（逐台试帧，约数秒）', None)
         self.camera_combo.blockSignals(False)
         self.camera_preview_pill.set_state('idle', '检测中')
-        self.camera_hint.setText('正在探测其余空闲机位（当前识别机位保持独占、不重复打开）…')
-        active = self._active_camera_key()
+        self.camera_hint.setText('正在探测本机摄像头（逐台试帧）…')
+        # 只有主识别流真的在跑、占着设备时才跳过该机位；管理台里主摄像头已主动释放、
+        # 或正处于演示兜底（未占用设备）时必须真实探测，否则下拉框只会剩一条推断的假机位。
+        active = self._active_camera_key() if self._main_stream_running() else None
         skip = (active[1],) if active and active[0] == 'usb' else ()
         skip_backends = ('csi',) if active and active[0] == 'csi' else ()
         self._probe = CameraProbeWorker(max_index=4, parent=self, skip=skip,
@@ -1151,16 +1237,26 @@ class AdminConsole(QWidget):
         self._probe = None
         self._camera_scanned = True
         self.camera_scan_btn.setEnabled(True)
-        self._camera_options = list(options or [])
-        # 当前识别机位被主动跳过探测，仍需补进下拉列表并标记「使用中」，
-        # 避免现场误以为摄像头丢失或报错排线故障；选中它时直接借用主视频流帧预览。
+        self._camera_options = []
+        for opt in (options or []):
+            if not any(o.key == opt.key for o in self._camera_options):
+                self._camera_options.append(opt)
+        # 当前识别机位被主动跳过探测（主视频流确实在采集占用中），仍需补进下拉列表并标记「使用中」，
+        # 避免现场误以为摄像头丢失；仅在主视频流真在跑时才借用主视频流帧预览。
         if self._hardware_live:
             active = self._active_camera_key()
-            if active and not any(o.key == active for o in self._camera_options):
+            if (active and self._main_stream_running()
+                    and not any(o.key == active for o in self._camera_options)):
                 label = 'CSI 摄像头' if active[0] == 'csi' else f'USB #{active[1]}'
                 self._camera_options.insert(
                     0, CameraOption(active[0], active[1], label,
                                     '主视频流占用中（未重复打开）'))
+            elif active and not self._camera_options:
+                # 探测为空且主视频流没在跑：只补当前目标机位供重试/应用，不谎称“主视频流占用中”
+                label = 'CSI 摄像头' if active[0] == 'csi' else f'USB #{active[1]}'
+                self._camera_options.append(
+                    CameraOption(active[0], active[1], label,
+                                 '当前目标机位（暂未取到帧，可点重新检测或应用重试）'))
         self._populate_camera_combo()
         count = len(self._camera_options)
         if count:
@@ -1199,8 +1295,8 @@ class AdminConsole(QWidget):
             self.cam_preview.clear()
             self.cam_preview.set_caption('CAMERA')
             return
-        if option.key == self._active_camera_key():
-            # 主视频流已经占着这台设备：直接借它的帧，另开一路必然打不开
+        if option.key == self._active_camera_key() and self._main_stream_running():
+            # 主视频流确实正在占着这台设备：直接借它的帧，另开一路必然打不开
             self._cam_preview_active = True
             self.cam_preview.set_caption(f'{option.label} · 主视频流')
             self.camera_preview_pill.set_state('ok', '当前机位（实时流）')
@@ -1211,6 +1307,11 @@ class AdminConsole(QWidget):
         if not self._hardware_live:
             self.camera_preview_pill.set_state('idle', '演示模式')
             return
+        if getattr(self, '_enroll_host', None) is not None:
+            # 录入面板正在独占摄像头，不在底下偷开预览抢设备
+            return
+        # 主视频流已释放（管理台正常状态）或在演示兜底：直接临时打开该机位做独立预览，
+        # 即使它等于当前机位也能立刻看到真实镜头画面，不再因为“借主帧”而黑屏。
         self._cam_preview_active = False
         self.cam_preview.clear()
         self.cam_preview.set_caption(f'{option.label} · 预览')
@@ -1241,13 +1342,7 @@ class AdminConsole(QWidget):
         self._cam_preview_active = False
         if worker is None:
             return
-        try:
-            worker.frameReady.disconnect()
-            worker.statusChanged.disconnect()
-        except Exception:
-            pass
-        worker.stop()
-        worker.wait(1200)
+        _retire_qthread(worker, 1200)
 
     def _apply_camera(self) -> None:
         option = self.camera_combo.currentData()
@@ -1267,7 +1362,12 @@ class AdminConsole(QWidget):
         self._populate_camera_combo(prefer=option.key)
         self.cameraChanged.emit(option.backend, int(option.index))
         self.param_pill.set_state('ok', '机位已切换')
-        self.message.emit(f'已切换摄像头：{option.label} · {width}×{height}，主视频流重启中', 'ok')
+        if self._main_stream_running():
+            self.message.emit(f'已切换摄像头：{option.label} · {width}×{height}，主视频流重启中', 'ok')
+        else:
+            self.message.emit(
+                f'已选定摄像头：{option.label} · {width}×{height}；本页可直接核对预览，'
+                '返回识别界面后按此机位采集', 'ok')
         self.refresh()
 
     # ------------------------------------------------------------------
@@ -1751,11 +1851,7 @@ class AdminConsole(QWidget):
         probe = self._probe
         self._probe = None
         if probe is not None:
-            try:
-                probe.probed.disconnect()
-            except Exception:
-                pass
-            probe.wait(500)
+            _retire_qthread(probe, 500)
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
@@ -2202,6 +2298,9 @@ class AdminConsole(QWidget):
         if accepted:
             self.refresh()
             self.subjectsChanged.emit()
+        # 录入弹窗关闭后归还设备：若正停在参数页，恢复机位预览，不留黑框
+        if self._hardware_live and self.pages.currentIndex() == 3:
+            self._on_camera_selected(self.camera_combo.currentIndex())
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

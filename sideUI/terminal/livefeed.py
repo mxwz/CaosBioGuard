@@ -136,14 +136,21 @@ class LiveSnapshot:
                          else f'{self.backend.upper()} #{self.index}'),
         }, ensure_ascii=False).encode('utf-8'))
 
-    def announce(self) -> None:
-        """只写状态不写图：演示模式没有真实画面，但云端需要知道"现在是演示"。"""
+    def announce(self, min_interval: float = 2.0) -> None:
+        """只写状态不写图：演示模式没有真实画面，但云端需要知道"现在是演示"。
+
+        默认 2 秒节流一次，供主循环/时钟定时调用：保证 ``active.json`` 的 ``ts``
+        不会过了 12 秒新鲜期后被云端误判成"非演示的 live 无快照"。
+        """
         with self._lock:
             if self._closed:
                 return
+            now = time.time()
+            if self._last_meta and now - self._last_meta < float(min_interval):
+                return
             try:
-                self._write_meta(time.time())
-                self._last_meta = time.time()
+                self._write_meta(now)
+                self._last_meta = now
             except Exception:
                 pass
 

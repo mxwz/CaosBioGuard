@@ -1,5 +1,7 @@
 /* Externalized page script (strict script-src CSP compliant). */
 let currentHardwareDevice = null;
+let cameraDemoMode = false;
+let cameraBaseStatus = '';
 const HARDWARE_LABELS = {
     camera: '摄像头', microphone: '麦克风', speaker: '扬声器 / 音频输出',
     fingerprint: '指纹采集器', ir_camera: 'IR 摄像头', fundus_camera: '眼底相机',
@@ -357,31 +359,27 @@ function detectCameras(refresh) {
             }
             var active = data.active || {};
             var activeKey = (active.backend || 'usb') + ':' + (active.index || 0);
+            cameraDemoMode = !!data.demo;
             sel.innerHTML = '';
             (data.cameras || []).forEach(function (c) {
                 var key = c.backend + ':' + c.index;
-                var label = c.label + (c.active ? ' · 使用中' : '') + (c.inferred ? '（由端侧采集）' : '');
+                var stateTag = c.active ? (cameraDemoMode ? ' · 当前目标' : ' · 使用中') : '';
+                var label = c.label + stateTag + (c.inferred ? '（由端侧指定）' : '');
                 var opt = new Option(label, key);
                 opt.dataset.key = key;
                 sel.add(opt);
             });
             var transport = data.ipc ? '本机直连端侧 IPC'
                                      : '端侧界面未在线（只能只读预览，应用会被拒绝）';
-            var modeNote = data.demo ? ' · 演示模式（内置动画，无真实摄像头）' : '';
+            var modeNote = cameraDemoMode ? ' · 端侧演示兜底中（已自动后台重试，也可点应用立即重连）' : '';
             var resText = data.resolution ? (' · ' + data.resolution.width + '×' + data.resolution.height) : '';
             if (data.probing) {
-                st.textContent = '仍在探测中，稍后点「重新检测」可刷新结果 · ' + transport + modeNote;
+                cameraBaseStatus = '仍在探测中，稍后点「重新检测」可刷新结果 · ' + transport + modeNote;
             } else {
-                st.textContent = '检测到 ' + (data.cameras || []).length + ' 台 · 当前机位 '
-                                + activeKey + resText + ' · ' + transport + modeNote;
+                cameraBaseStatus = '检测到 ' + (data.cameras || []).length + ' 台 · 当前机位 '
+                                  + activeKey + resText + ' · ' + transport + modeNote;
             }
-            if (data.demo) {
-                var ph = document.getElementById('cameraPlaceholder');
-                if (ph) {
-                    ph.style.display = '';
-                    ph.textContent = '端侧当前是演示模式（内置动画）。选中一台真实机位再点「应用机位 / 分辨率」，即可切到真实摄像头。';
-                }
-            }
+            st.textContent = cameraBaseStatus;
             var pick = sel.querySelector('option[data-key="' + activeKey + '"]');
             if (pick) { pick.selected = true; }
             syncResolutionSelect(data.resolution, data.resolutions);
@@ -450,12 +448,23 @@ function pollSnapshot(key, seq, done) {
     }
     shot.onload = function () {
         if (seq !== cameraPollSeq) { finish(); return; }
+        var stOk = document.getElementById('cameraStatus');
+        // 之前若短暂失败显示过错误，恢复出图后自动把状态栏恢复为正常说明
+        if (stOk && cameraBaseStatus && stOk.textContent !== cameraBaseStatus
+                && stOk.textContent.indexOf('正在') !== 0
+                && stOk.textContent.indexOf('应用') === -1) {
+            stOk.textContent = cameraBaseStatus;
+        }
         finish();
     };
     shot.onerror = function () {
         if (seq !== cameraPollSeq) { finish(); return; }
         var st = document.getElementById('cameraStatus');
-        if (st) { st.textContent = '这台机位当前没有画面（端侧界面未运行或设备被占用）'; }
+        if (st) {
+            st.textContent = cameraDemoMode
+                ? '端侧演示兜底中，暂时未取到实时帧（后台正在自动重试，也可点「应用机位 / 分辨率」立即重连）'
+                : '这台机位当前没有画面（端侧界面未运行或设备被占用）';
+        }
         finish();
     };
     // 服务端 urlopen 超时 5s，浏览器端 15s 看门狗兜底取消仍挂起的加载后再排下一帧。

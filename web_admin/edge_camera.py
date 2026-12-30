@@ -72,7 +72,18 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
             index = 0
         if backend == 'csi':
             return ('csi', 0)
-        if backend in ('', 'auto', 'usb'):
+        if backend == 'usb':
+            return ('usb', index)
+        if backend in ('', 'auto'):
+            # 纯 auto 且没有 live 元数据时：纯 CSI 树莓派（无真实 USB V4L2 节点）判为 CSI，
+            # 否则会退化成 USB #0 并冒出一条假的「使用中」USB 机位。
+            try:
+                from platform_utils import IS_LINUX
+                from sideUI.kiosk.camera import _picamera2_available, real_video_devices
+                if IS_LINUX and _picamera2_available() and not real_video_devices():
+                    return ('csi', 0)
+            except Exception:
+                pass
             return ('usb', index)
         return (backend, index)
 
@@ -90,12 +101,16 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         return DEFAULT_RESOLUTION
 
 
-    def _live_meta() -> Dict[str, Any]:
+    def _raw_meta() -> Dict[str, Any]:
         try:
             data = json.loads(meta_path.read_text(encoding='utf-8'))
         except Exception:
             return {}
-        if not isinstance(data, dict):
+        return data if isinstance(data, dict) else {}
+
+    def _live_meta() -> Dict[str, Any]:
+        data = _raw_meta()
+        if not data:
             return {}
         try:
             if time.time() - float(data.get('ts', 0)) > META_FRESH:
@@ -103,6 +118,21 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         except (TypeError, ValueError):
             return {}
         return data
+
+    def _terminal_mode() -> str:
+        """端侧当前模式：``'demo'`` 或 ``'live'``。
+
+        新版终端在演示模式下会持续 ``announce`` 保活 ``active.json``；对于尚未升级的旧进程，
+        只要本机 IPC 还在线（说明终端活着）且落盘的最近状态是 ``mode='demo'``，也认定为演示兜底，
+        避免 12 秒新鲜期过后云端误以为回到了正常采集。
+        """
+        meta = _live_meta()
+        if meta:
+            return 'demo' if str(meta.get('mode') or '') == 'demo' else 'live'
+        raw = _raw_meta()
+        if raw.get('mode') == 'demo' and _ipc_available():
+            return 'demo'
+        return 'live'
 
     def _active_key() -> Tuple[str, int]:
         meta = _live_meta()
@@ -118,11 +148,12 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         try:
             from sideUI.terminal.camera import probe_camera_options
             backend, index = _active_key()
-            # 别去抢识别正在用的那台：探测时跳过它，列表里另外补"使用中"条目。
-            # USB 按序号跳过；CSI 在 probe_cameras 中不走整数序号，必须按后端整体跳过，
-            # 否则树莓派无空闲 USB 时探测兜底会二次打开识别正在独占的 CSI 摄像头。
-            skip = (index,) if backend == 'usb' else ()
-            skip_backends = ('csi',) if backend == 'csi' else ()
+            mode = _terminal_mode()
+            # 只有主识别流真的在占用设备时才跳过探测；处于演示兜底时摄像头是空闲的，
+            # 必须真实探测 CSI/USB，否则列表里只剩一条错误的推断机位。
+            can_skip_active = mode != 'demo' and backend in ('usb', 'csi')
+            skip = (index,) if (can_skip_active and backend == 'usb') else ()
+            skip_backends = ('csi',) if (can_skip_active and backend == 'csi') else ()
             options = probe_camera_options(max_index=4, skip=skip,
                                            skip_backends=skip_backends)
             payload = [{'backend': o.backend, 'index': int(o.index),
@@ -167,7 +198,7 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         backend, index = _active_key()
         width, height = _config_resolution()
         meta = _live_meta()
-        mode = 'demo' if str(meta.get('mode') or '') == 'demo' else 'live'
+        mode = _terminal_mode()
         cameras: List[Dict[str, Any]] = []
         for item in options:
             is_active = (item['backend'], int(item['index'])) == (backend, index)
@@ -218,11 +249,19 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
         try:
             import cv2
             from sideUI.kiosk.camera import open_camera
-            source = open_camera(backend=backend if backend != 'auto' else 'usb',
+            # CSI 的像素通道序交给 auto 自检（原来写死 bgr 会把 picamera2 BGR888 的蓝红通道换反）
+            source = open_camera(backend=backend if backend != 'auto' else 'auto',
                                  index=int(index), width=640, height=480,
-                                 color='bgr', fourcc='MJPG')
+                                 color='auto', fourcc='MJPG')
+            frame = None
             try:
-                frame = source.read()
+                deadline = time.time() + 2.5
+                while time.time() < deadline:
+                    got = source.read()
+                    if got is not None:
+                        frame = got
+                        break
+                    time.sleep(0.05)
             finally:
                 source.release()
             if frame is not None:
@@ -252,12 +291,22 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
                             'message': '端侧当前是演示模式（内置动画，没有真实画面）'}), 503
         if (backend, index) == _active_key():
             jpeg = _active_shot()
-            if jpeg is None:
-                return jsonify({'ok': False,
-                                'message': '端侧界面尚未推送快照（确认界面在运行，演示版同样支持）'}), 503
-            resp = _encode(jpeg)
-            resp.headers['X-Camera-Source'] = 'live'
-            return resp
+            if jpeg is not None:
+                resp = _encode(jpeg)
+                resp.headers['X-Camera-Source'] = 'live'
+                return resp
+            # 演示兜底时端侧不写 active.jpg：从空闲的真实摄像头临时取一帧真实预览，
+            # 让 Web 用户也能看到“摄像头释放后其实已正常”，而不是一台黑屏/503。
+            if _terminal_mode() == 'demo' and backend in ('usb', 'csi'):
+                preview = _device_shot(backend, index)
+                if preview is not None:
+                    resp = _encode(preview)
+                    resp.headers['X-Camera-Source'] = 'preview'
+                    return resp
+            msg = ('端侧处于演示兜底，暂未取到设备实时帧（后台正在自动重试摄像头）'
+                   if _terminal_mode() == 'demo'
+                   else '端侧界面尚未推送快照（确认界面在运行，演示版同样支持）')
+            return jsonify({'ok': False, 'message': msg}), 503
         jpeg = _device_shot(backend, index)
         if jpeg is None:
             return jsonify({'ok': False, 'message': '这台机位当前取不到画面'}), 503
@@ -322,7 +371,10 @@ def create_edge_camera_blueprint(config_manager, base_dir: str | os.PathLike) ->
 
         same_camera = (backend, index) == (current_backend, current_index)
         same_resolution = (width, height) == (current_width, current_height)
-        if same_camera and same_resolution:
+        in_demo = _terminal_mode() == 'demo'
+        # 正常 live 下完全同参数保持幂等不重启；但演示兜底时用户点“应用机位/分辨率”就是要
+        # 立刻尝试接管真实摄像头，不能因为参数没变就不干活。
+        if same_camera and same_resolution and not in_demo:
             return jsonify({'ok': True, 'applied': False,
                             'message': f'{backend} #{index} · {width}x{height} 已经是当前配置，未重启采集',
                             'camera': {'backend': backend, 'index': index,
