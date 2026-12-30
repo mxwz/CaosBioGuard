@@ -120,6 +120,7 @@
 
             {% set bio_meta = {
                 'face': {'label': '人脸', 'icon': 'fa-face-smile', 'hint': '需要摄像头'},
+                'voice_challenge': {'label': '声纹口令', 'icon': 'fa-microphone', 'hint': '朗读随机数字口令，声纹与内容双核验（需要麦克风）'},
                 'signature': {'label': '签名', 'icon': 'fa-signature', 'hint': '鼠标、触摸屏、触控笔均可直接书写'}
             } %}
             {% set ns = namespace(ready=0) %}
@@ -146,16 +147,25 @@
             <div class="tab-content" id="loginTabContent">
                 <!-- 密码登录 -->
                 <div class="tab-pane fade show active" id="password-pane" role="tabpanel" aria-labelledby="password-tab">
-                    <form id="passwordForm" action="{{ url_for('login') }}" method="post" autocomplete="off">
+                    <form id="passwordForm" action="{{ url_for('login') }}" method="post" autocomplete="on">
                         <input type="hidden" name="login_type" value="password">
                         <div class="login-field">
                             <div class="field-label">
-                                <label for="password">管理员密码</label>
+                                <label for="username">管理员账号 / 姓名</label>
+                                <span>必填</span>
+                            </div>
+                            <i class="fas fa-user-shield"></i>
+                            <input type="text" class="form-control" id="username" name="username" value="admin" required
+                                   placeholder="admin 或管理员姓名" autocomplete="username" autofocus>
+                        </div>
+                        <div class="login-field">
+                            <div class="field-label">
+                                <label for="password">登录密码</label>
                                 <span>必填</span>
                             </div>
                             <i class="fas fa-key"></i>
                             <input type="password" class="form-control" id="password" name="password" required
-                                   placeholder="请输入管理员密码" autofocus>
+                                   placeholder="请输入登录密码" autocomplete="current-password">
                             <button type="button" class="login-eye" id="passwordEye" aria-label="显示密码">
                                 <i class="fas fa-eye"></i>
                             </button>
@@ -166,7 +176,7 @@
                         </button>
                         <p class="login-hint">
                             <i class="fas fa-circle-info"></i>
-                            默认密码请查看服务器控制台日志或配置文件
+                            内置超管默认账号 admin；其他管理员在「特征管理 → 详情」设置密码后，填写本人姓名登录
                         </p>
                     </form>
                 </div>
@@ -244,6 +254,37 @@
                         <div class="bio-busy-ring" aria-hidden="true"></div>
                         <p class="bio-busy-title">正在比对签名</p>
                         <p class="bio-busy-sub">正在与注册样本比对，请稍候</p>
+                    </div>
+                    </div>
+
+                    <div class="bio-capture" data-capture="voice_challenge" hidden>
+                    <p class="login-sub mb-2">朗读屏幕随机数字口令，同时核验声纹与数字内容，防止录音重放（需 HTTPS 或 localhost 访问）。</p>
+                    <div class="text-center mb-2">
+                        <div id="vcDigitsText" class="fw-bold py-2 px-2 rounded border border-info"
+                             style="font-size: 28px; letter-spacing: 8px; min-height: 54px;">点击获取口令</div>
+                    </div>
+                    <div class="d-flex flex-wrap gap-2 justify-content-center mt-2 mb-2">
+                        <button type="button" id="vcGetChallengeBtn" class="btn btn-outline-info btn-sm">
+                            <i class="fas fa-shuffle me-1"></i>获取数字口令
+                        </button>
+                        <button type="button" id="vcMicToggleBtn" class="btn btn-outline-primary btn-sm" disabled>
+                            <i class="fas fa-microphone me-1"></i>开始朗读录音
+                        </button>
+                        <button type="button" id="vcSubmitBtn" class="btn btn-primary btn-sm" disabled>提交验证</button>
+                    </div>
+                    <div class="text-center mb-1">
+                        <audio id="vcAudioPreview" controls hidden style="width:100%;max-width:340px;height:32px;"></audio>
+                    </div>
+                    <div id="vcStatus" class="bio-status">口令 120 秒内有效、仅可提交一次；录音完成后点击「提交验证」</div>
+                    <form id="voiceChallengeForm" action="{{ url_for('login') }}" method="post" style="display:none;">
+                        <input type="hidden" name="login_type" value="voice_challenge">
+                        <input type="hidden" name="challenge_id" id="vcChallengeId" value="">
+                        <input type="hidden" name="audio_data" id="vcAudioData" value="">
+                    </form>
+                    <div class="bio-busy" id="voiceChallengeBusy" hidden role="status" aria-live="polite">
+                        <div class="bio-busy-ring" aria-hidden="true"></div>
+                        <p class="bio-busy-title">正在核验声纹口令</p>
+                        <p class="bio-busy-sub">正在比对声纹与朗读内容，请稍候</p>
                     </div>
                     </div>
                 </div>

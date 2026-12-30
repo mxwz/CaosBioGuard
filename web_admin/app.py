@@ -319,8 +319,32 @@ app.register_blueprint(_biometric_bp)
 
 from web_admin.features_api import (create_features_blueprint, match_login_modality,
                                     verify_signature_login, _read_wav)
-from web_admin.admin_roles import (DEFAULT_ADMIN_MODALITIES, get_role, load_roles)
+from web_admin.admin_roles import (DEFAULT_ADMIN_MODALITIES, get_role, load_roles,
+                                   normalize_login_modalities)
+from web_admin import admin_security
 app.register_blueprint(create_features_blueprint(config_manager, BASE_DIR))
+
+
+def _bio_sync_apply_action(action: str, payload: dict, operator: str) -> dict:
+    """云端接收边缘代理写后在本地权威库执行（proxy_if_edge=False，防二次代理回环）。"""
+    from biometrics.store import BioTemplateStore
+    from web_admin import feature_ops as _fops
+    store = BioTemplateStore(os.path.join(BASE_DIR, 'dd', 'biometrics.db'),
+                             config_manager=config_manager)
+    ctx = _fops.FeatureContext(BASE_DIR, config_manager, store=store)
+    _st, _res = _fops.run_action(ctx, action, payload or {}, operator, proxy_if_edge=False)
+    _res = dict(_res or {})
+    _res['_status'] = int(_st)
+    return _res
+
+
+from web_admin import feature_sync as _feature_sync
+_feature_sync.register_sync_routes(
+    app, config_manager, BASE_DIR, _bio_sync_apply_action,
+    store_factory=lambda: __import__('biometrics.store', fromlist=['BioTemplateStore']).BioTemplateStore(
+        os.path.join(BASE_DIR, 'dd', 'biometrics.db'), config_manager=config_manager),
+    db_manager_getter=lambda: db_manager,
+)
 from web_admin.mobile_api import create_mobile_blueprint
 app.register_blueprint(create_mobile_blueprint(config_manager, db_manager, BASE_DIR))
 # 移动管理端聚合接口：Web 后台核心运营能力的移动端 JSON 入口
@@ -996,8 +1020,23 @@ def check_auth():
     if request.method == 'OPTIONS' and request.path.startswith('/api/'):
         return None
 
+    # 跨进程会话吊销守卫：撤管理员/拉黑/改密/清空密码/删除登录模板后，下一次请求立即清退旧会话
+    if session.get('logged_in') and request.endpoint not in ('login', 'logout', 'static', 'favicon_ico'):
+        try:
+            _sess_ok, _sess_reason = admin_security.session_matches_subject(
+                BASE_DIR, dict(session), config_manager)
+        except Exception:
+            _sess_ok, _sess_reason = True, ''
+        if not _sess_ok:
+            session.clear()
+            if request.path.startswith('/api/'):
+                return jsonify({'ok': False, 'status': 'error', 'error': 'session_revoked',
+                                'message': '登录状态已失效或权限已变更，请重新登录'}), 401
+            flash('登录状态已失效或权限已变更，请重新登录', 'error')
+            return redirect(url_for('login'))
+
     # Allow API endpoints to bypass session auth (they should use tokens if needed, but for now we open them for client sync)
-    allowed_endpoints = ['login', 'static', 'favicon_ico', 'about_badge_svg', 'sync_config', 'api_face_sync_push', 'api_face_sync_meta', 'api_face_sync_one', 'api_face_sync_all', 'api_face_delete', 'mobile_app', 'health', 'api_sync_events', 'api_sync_conflicts', 'api_sync_commands', 'api_sync_command_ack']
+    allowed_endpoints = ['login', 'static', 'favicon_ico', 'about_badge_svg', 'sync_config', 'api_face_sync_push', 'api_face_sync_meta', 'api_face_sync_one', 'api_face_sync_all', 'api_face_delete', 'mobile_app', 'health', 'api_sync_events', 'api_sync_conflicts', 'api_sync_commands', 'api_sync_command_ack', 'api_sync_bio_changes', 'api_sync_bio_apply', 'api_sync_bio_apply_outbox', 'api_voice_challenge_start']
     
     # We must explicitly allow the delete method, since the endpoint name might be generated differently
     if request.path.startswith('/api/face/') and request.method == 'DELETE':
@@ -1015,10 +1054,20 @@ def check_auth():
     if request.path.startswith('/api/') and not session.get('logged_in'):
         token = _bearer_token() or request.headers.get('X-Auth-Token', '').strip()
         expected = str((config_manager.get_web_admin_config() or {}).get('token') or '')
-        if token and expected and hmac.compare_digest(token, expected):
+        token_match = False
+        if token and expected:
+            if expected.startswith('pbkdf2_sha256$'):
+                try:
+                    token_match = bool(verify_password(token, expected, app.config.get('ADMIN_SALT') or ''))
+                except Exception:
+                    token_match = False
+            else:
+                token_match = hmac.compare_digest(token, expected)
+        if token_match:
             session['logged_in'] = True
             session['user'] = 'admin'
             session['last_active'] = time.time()
+            session['auth_epoch'] = admin_security.get_auth_epoch(BASE_DIR, 'admin')
 
     # 多模态 API / 手机端 API：Blueprint 内部用 Bearer token 或 session 双向鉴权；
     # 但若凭的是 Cookie 会话，同样必须执行空闲超时检查，不能绕过 10 分钟超时。
@@ -1102,7 +1151,7 @@ def _legacy_admin_modalities(name: str) -> List[str]:
             raw = metadata.get('admin_modalities') or []
             if isinstance(raw, str):
                 raw = [m.strip() for m in raw.split(',') if m.strip()]
-            mods.update(m for m in raw if m in DEFAULT_ADMIN_MODALITIES)
+            mods.update(m for m in normalize_login_modalities(raw) if m in DEFAULT_ADMIN_MODALITIES)
             if not raw:
                 mods.add('face')
         elif face.get('device_id') == 'admin':
@@ -1110,17 +1159,56 @@ def _legacy_admin_modalities(name: str) -> List[str]:
     return [m for m in DEFAULT_ADMIN_MODALITIES if m in mods]
 
 
+def _is_subject_blacklisted_web(name: str) -> bool:
+    name = str(name or '').strip()
+    if not name or name == 'admin':
+        return False
+    role = get_role(BASE_DIR, name)
+    if role and str(role.get('list_type') or '').lower() == 'black':
+        return True
+    try:
+        import sqlite3 as _sq
+        bdb = os.path.join(BASE_DIR, 'dd', 'biometrics.db')
+        if os.path.exists(bdb):
+            c = _sq.connect(bdb, timeout=3.0)
+            try:
+                r = c.execute('SELECT list_type FROM bio_subject_meta WHERE subject=?', (name,)).fetchone()
+                if r and str(r[0] or '').lower() == 'black':
+                    return True
+            except Exception:
+                pass
+            finally:
+                c.close()
+    except Exception:
+        pass
+    for face in (db_manager.database or {}).get(name, []):
+        if isinstance(face, dict) and str(face.get('list_type') or '').lower() == 'black':
+            return True
+    return False
+
+
 def _admin_role_for_login(name: str) -> Optional[dict]:
     if not name:
         return None
-    for face in (db_manager.database or {}).get(name, []):
-        if str(face.get('list_type') or '').lower() == 'black':
-            return None
+    if name != 'admin' and admin_security.is_revoked(BASE_DIR, name):
+        return None
+    if _is_subject_blacklisted_web(name):
+        return None
     role = get_role(BASE_DIR, name)
     if role:
-        return role
+        if not role.get('is_admin'):
+            return None
+        d = dict(role)
+        lm = d.get('login_modalities')
+        if lm is None and name != 'admin':
+            lm = ['face']
+        d['login_modalities'] = [m for m in normalize_login_modalities(lm or [])
+                                 if m in DEFAULT_ADMIN_MODALITIES]
+        return d
+    if name == 'admin':
+        return {'is_admin': True, 'is_super': True, 'login_modalities': list(DEFAULT_ADMIN_MODALITIES)}
     mods = _legacy_admin_modalities(name)
-    if mods:
+    if mods and admin_security.is_revoked(BASE_DIR, name) is False:
         return {'is_admin': True, 'is_super': False, 'login_modalities': mods}
     return None
 
@@ -1131,94 +1219,286 @@ def _available_admin_login_modalities() -> List[str]:
     for name in names:
         role = _admin_role_for_login(name)
         if role:
-            mods.update(m for m in (role.get('login_modalities') or [])
+            mods.update(m for m in normalize_login_modalities(role.get('login_modalities') or [])
                         if m in DEFAULT_ADMIN_MODALITIES)
     return [m for m in DEFAULT_ADMIN_MODALITIES if m in mods]
 
 
-def _admin_bio_modalities() -> List[dict]:
-    """登录页的生物识别可用性清单：角色是否允许 + 是否已有可登录的注册样本。
-
-    ``allowed``  该模态在角色配置里被启用（超级管理员默认全开）
-    ``enrolled`` 该模态已注册、且角色允许用它登录的人数，0 表示还不可用
-    """
-    allowed = set(_available_admin_login_modalities())
-    subjects: dict = {m: set() for m in DEFAULT_ADMIN_MODALITIES}
-
-    # 人脸登录走人脸库（/faces 录入），签名走生物特征模板库
-    subjects['face'].update((db_manager.database or {}).keys())
-
+def _admin_bio_modalities() -> list:
+    """返回后台三种生物登录方式（人脸 / 声纹·数字口令 / 签名）的启用状态与 Web 范围可登录录入人数。"""
+    avail = set(_available_admin_login_modalities())
+    face_cnt = 0
+    sig_cnt = 0
+    vc_cnt = 0
+    try:
+        flat_fn = getattr(db_manager, '_flat_face_rows', None)
+        if callable(flat_fn):
+            from managers import _face_row_belongs_to_device
+            face_names = {n for n, f in flat_fn()
+                          if _face_row_belongs_to_device(f.get('device_id', 'admin'), f.get('metadata'), 'WEB')}
+            face_cnt = len(face_names)
+    except Exception:
+        face_cnt = 0
     db_path = os.path.join(BASE_DIR, 'dd', 'biometrics.db')
     if os.path.exists(db_path):
         try:
             from biometrics.store import BioTemplateStore
-            store = BioTemplateStore(db_path, config_manager=config_manager)
-            for modality in DEFAULT_ADMIN_MODALITIES:
-                if modality in subjects:
-                    subjects[modality].update(store.subjects(modality))
-        except Exception as exc:  # 模板库异常不应该阻断登录页
-            logger.warning(f'读取后台登录模板失败: {exc}')
-
-    role_cache: dict = {}
-
-    def _mods_of(name: str) -> set:
-        if name not in role_cache:
-            role = _admin_role_for_login(name)
-            role_cache[name] = set((role or {}).get('login_modalities') or [])
-        return role_cache[name]
-
-    out = []
-    for modality in DEFAULT_ADMIN_MODALITIES:
-        usable = sum(1 for name in subjects[modality] if modality in _mods_of(name))
-        out.append({'key': modality, 'allowed': modality in allowed, 'enrolled': usable})
-    return out
+            _st = BioTemplateStore(db_path, config_manager=config_manager)
+            sig_cnt = len(_load_web_eligible_subjects(_st, 'signature'))
+            vc_cnt = len(_load_web_eligible_subjects(_st, 'voiceprint', voice_v2_only=True))
+        except Exception as exc:
+            logger.debug('统计生物登录录入人数失败: %s', exc)
+    return [
+        {'key': 'face', 'allowed': 'face' in avail, 'enrolled': int(face_cnt)},
+        {'key': 'voice_challenge', 'allowed': 'voice_challenge' in avail, 'enrolled': int(vc_cnt)},
+        {'key': 'signature', 'allowed': 'signature' in avail, 'enrolled': int(sig_cnt)},
+    ]
 
 
-def _verify_web_face_liveness(img, bbox, kps) -> tuple:
-    """后台人脸登录强制 PAD 活体门控（远程高权限入口，拒绝启发式降级放行）。
+def _face_db_allows_web(name: str) -> bool:
+    """Web 人脸登录范围判定：以实际参与比对的 ``db_manager`` 人脸镜像范围为准（无镜像行时依赖匹配接口自身的范围筛选）。"""
+    from managers import _face_row_belongs_to_device
+    flat_fn = getattr(db_manager, '_flat_face_rows', None)
+    if not callable(flat_fn):
+        return True
+    rows = [(n, f) for n, f in flat_fn() if n == name]
+    if not rows:
+        return True
+    return any(_face_row_belongs_to_device(f.get('device_id', 'admin'), f.get('metadata'), 'WEB')
+               for _, f in rows)
 
-    - 仅接受 PAD 模型模式判定为真人的结果（report.mode == 'model' 且 passed=True）；
-    - 模型缺失、模型推理异常回退到启发式（mode 以 heuristic 开头）、或后台策略显式关闭活体时一律拒绝。
-    """
-    from biometrics.liveness import FaceLivenessDetector, LivenessPolicy
-    from biometrics.pad_iic import load_default_pad_model
+
+def _load_web_eligible_subjects(store, store_mod, voice_v2_only=False) -> set:
+    """从生物模板权威库统计允许在 Web 后台登录的人员集合（严格按模板 meta 的设备范围过滤）。"""
+    from biometrics.device_scope import meta_allows_web_login
+    from biometrics.types import BioTemplate
+    modality = {'face': 'face', 'signature': 'signature', 'voiceprint': 'voiceprint'}.get(
+        str(store_mod or ''), str(store_mod or ''))
+    if modality == 'face':
+        out = set()
+        flat_fn = getattr(db_manager, '_flat_face_rows', None)
+        if callable(flat_fn):
+            from managers import _face_row_belongs_to_device
+            for n, f in flat_fn():
+                if _face_row_belongs_to_device(f.get('device_id', 'admin'), f.get('metadata'), 'WEB'):
+                    out.add(n)
+        return out
+    is_v2 = None
+    if modality == 'voiceprint' and voice_v2_only:
+        from biometrics.engines.voiceprint import is_v2_voice_template as is_v2
+    allowed = set()
+    with store._lock, store._conn() as conn:
+        rows = conn.execute('SELECT subject, template, meta FROM bio_templates WHERE modality=?',
+                            (modality,)).fetchall()
+    for r in rows:
+        try:
+            sm = json.loads(r['meta'] or '{}')
+        except Exception:
+            sm = {}
+        if isinstance(sm, dict) and sm.get('device_scope') and not meta_allows_web_login(sm):
+            continue
+        try:
+            t = BioTemplate.decode(store.cipher.decrypt(r['template']))
+        except Exception:
+            continue
+        if not meta_allows_web_login(getattr(t, 'meta', None)):
+            continue
+        if is_v2 is not None and not is_v2(t):
+            continue
+        allowed.add(str(r['subject']))
+    return allowed
+
+
+def _verify_web_face_liveness(img, bbox, kps=None):
+    """Web 后台人脸登录 PAD 活体门控（比对前执行；strict 模式缺模型或退回启发式一律拒绝）。"""
     try:
-        kiosk = config_manager.get_section('Kiosk') or {}
-        web_auth = config_manager.get_section('WebAuth') or {}
-    except Exception:
-        kiosk, web_auth = {}, {}
-    mode = str(web_auth.get('face_liveness_mode') or kiosk.get('liveness_mode') or 'strict').strip().lower()
-    if mode == 'off':
-        return False, '后台人脸登录要求开启活体检测，请使用密码或现场手写签名登录'
-    try:
-        passive_th = float(web_auth.get('face_liveness_threshold') or kiosk.get('liveness_threshold') or 0.60)
-    except Exception:
-        passive_th = 0.60
-    policy = LivenessPolicy(mode=mode, passive_threshold=passive_th, consecutive=1)
-    detector = FaceLivenessDetector(load_default_pad_model(), policy)
-    if not detector.has_model:
-        return False, '活体 PAD 模型未加载，为保障后台安全暂不支持人脸登录，请使用密码或签名登录'
-    try:
-        report = detector.evaluate(img, bbox, kps)
+        from biometrics.liveness import FaceLivenessDetector, LivenessPolicy
+        from biometrics import pad_iic as _pad_mod
     except Exception as exc:
-        logger.warning(f'Face login PAD evaluation error: {exc}')
-        return False, '活体模型推理异常，为安全起见拒绝本次人脸登录'
-    if report.mode != 'model' or not report.passed:
-        reason = '；'.join(list(report.reasons or [])[:2]) or '活体分数未达标'
+        return False, f'活体检测模块不可用，请使用密码登录（{exc}）'
+    ksec = {}
+    try:
+        ksec = config_manager.get_section('Kiosk') or {}
+    except Exception:
+        ksec = {}
+    mode = str(ksec.get('liveness_mode') or 'strict').strip().lower()
+    if mode == 'off':
+        return True, ''
+    try:
+        thr = float(ksec.get('liveness_threshold') or 0.60)
+    except Exception:
+        thr = 0.60
+    try:
+        model = _pad_mod.load_default_pad_model()
+    except Exception:
+        model = None
+    if model is None and mode in ('strict', 'model'):
+        return False, '活体检测模型未加载（严格模式禁止降级放行），请使用密码或签名登录'
+    try:
+        pol = LivenessPolicy()
+        pol.passive_threshold = thr
+    except Exception:
+        pol = None
+    try:
+        det = FaceLivenessDetector(model, pol) if pol is not None else FaceLivenessDetector(model)
+        report = det.evaluate(img, bbox, kps)
+    except Exception as exc:
+        return False, f'活体检测执行异常，请重试或使用密码登录（{exc}）'
+    if not getattr(report, 'passed', False):
+        reason = '；'.join(list(getattr(report, 'reasons', None) or [])[:2]) or '活体分数未达标'
         return False, f'活体检测未通过（{reason}），请本人正对摄像头后重试，或改用密码/签名登录'
+    if mode in ('strict', 'model') and getattr(report, 'mode', '') != 'model':
+        return False, '活体检测未通过模型判定（strict 模式拒绝启发式降级），请使用密码登录'
     return True, ''
 
 
 def _complete_feature_login(name: str, modality: str):
+    role = _admin_role_for_login(name)
+    login_key = 'voice_challenge' if modality in ('voiceprint', 'voice_challenge') else str(modality)
+    if not role or login_key not in (role.get('login_modalities') or []):
+        flash('该账号未启用当前登录方式或已被列入黑名单', 'error')
+        return redirect(url_for('login'))
+    # 校验该模态确有允许 Web 登录设备范围的模板
+    store_mod = 'voiceprint' if login_key == 'voice_challenge' else login_key
+    db_path = os.path.join(BASE_DIR, 'dd', 'biometrics.db')
+    if os.path.exists(db_path) or store_mod == 'face':
+        try:
+            from biometrics.store import BioTemplateStore
+            if store_mod == 'face':
+                _ok_scope = _face_db_allows_web(name)
+            else:
+                _st = BioTemplateStore(db_path, config_manager=config_manager)
+                _ok_scope = name in _load_web_eligible_subjects(
+                    _st, store_mod, voice_v2_only=(store_mod == 'voiceprint'))
+            if not _ok_scope:
+                flash('该特征的适用设备范围未包含 Web 后台登录（请在特征管理中开启全局或勾选 Web 后台）', 'error')
+                return redirect(url_for('login'))
+        except Exception as _se:
+            logger.warning('登录范围校验失败，按安全策略拒绝登录: %s', _se)
+            flash('登录权限状态校验异常，请稍后重试或使用密码登录', 'error')
+            return redirect(url_for('login'))
     session.clear()  # 防会话固定：登录成功后清空旧会话状态再签发身份
     session.permanent = True
     session['logged_in'] = True
     session['user'] = name
+    session['login_type'] = login_key
+    session['auth_epoch'] = admin_security.get_auth_epoch(BASE_DIR, name)
     session['user_avatar_device'] = 'admin'
     session['last_active'] = time.time()
-    db_manager.add_admin_log(name, 'login', 'web_admin', f'{modality} login success', 'high')
+    db_manager.add_admin_log(name, 'login', 'web_admin', f'{login_key} login success', 'high')
     flash(f'欢迎回来, {name}', 'success')
     return redirect(url_for('index'))
+
+
+# ---------------------------------------------------------------------------
+# 声纹数字口令登录（voice_challenge）：一次性随机口令 + 限时有效 + 1:1 声纹核验
+# ---------------------------------------------------------------------------
+_VOICE_LOGIN_CHALLENGES = {}
+_VOICE_CHALLENGE_LOCK = __import__('threading').Lock()
+_VOICE_START_RL = {}
+_VOICE_LOGIN_SVC = {}
+
+
+def _voice_login_service(vc_store):
+    if 'svc' not in _VOICE_LOGIN_SVC:
+        from biometrics import BiometricRegistry
+        from biometrics.service import BiometricService
+        _VOICE_LOGIN_SVC['svc'] = BiometricService(
+            BiometricRegistry(config_manager=config_manager), vc_store,
+            config_manager=config_manager)
+    return _VOICE_LOGIN_SVC['svc']
+
+
+@app.route('/api/login/voice_challenge/start', methods=['POST'])
+def api_voice_challenge_start():
+    ip = request.remote_addr or 'unknown'
+    now = time.time()
+    with _VOICE_CHALLENGE_LOCK:
+        arr = [t for t in _VOICE_START_RL.get(ip, []) if now - t < 60.0]
+        if len(arr) >= 12:
+            return jsonify({'ok': False, 'status': 'error', 'message': '获取口令过于频繁，请 1 分钟后再试'}), 429
+        arr.append(now)
+        _VOICE_START_RL[ip] = arr
+        for k in list(_VOICE_LOGIN_CHALLENGES.keys()):
+            if now - _VOICE_LOGIN_CHALLENGES[k].get('ts', 0) > 120.0:
+                _VOICE_LOGIN_CHALLENGES.pop(k, None)
+        while len(_VOICE_LOGIN_CHALLENGES) >= 500:
+            _VOICE_LOGIN_CHALLENGES.pop(next(iter(_VOICE_LOGIN_CHALLENGES)))
+        from biometrics.voice_challenge import generate_challenge
+        digits = generate_challenge()
+        import secrets as _sec
+        cid = _sec.token_urlsafe(24)
+        _VOICE_LOGIN_CHALLENGES[cid] = {'digits': digits, 'ts': now}
+    return jsonify({'ok': True, 'status': 'ok', 'challenge_id': cid,
+                    'digits': digits, 'text': digits, 'expires_in': 120})
+
+
+def _try_voice_challenge_login(form, files):
+    import tempfile
+    cid = str(form.get('challenge_id') or '').strip()
+    with _VOICE_CHALLENGE_LOCK:
+        entry = _VOICE_LOGIN_CHALLENGES.pop(cid, None)  # 一次性消费：任何尝试后立即作废，防重放与爆破
+    if not entry or (time.time() - float(entry.get('ts') or 0)) > 120.0:
+        return False, '', '数字口令未获取、已过期或已被使用，请点击「获取数字口令」重新获取', ''
+    digits = str(entry.get('digits') or '')
+    wav_bytes = b''
+    fobj = files.get('audio_file') if files else None
+    if fobj is not None:
+        wav_bytes = fobj.read()
+    if not wav_bytes:
+        raw_b64 = str(form.get('audio_data') or form.get('sample_data') or '').strip()
+        if ',' in raw_b64 and raw_b64.startswith('data:'):
+            raw_b64 = raw_b64.split(',', 1)[1]
+        try:
+            wav_bytes = base64.b64decode(raw_b64, validate=False) if raw_b64 else b''
+        except Exception:
+            wav_bytes = b''
+    if len(wav_bytes) < 200:
+        return False, '', '未接收到有效的朗读音频，请录音后提交', ''
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as tf:
+            tf.write(wav_bytes)
+            tmp_path = tf.name
+        from biometrics.store import BioTemplateStore
+        from biometrics.voice_challenge import verify_voice_factor
+        vc_store = BioTemplateStore(os.path.join(BASE_DIR, 'dd', 'biometrics.db'),
+                                    config_manager=config_manager)
+        vc_svc = _voice_login_service(vc_store)
+        voice_username = str(form.get('voice_username') or '').strip()
+        candidates = []
+        if voice_username:
+            candidates = [voice_username]
+        else:
+            pool = ['admin'] + sorted(load_roles(BASE_DIR).keys())
+            for nm in dict.fromkeys(pool):
+                r = _admin_role_for_login(nm)
+                if r and 'voice_challenge' in (r.get('login_modalities') or []):
+                    candidates.append(nm)
+            candidates = candidates[:40]
+        last_reason = '声纹相似度或口令朗读不匹配'
+        for subj in candidates:
+            role = _admin_role_for_login(subj)
+            if not role or 'voice_challenge' not in (role.get('login_modalities') or []):
+                last_reason = '该账号未启用「声纹口令」管理员登录权限'
+                continue
+            try:
+                res = verify_voice_factor(vc_svc, vc_store, subj, tmp_path, target_digits=digits)
+            except Exception as exc:
+                logger.warning('声纹口令核验异常 subject=%s: %s', subj, exc)
+                continue
+            if res.get('passed'):
+                if _is_subject_blacklisted_web(subj):
+                    return False, subj, '该账号已被列入黑名单', ''
+                return True, subj, '', digits
+            last_reason = str(res.get('reason') or last_reason)
+        return False, (candidates[0] if len(candidates) == 1 else ''), last_reason, ''
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
 
 
 @app.route('/login', methods=['GET', 'POST'])
@@ -1240,51 +1520,50 @@ def login():
                                      'Voiceprint free-speech login rejected (disabled by security policy)',
                                      'high')
             _record_failed_login(rate_key)
-            flash('安全策略已禁止自由朗读声纹登录后台，请使用密码、人脸或签名登录；现场声纹请使用数字口令核验', 'error')
+            flash('安全策略已禁止自由朗读声纹登录后台，请使用密码、人脸、声纹数字口令或签名登录', 'error')
             return redirect(url_for('login'))
 
         if login_type == 'password':
             password = request.form.get('password') or ''
-            stored_hash = app.config.get('ADMIN_TOKEN')
-            salt = app.config.get('ADMIN_SALT')
-
-            if verify_password(password, stored_hash, salt):
-                # 旧版 MD5(password+salt) 哈希在登录成功后透明升级为 PBKDF2-SHA256
-                if stored_hash and not str(stored_hash).startswith('pbkdf2_sha256$'):
-                    try:
-                        _web_cfg = config_manager.get_web_admin_config() or {}
-                        _new_hash = hash_password_pbkdf2(password)
-                        _keep_salt = _web_cfg.get('salt') or secrets.token_hex(16)
-                        config_manager.set_web_admin_config(
-                            host=_web_cfg.get('host', '0.0.0.0'),
-                            port=_web_cfg.get('port', 6100),
-                            token=_new_hash,
-                            salt=_keep_salt,
-                        )
-                        app.config['ADMIN_TOKEN'] = _new_hash
-                        app.config['ADMIN_SALT'] = _keep_salt
-                        db_manager.add_admin_log(
-                            'admin', 'password_hash_upgrade', 'web_admin',
-                            'Migrated legacy MD5 password hash to PBKDF2-SHA256', 'medium',
-                        )
-                    except Exception as _up_exc:
-                        logger.warning(f"升级旧版密码哈希失败（不影响本次登录）: {_up_exc}")
-                _clear_login_attempts(rate_key)
+            username_in = (request.form.get('username') or '').strip() or 'admin'
+            auth_user = None
+            try:
+                from web_admin import feature_ops as _fops
+                # 密码登录只查角色与凭据库，不构建 BioTemplateStore：
+                # 最小 config.ini（未生成 Fernet key）或加密库未就绪时也必须能用密码登录
+                _fctx_pwd = _fops.FeatureContext(
+                    BASE_DIR, config_manager, defer_store=True, ip=request.remote_addr or '')
+                auth_user, _new_h = _fops.authenticate_password(_fctx_pwd, username_in, password)
+            except Exception as _pexc:
+                logger.error('密码登录校验异常: %s', _pexc)
+            if auth_user:
                 session.clear()
                 session.permanent = True
                 session['logged_in'] = True
-                session['user'] = 'admin'
+                session['user'] = auth_user
+                session['login_type'] = 'password'
+                session['auth_epoch'] = admin_security.get_auth_epoch(BASE_DIR, auth_user)
                 session['last_active'] = time.time()
+                _clear_login_attempts(rate_key)
+                db_manager.add_admin_log(auth_user, 'login', 'web_admin', f'{auth_user} 密码登录成功', 'high')
                 flash('登录成功', 'success')
-                
-                # Log login
-                db_manager.add_admin_log('admin', 'login', 'web_admin', 'Password login success', 'high')
-                
                 return redirect(url_for('index'))
-            else:
-                # Log failed login
-                db_manager.add_admin_log('unknown', 'login_failed', 'web_admin', 'Password login failed', 'medium')
-                flash('密码错误', 'error')
+            db_manager.add_admin_log(username_in or 'unknown', 'login_failed', 'web_admin',
+                                     'Password login failed（密码错误、非管理员账号或未设置密码）', 'medium')
+            flash('账号或密码错误（非内置管理员需在管理员名单内并已设置登录密码）', 'error')
+            _record_failed_login(rate_key)
+            return redirect(url_for('login'))
+
+        elif login_type == 'voice_challenge':
+            ok_vc, subj_vc, reason_vc, _digits_used = _try_voice_challenge_login(request.form, request.files)
+            if ok_vc and subj_vc:
+                _clear_login_attempts(rate_key)
+                return _complete_feature_login(subj_vc, 'voice_challenge')
+            db_manager.add_admin_log(subj_vc or 'voice_challenge', 'login_failed', 'web_admin',
+                                     f'声纹口令登录失败：{reason_vc}', 'medium')
+            flash(f'声纹口令登录未通过：{reason_vc}', 'error')
+            _record_failed_login(rate_key)
+            return redirect(url_for('login'))
                 
         elif login_type == 'face':
             image_data = request.form.get('image_data')
@@ -1324,7 +1603,10 @@ def login():
                                     _record_failed_login(rate_key)
                                     return redirect(url_for('login'))
                                 embedding = faces[0].embedding
-                                match_name, similarity, matched_device, _ = db_manager.find_best_match(embedding)
+                                try:
+                                    match_name, similarity, matched_device, _ = db_manager.find_best_match(embedding, device_id='WEB')
+                                except TypeError:
+                                    match_name, similarity, matched_device, _ = db_manager.find_best_match(embedding)
 
                                 if match_name and similarity > 0.6:
                                     role = _admin_role_for_login(match_name)
@@ -3137,9 +3419,22 @@ def settings_security():
             salt=salt
         )
 
+        # 同步写入凭据库并清除显式清空标记、推进会话代次（与特征管理页的密码设置保持同一数据源，云端修改后同步到边缘）
+        new_ep = None
+        try:
+            new_ep = admin_security.set_password_hash(BASE_DIR, 'admin', hashed_token, bump=True)
+            from web_admin import feature_ops as _fops_ss
+            _fctx_ss = _fops_ss.FeatureContext(BASE_DIR, config_manager, defer_store=True, ip=request.remote_addr or '')
+            _fops_ss.record_items_safe(_fctx_ss, [_fops_ss.make_item('pass:admin', 'password', 'set', 'admin', {
+                'hash': hashed_token, 'epoch': int(new_ep or 0)})])
+        except Exception as _ss_exc:
+            logger.warning('同步内置 admin 凭据库密码失败: %s', _ss_exc)
+
         # Update runtime config
         app.config['ADMIN_TOKEN'] = hashed_token
         app.config['ADMIN_SALT'] = salt
+        if new_ep is not None:
+            session['auth_epoch'] = int(new_ep)
         session['last_active'] = time.time()
 
         db_manager.add_admin_log(user, 'settings_update', 'security',
@@ -3659,10 +3954,13 @@ def api_face_sync_all():
         request_device_id = str(dev_info.get('effective_device_id') or '').strip()
         users = []
 
-        def _face_for_device(face_device_id):
-            """判断某条人脸是否属于请求设备（逗号分隔多设备 / 全局 admin）"""
+        def _face_for_device(face_device_id, metadata=None):
+            """判断某条人脸是否属于请求设备（支持 device_scope global/devices、逗号分隔多设备与 'admin' 全局镜像）"""
+            from managers import _face_row_belongs_to_device
             if not request_device_id:
                 return False
+            if isinstance(metadata, dict) and metadata.get('device_scope'):
+                return _face_row_belongs_to_device(face_device_id, metadata, request_device_id)
             if face_device_id == 'admin':
                 return True
             device_ids = [d.strip() for d in str(face_device_id).split(',')]
@@ -3685,7 +3983,7 @@ def api_face_sync_all():
                     continue
 
                 # 云端多设备模式：按 device_id 精准下发，避免人脸库被统一
-                if not _face_for_device(face_device_id):
+                if not _face_for_device(face_device_id, metadata):
                     continue
                     
                 # Convert embedding to list for JSON serialization
@@ -3940,6 +4238,49 @@ def _serve_with_retry(runner, port: int, attempts: int = 5, wait: float = 2.0) -
 # 想只留 HTTPS：把 _run_waitress 的绑定地址从 0.0.0.0 改成 127.0.0.1，
 # 6100 就只对回环开放，外部必须经代理进来。
 # ---------------------------------------------------------------------------
+def _start_feature_sync_bg() -> None:
+    """边缘瘦客户端后台双向同步守护线程：周期性拉取云端特征/黑名单/范围变更到本地库。
+
+    云端（非边缘代理角色）或 pytest / 显式关闭环境变量下不启动；空 outbox 不推网络，断网自动退避重试。
+    """
+    import threading as _th
+    if os.environ.get('CAOS_FEATURE_SYNC_DISABLE_BG', '').strip() == '1':
+        return
+    if 'pytest' in sys.modules or os.environ.get('PYTEST_CURRENT_TEST'):
+        return
+    if getattr(_start_feature_sync_bg, '_started', False):
+        return
+
+    def _loop():
+        import time as _t
+        from web_admin import feature_sync as _fsync
+        _store = None
+        _caps = None
+        _t.sleep(5.0)
+        while True:
+            try:
+                if _fsync.should_proxy_write(db_manager, config_manager):
+                    if _store is None:
+                        from biometrics.store import BioTemplateStore as _BTS
+                        from biometrics.capture_store import CaptureRepository as _CR
+                        _dd_dir = os.path.join(BASE_DIR, 'dd')
+                        os.makedirs(_dd_dir, exist_ok=True)
+                        _store = _BTS(os.path.join(_dd_dir, 'biometrics.db'), config_manager=config_manager)
+                        _caps = _CR(os.path.join(_dd_dir, 'capture_versions.db'), config_manager=config_manager)
+                    _fsync.pull_bio_changes_once(
+                        _store, BASE_DIR, config_manager,
+                        capture_repo=_caps, db_manager_obj=db_manager, max_pages=3)
+                _t.sleep(3.0)
+            except Exception as _exc:
+                logger.debug('后台生物同步本轮跳过: %s', _exc)
+                _t.sleep(5.0)
+
+    _start_feature_sync_bg._started = True
+    _th.Thread(target=_loop, name='caos-bio-sync-pull', daemon=True).start()
+
+
+_start_feature_sync_bg()
+
 if __name__ == '__main__':
     load_dotenv(find_dotenv())
     try:

@@ -425,8 +425,36 @@ def factor_catalog(store: Any, subject: Optional[str] = None, *,
     return out
 
 
-def _entry_for_factor(store: Any, subject: str, key: str):
+def _entry_for_factor(store: Any, subject: str, key: str, device_id: Optional[str] = None,
+                      device_aliases: Optional[Dict[str, str]] = None):
     modality = factor_modality(key)
+    if device_id and hasattr(store, '_conn'):
+        from .device_scope import local_scope_allows
+        from .types import BioTemplate as _BT
+        with store._lock, store._conn() as _c:
+            _rows = _c.execute(
+                'SELECT template, meta FROM bio_templates WHERE subject=? AND modality=? '
+                'ORDER BY quality DESC', (subject, modality)).fetchall()
+        for _r in _rows:
+            try:
+                _sql_meta = json.loads(_r['meta'] or '{}')
+            except Exception:
+                _sql_meta = {}
+            if not local_scope_allows(_sql_meta, device_id, device_aliases):
+                continue
+            try:
+                _t = _BT.decode(store.cipher.decrypt(_r['template']))
+            except Exception:
+                continue
+            if not local_scope_allows(getattr(_t, 'meta', None), device_id, device_aliases):
+                continue
+            if modality == 'voiceprint':
+                from .engines.voiceprint import is_v2_voice_template as _is_v2
+                if not _is_v2(_t):
+                    continue
+            return _t
+        # 明确指定了发生设备时：本设备无授权模板即拒绝该因子，禁止回退到跨设备未过滤模板
+        return None
     if modality == 'voiceprint':
         t = find_v2_voice_template(store, subject)
         return t  # BioTemplate 或 None
@@ -511,6 +539,8 @@ def evaluate_factors(
     pre_results: Optional[Dict[str, Dict[str, Any]]] = None,
     nfc_live_secret: Optional[bytes] = None,
     nfc_challenge_store: Any = None,
+    device_id: Optional[str] = None,
+    device_aliases: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """按主体策略评估已采集因子，支持分步核验（未提供的因子列入 ``missing`` 继续采集）。
 
@@ -553,6 +583,34 @@ def evaluate_factors(
             'results': blocked_results, 'reason': blocked_reason,
             'challenge_digits': None,
         }
+    # 中央纵深防御：黑名单人员禁止通过任何多因子组合核验放行（Web 与 Qt 共用）
+    if not bool(pol.get('override')) and str(subject or '').strip():
+        try:
+            from pathlib import Path as _P
+            from .device_scope import is_blacklisted_subject
+            _dbp = getattr(store, 'db_path', None)
+            _dd = None
+            if _dbp:
+                _pp = _P(str(_dbp)).resolve().parent
+                _dd = str(_pp if _pp.name.lower() == 'dd' else _pp)
+            if is_blacklisted_subject(str(subject).strip(), db_dir=_dd, config_manager=config_manager):
+                _br = '黑名单人员，禁止核验放行'
+                return {
+                    'subject': subject, 'configured': True, 'rule': rule, 'factors': required,
+                    'passed': False, 'done': True, 'missing': [], 'blacklisted': True,
+                    'results': {f: {'factor': f, 'label': FACTOR_MAP[f]['label'], 'state': 'fail',
+                                    'passed': False, 'score': 0.0, 'reason': _br} for f in required},
+                    'reason': _br, 'challenge_digits': None,
+                }
+        except Exception:
+            _er = '名单黑名单状态读取异常，安全起见禁止核验放行'
+            return {
+                'subject': subject, 'configured': True, 'rule': rule, 'factors': required,
+                'passed': False, 'done': True, 'missing': [], 'blacklisted': False,
+                'results': {f: {'factor': f, 'label': FACTOR_MAP[f]['label'], 'state': 'fail',
+                                'passed': False, 'score': 0.0, 'reason': _er} for f in required},
+                'reason': _er, 'challenge_digits': None,
+            }
     vset = voice_settings(config_manager)
     sig_th = float(signature_threshold) if signature_threshold is not None else float(
         signature_calibration_settings(config_manager)['threshold'])
@@ -610,6 +668,16 @@ def evaluate_factors(
                     }
                     continue
                 audio_src = sample.data if isinstance(sample, BioSample) and sample.kind == 'audio' else sample
+                if device_id:
+                    from .device_scope import meta_allows_device
+                    _vt = find_v2_voice_template(store, subject)
+                    if _vt is not None and not meta_allows_device(_vt.meta, device_id, device_aliases):
+                        results[f] = {
+                            'factor': f, 'label': FACTOR_MAP[f]['label'], 'state': 'fail',
+                            'passed': False, 'score': 0.0, 'threshold': float(vset['voice_threshold']),
+                            'reason': '声纹特征仅授权在指定设备使用，当前设备不在授权范围内',
+                        }
+                        continue
                 out = voice_challenge.verify_voice_factor(
                     service, store, subject, audio_src,
                     target_digits=challenge_digits,
@@ -634,10 +702,24 @@ def evaluate_factors(
                     store, subject, sample,
                     nfc_challenge_store=nfc_challenge_store,
                     _live_card_secret=nfc_live_secret,
+                    device_id=device_id,
+                    device_aliases=device_aliases,
                 )
                 continue
 
-            tmpl = _entry_for_factor(store, subject, f)
+            if device_id:
+                tmpl = _entry_for_factor(store, subject, f, device_id=device_id, device_aliases=device_aliases)
+            else:
+                tmpl = _entry_for_factor(store, subject, f)
+            if tmpl is not None and device_id:
+                from .device_scope import meta_allows_device
+                if not meta_allows_device(getattr(tmpl, 'meta', {}) or {}, device_id, device_aliases):
+                    results[f] = {
+                        'factor': f, 'label': FACTOR_MAP[f]['label'], 'state': 'fail',
+                        'passed': False, 'score': 0.0, 'threshold': 0.0,
+                        'reason': f'{FACTOR_MAP[f]["label"]}仅授权在指定设备使用，当前设备不在授权范围内',
+                    }
+                    continue
             if tmpl is None:
                 extra = '（若为旧版声纹模板请重新录入）' if factor_modality(f) == 'voiceprint' else ''
                 results[f] = {'factor': f, 'label': FACTOR_MAP[f]['label'], 'state': 'fail',

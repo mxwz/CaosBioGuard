@@ -1589,11 +1589,21 @@ class MfaSessionDialog(QDialog):
     def _evaluate_one(self, key: str, sample: BioSample, digits: Optional[str] = None,
                       nfc_live_secret: Optional[bytes] = None) -> Dict[str, Any]:
         try:
+            _dev_ctx = getattr(self, '_local_dev_ctx', None)
+            if _dev_ctx is None:
+                try:
+                    from biometrics.device_scope import local_device_context
+                    _dev_ctx = local_device_context(
+                        self.config, getattr(self.store, 'db_path', None))
+                except Exception:
+                    _dev_ctx = ('', {})
+                self._local_dev_ctx = _dev_ctx
             out = evaluate_factors(
                 self.service, self.store, self.subject, {key: sample},
                 policy=self.policy, challenge_digits=digits,
                 config_manager=self.config, require_face_liveness=None,
                 pre_results=self._passed, nfc_live_secret=nfc_live_secret,
+                device_id=_dev_ctx[0] or None, device_aliases=_dev_ctx[1],
             )
         except Exception as exc:
             self.msg_label.setText(f'核验异常：{exc}')

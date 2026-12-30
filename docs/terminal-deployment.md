@@ -310,8 +310,18 @@ purpose = attendance
     - **原地重录 vs 换卡**：① 同卡原地改备注、普通卡原地升级加密卡 → 复用原槽位，`replaced_count=0`，名下仍为 1 张；② 同一加密卡槽位原地尝试普通 `uid` 绑定 → 返回 **409**（`payload.code = nfc_downgrade_blocked`），原加密卡仍可通过现场密钥/挑战应答核验，纯 `uid` 不能通过；③ 换**另一张不同物理普通卡**（新槽位）替换旧加密卡 → 允许绑定且 `replaced_count=1`，旧加密卡立即核验失败，名下仅新普通卡 1 张；④ 已加密卡原地重录覆盖秘密（`allow_overwrite=True` 且不勾 `init_blank_key`）→ 成功且 `replaced_count=0`。
     - **跨人归属与回收**：甲名下卡未解绑直接绑给乙 → 返回 **409**（跨人归属冲突，`card_owner_conflict`），不改写卡字节、甲的卡继续有效；在甲解绑后绑给乙 → 成功且**乙原有的卡同步被注销**（乙名下同样只有 1 张）；已被换卡注销释放的无主旧卡 → 可重新发卡给其他人并正常核验。
     - **立即挂失与有效期语义**：新卡未到前调「解绑」（`POST /api/biometrics/nfc/cards/delete`，body `{"subject", "device_id"}`）→ 该人名下 NFC 卡数立即为 0、所有旧卡核验立即失败，匿名请求 401、普通员工会话自助解绑被拒；文档与界面只承诺“唯一有效卡”，**不得宣称支持卡级到期日期自动失效**（当前无 `valid_until` 字段）。
-    - **云边拓扑作用域**：云边同机（同一项目目录共享同一 `dd/biometrics.db`）时，Web 换卡后本机 Qt 核验立即只认新卡；云边分体（A 云 + B/C/D 边）或交叉互联（A 云连 B 边、B 云连 A 边）时，各机本地 `biometrics.db` 各自满足一人一卡，**已注销旧卡绝不因跨机事件同步而“复活”**，且云端 Web 换卡只改云端本地库、不改其他边缘机本地库——在承担核验的目标终端本地库换卡后，该终端立即只认新卡。
+    - **云边拓扑作用域**：云边同机（同一项目目录共享同一 `dd/biometrics.db`）时，Web 换卡后本机 Qt 核验立即只认新卡；云边分体（A 云 + B/C/D 边）或交叉互联（A 云连 B 边、B 云连 A 边）时，各机本地 `biometrics.db` 各自满足一人一卡，**已注销旧卡绝不因跨机事件同步而“复活”**，而在 **Web「特征管理」页（`/api/features/*`）换卡/解绑/改范围**已改为云权威 + `bio_sync_outbox` 同步（边缘写代理到云端，离线 503 零本地写入），**云端 Web 换卡会自动在约 3 秒内同步到各在线边缘本地库并注销旧卡**，各机仍保持一人一卡；本机读卡器现场写卡 `/nfc/sector/bind` 与 `/api/biometrics/enroll` 也会写 outbox 双向同步收敛；仅 Qt 屏幕面板直录的非人脸/NFC 默认只落本机库。
     - **误关 Qt 与 502 排障**：在桌面按 `Ctrl+Q` 或 `Alt+F4` 关闭 Qt 属于正常退出（返回 0），`launch.py` 会按设计停掉其拉起的 6100 Web 并退出（不自动重启），443/8443 代理随之 502；用 `setsid nohup .venv/bin/python deploy/launch.py --autostart >> logs/launcher.log 2>&1 < /dev/null &` 重新拉起即可恢复，**无需也不应重启 `caos-https.service` 或 8443 代理**。
+
+19. **特征精细管理、管理员密码与云边同步验收（v0.10.45-dev）**：
+    - **声纹口令与自由声纹禁用**：Web 登录页存在「密码（含账号框默认 `admin`）/ 人脸 / 声纹口令 / 签名」入口，HTML/JS 无 `voiceRecordBtn` 或 `data-capture="voiceprint"`；直接 POST `/login` 传 `login_type=voiceprint` 被拒并计限流；`login_type=voice_challenge` 挑战 120 秒有效且一次性消费（重放同一 `challenge_id` 失败）；`device_scope` 不含 `WEB`（非全局且 `bound_devices` 不含 `WEB`）的声纹/人脸不能登录 Web 后台。
+    - **密码撤权与重授不恢复**：给角色管理员设密码（`AdminPass123`）并登录成功 → 调 `/api/features/scope` `make_admin=False` 或改黑名单后，旧 Cookie 下一请求 `/api/*` 返回 401；重新 `make_admin=True` 后旧密码登录仍失败；新设密码后可登录，「设置 → 安全」改密后也能正常登录且本人不被踢；无 Fernet key 最小 `config.ini` 下密码登录可用。
+    - **防自锁与删模态同步钥匙**：某角色管理员只有人脸一种生物钥匙且无密码时删人脸 → **409**；先设密码后再删人脸 → 200 且角色 `login_modalities` 移除 `face`；本人删本人签名 `mouse` 通道 → 200 且其他通道仍在；本人整人删自己 → 403；普通管理员删其他管理员特征 → 403。
+    - **来源精确删与样本版本**：同一模态两个来源 `device_id` 只删其中一个后另一条仍在（不传 `device_id` 才全删该模态）；签名四通道只删 `touch` 后其余三通道仍可用；重录产生 v0/v1 后回滚 `version=0` → `bio_templates` 中模板特征数组同步变为 v0 版本（样本库与生效库一致），仅剩 1 版调删版本接口返回 **409**。
+    - **批量与局部重绘静态核验**：`features.js` 全文不含 `location.reload`，`login.html`/`features.html` 不含 `onclick=` 等内联事件；批量 `set_scope` 传 `modality='face'` 后仅人脸范围改变、签名范围不变；批量 `set_groups` 混入 `admin` 时返回 `partial=True` 且普通员工修改生效。
+    - **导出导入安全边界**：导出 zip 解包后所有文本与文件名中不含 NFC 完整明文卡号、扇区密钥与 `pbkdf2_sha256$` 哈希；将该 zip 重新 `/api/features/import` 导入到新库后，人脸/签名恢复可用而 **NFC 绑定为 0、无密码、`is_admin` 不隐式授予**。
+    - **NFC 多设备范围与边缘同步**：NFC 卡设 `device_scope='devices'`、`bound_devices=[A机,B机]` 后，在 A/B 核验按因子参与、在 C 机判范围不符拒绝；改 NFC 范围产生 outbox 项，应用端收到 NFC upsert 时即使本机残留旧卡行也收敛为一人一卡不撞唯一索引；纯边缘 Web 写操作在云端离线时返回 **503 且本地 `bio_templates` 未变化**，`/api/sync/bio/apply_outbox` 收到 `entity='password'` 项直接跳过。
+    - **现场端门控与摄像头恢复**：本地库写入黑名单或把某人范围改为非本机后，约 0.5 秒内 Kiosk/终端核验拒绝（不开锁、不记正常打卡），且 SQL 异常时按拒绝兜底；摄像头被其他进程短暂抢占后释放，主界面按恢复轮询自动回到实时预览（不需要重启 Qt 主进程）。
 
 ## 8. 当前落地状态
 

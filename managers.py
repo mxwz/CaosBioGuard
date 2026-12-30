@@ -4664,6 +4664,35 @@ install_path: ""
                 with contextlib.suppress(Exception):
                     conn.close()
 
+def _face_row_belongs_to_device(device_id_col, metadata, target_device) -> bool:
+    target = str(target_device or '').strip()
+    if not target:
+        return True
+    meta = metadata if isinstance(metadata, dict) else {}
+    if isinstance(meta, str):
+        try:
+            import json as _json
+            meta = _json.loads(meta)
+        except Exception:
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+    scope = str(meta.get('device_scope') or '').strip().lower()
+    if scope == 'global':
+        return True
+    if scope == 'devices':
+        try:
+            from biometrics.device_scope import meta_allows_device
+            return bool(meta_allows_device(meta, target))
+        except Exception:
+            bound = meta.get('bound_devices') or []
+            if isinstance(bound, str):
+                bound = [x.strip() for x in bound.replace('|', ',').split(',') if x.strip()]
+            return target in bound
+    dev_ids = [d.strip() for d in str(device_id_col or 'admin').split(',') if d.strip()]
+    return 'admin' in dev_ids or target in dev_ids or target.upper() in [d.upper() for d in dev_ids]
+
+
 class SyncDatabaseManager(DatabaseManagerBase):
     def __init__(self, database_path="./dd/face_database.pkl", sqlite_path="./dd/records.db", face_store=None):
         super().__init__(database_path, sqlite_path, face_store=face_store)
@@ -4785,6 +4814,41 @@ class SyncDatabaseManager(DatabaseManagerBase):
             return True
         return False
 
+    def _flat_face_rows(self):
+        out = []
+        if self.database:
+            for name, face_list in self.database.items():
+                for face in (face_list or []):
+                    if isinstance(face, dict) and face.get('embedding') is not None:
+                        out.append((name, face))
+        return out
+
+    def _local_face_row(self, device_id_col, metadata) -> bool:
+        return _face_row_belongs_to_device(device_id_col, metadata, self.device_id)
+
+    def _match_best_from_rows(self, embedding, threshold, device_id=None):
+        flat = self._flat_face_rows()
+        if device_id:
+            flat = [(n, f) for n, f in flat
+                    if _face_row_belongs_to_device(f.get('device_id', 'admin'), f.get('metadata'), device_id)]
+        if not flat:
+            return None, 0, None, None
+        try:
+            q = np.asarray(embedding, dtype=np.float32).reshape(-1)
+            qn = float(np.linalg.norm(q)) or 1.0
+            mat = np.asarray([np.asarray(f['embedding'], dtype=np.float32).reshape(-1) for _, f in flat], dtype=np.float32)
+            norms = np.linalg.norm(mat, axis=1)
+            norms[norms == 0] = 1.0
+            sims = (mat @ q) / (norms * qn)
+            bi = int(np.argmax(sims))
+            sim = float(sims[bi])
+        except Exception:
+            return None, 0, None, None
+        if (1.0 - sim) < float(threshold):
+            n, f0 = flat[bi]
+            return n, sim, f0.get('groups', 'all'), f0.get('list_type', 'white')
+        return None, 0, None, None
+
     def build_nn_model(self):
         if not self.database:
             return None, []
@@ -4801,24 +4865,7 @@ class SyncDatabaseManager(DatabaseManagerBase):
         return nn_model, names
 
     def find_best_match(self, embedding, threshold=0.6, device_id=None):
-        nn_model, names = self.build_nn_model()
-        if nn_model is None:
-            return None, 0, None, None
-        distances, indices = nn_model.kneighbors([embedding])
-        if distances[0][0] < threshold:
-            similarity = 1 - distances[0][0]
-            name = names[indices[0][0]]
-            user_faces = self.database.get(name, [])
-            if user_faces:
-                 # Try to return the face that matches the device_id if provided
-                 if device_id:
-                     for face in user_faces:
-                         if face.get('device_id', 'admin') == device_id:
-                             return name, similarity, face.get('groups', 'all'), face.get('list_type', 'white')
-                 
-                 return name, similarity, user_faces[0].get('groups', 'all'), user_faces[0].get('list_type', 'white')
-            return name, similarity, 'all', 'white'
-        return None, 0, None, None
+        return self._match_best_from_rows(embedding, threshold, device_id=device_id)
 
     def sync_faces_from_remote(self, host, port, protocol='http'):
         try:
@@ -4848,9 +4895,8 @@ class SyncDatabaseManager(DatabaseManagerBase):
                     face_image_b64 = user.get('face_image')
                     device_id = user.get('device_id', 'admin')
                     
-                    # Check if this face belongs to this device
-                    device_ids = [d.strip() for d in device_id.split(',')]
-                    if self.device_id not in device_ids:
+                    # Check if this face belongs to this device (device_scope global/devices, multi-device list, 'admin' global mirror)
+                    if not self._local_face_row(device_id, metadata):
                         continue
                     
                     exists = self.name_exists(name)
@@ -4919,50 +4965,35 @@ class SyncDatabaseManager(DatabaseManagerBase):
                 remote_face_set = set()
                 for user in users:
                     r_name = user['name']
-                    r_device_id = user.get('device_id', 'admin')
-                    # Because we no longer filter by device_id in the /api/face/sync/all API,
-                    # we get ALL faces. So we can just check if the face is in this list.
-                    
-                    if r_device_id == 'admin':
-                        remote_face_set.add((r_name, 'admin'))
-                    else:
+                    r_device_id = str(user.get('device_id', 'admin'))
+                    r_meta = user.get('metadata', {})
+                    if _face_row_belongs_to_device(r_device_id, r_meta, self.device_id):
+                        remote_face_set.add((r_name, r_device_id))
                         for dev in r_device_id.split(','):
-                            remote_face_set.add((r_name, dev.strip()))
-                            
-                # Let's add logging to debug what's happening
+                            if dev.strip():
+                                remote_face_set.add((r_name, dev.strip()))
+
                 logger.info(f"Remote faces count: {len(remote_face_set)}. Local faces count: {len(local_faces)}")
                 
+
                 for l_name, l_device_id, l_sync_status in local_faces:
-                    # Skip if this is our OWN device face that hasn't synced yet (pending)
-                    # We should keep it.
-                    # But if it is 'synced', and not in remote_face_set, it means it was deleted on server.
-                    
-                    # Also check if this face actually belongs to us (cleanup from previous bugs)
-                    l_device_ids = [d.strip() for d in l_device_id.split(',')]
-                    belongs_to_us = self.device_id in l_device_ids
-                    
-                    if not belongs_to_us or (l_name, l_device_id) not in remote_face_set:
-                        # Special check: If server sent back 'admin', it covers all devices for that user if we want,
-                        # but in our new schema, 'admin' is just a device_id.
-                        # Wait, if we register a face on edge as "my_device", it will be "my_device".
-                        # If the server has it as "my_device", it will be in remote_face_set.
-                        # If the server deleted it, it won't be in remote_face_set.
-                        
+                    l_device_id = str(l_device_id or 'admin')
+                    l_dev_ids = [d.strip() for d in l_device_id.split(',') if d.strip()]
+                    belongs_to_us = (self.device_id in l_dev_ids) or (l_device_id == 'admin' and self.device_id != 'admin')
+                    # Only clean local 'synced' cache rows missing on remote; never delete 'pending' rows; always proxy=False to avoid cloud echo deletes.
+                    if belongs_to_us and (l_name, l_device_id) not in remote_face_set:
                         if l_sync_status == 'synced':
-                            # Let's double check if we really need to delete.
-                            # We should only delete if the remote doesn't have it AND we successfully communicated.
-                            logger.info(f"Deleting local face: {l_name} ({l_device_id}) because it is not in remote set.")
-                            # Check if the face is still in database memory before trying to delete
                             if l_name in self.database:
                                 has_device = any(f.get('device_id', 'admin') == l_device_id for f in self.database[l_name])
                                 if has_device:
-                                    self.delete_face(l_name, l_device_id)
+                                    try:
+                                        self.delete_face(l_name, l_device_id, proxy=False)
+                                    except TypeError:
+                                        self.delete_face(l_name, l_device_id)
                                     deleted_count += 1
                         elif l_sync_status == 'pending':
-                             # This is a local new face, keep it.
-                             logger.info(f"Keeping pending local face: {l_name} ({l_device_id})")
-                             pass
-                            
+                            pass
+
                 sqlite_conn.close()
                         
                 logger.info(f"Sync complete: {count} new, {updated} updated, {deleted_count} deleted")
@@ -5108,6 +5139,41 @@ class AsyncDatabaseManager(DatabaseManagerBase):
             return True
         return False
 
+    def _flat_face_rows(self):
+        out = []
+        if self.database:
+            for name, face_list in self.database.items():
+                for face in (face_list or []):
+                    if isinstance(face, dict) and face.get('embedding') is not None:
+                        out.append((name, face))
+        return out
+
+    def _local_face_row(self, device_id_col, metadata) -> bool:
+        return _face_row_belongs_to_device(device_id_col, metadata, self.device_id)
+
+    def _match_best_from_rows(self, embedding, threshold, device_id=None):
+        flat = self._flat_face_rows()
+        if device_id:
+            flat = [(n, f) for n, f in flat
+                    if _face_row_belongs_to_device(f.get('device_id', 'admin'), f.get('metadata'), device_id)]
+        if not flat:
+            return None, 0, None, None
+        try:
+            q = np.asarray(embedding, dtype=np.float32).reshape(-1)
+            qn = float(np.linalg.norm(q)) or 1.0
+            mat = np.asarray([np.asarray(f['embedding'], dtype=np.float32).reshape(-1) for _, f in flat], dtype=np.float32)
+            norms = np.linalg.norm(mat, axis=1)
+            norms[norms == 0] = 1.0
+            sims = (mat @ q) / (norms * qn)
+            bi = int(np.argmax(sims))
+            sim = float(sims[bi])
+        except Exception:
+            return None, 0, None, None
+        if (1.0 - sim) < float(threshold):
+            n, f0 = flat[bi]
+            return n, sim, f0.get('groups', 'all'), f0.get('list_type', 'white')
+        return None, 0, None, None
+
     def build_nn_model(self):
         if not self.database:
             return None, []
@@ -5129,23 +5195,7 @@ class AsyncDatabaseManager(DatabaseManagerBase):
             return await loop.run_in_executor(executor, self._find_best_match_sync, embedding, threshold)
 
     def _find_best_match_sync(self, embedding, threshold, device_id=None):
-        nn_model, names = self.build_nn_model()
-        if nn_model is None:
-            return None, 0, None, None
-        distances, indices = nn_model.kneighbors([embedding])
-        if distances[0][0] < threshold:
-            similarity = 1 - distances[0][0]
-            name = names[indices[0][0]]
-            user_faces = self.database.get(name, [])
-            if user_faces:
-                 if device_id:
-                     for face in user_faces:
-                         if face.get('device_id', 'admin') == device_id:
-                             return name, similarity, face.get('groups', 'all'), face.get('list_type', 'white')
-                 
-                 return name, similarity, user_faces[0].get('groups', 'all'), user_faces[0].get('list_type', 'white')
-            return name, similarity, 'all', 'white'
-        return None, 0, None, None
+        return self._match_best_from_rows(embedding, threshold, device_id=device_id)
 
     def find_best_match(self, embedding, threshold=0.6, device_id=None):
         return self._find_best_match_sync(embedding, threshold, device_id)
@@ -5178,9 +5228,8 @@ class AsyncDatabaseManager(DatabaseManagerBase):
                     face_image_b64 = user.get('face_image')
                     device_id = user.get('device_id', 'admin')
                     
-                    # Check if this face belongs to this device
-                    device_ids = [d.strip() for d in device_id.split(',')]
-                    if self.device_id not in device_ids:
+                    # Check if this face belongs to this device (device_scope global/devices, multi-device list, 'admin' global mirror)
+                    if not self._local_face_row(device_id, metadata):
                         continue
                     
                     exists = self.name_exists(name)
@@ -5242,38 +5291,33 @@ class AsyncDatabaseManager(DatabaseManagerBase):
                 remote_face_set = set()
                 for user in users:
                     r_name = user['name']
-                    r_device_id = user.get('device_id', 'admin')
-                    
-                    if r_device_id == 'admin':
-                        remote_face_set.add((r_name, 'admin'))
-                    else:
+                    r_device_id = str(user.get('device_id', 'admin'))
+                    r_meta = user.get('metadata', {})
+                    if _face_row_belongs_to_device(r_device_id, r_meta, self.device_id):
+                        remote_face_set.add((r_name, r_device_id))
                         for dev in r_device_id.split(','):
-                            remote_face_set.add((r_name, dev.strip()))
-                
+                            if dev.strip():
+                                remote_face_set.add((r_name, dev.strip()))
+
+
                 for l_name, l_device_id, l_sync_status in local_faces:
-                    # Skip if this is our OWN device face that hasn't synced yet (pending)
-                    # We should keep it.
-                    # But if it is 'synced', and not in remote_face_set, it means it was deleted on server.
-                    
-                    # Also check if this face actually belongs to us (cleanup from previous bugs)
-                    l_device_ids = [d.strip() for d in l_device_id.split(',')]
-                    belongs_to_us = self.device_id in l_device_ids
-                    
-                    if not belongs_to_us or (l_name, l_device_id) not in remote_face_set:
-                        # Special check: If server sent back 'admin', it covers all devices for that user if we want,
-                        # but in our new schema, 'admin' is just a device_id.
-                        
+                    l_device_id = str(l_device_id or 'admin')
+                    l_dev_ids = [d.strip() for d in l_device_id.split(',') if d.strip()]
+                    belongs_to_us = (self.device_id in l_dev_ids) or (l_device_id == 'admin' and self.device_id != 'admin')
+                    # Only clean local 'synced' cache rows missing on remote; never delete 'pending' rows; always proxy=False to avoid cloud echo deletes.
+                    if belongs_to_us and (l_name, l_device_id) not in remote_face_set:
                         if l_sync_status == 'synced':
-                            # Check if the face is still in database memory before trying to delete
                             if l_name in self.database:
                                 has_device = any(f.get('device_id', 'admin') == l_device_id for f in self.database[l_name])
                                 if has_device:
-                                    self.delete_face(l_name, l_device_id)
+                                    try:
+                                        self.delete_face(l_name, l_device_id, proxy=False)
+                                    except TypeError:
+                                        self.delete_face(l_name, l_device_id)
                                     deleted_count += 1
                         elif l_sync_status == 'pending':
-                             # This is a local new face, keep it.
-                             pass
-                            
+                            pass
+
                 sqlite_conn.close()
                         
                 logger.info(f"AsyncManager: Sync complete: {count} new, {updated} updated, {deleted_count} deleted")

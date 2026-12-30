@@ -305,6 +305,17 @@ class SubjectRepository:
             str(DD_DIR / 'biometrics.db'), config_manager=self.config
         )
         self._migrate_legacy_face_pkl()
+        self._faces_version = 0
+        self._faces_sig = None
+        self._faces_last_check_mono = 0.0
+        self._scope_cache: Dict[str, Tuple[float, bool, str]] = {}
+        try:
+            from biometrics.device_scope import local_device_context
+            self.local_device_id, self.device_aliases = local_device_context(
+                self.config, str(self.bio_store.db_path))
+        except Exception:
+            self.local_device_id = self.config.get('Kiosk', 'device_id', '') or 'admin'
+            self.device_aliases = {}
         self._faces: Dict[str, np.ndarray] = self._load_faces()
         self.capture_repo = CaptureRepository(
             str(DD_DIR / 'capture_versions.db'), config_manager=self.config
@@ -336,16 +347,113 @@ class SubjectRepository:
             )
             self.bio_store.save(name, template, device_id='legacy')
 
+    def _db_dd_dir(self) -> str:
+        p = Path(str(self.bio_store.db_path)).resolve().parent
+        return str(p)
+
     def _load_faces(self) -> Dict[str, np.ndarray]:
         faces: Dict[str, np.ndarray] = {}
         try:
-            for name, template in self.bio_store.gallery('face'):
+            try:
+                items = self.bio_store.gallery(
+                    'face', for_device=self.local_device_id, aliases=self.device_aliases)
+            except TypeError:
+                items = self.bio_store.gallery('face')
+            from biometrics.device_scope import local_scope_allows
+            for name, template in items:
+                meta = getattr(template, 'meta', {}) or {}
+                if not local_scope_allows(meta, self.local_device_id, self.device_aliases):
+                    continue
                 embedding = template.arrays.get('embedding')
                 if embedding is not None:
                     faces[str(name)] = np.asarray(embedding, dtype=np.float32)
         except Exception:
             pass
         return faces
+
+    def subject_device_allowed(self, name: str) -> Tuple[bool, str]:
+        """现场门禁放行前置判定：黑名单一律拒绝；有显式 device_scope 时须至少一条人脸允许本机。
+        按人 1.0 秒短缓存，供每帧识别结果回调调用不压垮 SQLite。"""
+        subj = str(name or '').strip()
+        if not subj:
+            return True, ''
+        now = time.time()
+        with self._lock:
+            hit = self._scope_cache.get(subj)
+            if hit and now - hit[0] < 0.5:
+                return bool(hit[1]), hit[2]
+        ok, reason = True, ''
+        try:
+            from biometrics.device_scope import is_blacklisted_subject, local_scope_allows, scope_from_meta
+            if is_blacklisted_subject(subj, db_dir=self._db_dd_dir(), config_manager=self.config):
+                ok, reason = False, '黑名单人员，禁止通行'
+            elif hasattr(self.bio_store, '_conn'):
+                try:
+                    import json as _json
+                    with self.bio_store._lock, self.bio_store._conn() as _c:
+                        _rows = _c.execute(
+                            "SELECT meta FROM bio_templates WHERE subject=? AND modality='face'",
+                            (subj,)).fetchall()
+                    if _rows:
+                        any_allow = False
+                        has_explicit_scope = False
+                        for _r in _rows:
+                            try:
+                                _m = _json.loads(_r['meta'] or '{}')
+                            except Exception:
+                                _m = {}
+                            _sc, _ = scope_from_meta(_m)
+                            if _sc == 'devices':
+                                has_explicit_scope = True
+                            if local_scope_allows(_m, self.local_device_id, self.device_aliases):
+                                any_allow = True
+                        # 仅有显式限定设备的模板且无一允许本机时才拒绝；全为历史全局默认模板则放行
+                        if has_explicit_scope and not any_allow:
+                            # 也可能存在一条无 scope 的全局行，any_allow 已覆盖该行
+                            ok, reason = False, '该人员人脸未授权在当前设备使用'
+                except Exception:
+                    raise
+        except Exception as exc:
+            ok, reason = False, f'权限状态读取异常，拒绝放行（{exc}）'
+        with self._lock:
+            self._scope_cache[subj] = (now, bool(ok), reason)
+            if len(self._scope_cache) > 2048:
+                self._scope_cache.clear()
+        return bool(ok), reason
+
+    def maybe_reload_faces(self, max_age: float = 2.5, force: bool = False) -> bool:
+        """按文件 mtime/size 签名 + 节流低频感知生物库/角色/名单变更，重载人脸 gallery。"""
+        now_m = time.monotonic()
+        interval = max(0.3, min(0.6, float(max_age) / 2.0))
+        if not force and (now_m - self._faces_last_check_mono) < interval:
+            return False
+        self._faces_last_check_mono = now_m
+        dd = Path(self._db_dd_dir())
+        base_root = dd.parent
+        sig_parts = []
+        for fp in (dd / 'biometrics.db', dd / 'biometrics.db-wal',
+                   dd / 'admin_roles.json', base_root / 'dd' / 'admin_roles.json',
+                   dd / 'records.db'):
+            try:
+                st = fp.stat()
+                sig_parts.append((str(fp), st.st_mtime_ns, st.st_size))
+            except Exception:
+                sig_parts.append((str(fp), 0, 0))
+        sig = tuple(sig_parts)
+        if not force and sig == self._faces_sig:
+            return False
+        faces = self._load_faces()
+        with self._lock:
+            self._faces = faces
+            self._faces_version = getattr(self, '_faces_version', 0) + 1
+            self._faces_sig = sig
+            self._scope_cache.clear()
+        try:
+            from biometrics.device_scope import clear_scope_caches
+            clear_scope_caches()
+        except Exception:
+            pass
+        return True
 
     def _persist(self) -> None:
         # 人脸模板以加密 BioTemplateStore 为权威库，不再写入明文 pkl。
@@ -393,6 +501,9 @@ class SubjectRepository:
         self.bio_store.save(name, template, device_id=device_id)
         with self._lock:
             self._faces[name] = np.asarray(embedding, dtype=np.float32)
+            self._faces_version = getattr(self, '_faces_version', 0) + 1
+            self._faces_sig = None
+            self._scope_cache.clear()
         self._push_face_to_cloud(name, embedding, image)
         self.capture_repo.save_capture(
             name, 'face', image_bytes, template,
@@ -420,6 +531,9 @@ class SubjectRepository:
         with self._lock:
             if name in self._faces:
                 del self._faces[name]
+                self._faces_version = getattr(self, '_faces_version', 0) + 1
+                self._faces_sig = None
+                self._scope_cache.clear()
                 self._persist()
         for ext in ('.jpg', '.png', '.jpeg'):
             p = self.images_dir / f'{name}{ext}'

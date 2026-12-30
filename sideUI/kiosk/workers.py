@@ -231,6 +231,8 @@ class InferenceWorker(QThread):
         self._standby_fps = 0.0
         self._standby_lock = threading.Lock()
         self._last_sb_submit_ts = 0.0
+        self._last_repo_check_mono = 0.0
+        self._seen_faces_version = getattr(repo, '_faces_version', 0)
         self._refresh()
 
     def set_standby_pacing(self, active: bool, fps: float = 2.0) -> None:
@@ -444,6 +446,19 @@ class InferenceWorker(QThread):
                 frame, seq, job_ts = item, -1, 0.0
             if frame is None or frame.size == 0 or frame.shape[0] < 4:
                 continue
+            # 低频（1 秒节流）感知 Web 端删特征/改设备范围/拉黑带来的人脸库变更，不每帧查库
+            try:
+                now_m = time.monotonic()
+                if now_m - self._last_repo_check_mono >= 0.5:
+                    self._last_repo_check_mono = now_m
+                    if callable(getattr(self.repo, 'maybe_reload_faces', None)):
+                        self.repo.maybe_reload_faces(max_age=1.2)
+                rv = getattr(self.repo, '_faces_version', self._seen_faces_version)
+                if rv != self._seen_faces_version:
+                    self._seen_faces_version = rv
+                    self._refresh()
+            except Exception:
+                pass
             pace = self._pacing_delay()
             if pace > 0:
                 self._wake_event.wait(pace)

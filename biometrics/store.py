@@ -114,13 +114,27 @@ class BioTemplateStore:
 
     @contextmanager
     def _conn(self):
-        conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
+        conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA busy_timeout=15000')
+        try:
+            conn.execute('PRAGMA journal_mode=WAL')
+        except sqlite3.Error:
+            pass
         try:
             with conn:
                 yield conn
         finally:
             conn.close()
+
+    @contextmanager
+    def _txn(self, conn: Optional[sqlite3.Connection] = None):
+        """复用调用方事务连接（不提前 commit，不额外加锁）；未传时自建独立事务。"""
+        if conn is not None:
+            yield conn
+        else:
+            with self._lock, self._conn() as c:
+                yield c
 
     def _init_db(self) -> None:
         with self._lock, self._conn() as conn:
@@ -188,7 +202,8 @@ class BioTemplateStore:
 
     # ------------------------------------------------------------------
     def save(self, subject: str, template: BioTemplate, device_id: str = 'admin',
-             replace_lower_quality: bool = True, backend: Optional[str] = None) -> bool:
+             replace_lower_quality: bool = True, backend: Optional[str] = None,
+             conn: Optional[sqlite3.Connection] = None) -> bool:
         subject = str(subject).strip()
         if not subject:
             raise ValueError('subject 不能为空')
@@ -196,17 +211,18 @@ class BioTemplateStore:
         blob = self.cipher.encrypt(template.encode())
         digest = template.digest()
         now = time.time()
-        with self._lock, self._conn() as conn:
-            row = conn.execute(
+        with self._txn(conn) as cur:
+            row = cur.execute(
                 'SELECT quality FROM bio_templates WHERE subject=? AND modality=? AND device_id=? AND backend=?',
                 (subject, template.modality, device_id, backend),
             ).fetchone()
             if row and replace_lower_quality and float(row['quality']) > template.quality:
-                self._log(conn, subject, template.modality, device_id,
+                self._log(cur, subject, template.modality, device_id,
                           f'skip-lower-quality-{backend}', template.quality)
-                conn.commit()
+                if conn is None:
+                    cur.commit()
                 return False
-            conn.execute('''
+            cur.execute('''
                 INSERT INTO bio_templates
                     (subject, modality, device_id, backend, template, quality, digest,
                      version, meta, created_at, updated_at)
@@ -216,8 +232,9 @@ class BioTemplateStore:
                     version=excluded.version, meta=excluded.meta, updated_at=excluded.updated_at
             ''', (subject, template.modality, device_id, backend, blob, template.quality,
                   digest, int(template.version), json.dumps(template.meta, ensure_ascii=False), now, now))
-            self._log(conn, subject, template.modality, device_id, f'upsert-{backend}', template.quality)
-            conn.commit()
+            self._log(cur, subject, template.modality, device_id, f'upsert-{backend}', template.quality)
+            if conn is None:
+                cur.commit()
         return True
 
     def _log(self, conn, subject, modality, device_id, action, quality, detail=''):
@@ -262,8 +279,24 @@ class BioTemplateStore:
                               float(row['quality']), float(row['updated_at']))
 
     def gallery(self, modality: str, device_id: Optional[str] = None,
-                backend: Optional[str] = None) -> List[Tuple[str, BioTemplate]]:
-        sql = 'SELECT subject, template, backend, quality FROM bio_templates WHERE modality=?'
+                backend: Optional[str] = None,
+                for_device: Optional[str] = None,
+                aliases: Optional[Dict[str, str]] = None) -> List[Tuple[str, BioTemplate]]:
+        """返回候选模板库；``for_device`` 非空时按模板 ``device_scope`` 过滤可用设备（兼容旧全局模板）。"""
+        from .device_scope import meta_allows_device
+        def _row_meta_allows(row_obj, tmpl_meta) -> bool:
+            if not for_device:
+                return True
+            if not meta_allows_device(tmpl_meta, for_device, aliases):
+                return False
+            try:
+                sm = json.loads(row_obj['meta'] or '{}')
+            except Exception:
+                sm = {}
+            if isinstance(sm, dict) and sm and sm != (tmpl_meta or {}):
+                return bool(meta_allows_device(sm, for_device, aliases))
+            return True
+        sql = 'SELECT subject, template, backend, quality, meta FROM bio_templates WHERE modality=?'
         args: List[Any] = [modality]
         if device_id:
             sql += ' AND device_id=?'
@@ -278,23 +311,29 @@ class BioTemplateStore:
             out = []
             for row in rows:
                 try:
-                    out.append((row['subject'],
-                                BioTemplate.decode(self.cipher.decrypt(row['template']))))
+                    t = BioTemplate.decode(self.cipher.decrypt(row['template']))
+                    if not _row_meta_allows(row, t.meta):
+                        continue
+                    out.append((row['subject'], t))
                 except Exception as exc:
                     logger.warning(f'模板解码失败 {row["subject"]}/{modality}: {exc}')
             return out
 
-        grouped: Dict[str, List[sqlite3.Row]] = {}
+        grouped: Dict[str, List[Tuple[sqlite3.Row, BioTemplate]]] = {}
         for row in rows:
-            grouped.setdefault(row['subject'], []).append(row)
+            try:
+                t = BioTemplate.decode(self.cipher.decrypt(row['template']))
+            except Exception as exc:
+                logger.warning(f'模板解码失败 {row["subject"]}/{modality}: {exc}')
+                continue
+            if not _row_meta_allows(row, t.meta):
+                continue
+            grouped.setdefault(row['subject'], []).append((row, t))
         out = []
         for subject, entries in grouped.items():
-            preferred = next((r for r in entries if r['backend'] == 'sdk'), None)
-            row = preferred or max(entries, key=lambda r: r['quality'])
-            try:
-                out.append((subject, BioTemplate.decode(self.cipher.decrypt(row['template']))))
-            except Exception as exc:
-                logger.warning(f'模板解码失败 {subject}/{modality}: {exc}')
+            preferred = next(((r, t) for r, t in entries if r['backend'] == 'sdk'), None)
+            row_t = preferred or max(entries, key=lambda rt: rt[0]['quality'])
+            out.append((subject, row_t[1]))
         return out
 
     def subjects(self, modality: Optional[str] = None, device_id: Optional[str] = None) -> List[str]:
@@ -321,7 +360,7 @@ class BioTemplateStore:
             return [r['modality'] for r in conn.execute(sql, args).fetchall()]
 
     def delete(self, subject: str, modality: Optional[str] = None, device_id: Optional[str] = None,
-               backend: Optional[str] = None) -> int:
+               backend: Optional[str] = None, conn: Optional[sqlite3.Connection] = None) -> int:
         sql = 'DELETE FROM bio_templates WHERE subject=?'
         args: List[Any] = [subject]
         if modality:
@@ -333,10 +372,13 @@ class BioTemplateStore:
         if backend:
             sql += ' AND backend=?'
             args.append(backend)
-        with self._lock, self._conn() as conn:
-            cur = conn.execute(sql, args)
-            conn.commit()
-            return int(cur.rowcount or 0)
+        with self._txn(conn) as c:
+            cur = c.execute(sql, args)
+            n = int(cur.rowcount or 0)
+            self._log(c, subject, modality or '*', device_id or '*', 'delete', 0.0, f'rows={n}')
+            if conn is None:
+                c.commit()
+            return n
 
     def stats(self) -> Dict[str, Any]:
         with self._lock, self._conn() as conn:
@@ -362,10 +404,13 @@ class BioTemplateStore:
     def locate_gallery(self, modality: str, engine: ModalityEngine,
                        probe: BioTemplate, device_id: Optional[str] = None,
                        threshold: Optional[float] = None,
-                       margin_threshold: float = 0.05):
-        """1:N 检索：返回最佳 MatchResult（含 margin）。"""
+                       margin_threshold: float = 0.05,
+                       for_device: Optional[str] = None,
+                       aliases: Optional[Dict[str, str]] = None):
+        """1:N 检索：返回最佳 MatchResult（含 margin）。``for_device`` 非空时按设备作用域过滤。"""
         backend = probe.meta.get('backend')
-        entries = self.gallery(modality, device_id, backend=backend)
+        entries = self.gallery(modality, device_id, backend=backend,
+                               for_device=for_device, aliases=aliases)
         if not entries:
             from .types import MatchResult
             return MatchResult(modality, 0.0, threshold or engine.threshold, False, '')

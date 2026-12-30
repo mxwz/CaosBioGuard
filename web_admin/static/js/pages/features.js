@@ -14,7 +14,7 @@ const SAMPLE_HINT = {
 const SAMPLE_ACCEPT = {
     voiceprint: 'audio/wav,audio/x-wav', gait: 'video/mp4,video/*', signature: 'image/*,.json'
 };
-const ADMIN_KEY_LABELS = {face: '人脸', signature: '签名'};
+const ADMIN_KEY_LABELS = {face: '人脸', voice_challenge: '声纹口令', signature: '签名'};
 const IS_SUPER = (__J_31269337('p4') === 'true');
 const MOD_LABELS = {face: '人脸', voiceprint: '声纹', fingerprint: '指纹', palmprint: '掌纹',
                     vein: '指静脉', iris: '虹膜', retina: '视网膜', gait: '步态', signature: '签名'};
@@ -49,6 +49,8 @@ function renderFilterMenu(kind, options) {
                    data-filter-kind="${kind}" value="${escHtml(value)}">
             <span>${escHtml(label)}</span>
         </label>`).join('');
+    const keep = (typeof SELECTED !== 'undefined' && SELECTED[kind]) ? SELECTED[kind] : null;
+    if (keep) menu.querySelectorAll('.filter-check').forEach(cb => { cb.checked = keep.has(cb.value); });
 }
 
 function buildFilters() {
@@ -138,6 +140,7 @@ function applyFilters() {
     document.getElementById('filterSummary').textContent =
         rows.length ? `显示 ${visible} / ${rows.length} 人` : '';
     updateFilterCounts();
+    if (typeof window.__syncBatchSelectionUI === 'function') window.__syncBatchSelectionUI();
 }
 
 document.getElementById('featureSearch').addEventListener('input', applyFilters);
@@ -1018,7 +1021,7 @@ function syncAdminKeyAvailability() {
     });
     const checkedKeys = keyBoxes.filter(cb => cb.checked).map(cb => cb.value);
     if (!checkedKeys.length || checkedKeys.every(k => !enrolled.has(k))) {
-        const preferred = ['face', 'signature'].find(k => enrolled.has(k));
+        const preferred = ['face', 'voice_challenge', 'signature'].find(k => enrolled.has(k));
         if (preferred) keyBoxes.forEach(cb => { cb.checked = cb.value === preferred; });
     }
 }
@@ -1031,54 +1034,6 @@ syncAdminUI();
 document.querySelectorAll('.modality-check').forEach(cb => cb.addEventListener('change', () => {
     cb.closest('.modality-card').classList.toggle('border-primary', cb.checked);
     renderSampleFields();
-}));
-
-document.querySelectorAll('.feature-detail').forEach(btn => btn.addEventListener('click', () => {
-    const row = SUBJECTS.find(s => s.subject === btn.dataset.subject);
-    const body = document.getElementById('featureDetailBody');
-    if (!row) { body.innerHTML = '<div class="text-muted">没有找到该主体</div>'; return; }
-    const modalities = (row.modalities || []).map(m => {
-        const deviceText = (m.devices && m.devices.length ? m.devices : [m.device_id || '—']).join('、');
-        return `<tr><td>${escHtml(SPEC_MAP[m.modality]?.label || m.modality)}</td><td>${escHtml(deviceText)}</td>
-         <td>${m.quality == null ? '—' : Number(m.quality).toFixed(3)}</td></tr>`;
-    }).join('');
-    const roleText = row.is_super ? '内置管理员（唯一）' : (row.is_admin ? '云端管理员' : '普通人员');
-    const keys = row.is_admin ? (row.admin_modalities || []).map(k => ADMIN_KEY_LABELS[k] || k).join('、') : '—';
-    const sections = row.info_sections || [];
-    const infoHtml = sections.length ? sections.map(sec => {
-        const badgeClass = sec.status === '已填写' ? 'text-bg-success' : 'text-bg-warning';
-        let rows = '';
-        for (let i = 0; i < sec.fields.length; i += 2) {
-            const a = sec.fields[i];
-            const b = sec.fields[i + 1];
-            rows += `<tr><th class="text-secondary fw-normal" style="width:18%">${escHtml(a.label)}</th>
-                <td style="width:32%">${a.value ? escHtml(a.value) : '—'}</td>
-                <th class="text-secondary fw-normal" style="width:18%">${b ? escHtml(b.label) : ''}</th>
-                <td style="width:32%">${b ? (b.value ? escHtml(b.value) : '—') : ''}</td></tr>`;
-        }
-        return `<div class="mb-3">
-            <div class="d-flex align-items-center gap-2 mb-1">
-                <span class="fw-semibold">${escHtml(sec.label)}</span>
-                <span class="badge ${badgeClass}">${escHtml(sec.status)}</span>
-                ${sec.group_label ? `<span class="badge text-bg-light border">${escHtml(sec.group_label)}</span>` : ''}
-            </div>
-            <table class="table table-sm table-bordered mb-0"><tbody>${rows}</tbody></table>
-        </div>`;
-    }).join('') : '<span class="text-muted">—</span>';
-    body.innerHTML = `<table class="table table-bordered mb-0">
-        <tr><th style="width:30%">姓名</th><td>${escHtml(row.subject)}</td></tr>
-        <tr><th>所属设备</th><td>${escHtml((row.devices || []).join('、') || '—')}</td></tr>
-        <tr><th>分组</th><td>${escHtml(row.groups === 'all' ? '全部' : (row.groups || '—'))}</td></tr>
-        <tr><th>名单类型</th><td>${row.list_type === 'black' ? '黑名单' : '白名单'}</td></tr>
-        <tr><th>角色</th><td>${roleText}</td></tr>
-        <tr><th>后台登录钥匙</th><td>${escHtml(keys)}</td></tr>
-    </table>
-    <h6 class="mt-3">业务信息模板</h6>
-    ${infoHtml}
-    <h6 class="mt-3">已注册特征</h6>
-    <table class="table table-sm table-bordered mb-0"><thead><tr><th>模态</th><th>设备</th><th>质量</th></tr></thead>
-    <tbody>${modalities || '<tr><td colspan="3" class="text-muted">无</td></tr>'}</tbody></table>`;
-    new bootstrap.Modal(document.getElementById('featureDetailModal')).show();
 }));
 
 async function postEnroll(form) {
@@ -1172,7 +1127,14 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
                 `${SPEC_MAP[f.modality]?.label || f.modality}${f.device_id ? '(' + f.device_id + ')' : ''}：${f.reason}`).join('；');
             show(data.failed && data.failed.length ? 'alert-warning' : 'alert-success',
                  `已保存：${okNames}` + (failText ? `。未通过：${failText}` : '。'));
-            setTimeout(() => location.reload(), 1800);
+            if (typeof window.refreshSubjectsPartial === 'function') window.refreshSubjectsPartial();
+            setTimeout(() => {
+                const em = document.getElementById('enrollModal');
+                if (em && window.bootstrap) {
+                    const inst = bootstrap.Modal.getInstance(em);
+                    if (inst) inst.hide();
+                }
+            }, 1500);
         } else {
             show('alert-danger', data.message || ('没有特征通过校验：' + (data.failed || []).map(f => f.reason).join('；')));
         }
@@ -1182,29 +1144,6 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
         btn.disabled = false;
     }
 });
-
-document.querySelectorAll('.feature-del').forEach(a => a.addEventListener('click', async ev => {
-    ev.preventDefault();
-    const chip = a.closest('.feature-chip');
-    const label = SPEC_MAP[chip.dataset.modality]?.label || chip.dataset.modality;
-    if (!confirm(`删除 ${chip.dataset.subject} 的「${label}」？\n该模态在所有设备上的记录都会删除。`)) return;
-    const resp = await fetch('/api/features/delete', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({subject: chip.dataset.subject, modality: chip.dataset.modality})
-    });
-    const data = await resp.json();
-    if (data.ok) location.reload(); else alert(data.message || '删除失败');
-}));
-
-document.querySelectorAll('.delete-subject').forEach(btn => btn.addEventListener('click', async () => {
-    const subject = btn.dataset.subject;
-    if (!confirm(`删除 ${subject} 的全部特征（含人脸和管理员角色）？`)) return;
-    const resp = await fetch('/api/features/delete', {
-        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({subject})
-    });
-    const data = await resp.json();
-    if (data.ok) location.reload(); else alert(data.message || '删除失败');
-}));
 
 document.getElementById('importZipBtn').addEventListener('click', () => {
     document.getElementById('importZipInput').click();
@@ -1217,9 +1156,12 @@ document.getElementById('importZipInput').addEventListener('change', async ev =>
     box.textContent = '正在导入 ' + file.name + '…';
     const form = new FormData();
     form.append('file', file);
+    const ow = document.getElementById('importOverwriteChk');
+    if (ow && ow.checked) form.append('overwrite', '1');
     try {
         const resp = await fetch('/api/features/import', {method: 'POST', body: form});
-        const data = await resp.json();
+        let data;
+        try { data = await resp.json(); } catch (_) { data = {ok: false, message: '服务器返回非 JSON 响应（HTTP ' + resp.status + '）'}; }
         const failed = (data.failed || []).map(f => `${f.name || ''}/${f.modality || ''}：${f.reason}`);
         const ignored = (data.ignored || []).map(f => `${f.name || ''}：${f.reason}`);
         const success = data.success_names || [];
@@ -1228,7 +1170,7 @@ document.getElementById('importZipInput').addEventListener('change', async ev =>
             ${success.length ? `<div class="small mb-1">成功名单：${success.map(n => `<span class="badge text-bg-success me-1">${escHtml(n)}</span>`).join('')}</div>` : ''}
             ${failed.length ? `<details class="small"><summary class="text-danger">失败 ${failed.length} 条</summary><ul class="mb-0 mt-1">${failed.map(x => `<li>${escHtml(x)}</li>`).join('')}</ul></details>` : ''}
             ${ignored.length ? `<details class="small mt-1"><summary class="text-secondary">忽略 ${ignored.length} 个内容</summary><ul class="mb-0 mt-1">${ignored.map(x => `<li>${escHtml(x)}</li>`).join('')}</ul></details>` : ''}`;
-        if (data.ok) setTimeout(() => location.reload(), 3000);
+        if (data.ok) setTimeout(() => { if (typeof window.refreshSubjectsPartial === 'function') window.refreshSubjectsPartial(); }, 400);
     } catch (e) {
         box.className = 'alert alert-danger mb-3';
         box.textContent = '导入失败：' + e.message;
@@ -1592,4 +1534,951 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
     }
 
     loadEdgeHardware(false);
+})();
+
+
+// ---------------------------------------------------------------------------
+// 精细特征管理：详情操作 / 精确删除 / 样本版本 / NFC 范围 / 管理员密码 / 批量勾选与导出（全部局部重绘，不整页刷新）
+// ---------------------------------------------------------------------------
+(function () {
+    'use strict';
+    const CURRENT_USER = __J_31269337('p5') || '';
+    const SELECTED_SUBJECTS = new Set();
+    const CHANNEL_NAMES = {mouse: '鼠标', touchpad: '触控板', touch: '触屏', pen: '手写笔'};
+    const GROUP_NAMES = {all: '全部', attendance: '考勤', access: '门禁', 'attendance,access': '考勤+门禁', 'access,attendance': '考勤+门禁'};
+    const MOD_LABEL_CN = {face: '人脸', voiceprint: '声纹', voice_challenge: '声纹口令', signature: '签名', nfc: 'NFC',
+                          fingerprint: '指纹', palmprint: '掌纹', vein: '指静脉', iris: '虹膜', retina: '视网膜', gait: '步态'};
+    let currentDetailSubject = '';
+    let currentDetailData = null;
+    let detailReqSeq = 0;
+    let refreshSeq = 0;
+    let detailModalEl = null;
+
+    function detailModal() {
+        if (!detailModalEl) detailModalEl = document.getElementById('featureDetailModal');
+        return detailModalEl;
+    }
+
+    async function fetchJson(url, payload, method) {
+        const opts = {method: method || 'POST', credentials: 'same-origin',
+                      headers: {'Content-Type': 'application/json'}};
+        if (opts.method !== 'GET') opts.body = JSON.stringify(payload || {});
+        const resp = await fetch(url, opts);
+        const text = await resp.text();
+        let data = null;
+        try { data = JSON.parse(text); } catch (_) { data = null; }
+        if (!data || typeof data !== 'object') {
+            data = {ok: false, message: '服务器返回异常响应（HTTP ' + resp.status + '）'};
+        }
+        if (data.ok === undefined) data.ok = resp.ok;
+        return {status: resp.status, data};
+    }
+
+    function fmtTime(ts) {
+        const n = Number(ts || 0);
+        if (!n) return '—';
+        try { return new Date(n * 1000).toLocaleString('zh-CN', {hour12: false}); } catch (_) { return String(ts); }
+    }
+
+    function modLabelCN(key) {
+        return (SPEC_MAP[key] && SPEC_MAP[key].label) || MOD_LABEL_CN[key] || key;
+    }
+
+    // -----------------------------------------------------------------------
+    // 列表行渲染与局部刷新（保留筛选条件、搜索词、滚动位置与有效勾选状态）
+    // -----------------------------------------------------------------------
+    function buildSubjectRowHtml(s) {
+        const name = String(s.subject || '');
+        const selChecked = SELECTED_SUBJECTS.has(name) && s.can_select;
+        const groupsRaw = String(s.groups || 'all');
+        const groupsAttr = groupsRaw || 'all';
+        const devs = Array.isArray(s.devices) ? s.devices : [];
+        const devsAttr = devs.join('|');
+        const mKeys = Array.isArray(s.modality_keys) ? s.modality_keys.join('|') : '';
+        const roleAttr = s.is_super ? 'super' : (s.is_admin ? 'admin' : 'user');
+        const searchAttr = [name, s.pinyin || '', s.pinyin_initials || ''].join(' ').toLowerCase();
+        let avatar = `<div class="rounded-circle bg-secondary d-flex justify-content-center align-items-center" style="width:50px;height:50px;color:#fff;"><i class="fas fa-user"></i></div>`;
+        if (s.has_image && s.face_image_device) {
+            const src = '/face_image/' + encodeURIComponent(name) + '?device_id=' + encodeURIComponent(s.face_image_device);
+            avatar = `<img src="${escHtml(src)}" alt="${escHtml(name)}" width="50" height="50" class="rounded-circle">`;
+        }
+        const chips = (Array.isArray(s.modalities) ? s.modalities : []).map(m => {
+            const mk = m.modality;
+            const label = modLabelCN(mk);
+            const q = (m.quality != null) ? `<span class="text-muted">${Number(m.quality).toFixed(2)}</span>` : '';
+            const delA = (s.can_manage || name === CURRENT_USER)
+                ? `<a href="#" class="text-danger ms-1 feature-del" title="删除该模态（多来源可选精确删单设备或打开详情）">&times;</a>` : '';
+            const devsTitle = (m.devices && m.devices.length ? m.devices.join('、') : (m.device_id || ''));
+            return `<span class="badge rounded-pill text-bg-light border me-1 mb-1 feature-chip" data-subject="${escHtml(name)}" data-modality="${escHtml(mk)}" data-device="${escHtml(m.device_id || '')}" title="${escHtml(devsTitle + (m.quality ? ' · 质量 ' + Number(m.quality).toFixed(3) : ''))}">${escHtml(label)} ${q}${delA}</span>`;
+        }).join('');
+        const nfcChip = s.nfc_count
+            ? `<span class="badge rounded-pill text-bg-warning text-dark border me-1 mb-1 feature-detail" role="button" data-subject="${escHtml(name)}" title="已绑定 NFC 卡，点击查看范围、解绑或绑定新卡">NFC ${s.nfc_count}</span>` : '';
+        const devBadges = devs.length ? devs.map(d => `<span class="badge bg-info me-1">${escHtml(d)}</span>`).join('') : '<span class="text-muted">—</span>';
+        let grpHtml;
+        if (groupsRaw === 'all' || !groupsRaw) grpHtml = '<span class="badge bg-info">全部</span>';
+        else grpHtml = groupsRaw.split(',').filter(Boolean).map(g =>
+            `<span class="badge ${g === 'attendance' ? 'bg-primary' : 'bg-success'}">${escHtml(g === 'attendance' ? '考勤' : (g === 'access' ? '门禁' : g))}</span>`).join('');
+        const listHtml = s.list_type === 'black'
+            ? '<span class="badge bg-dark">黑名单</span>' : '<span class="badge bg-light text-dark">白名单</span>';
+        const roleHtml = s.is_super ? '<span class="badge bg-dark"><i class="fas fa-key"></i> 内置管理员</span>'
+            : (s.is_admin ? '<span class="badge bg-success"><i class="fas fa-user-shield"></i> 云端管理员</span>'
+                          : '<span class="badge bg-secondary">普通人员</span>');
+        const pwdBadge = s.has_password ? '<span class="badge text-bg-success ms-1" title="已设置后台登录密码">密</span>' : '';
+        const delDisabled = !s.can_manage ? 'disabled title="不能操作内置管理员、同级管理员或自己"' : '';
+        const cbAttr = s.can_select ? '' : 'disabled title="无权勾选该人员"';
+        return `<tr class="subject-row" data-subject="${escHtml(name)}" data-groups="${escHtml(groupsAttr)}" data-devices="${escHtml(devsAttr)}" data-modalities="${escHtml(mKeys)}" data-list="${escHtml(s.list_type || 'white')}" data-role="${roleAttr}" data-search="${escHtml(searchAttr)}">
+            <td><input class="form-check-input subject-select-cb" type="checkbox" data-subject="${escHtml(name)}" ${selChecked ? 'checked' : ''} ${cbAttr}></td>
+            <td>${avatar}</td>
+            <td>${escHtml(name)}${pwdBadge}</td>
+            <td>${chips}${nfcChip}</td>
+            <td class="small">${devBadges}</td>
+            <td>${grpHtml}</td>
+            <td>${listHtml}</td>
+            <td><button class="btn btn-sm btn-info feature-detail" data-subject="${escHtml(name)}"><i class="fas fa-info-circle"></i> 详情</button></td>
+            <td>${roleHtml}</td>
+            <td><button class="btn btn-sm btn-danger delete-subject" data-subject="${escHtml(name)}" ${delDisabled}>删除</button></td>
+        </tr>`;
+    }
+
+    async function refreshSubjectsPartial() {
+        const mySeq = ++refreshSeq;
+        const scroller = document.querySelector('#subjectTable')?.closest('.table-responsive');
+        const winY = window.scrollY || document.documentElement.scrollTop || 0;
+        const scTop = scroller ? scroller.scrollTop : 0;
+        try {
+            const resp = await fetch('/api/features/subjects', {method: 'GET', credentials: 'same-origin'});
+            const data = await resp.json();
+            if (mySeq !== refreshSeq || !data || !data.ok || !Array.isArray(data.data)) return false;
+            const fresh = data.data;
+            const valid = new Map(fresh.map(s => [String(s.subject), s]));
+            [...SELECTED_SUBJECTS].forEach(nm => {
+                const s = valid.get(nm);
+                if (!s || !s.can_select) SELECTED_SUBJECTS.delete(nm);
+            });
+            SUBJECTS.splice(0, SUBJECTS.length, ...fresh);
+            const table = document.getElementById('subjectTable');
+            const tbody = table ? table.querySelector('tbody') : null;
+            if (!tbody) return false;
+            tbody.innerHTML = fresh.map(buildSubjectRowHtml).join('') +
+                `<tr id="emptyRow"${fresh.length ? ' class="d-none"' : ''}><td colspan="10" class="text-center text-muted py-4">还没有注册任何特征</td></tr>` +
+                `<tr id="noMatchRow" class="d-none"><td colspan="10" class="text-center text-muted py-4">没有符合筛选条件的人员</td></tr>`;
+            buildFilters();
+            applyFilters();
+            window.scrollTo(0, winY);
+            if (scroller) scroller.scrollTop = scTop;
+            return true;
+        } catch (e) {
+            console.warn('局部刷新人员列表失败：', e);
+            return false;
+        }
+    }
+    window.refreshSubjectsPartial = refreshSubjectsPartial;
+
+    // -----------------------------------------------------------------------
+    // 批量勾选栏
+    // -----------------------------------------------------------------------
+    function syncBatchSelectionUI() {
+        const cntEl = document.getElementById('batchSelectedCount');
+        if (cntEl) cntEl.textContent = String(SELECTED_SUBJECTS.size);
+        document.querySelectorAll('.subject-select-cb').forEach(cb => {
+            cb.checked = SELECTED_SUBJECTS.has(cb.dataset.subject);
+        });
+        const allBox = document.getElementById('selectAllSubjects');
+        if (allBox) {
+            const visCbs = [...document.querySelectorAll('.subject-row:not(.d-none) .subject-select-cb:not(:disabled)')];
+            const checkedN = visCbs.filter(cb => cb.checked).length;
+            allBox.checked = visCbs.length > 0 && checkedN === visCbs.length;
+            allBox.indeterminate = checkedN > 0 && checkedN < visCbs.length;
+        }
+    }
+    window.__syncBatchSelectionUI = syncBatchSelectionUI;
+
+    function renderBatchScopeDevices() {
+        const box = document.getElementById('batchScopeDevicesBox');
+        if (!box) return;
+        const devs = [];
+        const seen = new Set();
+        (ALL_DEVICES || []).forEach(d => {
+            const id = String(d || '').trim();
+            if (id && id !== 'admin' && !seen.has(id)) { seen.add(id); devs.push(id); }
+        });
+        devs.push('WEB');
+        box.innerHTML = '<div class="text-muted mb-1">勾选目标设备（选择「指定设备使用」时生效；非 Web 边缘核验按发生设备判定）：</div>' +
+            devs.map(d => `<label class="form-check form-check-inline mb-1">
+                <input class="form-check-input batch-scope-dev-cb" type="checkbox" value="${escHtml(d)}">
+                <span class="form-check-label">${escHtml(d === 'WEB' ? 'WEB（Web 后台登录）' : d)}</span>
+            </label>`).join('');
+    }
+
+    function showBatchResult(cls, html) {
+        const box = document.getElementById('batchResult');
+        if (!box) return;
+        box.className = 'alert mt-2 mb-0 ' + cls;
+        box.innerHTML = html;
+    }
+
+    async function runBatchOperation(act, triggerBtn) {
+        const subjects = [...SELECTED_SUBJECTS];
+        if (!subjects.length) { alert('请先勾选要操作的人员'); return; }
+        const payload = {action: act, subjects};
+        let confirmText = '';
+        if (act === 'delete_modality') {
+            const mod = document.getElementById('batchModality').value;
+            const ch = document.getElementById('batchChannel').value;
+            payload.modality = mod;
+            if (mod === 'signature' && ch) {
+                payload.channels = [ch];
+                confirmText = `将对 ${subjects.length} 人批量删除「签名·${CHANNEL_NAMES[ch] || ch}通道」？\n仅删该输入通道，其余通道与其他模态保留。`;
+            } else {
+                confirmText = `将对 ${subjects.length} 人批量删除「${modLabelCN(mod)}」全部来源的特征？\n若某人删后将无任何可用登录方式，该项会单独失败并给出原因，不影响其他人。`;
+            }
+        } else if (act === 'delete_subjects') {
+            confirmText = `⚠ 将对 ${subjects.length} 人执行整人删除（清空全部生物特征模板、样本版本、NFC 绑定、管理员角色、密码哈希与底图）！\n内置超管、本人和同级管理员会被后端拒绝。确定继续？`;
+        } else if (act === 'set_groups') {
+            const g = document.getElementById('batchGroupsSel').value;
+            payload.groups = g;
+            confirmText = `将 ${subjects.length} 人的业务分组改为「${GROUP_NAMES[g] || g}」？`;
+        } else if (act === 'set_list_type') {
+            const lt = document.getElementById('batchListSel').value;
+            payload.list_type = lt;
+            confirmText = lt === 'black'
+                ? `将 ${subjects.length} 人改为「黑名单」？管理员被加入黑名单会立即撤销管理员资格、物理删除登录密码并强制下线！`
+                : `将 ${subjects.length} 人改为「白名单」？`;
+        } else if (act === 'set_scope') {
+            const sc = document.getElementById('batchScopeSel').value;
+            const mod = document.getElementById('batchScopeModality').value;
+            payload.device_scope = sc;
+            payload.modality = mod;
+            if (sc === 'devices') {
+                const bound = [...document.querySelectorAll('.batch-scope-dev-cb:checked')].map(c => c.value);
+                if (!bound.length) { alert('选择「指定设备使用」时请至少勾选一个目标设备'); return; }
+                payload.bound_devices = bound;
+                confirmText = `将 ${subjects.length} 人的「${modLabelCN(mod)}」改为指定设备使用：${bound.join('、')}？`;
+            } else {
+                payload.bound_devices = [];
+                confirmText = `将 ${subjects.length} 人的「${modLabelCN(mod)}」改为「全局使用」？`;
+            }
+        }
+        if (!confirm(confirmText || `确认执行批量操作 ${act}（共 ${subjects.length} 人）？`)) return;
+        if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.dataset.busy = '1'; }
+        showBatchResult('alert-info', '正在逐项执行批量操作（成功项独立提交，部分失败不拖死其他项）…');
+        try {
+            const {data} = await fetchJson('/api/features/batch', payload);
+            const results = Array.isArray(data.results) ? data.results : [];
+            const fails = results.filter(r => !r.ok);
+            const oks = results.filter(r => r.ok);
+            let html = `<div class="fw-semibold">${escHtml(data.message || (data.ok ? '批量操作完成' : '批量操作未全部成功'))}</div>`;
+            if (results.length) {
+                html += `<div class="small mt-1">成功 ${oks.length} 项，失败 ${fails.length} 项</div>`;
+            }
+            if (fails.length) {
+                html += `<details class="small mt-1" open><summary class="text-danger">查看失败明细（${fails.length}）</summary><ul class="mb-0 mt-1">` +
+                    fails.map(r => `<li>${escHtml(r.subject)}：${escHtml(r.message || '失败')}</li>`).join('') + '</ul></details>';
+            }
+            showBatchResult(!data.ok && !oks.length ? 'alert-danger' : (fails.length ? 'alert-warning' : 'alert-success'), html);
+            await refreshSubjectsPartial();
+        } catch (e) {
+            showBatchResult('alert-danger', '批量请求失败：' + escHtml((e && e.message) || String(e)));
+        } finally {
+            if (triggerBtn) { triggerBtn.disabled = false; delete triggerBtn.dataset.busy; }
+        }
+    }
+
+    async function runBatchExport(triggerBtn) {
+        const subjects = [...SELECTED_SUBJECTS];
+        if (!subjects.length) { alert('请先勾选要导出的人员'); return; }
+        if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.dataset.busy = '1'; }
+        try {
+            const resp = await fetch('/api/features/export', {
+                method: 'POST', credentials: 'same-origin',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({subjects})
+            });
+            const ct = String(resp.headers.get('Content-Type') || '');
+            if (resp.ok && (ct.includes('zip') || ct.includes('octet-stream'))) {
+                const blob = await resp.blob();
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+                a.href = url;
+                a.download = `features_export_${stamp}.zip`;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 5000);
+                showBatchResult('alert-success', `已导出 ${subjects.length} 人特征压缩包（不含 NFC 扇区密钥、完整卡号敏感字段与密码哈希）。`);
+            } else {
+                let msg = '导出失败（HTTP ' + resp.status + '）';
+                try { const d = await resp.json(); if (d && d.message) msg = d.message; } catch (_) { /* ignore */ }
+                showBatchResult('alert-danger', escHtml(msg));
+            }
+        } catch (e) {
+            showBatchResult('alert-danger', '导出异常：' + escHtml((e && e.message) || String(e)));
+        } finally {
+            if (triggerBtn) { triggerBtn.disabled = false; delete triggerBtn.dataset.busy; }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 详情弹窗：从后端拉实时详情并渲染可交互面板
+    // -----------------------------------------------------------------------
+    function devOptionsHtml(availableDevices, selectedList, includeWeb) {
+        const selected = new Set((selectedList || []).map(String));
+        const out = [];
+        const seen = new Set();
+        (availableDevices || []).forEach(item => {
+            const id = typeof item === 'string' ? item : String((item && (item.device_id || item.id)) || '');
+            const label = typeof item === 'string' ? item : String((item && (item.label || item.name)) || id);
+            if (!id || id === 'admin' || seen.has(id)) return;
+            if (!includeWeb && id.toUpperCase() === 'WEB') return;
+            seen.add(id);
+            const lab = (!includeWeb || id.toUpperCase() !== 'WEB') ? label : (label.includes('WEB') ? label : `WEB（Web 后台登录）`);
+            out.push(`<label class="form-check form-check-inline mb-1">
+                <input class="form-check-input scope-dev-cb" type="checkbox" value="${escHtml(id)}" ${selected.has(id) ? 'checked' : ''}>
+                <span class="form-check-label">${escHtml(lab)}</span>
+            </label>`);
+        });
+        if (includeWeb && !seen.has('WEB')) {
+            out.unshift(`<label class="form-check form-check-inline mb-1">
+                <input class="form-check-input scope-dev-cb" type="checkbox" value="WEB" ${selected.has('WEB') ? 'checked' : ''}>
+                <span class="form-check-label">WEB（Web 后台登录）</span>
+            </label>`);
+        }
+        return out.join('') || '<span class="text-muted">暂无可选设备（可先选「全局使用」）</span>';
+    }
+
+    function renderDetailInto(detail) {
+        const body = document.getElementById('featureDetailBody');
+        const subject = String(detail.subject || '');
+        const row = SUBJECTS.find(s => s.subject === subject) || {
+            subject, devices: [...new Set((detail.features || []).map(f => f.device_id).filter(Boolean))],
+            groups: (detail.groups && detail.groups.length) ? detail.groups.join(',') : 'all',
+            list_type: detail.list_type || 'white', modalities: []
+        };
+        const canRowManage = row.can_manage !== undefined ? row.can_manage : (subject !== 'admin');
+        const perms = detail.permissions || {};
+        const roleText = detail.is_builtin_admin ? '内置管理员（唯一）' : (detail.is_admin ? '云端管理员' : '普通人员');
+        const keys = detail.is_admin
+            ? ((detail.login_modalities || []).map(k => ADMIN_KEY_LABELS[k] || k).join('、') || '—')
+            : '—';
+        const deviceText = (detail.face_mirror_devices && detail.face_mirror_devices.length ? detail.face_mirror_devices : row.devices || []).join('、') || '—';
+        const grpLabel = (detail.groups && detail.groups.length) ? detail.groups.map(g => GROUP_NAMES[g] || g).join('、') : '全部';
+
+        // 业务信息模板（沿用列表数据的已转义结构）
+        const sections = row.info_sections || [];
+        const infoHtml = sections.length ? sections.map(sec => {
+            const badgeClass = sec.status === '已填写' ? 'text-bg-success' : 'text-bg-warning';
+            let trs = '';
+            for (let i = 0; i < sec.fields.length; i += 2) {
+                const a = sec.fields[i], b = sec.fields[i + 1];
+                trs += `<tr><th class="text-secondary fw-normal" style="width:18%">${escHtml(a.label)}</th>
+                    <td style="width:32%">${a.value ? escHtml(a.value) : '—'}</td>
+                    <th class="text-secondary fw-normal" style="width:18%">${b ? escHtml(b.label) : ''}</th>
+                    <td style="width:32%">${b ? (b.value ? escHtml(b.value) : '—') : '—'}</td></tr>`;
+            }
+            return `<div class="mb-2">
+                <div class="d-flex align-items-center gap-2 mb-1">
+                    <span class="fw-semibold small">${escHtml(sec.label)}</span>
+                    <span class="badge ${badgeClass}">${escHtml(sec.status)}</span>
+                </div>
+                <table class="table table-sm table-bordered mb-0"><tbody>${trs}</tbody></table>
+            </div>`;
+        }).join('') : '<span class="text-muted small">—</span>';
+
+        // 管理员角色与钥匙（仅内置超管可操作他人角色）
+        let adminBlockHtml = '';
+        if (perms.can_manage_role) {
+            const curKeys = new Set(detail.login_modalities || []);
+            adminBlockHtml = `<div class="card border-warning mb-3">
+                <div class="card-body py-2">
+                    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+                        <span class="fw-semibold small text-warning-emphasis"><i class="fas fa-user-shield me-1"></i>管理员角色与后台登录钥匙</span>
+                        <div class="d-flex gap-2">
+                            ${detail.is_admin ? `<button type="button" class="btn btn-outline-danger btn-sm" data-fact="revoke_admin">撤销管理员</button>` : ''}
+                            <button type="button" class="btn btn-outline-success btn-sm" data-fact="grant_admin">${detail.is_admin ? '重置授权' : '授予管理员'}</button>
+                        </div>
+                    </div>
+                    <div class="small mb-1">后台登录钥匙（可多选；不含自由朗读声纹与 NFC）：</div>
+                    <div class="d-flex flex-wrap gap-3">
+                        ${['face', 'voice_challenge', 'signature'].map(k => `<label class="form-check">
+                            <input class="form-check-input detail-key-cb" type="checkbox" value="${k}" ${curKeys.has(k) ? 'checked' : ''}>
+                            <span class="form-check-label">${ADMIN_KEY_LABELS[k]}</span>
+                        </label>`).join('')}
+                    </div>
+                    <div class="d-flex align-items-center gap-2 mt-2">
+                        <button type="button" class="btn btn-primary btn-sm" data-fact="save_keys">保存登录钥匙</button>
+                        <span class="text-muted small">撤销管理员或改黑名单会立即物理删除密码、递增会话代次强制下线；重新授权后旧密码绝不恢复。</span>
+                    </div>
+                </div>
+            </div>`;
+        }
+
+        // 密码面板（仅本人或超管且目标为管理员）
+        let pwdBlockHtml = '';
+        if (perms.can_set_password) {
+            pwdBlockHtml = `<div class="card border-primary-subtle mb-3">
+                <div class="card-body py-2">
+                    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+                        <span class="fw-semibold small"><i class="fas fa-key me-1"></i>后台登录密码（仅管理员可用）</span>
+                        <span class="badge ${detail.has_password ? 'text-bg-success' : 'text-bg-secondary'}">${detail.has_password ? '已设置密码' : '未设置密码'}</span>
+                    </div>
+                    <div class="d-flex flex-wrap align-items-center gap-2">
+                        <input type="password" class="form-control form-control-sm" id="detailPwdInput" style="max-width:280px" placeholder="8~128位，含字母和数字，首尾无空格" autocomplete="new-password">
+                        <button type="button" class="btn btn-primary btn-sm" data-fact="set_password">设置 / 重置密码</button>
+                        ${detail.has_password ? `<button type="button" class="btn btn-outline-danger btn-sm" data-fact="clear_password">清空密码</button>` : ''}
+                    </div>
+                    <div class="form-text">登录页「密码」页输入账号「${escHtml(subject === 'admin' ? 'admin' : subject)}」+ 密码登录；内置超管固定用 admin。改密或清密后其他已登录会话立即失效。</div>
+                </div>
+            </div>`;
+        } else if (detail.is_admin) {
+            pwdBlockHtml = `<div class="text-muted small mb-3"><i class="fas fa-circle-info me-1"></i>密码登录仅对管理员开放；密码状态：${detail.has_password ? '已设置' : '未设置'}（改密需本人或内置 admin 操作）。</div>`;
+        }
+
+        // 全局归属与名单
+        const curG = (detail.groups && detail.groups.length) ? detail.groups.slice().sort().join(',') : 'all';
+        const gOpts = [['all', '全部'], ['attendance', '考勤'], ['access', '门禁'], ['attendance,access', '考勤+门禁']]
+            .map(([v, l]) => `<option value="${v}" ${curG === v || (v === 'attendance,access' && curG === 'access,attendance') ? 'selected' : ''}>${l}</option>`).join('');
+        const curLt = detail.list_type === 'black' ? 'black' : 'white';
+        const ownershipHtml = `<div class="card mb-3">
+            <div class="card-body py-2">
+                <div class="fw-semibold small mb-2"><i class="fas fa-users-gear me-1"></i>归属与名单（全局同步到边缘）</div>
+                <div class="d-flex flex-wrap align-items-center gap-2">
+                    <span class="small text-muted">分组</span>
+                    <select class="form-select form-select-sm w-auto" id="detailGroupsSel">${gOpts}</select>
+                    <span class="small text-muted">名单</span>
+                    <select class="form-select form-select-sm w-auto" id="detailListSel">
+                        <option value="white" ${curLt === 'white' ? 'selected' : ''}>白名单</option>
+                        <option value="black" ${curLt === 'black' ? 'selected' : ''}>黑名单</option>
+                    </select>
+                    <button type="button" class="btn btn-outline-primary btn-sm" data-fact="save_ownership">保存归属与名单</button>
+                    ${detail.is_blacklisted ? '<span class="badge bg-dark">当前已列入黑名单（现场拒绝通行/开锁）</span>' : ''}
+                </div>
+                <div class="form-text">本人不可自行修改本人的分组、名单类型或角色；管理员改黑名单会立即撤销该人管理员权限并清空密码。修改实时写入云边同步队列。</div>
+            </div>
+        </div>`;
+
+        // 逐项特征精细操作
+        const feats = Array.isArray(detail.features) ? detail.features : [];
+        const featHtml = feats.length ? feats.map((f, idx) => {
+            const isNfc = f.store_modality === 'nfc' || f.modality === 'nfc' || f.modality === 'nfc';
+            const isSig = (f.store_modality || f.modality) === 'signature';
+            const smod = String(f.store_modality || f.modality || '');
+            const fdev = String(f.device_id || '');
+            const label = f.label || modLabelCN(smod);
+            const scope = f.device_scope === 'devices' ? 'devices' : 'global';
+            const itemKey = `fk_${idx}`;
+            let badges = '';
+            if (f.quality) badges += `<span class="badge text-bg-light border ms-1">质量 ${Number(f.quality).toFixed(3)}</span>`;
+            if (f.orphan) badges += '<span class="badge text-bg-warning text-dark ms-1">仅样本存档</span>';
+            if (smod === 'voiceprint' && f.is_v2_voice === false) badges += '<span class="badge text-bg-warning text-dark ms-1" title="数字口令模板需重新录入">旧版模板·不支持口令登录</span>';
+
+            let chHtml = '';
+            if (isSig && Array.isArray(f.channel_labels) && f.channel_labels.length) {
+                chHtml = `<div class="mt-2 d-flex flex-wrap align-items-center gap-2">
+                    <span class="small text-muted">签名通道：</span>` +
+                    f.channel_labels.map(c => `<span class="badge text-bg-secondary">
+                        ${escHtml(c.label || CHANNEL_NAMES[c.key] || c.key)}
+                        ${!f.orphan ? `<button type="button" class="btn btn-link btn-sm p-0 ms-1 text-white text-decoration-none" data-fact="del_channel" data-mod="signature" data-dev="${escHtml(fdev)}" data-channel="${escHtml(c.key)}" title="只删此输入通道，保留其他通道">&times;</button>` : ''}
+                    </span>`).join('') +
+                    `<span class="text-muted small">删光最后一个通道才会删除签名模板</span></div>`;
+            }
+
+            let scopeHtml = '';
+            if (!f.orphan && !isNfc) {
+                scopeHtml = `<div class="border rounded p-2 mt-2 bg-white" data-scope-box="${itemKey}">
+                    <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+                        <span class="small text-muted">使用范围</span>
+                        <select class="form-select form-select-sm w-auto scope-sel" data-scope-target="${itemKey}">
+                            <option value="global" ${scope === 'global' ? 'selected' : ''}>全局使用</option>
+                            <option value="devices" ${scope === 'devices' ? 'selected' : ''}>指定设备 / 多设备使用</option>
+                        </select>
+                        <button type="button" class="btn btn-outline-primary btn-sm" data-fact="save_scope" data-mod="${escHtml(smod)}" data-scope-key="${itemKey}">保存范围</button>
+                    </div>
+                    <div class="scope-dev-wrap small ${scope === 'global' ? 'd-none' : ''}" data-scope-wrap="${itemKey}">
+                        ${devOptionsHtml(detail.available_devices, f.bound_devices || [], true)}
+                    </div>
+                    <div class="form-text">当前：${escHtml(f.scope_label || (scope === 'global' ? '全局' : '指定设备'))}。非 Web 终端按发生设备核验；「WEB」控制是否允许在 Web 后台登录。修改对该模态的全部来源行生效。</div>
+                </div>`;
+            } else if (isNfc && !f.orphan) {
+                const nc = f.nfc_card || {};
+                const nScope = nc.device_scope === 'devices' ? 'devices' : (f.device_scope === 'devices' ? 'devices' : 'global');
+                const nBound = (nc.bound_devices && nc.bound_devices.length) ? nc.bound_devices : (f.bound_devices || []);
+                scopeHtml = `<div class="border rounded p-2 mt-2 bg-white" data-scope-box="${itemKey}">
+                    <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+                        <span class="small text-muted">NFC 使用范围</span>
+                        <select class="form-select form-select-sm w-auto scope-sel" data-scope-target="${itemKey}">
+                            <option value="global" ${nScope === 'global' ? 'selected' : ''}>全局使用（所有边缘设备）</option>
+                            <option value="devices" ${nScope === 'devices' ? 'selected' : ''}>指定设备 / 多设备使用</option>
+                        </select>
+                        <button type="button" class="btn btn-outline-primary btn-sm" data-fact="save_nfc_scope" data-mod="nfc" data-card-slot="${escHtml(fdev)}" data-scope-key="${itemKey}">保存 NFC 范围</button>
+                        <button type="button" class="btn btn-outline-danger btn-sm ms-auto" data-fact="nfc_unbind" data-card-slot="${escHtml(fdev)}">解绑此卡</button>
+                    </div>
+                    <div class="scope-dev-wrap small ${nScope === 'global' ? 'd-none' : ''}" data-scope-wrap="${itemKey}">
+                        ${devOptionsHtml(detail.available_devices, nBound, false)}
+                    </div>
+                    <div class="form-text">当前：${escHtml(f.scope_label || '—')}。一人一卡：NFC 必须绑定到人；核验按发生设备判定，NFC 不能单独登录后台。NFC 在部分边缘终端还可受设备绑定策略约束，详见 NFC 安全边界。</div>
+                </div>`;
+            }
+
+            let capsHtml = '';
+            if (Array.isArray(f.captures) && f.captures.length) {
+                capsHtml = `<div class="mt-2"><div class="small text-muted mb-1">样本版本（回滚会立即写回生效比对模板库并同步边缘）：</div>
+                    <div class="d-flex flex-wrap gap-2">` +
+                    f.captures.map(c => `<span class="border rounded px-2 py-1 small bg-white">
+                        v${escHtml(c.version)} ${c.active ? '<span class="badge text-bg-success">生效中</span>' : ''}
+                        ${!c.active ? `<button type="button" class="btn btn-link btn-sm p-0 ms-1" data-fact="rollback_ver" data-mod="${escHtml(smod)}" data-dev="${escHtml(fdev)}" data-version="${escHtml(c.version)}">回滚到此</button>` : ''}
+                        <button type="button" class="btn btn-link btn-sm p-0 ms-1 text-danger" data-fact="del_ver" data-mod="${escHtml(smod)}" data-dev="${escHtml(fdev)}" data-version="${escHtml(c.version)}">删除版本</button>
+                    </span>`).join('') + `</div></div>`;
+            } else {
+                capsHtml = `<div class="small text-muted mt-2">${escHtml(f.version_summary || '模板已入库')}</div>`;
+            }
+
+            const delBtn = (!isNfc && !f.orphan)
+                ? `<button type="button" class="btn btn-outline-danger btn-sm" data-fact="del_item" data-mod="${escHtml(smod)}" data-dev="${escHtml(fdev)}" data-label="${escHtml(label)}" title="只删来源设备 ${escHtml(fdev)} 上的该模态，其他设备不受影响">删除此来源特征</button>`
+                : (f.orphan ? `<button type="button" class="btn btn-outline-danger btn-sm" data-fact="del_item" data-mod="${escHtml(smod)}" data-dev="${escHtml(fdev)}" data-label="${escHtml(label)}">清理该设备存档</button>` : '');
+
+            return `<div class="card mb-2" data-feat-card="${idx}">
+                <div class="card-body py-2">
+                    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
+                        <div class="fw-semibold">${escHtml(label)} <span class="badge text-bg-light border ms-1">来源：${escHtml(fdev)}</span>${badges}</div>
+                        ${delBtn}
+                    </div>
+                    <div class="small text-muted mt-1">质量：${f.quality ? Number(f.quality).toFixed(4) : '—'} · 更新：${escHtml(fmtTime(f.updated_at))} · 后端：${escHtml(f.backend || '—')}</div>
+                    ${chHtml}
+                    ${scopeHtml}
+                    ${capsHtml}
+                </div>
+            </div>`;
+        }).join('') : '<div class="text-muted mb-2">当前没有已录入的生物特征（可在顶部「添加特征」录入）。</div>';
+
+        // 简单汇总表（保留既有 XSS 转义测试契约的字段写法）
+        const modalitiesSummary = (row.modalities || []).map(m => {
+            const dText = (m.devices && m.devices.length ? m.devices : [m.device_id || '—']).join('、');
+            return `<tr><td>${escHtml(SPEC_MAP[m.modality]?.label || m.modality)}</td><td>${escHtml(dText)}</td></tr>`;
+        }).join('');
+
+        // NFC 卡列表与按卡号绑定入口
+        const nfcCards = Array.isArray(detail.nfc_cards) ? detail.nfc_cards : [];
+        const nfcSummaryHtml = `<div class="card mb-3 border-warning-subtle">
+            <div class="card-body py-2">
+                <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+                    <span class="fw-semibold small"><i class="fas fa-id-card me-1"></i>NFC 卡绑定（一人一卡 · 卡与人绑定 · 全局或指定设备）</span>
+                    <span class="badge text-bg-warning text-dark">已绑 ${nfcCards.length} 张</span>
+                </div>
+                ${nfcCards.length ? `<div class="small mb-2">当前卡槽：${nfcCards.map(c => `<span class="badge text-bg-light border me-1">${escHtml(c.device_scope === 'devices' ? ('指定设备：' + (c.bound_devices || []).join('、')) : '全局')}</span>`).join('')}</div>` : '<div class="text-muted small mb-2">尚未绑定 NFC 卡。</div>'}
+                <div class="row g-2 align-items-end">
+                    <div class="col-md-4">
+                        <label class="form-label small mb-1">新卡完整卡号 / UID</label>
+                        <input class="form-control form-control-sm" id="detailNfcUid" placeholder="如 04A1B2C3D4 或 10位卡号">
+                    </div>
+                    <div class="col-md-3">
+                        <label class="form-label small mb-1">备注标签（可选）</label>
+                        <input class="form-control form-control-sm" id="detailNfcLabel" placeholder="如 门禁卡1">
+                    </div>
+                    <div class="col-md-3">
+                        <label class="form-label small mb-1">使用范围</label>
+                        <select class="form-select form-select-sm" id="detailNfcScopeSel">
+                            <option value="global">全局使用</option>
+                            <option value="devices">指定设备</option>
+                        </select>
+                    </div>
+                    <div class="col-md-2">
+                        <button type="button" class="btn btn-warning btn-sm w-100" data-fact="nfc_bind">绑定新卡</button>
+                    </div>
+                </div>
+                <div class="mt-2 small" id="detailNfcDevWrap" hidden>
+                    ${devOptionsHtml(detail.available_devices, [], false)}
+                </div>
+                <div class="form-text mt-1">
+                    一人一卡规则：绑定新卡会在同一事务内注销本人此前的全部旧卡，最终库里恒为 1 张有效卡。<br>
+                    <strong>原地重录 ≠ 换卡</strong>：给同一张卡重新写密钥/重录更新该卡自身信息，不会把自己顶掉；只有绑定一张<strong>新卡号</strong>才代表换卡并注销旧卡。<br>
+                    加密扇区卡（MF1 S50 定制 KeyA）请到本页下方「多因子管理 → NFC」用读卡器现场写卡绑定；上方输入框按明文卡号绑定（适用于未启用扇区加密的普通卡）。NFC 只能进 all 策略辅助因子，禁止单独放行。
+                </div>
+            </div>
+        </div>`;
+
+        body.innerHTML = `
+        <div id="detailActionMsg" class="mb-2"></div>
+        <div class="d-flex flex-wrap justify-content-between align-items-center mb-2">
+            <div>
+                <h5 class="mb-1 d-inline-block">${escHtml(subject)}</h5>
+                <span class="badge ${detail.is_builtin_admin ? 'bg-dark' : (detail.is_admin ? 'bg-success' : 'bg-secondary')} ms-2">${escHtml(roleText)}</span>
+                ${detail.is_revoked ? '<span class="badge bg-danger ms-1" title="存在撤权标记，旧密码与旧会话已作废">已撤权标记</span>' : ''}
+                ${detail.is_blacklisted ? '<span class="badge bg-dark ms-1">黑名单</span>' : ''}
+            </div>
+            <div class="small text-muted">会话代次 epoch：${escHtml(detail.auth_epoch)} · 登录方式：<strong>${escHtml(keys)}</strong></div>
+        </div>
+        <table class="table table-sm table-bordered mb-2">
+            <tr><th style="width:18%">名单与分组</th><td style="width:32%">${escHtml(curLtText(detail.list_type))} · ${escHtml(grpLabel)}</td>
+                <th style="width:18%">镜像设备</th><td style="width:32%">${escHtml(deviceText)}</td></tr>
+            <tr><th>列表设备汇总</th><td colspan="3">${escHtml((row.devices || []).join('、') || '—')}</td></tr>
+        </table>
+        ${adminBlockHtml}
+        ${pwdBlockHtml}
+        ${ownershipHtml}
+        ${nfcSummaryHtml}
+        <h6 class="mt-3 mb-2">已注册特征与精细操作（${feats.length}）</h6>
+        ${featHtml}
+        ${sections.length ? `<details class="mt-3"><summary class="fw-semibold small">业务信息模板与汇总预览</summary><div class="mt-2">${infoHtml}
+            <table class="table table-sm table-bordered mt-2 mb-0"><thead><tr><th>模态</th><th>来源设备</th></tr></thead><tbody>${modalitiesSummary || '<tr><td colspan="2" class="text-muted">无</td></tr>'}</tbody></table></div></details>` : ''}
+        <div class="text-muted small mt-3 border-top pt-2">
+            规则速览：① 管理员删除模态后，系统保证至少保留一种可核验登录方式（剩余已录入且在范围内的登录钥匙，或已设置的管理员密码），否则拒绝并提示 409；② 删模态会同步从角色 login_modalities 移除该钥匙；③ 删除本人整人被禁止，本人可删本人单项模态或签名通道；④ 所有修改云权威、幂等，通过 outbox 与 LWW 墓碑同步到边缘，边缘离线时返回 503 且本地零写入。
+        </div>`;
+    }
+
+    function curLtText(lt) { return lt === 'black' ? '黑名单' : '白名单'; }
+
+    async function openDetailModal(subject) {
+        const subj = String(subject || '').trim();
+        if (!subj) return;
+        currentDetailSubject = subj;
+        const seq = ++detailReqSeq;
+        const body = document.getElementById('featureDetailBody');
+        body.innerHTML = '<div class="text-center py-4"><div class="spinner-border spinner-border-sm text-primary me-2"></div>正在加载最新详情…</div>';
+        const modalEl = detailModal();
+        bootstrap.Modal.getOrCreateInstance(modalEl).show();
+        const {status, data} = await fetchJson('/api/features/detail', {subject});
+        if (seq !== detailReqSeq || currentDetailSubject !== subj) return;  // 旧请求不得覆盖新打开的详情
+        if (status === 200 && data.ok) {
+            currentDetailData = data;
+            renderDetailInto(data);
+        } else {
+            body.innerHTML = `<div class="alert alert-danger mb-0">${escHtml(data.message || '加载详情失败')}</div>`;
+        }
+    }
+
+    function setDetailMsg(text, kind) {
+        const box = document.getElementById('detailActionMsg');
+        if (!box) return;
+        box.className = 'mb-2 alert alert-' + (kind || 'info') + ' py-2 small';
+        box.textContent = text;
+    }
+
+    async function afterDetailMutation(data, opts) {
+        const o = opts || {};
+        if (!o.silentMsg) {
+            setDetailMsg(data.message || (data.ok ? '操作成功' : '操作失败'), data.ok ? 'success' : 'danger');
+        } else if (o.msgBoxText) {
+            const tmp = o.msgBoxText;
+            setDetailMsg(tmp, data.ok ? 'success' : 'danger');
+        }
+        if (data.ok) {
+            const keepMsg = document.getElementById('detailActionMsg')?.innerHTML || '';
+            const keepKind = document.getElementById('detailActionMsg')?.className || 'mb-2';
+            const subj = currentDetailSubject;
+            await refreshSubjectsPartial();
+            // 刷新详情（只有弹窗仍打开且仍是同一主体时才覆盖）
+            const el = detailModal();
+            if (subj && el && el.classList.contains('show')) {
+                const seq = ++detailReqSeq;
+                const {status, data: fresh} = await fetchJson('/api/features/detail', {subject: subj});
+                if (seq === detailReqSeq && currentDetailSubject === subj && status === 200 && fresh.ok) {
+                    currentDetailData = fresh;
+                    renderDetailInto(fresh);
+                    const msgEl = document.getElementById('detailActionMsg');
+                    if (msgEl) { msgEl.className = keepKind; msgEl.innerHTML = keepMsg; }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 详情弹窗事件委托
+    // -----------------------------------------------------------------------
+    function bindDetailBodyDelegation() {
+        const body = document.getElementById('featureDetailBody');
+        if (!body) return;
+
+        body.addEventListener('change', ev => {
+            const sel = ev.target.closest('.scope-sel');
+            if (sel) {
+                const key = sel.getAttribute('data-scope-target');
+                const wrap = body.querySelector(`[data-scope-wrap="${key}"]`);
+                if (wrap) wrap.classList.toggle('d-none', sel.value !== 'devices');
+                return;
+            }
+            if (ev.target.id === 'detailNfcScopeSel') {
+                const wrap = document.getElementById('detailNfcDevWrap');
+                if (wrap) wrap.hidden = ev.target.value !== 'devices';
+            }
+        });
+
+        body.addEventListener('click', async ev => {
+            const btn = ev.target.closest('[data-fact]');
+            if (!btn || btn.dataset.busy === '1') return;
+            const fact = btn.getAttribute('data-fact');
+            const subj = currentDetailSubject;
+            if (!subj) return;
+            let url = '';
+            let payload = {subject: subj};
+            let confirmMsg = '';
+            const scopeKeyOf = () => btn.getAttribute('data-scope-key');
+            const scopeValsFor = key => {
+                const sel = body.querySelector(`.scope-sel[data-scope-target="${key}"]`);
+                const scope = sel ? sel.value : 'global';
+                const wrap = body.querySelector(`[data-scope-wrap="${key}"]`);
+                const bound = wrap ? [...wrap.querySelectorAll('.scope-dev-cb:checked')].map(c => c.value) : [];
+                return {scope, bound};
+            };
+
+            if (fact === 'del_item') {
+                url = '/api/features/delete';
+                payload = {subject: subj, modality: btn.getAttribute('data-mod'), device_id: btn.getAttribute('data-dev')};
+                confirmMsg = `确认删除 ${subj} 在来源设备「${payload.device_id}」上的「${btn.getAttribute('data-label')}」？\n只删该来源行，其他设备不受影响；删模态会同步移除角色中的该登录钥匙，且至少保留一种可核验登录方式。`;
+            } else if (fact === 'del_channel') {
+                url = '/api/features/delete';
+                const ch = btn.getAttribute('data-channel');
+                payload = {subject: subj, modality: 'signature', channels: [ch]};
+                confirmMsg = `确认删除 ${subj} 的签名通道「${CHANNEL_NAMES[ch] || ch}」？\n其他签名输入通道保留；若这是最后一个通道，将删除整个签名模板。`;
+            } else if (fact === 'save_scope') {
+                url = '/api/features/scope';
+                const {scope, bound} = scopeValsFor(scopeKeyOf());
+                if (scope === 'devices' && !bound.length) { setDetailMsg('选择「指定设备使用」时至少勾选一个目标设备', 'warning'); return; }
+                payload = {subject: subj, modality: btn.getAttribute('data-mod'), device_scope: scope, bound_devices: scope === 'devices' ? bound : []};
+                confirmMsg = `确认修改 ${subj} 的「${modLabelCN(payload.modality)}」使用范围为：${scope === 'global' ? '全局使用' : '指定设备（' + bound.join('、') + '）'}？`;
+            } else if (fact === 'save_nfc_scope') {
+                url = '/api/features/scope';
+                const {scope, bound} = scopeValsFor(scopeKeyOf());
+                if (scope === 'devices' && !bound.length) { setDetailMsg('NFC 指定设备范围不能为空', 'warning'); return; }
+                payload = {subject: subj, modality: 'nfc', card_slot: btn.getAttribute('data-card-slot'), device_scope: scope, bound_devices: scope === 'devices' ? bound : []};
+                confirmMsg = `确认修改此 NFC 卡的使用范围为：${scope === 'global' ? '全局使用（所有边缘设备）' : '指定设备（' + bound.join('、') + '）'}？\n变更将通过云边同步下发到边缘终端。`;
+            } else if (fact === 'nfc_unbind') {
+                url = '/api/features/nfc/unbind';
+                payload = {subject: subj, card_slot: btn.getAttribute('data-card-slot'), device_id: btn.getAttribute('data-card-slot')};
+                confirmMsg = '确认解绑此 NFC 卡？解绑后该卡立即失效，并通过同步下发到各边缘设备。';
+            } else if (fact === 'nfc_bind') {
+                const uid = (document.getElementById('detailNfcUid')?.value || '').trim();
+                const label = (document.getElementById('detailNfcLabel')?.value || '').trim();
+                const scope = document.getElementById('detailNfcScopeSel')?.value || 'global';
+                const wrap = document.getElementById('detailNfcDevWrap');
+                const bound = wrap ? [...wrap.querySelectorAll('.scope-dev-cb:checked')].map(c => c.value) : [];
+                if (!uid) { setDetailMsg('请输入新卡完整卡号 / UID', 'warning'); return; }
+                if (scope === 'devices' && !bound.length) { setDetailMsg('指定设备范围请至少勾选一个设备', 'warning'); return; }
+                url = '/api/features/nfc/bind';
+                payload = {subject: subj, uid, card_label: label, device_scope: scope, bound_devices: scope === 'devices' ? bound : []};
+                confirmMsg = `确认为 ${subj} 绑定新卡？\n按「一人一卡」规则：绑定新卡号会自动注销该人此前的全部旧卡（仅原地重录同一卡号则不会误注销自己）。\n注意：若启用了加密扇区，普通卡号绑定可能无法直接写入 KeyA，请优先在多因子页用读卡器写卡绑定。`;
+            } else if (fact === 'rollback_ver') {
+                url = '/api/features/captures/rollback';
+                payload = {subject: subj, modality: btn.getAttribute('data-mod'), device_id: btn.getAttribute('data-dev'), version: Number(btn.getAttribute('data-version'))};
+                confirmMsg = `确认回滚到样本版本 v${payload.version} 并立即写回生效比对模板库？\n写回后立即生效并同步到边缘设备。`;
+            } else if (fact === 'del_ver') {
+                url = '/api/features/captures/delete_version';
+                payload = {subject: subj, modality: btn.getAttribute('data-mod'), device_id: btn.getAttribute('data-dev'), version: Number(btn.getAttribute('data-version'))};
+                confirmMsg = `确认删除样本版本 v${payload.version}？（后端会拒绝删除仅剩的最后一份样本版本）`;
+            } else if (fact === 'set_password') {
+                const pwd = document.getElementById('detailPwdInput')?.value || '';
+                if (pwd.length < 8) { setDetailMsg('密码长度至少 8 位，且需包含字母和数字', 'warning'); return; }
+                url = '/api/features/password';
+                payload = {subject: subj, password: pwd};
+            } else if (fact === 'clear_password') {
+                url = '/api/features/password';
+                payload = {subject: subj, clear: true};
+                confirmMsg = '确认清空该管理员的后台登录密码？清空后密码登录立即失效（生物特征登录不受影响），且所有已登录会话立即清退。';
+            } else if (fact === 'grant_admin') {
+                url = '/api/features/scope';
+                const checkedKeys = [...body.querySelectorAll('.detail-key-cb:checked')].map(c => c.value);
+                payload = {subject: subj, make_admin: true, login_modalities: checkedKeys.length ? checkedKeys : ['face']};
+                confirmMsg = `确认授予 ${subj} 管理员权限？\n按安全规则，重新授予管理员不会恢复旧密码（需授予后由本人或超管重新设置密码），登录钥匙取下方勾选（默认至少人脸）。`;
+            } else if (fact === 'revoke_admin') {
+                url = '/api/features/scope';
+                payload = {subject: subj, make_admin: false};
+                confirmMsg = `确认撤销 ${subj} 的管理员权限？\n撤销后：密码哈希立即物理删除、会话代次递增使已登录会话立即清退、登录钥匙角色移除，并同步到边缘端。即使日后重新授予管理员，旧密码也绝不恢复。`;
+            } else if (fact === 'save_keys') {
+                url = '/api/features/scope';
+                const checkedKeys = [...body.querySelectorAll('.detail-key-cb:checked')].map(c => c.value);
+                if (!checkedKeys.length) { setDetailMsg('管理员至少保留一种登录钥匙（人脸 / 声纹口令 / 签名），或先确保已设密码；不允许空钥匙列表', 'warning'); return; }
+                payload = {subject: subj, login_modalities: checkedKeys};
+                confirmMsg = `确认调整 ${subj} 的后台登录钥匙为：${checkedKeys.map(k => ADMIN_KEY_LABELS[k] || k).join('、')}？\n自由朗读声纹与 NFC 永不作为后台登录钥匙。`;
+            } else if (fact === 'save_ownership') {
+                url = '/api/features/scope';
+                const g = document.getElementById('detailGroupsSel')?.value || 'all';
+                const lt = document.getElementById('detailListSel')?.value || 'white';
+                payload = {subject: subj, groups: g, list_type: lt};
+                if (lt === 'black') confirmMsg = '将该人员设为「黑名单」后：现场拒绝通行/开锁；若其为管理员会立即撤销管理员并清空密码强制下线。确认保存？';
+            }
+
+            if (!url) return;
+            if (confirmMsg && !confirm(confirmMsg)) return;
+            btn.dataset.busy = '1';
+            btn.disabled = true;
+            setDetailMsg('正在提交修改…', 'info');
+            try {
+                const {status, data} = await fetchJson(url, payload);
+                if (!data.ok && status === 409) {
+                    setDetailMsg('操作被拒绝（防自锁保护）：' + (data.message || '至少保留一种可核验登录方式'), 'danger');
+                    return;
+                }
+                await afterDetailMutation(data);
+            } catch (e) {
+                setDetailMsg('请求异常：' + ((e && e.message) || String(e)), 'danger');
+            } finally {
+                if (btn.isConnected) { delete btn.dataset.busy; btn.disabled = false; }
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // 全局列表事件委托 + 批量栏事件（只绑定一次，局部重绘后依然生效）
+    // -----------------------------------------------------------------------
+    function bindGlobalDelegation() {
+        document.addEventListener('click', async ev => {
+            const delChip = ev.target.closest('.feature-del');
+            if (delChip) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (delChip.dataset.busy === '1') return;
+                const chip = delChip.closest('.feature-chip');
+                if (!chip) return;
+                const subj = chip.dataset.subject;
+                const mod = chip.dataset.modality;
+                const repDev = chip.dataset.device || '';
+                const label = modLabelCN(mod);
+                const row = SUBJECTS.find(s => s.subject === subj);
+                const mInfo = row ? (row.modalities || []).find(m => m.modality === mod) : null;
+                const allDevs = mInfo && mInfo.devices ? mInfo.devices : [repDev];
+                let payload = {subject: subj, modality: mod};
+                let confirmText = '';
+                if (allDevs.length > 1) {
+                    if (confirm(`「${subj}」的「${label}」录入在多台设备：${allDevs.join('、')}。\n\n点「确定」= 删除该模态在所有设备上的记录；\n点「取消」= 打开详情弹窗按单个设备精确删除。`)) {
+                        payload = {subject: subj, modality: mod};
+                        confirmText = `再次确认：删除 ${subj} 的「${label}」全部来源（${allDevs.join('、')}）？`;
+                    } else {
+                        openDetailModal(subj);
+                        return;
+                    }
+                } else {
+                    payload = {subject: subj, modality: mod};
+                    if (repDev) payload.device_id = repDev;
+                    confirmText = `确认删除 ${subj} 在「${repDev || '默认来源'}」上的「${label}」？`;
+                }
+                if (!confirm(confirmText)) return;
+                delChip.dataset.busy = '1';
+                try {
+                    const {data} = await fetchJson('/api/features/delete', payload);
+                    if (data.ok) await refreshSubjectsPartial();
+                    else alert('删除失败：' + (data.message || '操作被拒绝'));
+                } catch (e) {
+                    alert('删除请求异常：' + ((e && e.message) || String(e)));
+                } finally {
+                    if (delChip.isConnected) delete delChip.dataset.busy;
+                }
+                return;
+            }
+
+            const delSubBtn = ev.target.closest('.delete-subject');
+            if (delSubBtn) {
+                ev.preventDefault();
+                if (delSubBtn.disabled || delSubBtn.dataset.busy === '1') return;
+                const subj = delSubBtn.dataset.subject;
+                if (!confirm(`确认整人删除 ${subj}？\n将彻底清空其全部生物特征模板、原始样本版本、NFC 卡绑定、人脸库/底图、管理员角色、密码哈希、授权 epoch 与主体元数据，并记录管理员审计日志和同步墓碑。\n此操作不可撤销！`)) return;
+                delSubBtn.dataset.busy = '1';
+                delSubBtn.disabled = true;
+                try {
+                    const {data} = await fetchJson('/api/features/delete', {subject: subj, whole_person: true});
+                    if (data.ok) await refreshSubjectsPartial();
+                    else alert('整人删除失败：' + (data.message || '操作被拒绝'));
+                } catch (e) {
+                    alert('删除请求异常：' + ((e && e.message) || String(e)));
+                } finally {
+                    if (delSubBtn.isConnected) { delete delSubBtn.dataset.busy; delSubBtn.disabled = false; }
+                }
+                return;
+            }
+
+            const detailBtn = ev.target.closest('.feature-detail');
+            if (detailBtn) {
+                ev.preventDefault();
+                openDetailModal(detailBtn.dataset.subject);
+                return;
+            }
+
+            const batchBtn = ev.target.closest('[data-batch-act]');
+            if (batchBtn && !batchBtn.disabled && batchBtn.dataset.busy !== '1') {
+                ev.preventDefault();
+                runBatchOperation(batchBtn.getAttribute('data-batch-act'), batchBtn);
+                return;
+            }
+        });
+
+        document.addEventListener('change', ev => {
+            const cb = ev.target;
+            if (cb.classList && cb.classList.contains('subject-select-cb')) {
+                const nm = cb.dataset.subject;
+                if (cb.checked) SELECTED_SUBJECTS.add(nm); else SELECTED_SUBJECTS.delete(nm);
+                syncBatchSelectionUI();
+            } else if (cb.id === 'selectAllSubjects') {
+                const visCbs = [...document.querySelectorAll('.subject-row:not(.d-none) .subject-select-cb:not(:disabled)')];
+                visCbs.forEach(rowCb => {
+                    rowCb.checked = cb.checked;
+                    if (cb.checked) SELECTED_SUBJECTS.add(rowCb.dataset.subject);
+                    else SELECTED_SUBJECTS.delete(rowCb.dataset.subject);
+                });
+                cb.indeterminate = false;
+                syncBatchSelectionUI();
+            }
+        });
+
+        const clearSelBtn = document.getElementById('clearBatchSelBtn');
+        if (clearSelBtn) clearSelBtn.addEventListener('click', () => {
+            SELECTED_SUBJECTS.clear();
+            document.querySelectorAll('.subject-select-cb').forEach(c => { c.checked = false; });
+            syncBatchSelectionUI();
+        });
+
+        const batchMod = document.getElementById('batchModality');
+        const batchCh = document.getElementById('batchChannel');
+        if (batchMod && batchCh) {
+            batchMod.addEventListener('change', () => {
+                batchCh.disabled = batchMod.value !== 'signature';
+                if (batchMod.value !== 'signature') batchCh.value = '';
+            });
+        }
+
+        const batchScope = document.getElementById('batchScopeSel');
+        const batchScopeBox = document.getElementById('batchScopeDevicesBox');
+        if (batchScope && batchScopeBox) {
+            renderBatchScopeDevices();
+            batchScope.addEventListener('change', () => {
+                batchScopeBox.hidden = batchScope.value !== 'devices';
+            });
+        }
+
+        const exportBtn = document.getElementById('batchExportBtn');
+        if (exportBtn) exportBtn.addEventListener('click', () => {
+            if (exportBtn.dataset.busy === '1') return;
+            runBatchExport(exportBtn);
+        });
+
+        const syncNowBtn = document.getElementById('detailSyncNowBtn');
+        if (syncNowBtn) {
+            syncNowBtn.addEventListener('click', async () => {
+                if (syncNowBtn.dataset.busy === '1') return;
+                syncNowBtn.dataset.busy = '1';
+                syncNowBtn.disabled = true;
+                const msgEl = document.getElementById('detailSyncMsg');
+                if (msgEl) msgEl.textContent = '正在从云端拉取增量…';
+                try {
+                    const {status, data} = await fetchJson('/api/features/sync_now', {});
+                    if (msgEl) msgEl.textContent = data.message || (data.ok ? `同步完成（新增/更新 ${data.applied ?? data.count ?? '—'} 项）` : ('同步未完成：' + (data.error || '云端不可达')));
+                    if (data.ok) {
+                        await refreshSubjectsPartial();
+                        if (currentDetailSubject) await openDetailModal(currentDetailSubject);
+                    }
+                } catch (e) {
+                    if (msgEl) msgEl.textContent = '同步请求异常：' + ((e && e.message) || String(e));
+                } finally {
+                    delete syncNowBtn.dataset.busy;
+                    syncNowBtn.disabled = false;
+                }
+            });
+        }
+
+        // 弹窗关闭时使未完成的详情请求失效
+        const modalEl = detailModal();
+        if (modalEl) modalEl.addEventListener('hidden.bs.modal', () => { detailReqSeq += 1; });
+        bindDetailBodyDelegation();
+        syncBatchSelectionUI();
+    }
+
+    bindGlobalDelegation();
 })();

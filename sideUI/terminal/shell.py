@@ -1403,6 +1403,22 @@ class TerminalWindow(QMainWindow):
         if shown:
             self._last_emit[key] = now
 
+        # 黑名单与设备范围前置门禁：命中即拒绝，绝不进入 MFA 放行、考勤打卡或硬件开锁
+        if result.name and not self._in_preview_dialog:
+            gate_ok, gate_reason = self._subject_local_gate(result.name)
+            if not gate_ok:
+                if shown:
+                    self.view.set_result(result.name, False, result.score, result.liveness,
+                                         result.latency_ms, gate_reason)
+                    from sideUI.kiosk.data import EdgeEvent
+                    self._record_event(EdgeEvent(
+                        ts=now, subject=result.name, modality=getattr(result, 'modality', 'face'),
+                        score=result.score, liveness=result.liveness, passed=False,
+                        device_id=self.config.get('Kiosk', 'device_id', ''),
+                        detail=gate_reason))
+                    self._refresh_stats()
+                return
+
         # 多因子策略路由：仅对配置了「非人脸因子」策略的人员介入，未配置者走原人脸流程
         if result.name and result.passed and not self._in_preview_dialog:
             pol = self._effective_policy(result.name)
@@ -1512,6 +1528,35 @@ class TerminalWindow(QMainWindow):
             self._policy_store = PolicyStore(self.repo.bio_store)
         return self._policy_store
 
+    def _subject_local_gate(self, name: str):
+        """返回 (是否允许在本机放行, 拒绝原因)，带 1 秒短缓存避免每帧查询。"""
+        now = time.time()
+        cache = getattr(self, '_local_gate_cache', None)
+        if cache is None:
+            cache = {}
+            self._local_gate_cache = cache
+        repo_v = getattr(getattr(self, 'repo', None), '_faces_version', None)
+        if repo_v is not None and cache.get('__v__') != repo_v:
+            cache.clear()
+            cache['__v__'] = repo_v
+        hit = cache.get(name)
+        if hit and now - hit[0] < 0.5:
+            return bool(hit[1]), hit[2]
+        try:
+            repo = getattr(self, 'repo', None)
+            if repo is not None and callable(getattr(repo, 'subject_device_allowed', None)):
+                res = repo.subject_device_allowed(name)
+            else:
+                from biometrics.device_scope import is_blacklisted_subject
+                bl = is_blacklisted_subject(name, config_manager=self.config)
+                res = (not bl, '黑名单人员，禁止通行' if bl else '')
+        except Exception as exc:
+            res = (False, f'通行权限状态读取异常，拒绝放行（{exc}）')
+        cache[name] = (now, bool(res[0]), str(res[1] or ''))
+        if len(cache) > 1024:
+            cache.clear()
+        return bool(res[0]), str(res[1] or '')
+
     def _effective_policy(self, subject: str) -> Optional[Dict]:
         try:
             return self._policy_store_obj().effective(subject)
@@ -1606,6 +1651,20 @@ class TerminalWindow(QMainWindow):
         if not name or self._suspended:
             return
         now = time.time()
+        gate_ok, gate_reason = self._subject_local_gate(name)
+        if not gate_ok:
+            cd = self.config.get_float('Kiosk', 'cooldown', 3.0)
+            last_ts0 = float(self._last_emit.get(name, 0.0) or 0.0)
+            self.view.set_result(name, False, float(data.get('score') or 0.0), 1.0, 0.0, gate_reason)
+            if now - last_ts0 >= cd:
+                from sideUI.kiosk.data import EdgeEvent
+                self._record_event(EdgeEvent(
+                    ts=now, subject=name, modality='mfa',
+                    score=float(data.get('score') or 0.0), liveness=1.0, passed=False,
+                    device_id=self.config.get('Kiosk', 'device_id', ''), detail=gate_reason))
+                self._refresh_stats()
+                self._last_emit[name] = now
+            return
         cooldown = self.config.get_float('Kiosk', 'cooldown', 3.0)
         # 同人冷却窗口内不重复弹多因子/不重复打卡开门
         last_ts = float(self._last_emit.get(name, 0.0) or 0.0)

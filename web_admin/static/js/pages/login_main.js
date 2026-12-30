@@ -30,7 +30,7 @@
             }
         }
         function resetBusy() {
-            ['faceBusy', 'voiceBusy', 'signatureBusy'].forEach(function (id) {
+            ['faceBusy', 'voiceBusy', 'signatureBusy', 'voiceChallengeBusy'].forEach(function (id) {
                 var el = document.getElementById(id);
                 if (!el) return;
                 clearTimeout(busyTimers[id]);
@@ -47,6 +47,14 @@
             if (shell) shell.classList.remove('is-submitting');
             var pForm = document.getElementById('passwordForm');
             if (pForm) delete pForm.dataset.busy;   // 允许后退回来后重新提交
+            var vcFormR = document.getElementById('voiceChallengeForm');
+            if (vcFormR) delete vcFormR.dataset.busy;
+            ['vcGetChallengeBtn', 'vcMicToggleBtn'].forEach(function (bid) {
+                var b = document.getElementById(bid);
+                if (b) b.disabled = (bid === 'vcMicToggleBtn' && !(document.getElementById('vcChallengeId') && document.getElementById('vcChallengeId').value));
+            });
+            var vcSub = document.getElementById('vcSubmitBtn');
+            if (vcSub) vcSub.disabled = !(document.getElementById('vcAudioData') && document.getElementById('vcAudioData').value);
         }
         // 从 bfcache 返回（浏览器后退）时，把遮罩和按钮状态一起还原
         window.addEventListener('pageshow', function (event) {
@@ -160,98 +168,231 @@
             });
         }
 
-        // ---------- 声纹登录：浏览器采集 PCM，前端编码 WAV ----------
-        var recordBtn = document.getElementById('voiceRecordBtn');
-        var voiceStatus = document.getElementById('voiceStatus');
-        var voiceData = document.getElementById('voiceData');
-        var voiceForm = document.getElementById('voiceForm');
-        var voiceBusy = document.getElementById('voiceBusy');
-        var voiceWave = document.getElementById('voiceWave');
-        if (recordBtn && voiceStatus && voiceData && voiceForm) {
-            var mediaStream = null, audioCtx = null, source = null, processor = null;
-            var chunks = [], recording = false, stopTimer = null, sampleRate = 44100;
+        // ---------- 声纹数字口令登录（voice_challenge）：一次性口令 + PCM 编码 WAV ----------
+        var vcGetBtn = document.getElementById('vcGetChallengeBtn');
+        var vcMicBtn = document.getElementById('vcMicToggleBtn');
+        var vcSubmitBtn = document.getElementById('vcSubmitBtn');
+        var vcDigitsEl = document.getElementById('vcDigitsText');
+        var vcStatusEl = document.getElementById('vcStatus');
+        var vcForm = document.getElementById('voiceChallengeForm');
+        var vcIdInput = document.getElementById('vcChallengeId');
+        var vcAudioInput = document.getElementById('vcAudioData');
+        var vcAudioPreview = document.getElementById('vcAudioPreview');
+        var vcBusyEl = document.getElementById('voiceChallengeBusy');
+        var vcRt = { token: 0, recording: false, stream: null, ctx: null, source: null, processor: null,
+                     chunks: [], sampleRate: 44100, stopTimer: null, tickTimer: null, startedAt: 0, seconds: 0 };
 
-            var mergeChunks = function () {
-                var total = chunks.reduce(function (n, c) { return n + c.length; }, 0);
-                var merged = new Float32Array(total);
-                var offset = 0;
-                chunks.forEach(function (c) { merged.set(c, offset); offset += c.length; });
-                return merged;
-            };
-            var writeString = function (view, offset, text) {
-                for (var i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
-            };
-            var encodeWav = function (samples, rate) {
-                var buffer = new ArrayBuffer(44 + samples.length * 2);
-                var view = new DataView(buffer);
-                writeString(view, 0, 'RIFF');
-                view.setUint32(4, 36 + samples.length * 2, true);
-                writeString(view, 8, 'WAVE');
-                writeString(view, 12, 'fmt ');
-                view.setUint32(16, 16, true);
-                view.setUint16(20, 1, true);
-                view.setUint16(22, 1, true);
-                view.setUint32(24, rate, true);
-                view.setUint32(28, rate * 2, true);
-                view.setUint16(32, 2, true);
-                view.setUint16(34, 16, true);
-                writeString(view, 36, 'data');
-                view.setUint32(40, samples.length * 2, true);
-                var offset = 44;
-                for (var i = 0; i < samples.length; i++, offset += 2) {
-                    var s = Math.max(-1, Math.min(1, samples[i]));
-                    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-                }
-                return new Uint8Array(buffer);
-            };
-            var stopRecording = function () {
-                if (!recording) return;
-                recording = false;
-                clearTimeout(stopTimer);
-                recordBtn.innerHTML = '<i class="fas fa-microphone"></i>开始录音';
-                recordBtn.classList.remove('is-recording');
-                if (voiceWave) voiceWave.classList.remove('live');
-                try { processor.disconnect(); source.disconnect(); } catch (e) { /* ignore */ }
-                if (mediaStream) mediaStream.getTracks().forEach(function (t) { t.stop(); });
-                if (audioCtx) audioCtx.close();
-                var samples = mergeChunks();
-                if (samples.length < sampleRate * 0.8) {
-                    setStatus(voiceStatus, '录音太短，请重试（至少 1 秒）', 'error');
+        var vcMerge = function () {
+            var total = vcRt.chunks.reduce(function (n, c) { return n + c.length; }, 0);
+            var merged = new Float32Array(total);
+            var offset = 0;
+            vcRt.chunks.forEach(function (c) { merged.set(c, offset); offset += c.length; });
+            return merged;
+        };
+        var vcWriteStr = function (view, offset, text) {
+            for (var i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+        };
+        var vcEncodeWav = function (samples, rate) {
+            var buffer = new ArrayBuffer(44 + samples.length * 2);
+            var view = new DataView(buffer);
+            vcWriteStr(view, 0, 'RIFF');
+            view.setUint32(4, 36 + samples.length * 2, true);
+            vcWriteStr(view, 8, 'WAVE');
+            vcWriteStr(view, 12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true);
+            view.setUint16(22, 1, true);
+            view.setUint32(24, rate, true);
+            view.setUint32(28, rate * 2, true);
+            view.setUint16(32, 2, true);
+            view.setUint16(34, 16, true);
+            vcWriteStr(view, 36, 'data');
+            view.setUint32(40, samples.length * 2, true);
+            var offset = 44;
+            for (var i = 0; i < samples.length; i++, offset += 2) {
+                var s = Math.max(-1, Math.min(1, samples[i]));
+                view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+            }
+            return new Uint8Array(buffer);
+        };
+        var vcClearTimer = function () {
+            if (vcRt.stopTimer) { clearTimeout(vcRt.stopTimer); vcRt.stopTimer = null; }
+            if (vcRt.tickTimer) { clearInterval(vcRt.tickTimer); vcRt.tickTimer = null; }
+        };
+        var vcStopMic = function () {
+            vcRt.recording = false;
+            vcClearTimer();
+            try { vcRt.processor && vcRt.processor.disconnect(); } catch (e) { /* ignore */ }
+            try { vcRt.source && vcRt.source.disconnect(); } catch (e) { /* ignore */ }
+            if (vcRt.stream) vcRt.stream.getTracks().forEach(function (t) { t.stop(); });
+            if (vcRt.ctx) { try { vcRt.ctx.close(); } catch (e) { /* ignore */ } }
+            vcRt.stream = null; vcRt.ctx = null; vcRt.source = null; vcRt.processor = null;
+            if (vcMicBtn) {
+                vcMicBtn.innerHTML = '<i class="fas fa-microphone me-1"></i>开始朗读录音';
+                vcMicBtn.classList.remove('is-recording', 'btn-danger');
+                vcMicBtn.classList.add('btn-outline-primary');
+            }
+        };
+        var vcFinishRecording = function (autoStopped) {
+            if (!vcRt.recording) return;
+            var samples = vcMerge();
+            var rate = vcRt.sampleRate || 44100;
+            vcStopMic();
+            if (samples.length < rate * 0.8) {
+                setStatus(vcStatusEl, '录音太短（至少 1 秒），请靠近麦克风重新朗读', 'error');
+                if (vcAudioInput) vcAudioInput.value = '';
+                if (vcSubmitBtn) vcSubmitBtn.disabled = true;
+                return;
+            }
+            var wav = vcEncodeWav(samples, rate);
+            var binary = '';
+            for (var k = 0; k < wav.length; k++) binary += String.fromCharCode(wav[k]);
+            var dataUrl = 'data:audio/wav;base64,' + btoa(binary);
+            if (vcAudioInput) vcAudioInput.value = dataUrl;
+            if (vcAudioPreview) {
+                vcAudioPreview.src = dataUrl;
+                vcAudioPreview.hidden = false;
+            }
+            if (vcSubmitBtn) vcSubmitBtn.disabled = false;
+            var secs = (samples.length / rate).toFixed(1);
+            setStatus(vcStatusEl,
+                (autoStopped ? '已到最长录音时长自动停止。' : '') + '录音完成（' + secs + ' 秒），点击「提交验证」',
+                'ok');
+        };
+        // 切走子模态/切回密码页时停止麦克风流；未录完的段保留已录音频，迟到的开流结果直接丢弃
+        window.addEventListener('bio:stop-camera', function () {
+            vcRt.token += 1;
+            if (vcRt.recording) vcFinishRecording(false); else vcStopMic();
+        });
+        window.addEventListener('pageshow', function () { vcStopMic(); });
+
+        if (vcGetBtn) {
+            vcGetBtn.addEventListener('click', function () {
+                if (vcGetBtn.dataset.busy === '1') return;
+                vcGetBtn.dataset.busy = '1';
+                vcRt.token += 1;
+                if (vcRt.recording) vcFinishRecording(false); else vcStopMic();
+                vcGetBtn.disabled = true;
+                setStatus(vcStatusEl, '正在获取随机数字口令…');
+                fetch('/api/login/voice_challenge/start', {
+                    method: 'POST', credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json' }, body: '{}'
+                }).then(function (r) {
+                    return r.json().then(function (d) { return { code: r.status, data: d }; });
+                }).then(function (res) {
+                    var d = res.data || {};
+                    if (res.code === 200 && d.ok && d.challenge_id) {
+                        var digits = String(d.digits || d.text || '');
+                        if (vcDigitsEl) vcDigitsEl.textContent = digits.split('').join(' ');
+                        if (vcIdInput) vcIdInput.value = d.challenge_id;
+                        if (vcAudioInput) vcAudioInput.value = '';
+                        if (vcAudioPreview) { vcAudioPreview.hidden = true; vcAudioPreview.removeAttribute('src'); }
+                        if (vcSubmitBtn) vcSubmitBtn.disabled = true;
+                        if (vcMicBtn) vcMicBtn.disabled = false;
+                        setStatus(vcStatusEl, '请朗读上方数字并点击「开始朗读录音」（口令 ' + (d.expires_in || 120) + ' 秒内有效）', 'ok');
+                    } else {
+                        if (vcDigitsEl) vcDigitsEl.textContent = '获取失败，请重试';
+                        if (vcIdInput) vcIdInput.value = '';
+                        if (vcMicBtn) vcMicBtn.disabled = true;
+                        setStatus(vcStatusEl, d.message || '获取数字口令失败，请稍后重试', 'error');
+                    }
+                }).catch(function (err) {
+                    setStatus(vcStatusEl, '网络错误，获取口令失败：' + ((err && err.message) || ''), 'error');
+                }).then(function () {
+                    delete vcGetBtn.dataset.busy;
+                    vcGetBtn.disabled = false;
+                });
+            });
+        }
+
+        if (vcMicBtn) {
+            vcMicBtn.addEventListener('click', function () {
+                if (vcRt.recording) { vcFinishRecording(false); return; }
+                if (!vcIdInput || !vcIdInput.value) {
+                    setStatus(vcStatusEl, '请先点击「获取数字口令」再朗读', 'error');
                     return;
                 }
-                var wav = encodeWav(samples, sampleRate);
-                var binary = '';
-                wav.forEach(function (b) { binary += String.fromCharCode(b); });
-                voiceData.value = 'data:audio/wav;base64,' + btoa(binary);
-                setStatus(voiceStatus, '录音完成，正在验证声纹…', 'ok');
-                showBusy(voiceBusy, '正在校验声纹', '正在比对声纹模板，请稍候',
-                         '仍在处理，请不要关闭或刷新页面');
-                recordBtn.disabled = true;
-                voiceForm.submit();
-            };
-            recordBtn.addEventListener('click', async function () {
-                if (recording) { stopRecording(); return; }
-                try {
-                    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-                    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-                    sampleRate = audioCtx.sampleRate;
-                    source = audioCtx.createMediaStreamSource(mediaStream);
-                    processor = audioCtx.createScriptProcessor(4096, 1, 1);
-                    chunks = [];
-                    processor.onaudioprocess = function (e) {
-                        if (recording) chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
-                    };
-                    source.connect(processor);
-                    processor.connect(audioCtx.destination);
-                    recording = true;
-                    recordBtn.innerHTML = '<i class="fas fa-stop"></i>停止并验证';
-                    recordBtn.classList.add('is-recording');
-                    if (voiceWave) voiceWave.classList.add('live');
-                    setStatus(voiceStatus, '正在录音，请朗读示例文本…（最长 8 秒）', 'ok');
-                    stopTimer = setTimeout(stopRecording, 8000);
-                } catch (err) {
-                    setStatus(voiceStatus, '无法访问麦克风: ' + err.message, 'error');
+                if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                    setStatus(vcStatusEl, '当前浏览器不支持麦克风录音，或需使用 HTTPS 安全连接访问', 'error');
+                    return;
                 }
+                if (vcGetBtn) vcGetBtn.disabled = true;
+                vcMicBtn.disabled = true;
+                setStatus(vcStatusEl, '正在请求麦克风权限…');
+                var reqToken = vcRt.token + 1;
+                vcRt.token = reqToken;
+                navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+                    if (reqToken !== vcRt.token) {
+                        stream.getTracks().forEach(function (t) { t.stop(); });
+                        return;
+                    }
+                    var AC = window.AudioContext || window.webkitAudioContext;
+                    if (!AC) {
+                        stream.getTracks().forEach(function (t) { t.stop(); });
+                        setStatus(vcStatusEl, '浏览器不支持音频采集（AudioContext）', 'error');
+                        return;
+                    }
+                    vcRt.stream = stream;
+                    vcRt.ctx = new AC();
+                    vcRt.sampleRate = vcRt.ctx.sampleRate || 44100;
+                    vcRt.source = vcRt.ctx.createMediaStreamSource(stream);
+                    vcRt.processor = vcRt.ctx.createScriptProcessor(4096, 1, 1);
+                    vcRt.chunks = [];
+                    vcRt.recording = true;
+                    vcRt.startedAt = Date.now();
+                    vcRt.seconds = 0;
+                    var proc = vcRt.processor;
+                    proc.onaudioprocess = function (e) {
+                        if (vcRt.recording) vcRt.chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+                    };
+                    vcRt.source.connect(proc);
+                    proc.connect(vcRt.ctx.destination);
+                    vcMicBtn.disabled = false;
+                    if (vcGetBtn) vcGetBtn.disabled = false;
+                    vcMicBtn.innerHTML = '<i class="fas fa-stop me-1"></i>停止录音';
+                    vcMicBtn.classList.remove('btn-outline-primary');
+                    vcMicBtn.classList.add('btn-danger', 'is-recording');
+                    setStatus(vcStatusEl, '正在录音，请清晰朗读屏幕数字（最长 8 秒）…', 'ok');
+                    vcRt.tickTimer = setInterval(function () {
+                        if (!vcRt.recording) return;
+                        vcRt.seconds = Math.floor((Date.now() - vcRt.startedAt) / 1000);
+                        setStatus(vcStatusEl, '正在录音 ' + vcRt.seconds + 's，请朗读数字（最长 8 秒）…', 'ok');
+                    }, 1000);
+                    vcRt.stopTimer = setTimeout(function () { vcFinishRecording(true); }, 8000);
+                    stream.getTracks().forEach(function (track) {
+                        track.addEventListener('ended', function () {
+                            if (vcRt.stream === stream && vcRt.recording) vcFinishRecording(true);
+                        });
+                    });
+                }).catch(function (err) {
+                    if (reqToken !== vcRt.token) return;
+                    vcStopMic();
+                    if (vcGetBtn) vcGetBtn.disabled = false;
+                    setStatus(vcStatusEl, '无法访问麦克风：' + ((err && err.name === 'NotAllowedError') ? '权限被拒绝，请在浏览器地址栏允许麦克风权限' : ((err && err.message) || '设备不可用')), 'error');
+                });
+            });
+        }
+
+        if (vcSubmitBtn && vcForm) {
+            vcSubmitBtn.addEventListener('click', function () {
+                if (vcForm.dataset.busy === '1') return;
+                if (vcRt.recording) vcFinishRecording(false);
+                if (!vcIdInput || !vcIdInput.value) {
+                    setStatus(vcStatusEl, '请先点击「获取数字口令」', 'error');
+                    return;
+                }
+                if (!vcAudioInput || !vcAudioInput.value) {
+                    setStatus(vcStatusEl, '请先完成朗读录音再提交', 'error');
+                    return;
+                }
+                // 口令为一次性：提交后立即视为已消费，成功后跳转；失败返回登录页需重新获取口令
+                vcForm.dataset.busy = '1';
+                vcSubmitBtn.disabled = true;
+                if (vcGetBtn) vcGetBtn.disabled = true;
+                if (vcMicBtn) vcMicBtn.disabled = true;
+                showBusy(vcBusyEl, '正在核验声纹口令', '正在比对声纹特征与朗读数字内容，请稍候',
+                         '仍在核验，请不要重复提交或关闭页面');
+                vcForm.submit();
             });
         }
 
@@ -361,6 +502,13 @@
                 title: '签下名字<br><em>笔迹即凭证</em>',
                 sub: '签名会比对字形、笔序与书写节奏；鼠标、触摸屏、触控板或触控笔均可直接手写。',
                 steps: ['框内手写签名', '保持笔顺节奏', '提交比对']
+            },
+            voice_challenge: {
+                icon: 'fa-microphone',
+                eyebrow: '声纹数字口令',
+                title: '朗读数字<br><em>声纹与口令双核验</em>',
+                sub: '获取一次性随机数字口令并大声朗读，同时核验声纹特征与数字内容，防止录音重放。',
+                steps: ['获取随机口令', '朗读数字录音', '提交口令核验']
             }
         };
 
@@ -396,22 +544,27 @@
         }
 
         var currentMode = null;
-        var hardware = { face: null, signature: null };
+        var hardware = { face: null, signature: null, voice_challenge: null };
         var readyCount = 0;
 
         function probeHardware() {
             var found = {
                 face: false,
-                signature: true
+                signature: true,
+                voice_challenge: false
             };
             if (!navigator.mediaDevices) return Promise.resolve(found);
             if (!navigator.mediaDevices.enumerateDevices) {
                 found.face = !!navigator.mediaDevices.getUserMedia;
+                found.voice_challenge = !!navigator.mediaDevices.getUserMedia;
                 return Promise.resolve(found);
             }
             return navigator.mediaDevices.enumerateDevices().then(function (devices) {
                 found.face = !!navigator.mediaDevices.getUserMedia && devices.some(function (d) {
                     return d.kind === 'videoinput';
+                });
+                found.voice_challenge = !!navigator.mediaDevices.getUserMedia && devices.some(function (d) {
+                    return d.kind === 'audioinput';
                 });
                 return found;
             }).catch(function () { return found; });
@@ -456,9 +609,9 @@
                     if (!window.isSecureContext && anyEnrolled) {
                         setStatus(bioHint, '当前以 HTTP 访问，浏览器不允许调用摄像头；改用 HTTPS 或本机 localhost 后即可用。');
                     } else if (!anyEnrolled) {
-                        setStatus(bioHint, '尚未录入可登录的生物特征（人脸/签名），可先在「生物特征」页注册后启用。');
+                        setStatus(bioHint, '尚未录入可登录的生物特征（人脸/声纹口令/签名），可先在「特征管理」录入后启用。');
                     } else if (anyEnrolled) {
-                        setStatus(bioHint, '本机未检测到摄像头，可改用密码或签名登录。');
+                        setStatus(bioHint, '本机未检测到所需摄像头或麦克风，可改用密码、声纹口令或签名登录。');
                     }
                 }
             }

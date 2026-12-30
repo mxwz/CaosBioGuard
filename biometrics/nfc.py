@@ -347,6 +347,8 @@ def list_nfc_cards(store: Any, subject: str) -> List[Dict[str, Any]]:
             m = json.loads(r['meta'] or '{}')
         except Exception:
             m = {}
+        from .device_scope import scope_from_meta
+        scope, bound = scope_from_meta(m)
         out.append({
             'device_id': str(r['device_id']),
             'label': str(m.get('label') or '未命名 NFC 卡'),
@@ -355,6 +357,8 @@ def list_nfc_cards(store: Any, subject: str) -> List[Dict[str, Any]]:
             'card_kind': str(m.get('card_kind') or 'iso14443'),
             'security_mode': str(m.get('security_mode') or 'uid'),
             'sector': int(m.get('sector') or 0) if m.get('security_mode') == 'sector_hmac' else None,
+            'device_scope': scope,
+            'bound_devices': bound,
             'updated_at': float(r['updated_at'] or 0),
         })
     return out
@@ -413,6 +417,8 @@ def enroll_nfc_card(
     sector: Optional[int] = None,
     block: Optional[int] = None,
     _card_secret: Optional[bytes] = None,
+    device_scope: Optional[str] = None,
+    bound_devices: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """原子绑定一张 NFC 卡（一人一卡：新卡生效即原子注销本人其余旧卡、同卡原地升级、跨人抢绑拒绝、失败回滚保旧卡、防降级）。
 
@@ -473,6 +479,15 @@ def enroll_nfc_card(
         tmpl.meta['label'] = str(card_label).strip()[:40]
     elif mode == 'sector_hmac' and not tmpl.meta.get('label'):
         tmpl.meta['label'] = f"加密卡(尾号 {str(tmpl.meta.get('masked_uid', '')[-4:])})"
+
+    if device_scope is not None or bound_devices is not None:
+        from .device_scope import DEVICES_SCOPE, normalize_bound_devices, normalize_scope
+        sc = normalize_scope(device_scope) if device_scope is not None else 'global'
+        bd = normalize_bound_devices(bound_devices or [])
+        if sc == DEVICES_SCOPE and not bd:
+            return _mk_out(False, 400, '选择「指定设备使用」时至少勾选一台目标设备（或包含 WEB 表示 Web 后台可用）')
+        tmpl.meta['device_scope'] = sc
+        tmpl.meta['bound_devices'] = bd
 
     # 从样本提取规范化卡号（仅用于生成加密原始记录，不写进 meta/result/payload）
     try:
@@ -721,6 +736,8 @@ def verify_nfc_for_subject(
     *,
     nfc_challenge_store: Any = None,
     _live_card_secret: Optional[bytes] = None,
+    device_id: Optional[str] = None,
+    device_aliases: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """多因子核验中 ``nfc`` 因子的评估：刷卡是否为本人**当前唯一有效绑定卡**，且满足该卡的安全模式。
 
@@ -764,6 +781,14 @@ def verify_nfc_for_subject(
     t_mode = str(t.meta.get('security_mode') or 'uid')
     card_lbl = str(t.meta.get('label') or 'NFC 卡')
     masked = str(t.meta.get('masked_uid') or '****')
+
+    if device_id:
+        from .device_scope import meta_allows_device
+        if not meta_allows_device(t.meta, device_id, device_aliases):
+            return {'factor': 'nfc', 'label': label, 'state': 'fail', 'passed': False,
+                    'score': 0.0, 'threshold': 1.0, 'security_mode': t_mode,
+                    'reason': f'NFC 卡「{card_lbl}」仅授权在指定设备使用，当前设备不在授权范围内',
+                    'card_label': card_lbl}
 
     if t_mode != 'sector_hmac':
         return {'factor': 'nfc', 'label': label, 'state': 'pass', 'passed': True,
@@ -833,8 +858,42 @@ def verify_nfc_for_subject(
             'card_label': card_lbl}
 
 
+def update_nfc_card_scope(
+    store: Any,
+    subject: str,
+    card_device_id: str,
+    device_scope: str,
+    bound_devices: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """修改已绑定 NFC 卡的使用范围（全局 / 指定多设备），同时写回加密模板 meta 与明文 meta 列。"""
+    from .device_scope import DEVICES_SCOPE, normalize_bound_devices, normalize_scope
+    subject = str(subject or '').strip()
+    slot = str(card_device_id or '').strip()
+    if not subject or not _CARD_SLOT_RE.match(slot):
+        raise ValueError('subject 或卡槽标识无效')
+    sc = normalize_scope(device_scope)
+    bd = normalize_bound_devices(bound_devices or [])
+    if sc == DEVICES_SCOPE and not bd:
+        raise ValueError('选择「指定设备使用」时至少指定一台设备')
+    with store._lock, store._conn() as conn:
+        row = conn.execute(
+            'SELECT backend, template FROM bio_templates '
+            'WHERE subject=? AND modality=? AND device_id=?',
+            (subject, NFC_MODALITY, slot),
+        ).fetchone()
+    if not row:
+        raise LookupError('未找到该人员的对应 NFC 卡绑定')
+    tmpl = BioTemplate.decode(store.cipher.decrypt(row['template']))
+    tmpl.meta['device_scope'] = sc
+    tmpl.meta['bound_devices'] = bd if sc == DEVICES_SCOPE else []
+    backend = str(row['backend'] or tmpl.meta.get('backend') or 'model')
+    store.save(subject, tmpl, device_id=slot, replace_lower_quality=False, backend=backend)
+    items = [c for c in list_nfc_cards(store, subject) if c['device_id'] == slot]
+    return {'card': items[0] if items else {}, 'template': tmpl, 'backend': backend}
+
+
 __all__ = [
     'NFC_MODALITY', 'NfcEngine', 'get_nfc_engine', 'normalize_uid', 'card_uid_hash',
     'card_slot_device_id', 'list_nfc_cards', 'card_owner_subjects', 'subject_has_encrypted_card',
-    'enroll_nfc_card', 'delete_nfc_card', 'verify_nfc_for_subject',
+    'enroll_nfc_card', 'delete_nfc_card', 'verify_nfc_for_subject', 'update_nfc_card_scope',
 ]

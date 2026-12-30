@@ -2,7 +2,9 @@
 
 超级管理员固定为内置账号 ``admin``；其他管理员只是角色文件里的一条记录。
 安全口径（用户拍板）：认证必须朗读数字口令，禁止自由朗读声纹——因此后台登录
-钥匙只支持「人脸」与「签名」（声纹仅以数字口令因子 ``voice_challenge`` 参与现场核验）。
+钥匙支持「人脸」「声纹·数字口令（voice_challenge）」「签名」；历史 ``voiceprint``
+钥匙仅作归一映射到 ``voice_challenge``，自由朗读 ``login_type='voiceprint'`` 在
+``/login`` 与 ``PolicyStore`` 中被硬拒绝，绝不会被当作有效登录方式执行。
 """
 from __future__ import annotations
 
@@ -12,8 +14,24 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-DEFAULT_ADMIN_MODALITIES = ('face', 'signature')
+DEFAULT_ADMIN_MODALITIES = ('face', 'voice_challenge', 'signature')
 _LOCK = threading.RLock()
+
+
+def normalize_login_modalities(login_modalities: Any,
+                               fallback: Optional[List[str]] = None) -> List[str]:
+    """把角色中的登录钥匙列表归一到受支持的钥匙键（旧 ``voiceprint`` 归一为 ``voice_challenge``）。"""
+    if isinstance(login_modalities, str):
+        login_modalities = [m.strip() for m in login_modalities.replace('|', ',').split(',') if m.strip()]
+    raw = list(login_modalities or [])
+    clean: List[str] = []
+    for m in raw:
+        key = 'voice_challenge' if str(m) == 'voiceprint' else str(m)
+        if key in DEFAULT_ADMIN_MODALITIES and key not in clean:
+            clean.append(key)
+    if not clean and fallback is not None:
+        return list(fallback)
+    return clean
 
 
 def _role_path(base_dir: str) -> Path:
@@ -53,29 +71,31 @@ def get_role(base_dir: str, name: str) -> Optional[dict]:
         role = _read(base_dir).get(name)
     if not isinstance(role, dict) or not role.get('is_admin'):
         return None
-    allowed = [m for m in (role.get('login_modalities') or ['face'])
-               if m in DEFAULT_ADMIN_MODALITIES]
+    raw_lm = role.get('login_modalities') if 'login_modalities' in role else ['face']
+    allowed = normalize_login_modalities(raw_lm, fallback=None)
     return {**role, 'is_admin': True, 'is_super': False,
-            'login_modalities': allowed or ['face']}
+            'login_modalities': allowed}
 
 
 def set_role(base_dir: str, name: str, login_modalities: List[str],
-             extra: Optional[dict] = None) -> dict:
+             extra: Optional[dict] = None, allow_empty: bool = False) -> dict:
     name = str(name or '').strip()
-    allowed = [m for m in (login_modalities or []) if m in DEFAULT_ADMIN_MODALITIES]
+    allowed = normalize_login_modalities(login_modalities)
     if not name:
         raise ValueError('管理员姓名不能为空')
     if name == 'admin':
         return get_role(base_dir, name) or {}
-    if not allowed:
+    if not allowed and not allow_empty:
         raise ValueError('至少选择一种可用于登录的特征')
     with _LOCK:
         data = _read(base_dir)
+        clean_extra = {k: v for k, v in (extra or {}).items()
+                       if k not in ('login_modalities', 'is_admin')}
         data[name] = {
             'is_admin': True,
             'login_modalities': allowed,
             'updated_at': time.time(),
-            **(extra or {}),
+            **clean_extra,
         }
         _write(base_dir, data)
     return get_role(base_dir, name) or {}
@@ -99,6 +119,5 @@ def any_admin_modalities(base_dir: str, names: Optional[List[str]] = None) -> Li
         if names is not None and name not in names:
             continue
         if role.get('is_admin'):
-            mods.update(m for m in (role.get('login_modalities') or ['face'])
-                        if m in DEFAULT_ADMIN_MODALITIES)
+            mods.update(normalize_login_modalities(role.get('login_modalities') or ['face']))
     return [m for m in DEFAULT_ADMIN_MODALITIES if m in mods]

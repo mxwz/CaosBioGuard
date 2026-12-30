@@ -847,6 +847,16 @@ class KioskWindow(QMainWindow):
         effective_reason = result.reason or ''
         if result.passed and result.name and not self._test_mode:
             try:
+                ok_scope, scope_reason = (self.repo.subject_device_allowed(result.name)
+                                          if callable(getattr(self.repo, 'subject_device_allowed', None))
+                                          else (True, ''))
+                if not ok_scope:
+                    effective_passed = False
+                    effective_reason = scope_reason or '当前设备无权使用该特征'
+            except Exception as exc:
+                effective_passed = False
+                effective_reason = f'通行权限检查异常，拒绝放行（{exc}）'
+            try:
                 from biometrics.mfa import PolicyStore
                 ps = getattr(self, '_mfa_policy_store', None)
                 if ps is None:
@@ -854,7 +864,7 @@ class KioskWindow(QMainWindow):
                     self._mfa_policy_store = ps
                 pol = ps.effective(result.name) or {}
                 factors = list(pol.get('factors') or [])
-                if pol.get('configured') and pol.get('enabled') and factors and set(factors) != {'face'}:
+                if effective_passed and pol.get('configured') and pol.get('enabled') and factors and set(factors) != {'face'}:
                     effective_passed = False
                     effective_reason = (
                         f'该人员已配置多因子策略（{pol.get("rule", "all")}: {"+".join(factors)}），'

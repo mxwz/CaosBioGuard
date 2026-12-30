@@ -78,7 +78,15 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         token = str(web.get('token') or '')
         auth = request.headers.get('Authorization', '')
         provided = auth.replace('Bearer ', '').strip() if auth else request.headers.get('X-Auth-Token', '')
-        return bool(token and hmac.compare_digest(str(provided).encode('utf-8'), str(token).encode('utf-8')))
+        if not token or not provided:
+            return False
+        if token.startswith('pbkdf2_sha256$'):
+            try:
+                from web_admin import admin_security
+                return bool(admin_security.verify_password(str(provided), token))
+            except Exception:
+                return False
+        return bool(hmac.compare_digest(str(provided).encode('utf-8'), str(token).encode('utf-8')))
 
     def _guard():
         if not _token_ok():
@@ -87,6 +95,16 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
 
     def _err(message: str, code: int = 400):
         return jsonify({'status': 'error', 'error': message}), code
+
+    def _actor_for_ops() -> str:
+        if session.get('logged_in'):
+            return str(session.get('user') or '').strip()
+        return 'admin'  # 已通过 _token_ok 校验的 Bearer Token 属受信超管通道
+
+    def _fctx_bio():
+        from web_admin.feature_ops import FeatureContext
+        return FeatureContext(str(base), config_manager, store=store, captures=capture_repo,
+                              ip=str(request.remote_addr or ''))
 
     def _target_is_admin_account(subject: str) -> bool:
         name = str(subject or '').strip()
@@ -389,11 +407,14 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         perm = _subject_write_guard(subject)
         if perm:
             return perm
-        try:
-            item = capture_repo.rollback(subject, modality, device_id)
-        except ValueError as exc:
-            return _err(str(exc), 409)
-        return jsonify({'status': 'ok', 'data': item.to_dict()})
+        from web_admin import feature_ops
+        code, res = feature_ops.run_action(
+            _fctx_bio(), 'rollback_capture',
+            {'subject': subject, 'modality': modality, 'device_id': device_id},
+            _actor_for_ops(), proxy_if_edge=True)
+        if code != 200 or not res.get('ok'):
+            return _err(str(res.get('message') or '回滚失败'), int(code or 500))
+        return jsonify({'status': 'ok', 'data': res.get('data')})
 
     @bp.get('/consent/latest')
     def consent_latest():
@@ -631,8 +652,15 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         perm = _subject_write_guard(subject, block_self=True)
         if perm:
             return perm
-        count = store.delete(subject)
-        return jsonify({'status': 'ok', 'data': {'deleted': count}})
+        if subject == 'admin':
+            return _err('禁止删除内置超级管理员 admin', 403)
+        from web_admin import feature_ops
+        code, res = feature_ops.run_action(
+            _fctx_bio(), 'purge_subjects', {'subjects': [subject]},
+            _actor_for_ops(), proxy_if_edge=True)
+        if code != 200 or not res.get('ok'):
+            return _err(str(res.get('message') or '删除失败'), int(code or 500))
+        return jsonify({'status': 'ok', 'data': {'deleted': int(res.get('templates_deleted') or res.get('count') or 0)}})
 
     @bp.get('/stats')
     def stats():
@@ -688,10 +716,14 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
                 return _err('缺少有效 NFC 卡号（uid 字段，需为非全零的 4~10 字节十六进制）', 400)
             raw_nfc = json.dumps({'uid': sample.data['uid'], 'source': 'web_enroll'},
                                  ensure_ascii=False).encode('utf-8')
-            out = nfc_mod.enroll_nfc_card(
-                store, capture_repo, subject, [sample], raw_nfc, card_label=label,
+            from web_admin import feature_ops as _fops_nfc
+            out = _fops_nfc.bind_nfc_card_direct(
+                _fctx_bio(), str(session.get('user') or 'admin'), subject, [sample], raw_nfc,
+                card_label=label,
                 capture_meta={'source': 'web_biometric_api', 'operator': str(session.get('user') or 'admin')},
                 require_capture=True, security_mode='uid',
+                device_scope=payload.get('device_scope'),
+                bound_devices=payload.get('bound_devices'),
             )
             if not out['ok']:
                 code = int(out['code'])
@@ -787,6 +819,13 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
                 body['error'] = out.get('error') or '；'.join(str(x) for x in issues if x) or str(
                     data_d.get('reason') or data_d.get('message') or '样本质量或模板校验未通过')
             return jsonify(body), int(out['code'])
+        if out.get('ok'):
+            # 与 /api/features/enroll 一致：录入成功写入 bio_sync_outbox，经后台双向同步下发/上报云端与边缘
+            try:
+                from web_admin import feature_ops as _fops_enr
+                _fops_enr.sync_after_enroll(_fctx_bio(), subject, [modality])
+            except Exception:
+                pass
         return jsonify(out['payload']), int(out['code'])
 
     @bp.post('/verify')
@@ -996,7 +1035,15 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         token = str(web.get('token') or '')
         auth = request.headers.get('Authorization', '')
         provided = auth.replace('Bearer ', '').strip() if auth else request.headers.get('X-Auth-Token', '')
-        return bool(token and hmac.compare_digest(str(provided).encode('utf-8'), str(token).encode('utf-8')))
+        if not token or not provided:
+            return False
+        if token.startswith('pbkdf2_sha256$'):
+            try:
+                from web_admin import admin_security
+                return bool(admin_security.verify_password(str(provided), token))
+            except Exception:
+                return False
+        return bool(hmac.compare_digest(str(provided).encode('utf-8'), str(token).encode('utf-8')))
 
     def _admin_guard():
         guard = _guard()
@@ -1154,9 +1201,13 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         device_id = str(payload.get('device_id') or '').strip()
         if not subject or not device_id:
             return _err('缺少 subject 或 device_id')
-        removed = nfc_mod.delete_nfc_card(store, capture_repo, subject, device_id)
-        if removed <= 0:
-            return _err('未找到该人员的对应 NFC 卡绑定（或卡槽标识无效）', 404)
+        from web_admin import feature_ops
+        code, res = feature_ops.run_action(
+            _fctx_bio(), 'nfc_unbind',
+            {'subject': subject, 'device_id': device_id},
+            _actor_for_ops(), proxy_if_edge=True)
+        if code != 200 or not res.get('ok'):
+            return _err(str(res.get('message') or '未找到该人员的对应 NFC 卡绑定（或卡槽标识无效）'), int(code or 404))
         return jsonify({'status': 'ok', 'data': {
             'deleted': True, 'subject': subject,
             'nfc_cards': nfc_mod.list_nfc_cards(store, subject),
@@ -1346,12 +1397,15 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         raw_nfc = json.dumps({'uid': prov['uid'], 'source': 'nfc_sector_bind', 'security_mode': 'sector_hmac'},
                              ensure_ascii=False).encode('utf-8')
         try:
-            out = nfc_mod.enroll_nfc_card(
-                store, capture_repo, subject, [sample], raw_nfc, card_label=label,
+            from web_admin import feature_ops as _fops_sec
+            out = _fops_sec.bind_nfc_card_direct(
+                _fctx_bio(), str(session.get('user') or 'admin'), subject, [sample], raw_nfc, card_label=label,
                 security_mode='sector_hmac', sector=int(prov['sector']), block=int(prov['block']),
                 _card_secret=secret,
                 capture_meta={'source': 'nfc_sector_bind', 'operator': str(session.get('user') or 'admin')},
                 require_capture=True,
+                device_scope=payload.get('device_scope'),
+                bound_devices=payload.get('bound_devices'),
             )
         finally:
             secret = None  # 立即释放内存中的卡内密钥引用
@@ -1704,3 +1758,4 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         return response
 
     return bp
+

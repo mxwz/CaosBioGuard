@@ -147,7 +147,12 @@ class BiometricService:
 
     def match_one(self, modality: str, sample: BioSample, device_id: Optional[str] = None,
                   candidates: Optional[Sequence[tuple[str, BioTemplate]]] = None,
-                  threshold: Optional[float] = None, require_liveness: bool = True) -> MatchResult:
+                  threshold: Optional[float] = None, require_liveness: bool = True,
+                  for_device: Optional[str] = None) -> MatchResult:
+        from .device_scope import meta_allows_device
+        if candidates is not None and for_device:
+            candidates = [(subj, t) for subj, t in candidates
+                          if meta_allows_device(getattr(t, 'meta', {}), for_device)]
         engine = self.registry.resolve(modality)
         report = engine.quality(sample)
         if not report.passed:
@@ -176,14 +181,16 @@ class BiometricService:
             if modality == 'signature':
                 # 签名命中后还要用同一批模板计算 compare_detail 与个人阈值，只查库/解密一次并复用
                 from .base import TemplateGallery
-                sig_pool = self.store.gallery(modality, device_id, backend=probe.meta.get('backend'))
+                sig_pool = self.store.gallery(modality, device_id, backend=probe.meta.get('backend'),
+                                              for_device=for_device)
                 if not sig_pool:
                     result = MatchResult(modality, 0.0, threshold or engine.threshold, False, '')
                 else:
                     result = TemplateGallery(sig_pool).match(
                         probe, engine.compare, threshold or engine.threshold, margin_threshold=0.05)
             else:
-                result = self.store.locate_gallery(modality, engine, probe, device_id, threshold)
+                result = self.store.locate_gallery(modality, engine, probe, device_id, threshold,
+                                                   for_device=for_device)
         else:
             from .base import TemplateGallery
             result = TemplateGallery(candidates).match(probe, engine.compare,

@@ -81,8 +81,9 @@ class CaptureRepository:
 
     @contextmanager
     def _conn(self):
-        conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
+        conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA busy_timeout=15000')
         try:
             with conn:
                 yield conn
@@ -222,6 +223,34 @@ class CaptureRepository:
             ).fetchall()
         return [self._row_to_capture(row) for row in rows]
 
+    def activate_version(self, subject: str, modality: str, device_id: str,
+                         version: int) -> CaptureVersion:
+        """把指定版本样本激活为当前生效基准（其余版本置为非激活），并返回该激活版本。"""
+        version = int(version)
+        with self._lock, self._conn() as conn:
+            rows = [int(r['version']) for r in conn.execute(
+                'SELECT version FROM bio_capture_versions '
+                'WHERE subject=? AND modality=? AND device_id=?',
+                (subject, modality, device_id),
+            ).fetchall()]
+            if version not in rows:
+                raise ValueError(f'样本版本 v{version} 不存在或已被清理')
+            now = time.time()
+            conn.execute(
+                'UPDATE bio_capture_versions SET is_active=0, updated_at=? '
+                'WHERE subject=? AND modality=? AND device_id=? AND version<>?',
+                (now, subject, modality, device_id, version),
+            )
+            conn.execute(
+                'UPDATE bio_capture_versions SET is_active=1, updated_at=? '
+                'WHERE subject=? AND modality=? AND device_id=? AND version=?',
+                (now, subject, modality, device_id, version),
+            )
+        result = self.active_version(subject, modality, device_id)
+        if result is None:
+            raise RuntimeError('切换激活版本后读取失败')
+        return result
+
     def rollback(self, subject: str, modality: str, device_id: str) -> CaptureVersion:
         with self._lock, self._conn() as conn:
             rows = conn.execute(
@@ -247,6 +276,111 @@ class CaptureRepository:
         if result is None:
             raise RuntimeError('回退后读取激活版本失败')
         return result
+
+    def list_meta_rows(self, subject: str, modality: Optional[str] = None,
+                       device_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """只读元数据列表（不解密图像/模板大字段），供详情弹窗快速展示历史版本。"""
+        sql = ('SELECT modality, device_id, version, is_active, image_mime, quality, digest, '
+               'meta, updated_at FROM bio_capture_versions WHERE subject=?')
+        args: list = [str(subject)]
+        if modality:
+            sql += ' AND modality=?'
+            args.append(str(modality))
+        if device_id:
+            sql += ' AND device_id=?'
+            args.append(str(device_id))
+        sql += ' ORDER BY modality, device_id, is_active DESC, version'
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, tuple(args)).fetchall()
+        out = []
+        for r in rows:
+            try:
+                meta = json.loads(r['meta'] or '{}')
+            except Exception:
+                meta = {}
+            mime = str(r['image_mime'] or 'application/octet-stream')
+            # 历史录入未传 image_mime 时，按模态纠正展示类型（声纹 WAV / 签名 JSON bundle）
+            if r['modality'] == 'voiceprint' and mime.startswith('image/'):
+                mime = 'audio/wav'
+            elif r['modality'] == 'signature' and mime.startswith('image/'):
+                try:
+                    if isinstance(meta, dict) and (meta.get('format') == 'signature_bundle' or meta.get('bundle')):
+                        mime = 'application/json'
+                except Exception:
+                    pass
+            out.append({
+                'modality': str(r['modality']), 'device_id': str(r['device_id']),
+                'version': int(r['version']), 'active': bool(r['is_active']),
+                'image_mime': mime, 'quality': round(float(r['quality'] or 0), 4),
+                'digest': str(r['digest'] or '')[:12], 'meta': meta if isinstance(meta, dict) else {},
+                'updated_at': float(r['updated_at'] or 0),
+            })
+        return out
+
+    def delete_version(self, subject: str, modality: str, device_id: str,
+                       version: int) -> Dict[str, Any]:
+        """删除指定样本版本，并把存活的另一版本重编号为唯一激活版本（version=1, is_active=1）。
+
+        - 仅剩 1 个版本时拒绝删除并抛 ``ValueError``（防误删唯一有效基准）；
+        - 删除非激活旧版本时，原生效版本保持激活；删除当前激活版本时，自动回退到上一版本；
+        - 调用方负责把返回的 ``active_capture.template`` 写回生效模板库 ``BioTemplateStore``。
+        """
+        subject = str(subject).strip()
+        version = int(version)
+        if version not in (0, 1):
+            raise ValueError('版本号只能是 0 或 1')
+        with self._lock, self._conn() as conn:
+            rows = [dict(r) for r in conn.execute(
+                'SELECT * FROM bio_capture_versions '
+                'WHERE subject=? AND modality=? AND device_id=? ORDER BY version',
+                (subject, modality, device_id),
+            ).fetchall()]
+            if len(rows) <= 1:
+                raise ValueError('该来源下仅有 1 个样本版本（唯一有效基准），不能单独删除；如需清除请删除该模态')
+            target = next((r for r in rows if int(r['version']) == version), None)
+            if target is None:
+                raise ValueError(f'版本 {version} 不存在或已被清理')
+            survivor = next(r for r in rows if int(r['id']) != int(target['id']))
+            was_active = bool(target['is_active'])
+            now = time.time()
+            conn.execute(
+                'DELETE FROM bio_capture_versions WHERE subject=? AND modality=? AND device_id=?',
+                (subject, modality, device_id),
+            )
+            conn.execute(
+                'INSERT INTO bio_capture_versions '
+                '(subject, modality, device_id, version, is_active, image, image_mime, '
+                'template, quality, digest, meta, created_at, updated_at) '
+                'VALUES (?,?,?,1,1,?,?,?,?,?,?,?,?)',
+                (survivor['subject'], survivor['modality'], survivor['device_id'],
+                 survivor['image'], survivor['image_mime'], survivor['template'],
+                 survivor['quality'], survivor['digest'], survivor['meta'],
+                 survivor['created_at'], now),
+            )
+            conn.commit()
+        active = self.active_version(subject, modality, device_id)
+        return {
+            'deleted_version': version,
+            'was_active': was_active,
+            'reverted_to_previous': was_active,
+            'active_capture': active,
+        }
+
+    def delete_all(self, subject: str, modality: Optional[str] = None,
+                   device_id: Optional[str] = None) -> int:
+        """按精确范围删除原始样本版本记录（不触碰其他模态/设备）。"""
+        sql = 'DELETE FROM bio_capture_versions WHERE subject=?'
+        args: list = [str(subject)]
+        if modality:
+            sql += ' AND modality=?'
+            args.append(str(modality))
+        if device_id:
+            sql += ' AND device_id=?'
+            args.append(str(device_id))
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(sql, tuple(args))
+            conn.commit()
+            return int(cur.rowcount or 0)
 
     def stats(self) -> Dict[str, Any]:
         with self._lock, self._conn() as conn:

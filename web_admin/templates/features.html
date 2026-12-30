@@ -58,6 +58,9 @@
             <button class="btn btn-outline-secondary btn-sm" id="importLogsBtn">
                 <i class="fas fa-clock-rotate-left"></i> 导入日志
             </button>
+            <label class="form-check-label small text-muted mb-0 align-self-center text-nowrap" title="导入压缩包时覆盖同名已有特征">
+                <input class="form-check-input me-1" type="checkbox" id="importOverwriteChk">覆盖同名
+            </label>
             <button class="btn btn-outline-success btn-sm" id="importZipBtn">
                 <i class="fas fa-file-import"></i> 导入压缩包
             </button>
@@ -72,9 +75,63 @@
     </div>
     <div class="card-body">
         <div id="importStatus" class="d-none mb-3"></div>
+        <div id="batchBar" class="border rounded p-2 mb-3 bg-light">
+            <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+                <span class="fw-semibold small"><i class="fas fa-check-double me-1"></i>批量勾选操作</span>
+                <span class="badge text-bg-primary">已选 <span id="batchSelectedCount">0</span> 人</span>
+                <button type="button" class="btn btn-outline-secondary btn-sm py-0" id="clearBatchSelBtn">清除勾选</button>
+                <span class="text-muted small ms-auto">支持批量删模态/通道、批量删整人、改分组/名单/设备范围、导出 zip（不导出卡密钥与密码）</span>
+            </div>
+            <div class="d-flex flex-wrap align-items-center gap-2">
+                <select class="form-select form-select-sm w-auto" id="batchModality" title="要删除的模态">
+                    <option value="face">人脸</option>
+                    <option value="voiceprint">声纹</option>
+                    <option value="signature">签名</option>
+                </select>
+                <select class="form-select form-select-sm w-auto" id="batchChannel" disabled title="签名通道（仅选择签名时可选）">
+                    <option value="">全部签名通道</option>
+                    <option value="mouse">鼠标通道</option>
+                    <option value="touchpad">触控板通道</option>
+                    <option value="touch">触屏通道</option>
+                    <option value="pen">手写笔通道</option>
+                </select>
+                <button type="button" class="btn btn-outline-danger btn-sm" data-batch-act="delete_modality">批量删模态/通道</button>
+                <button type="button" class="btn btn-danger btn-sm" data-batch-act="delete_subjects">批量删整人</button>
+                <span class="vr d-none d-md-inline-block"></span>
+                <select class="form-select form-select-sm w-auto" id="batchGroupsSel">
+                    <option value="all">全部（分组）</option>
+                    <option value="attendance">考勤</option>
+                    <option value="access">门禁</option>
+                    <option value="attendance,access">考勤+门禁</option>
+                </select>
+                <button type="button" class="btn btn-outline-primary btn-sm" data-batch-act="set_groups">批量改分组</button>
+                <select class="form-select form-select-sm w-auto" id="batchListSel">
+                    <option value="white">白名单</option>
+                    <option value="black">黑名单</option>
+                </select>
+                <button type="button" class="btn btn-outline-primary btn-sm" data-batch-act="set_list_type">批量改名单类型</button>
+                <span class="vr d-none d-md-inline-block"></span>
+                <select class="form-select form-select-sm w-auto" id="batchScopeModality" title="调整设备范围的模态">
+                    <option value="face">人脸范围</option>
+                    <option value="voiceprint">声纹范围</option>
+                    <option value="signature">签名范围</option>
+                </select>
+                <select class="form-select form-select-sm w-auto" id="batchScopeSel" title="设备使用范围">
+                    <option value="global">全局使用</option>
+                    <option value="devices">指定设备使用</option>
+                </select>
+                <button type="button" class="btn btn-outline-primary btn-sm" data-batch-act="set_scope">批量改设备范围</button>
+                <button type="button" class="btn btn-outline-success btn-sm ms-auto" id="batchExportBtn">
+                    <i class="fas fa-file-export me-1"></i>批量导出 zip
+                </button>
+            </div>
+            <div id="batchScopeDevicesBox" class="border rounded p-2 mt-2 bg-white small" hidden></div>
+            <div id="batchResult" class="alert mt-2 mb-0 d-none" role="status" aria-live="polite"></div>
+        </div>
         <div class="table-responsive">
             <table class="table table-striped table-hover align-middle mb-0" id="subjectTable">
                 <thead><tr>
+                    <th style="width:38px"><input class="form-check-input" type="checkbox" id="selectAllSubjects" title="勾选/取消当前筛选可见的人员"></th>
                     <th>头像</th><th>姓名</th><th>特征</th><th>所属设备</th>
                     <th>分组</th><th>名单类型</th><th>详情</th><th>角色</th><th>操作</th>
                 </tr></thead>
@@ -88,6 +145,8 @@
                     data-list="{{ s.list_type }}"
                     data-role="{{ 'super' if s.is_super else ('admin' if s.is_admin else 'user') }}"
                     data-search="{{ (s.subject ~ ' ' ~ (s.pinyin or '') ~ ' ' ~ (s.pinyin_initials or ''))|lower }}">
+                    <td><input class="form-check-input subject-select-cb" type="checkbox" data-subject="{{ s.subject }}"
+                               {% if not s.can_select %}disabled title="无权勾选该人员"{% endif %}></td>
                     <td>
                         {% if s.has_image and s.face_image_device %}
                         <img src="{{ url_for('face_image', name=s.subject, device_id=s.face_image_device) }}"
@@ -105,9 +164,13 @@
                               data-device="{{ m.device_id }}"
                               title="{{ m.device_id }}{% if m.quality %} · 质量 {{ m.quality }}{% endif %}">
                             {{ MOD_LABELS.get(m.modality, m.modality) }}{% if m.quality %} <span class="text-muted">{{ '%.2f'|format(m.quality) }}</span>{% endif %}
-                            {% if s.can_manage %}<a href="#" class="text-danger ms-1 feature-del" title="删除该模态（所有设备）">&times;</a>{% endif %}
+                            {% if s.can_manage or s.subject == current_user %}<a href="#" class="text-danger ms-1 feature-del" title="删除该模态（多来源可选精确删单设备或打开详情）">&times;</a>{% endif %}
                         </span>
                         {% endfor %}
+                        {% if s.nfc_count %}
+                        <span class="badge rounded-pill text-bg-warning text-dark border me-1 mb-1 feature-detail" role="button"
+                              data-subject="{{ s.subject }}" title="已绑定 NFC 卡，点击查看范围、解绑或绑定新卡">NFC {{ s.nfc_count }}</span>
+                        {% endif %}
                     </td>
                     <td class="small">
                         {% for d in s.devices %}
@@ -140,9 +203,9 @@
                     </td>
                 </tr>
                 {% else %}
-                <tr id="emptyRow"><td colspan="9" class="text-center text-muted py-4">还没有注册任何特征</td></tr>
+                <tr id="emptyRow"><td colspan="10" class="text-center text-muted py-4">还没有注册任何特征</td></tr>
                 {% endfor %}
-                <tr id="noMatchRow" class="d-none"><td colspan="9" class="text-center text-muted py-4">没有符合筛选条件的人员</td></tr>
+                <tr id="noMatchRow" class="d-none"><td colspan="10" class="text-center text-muted py-4">没有符合筛选条件的人员</td></tr>
                 </tbody>
             </table>
         </div>
@@ -543,13 +606,20 @@
 </div>
 
 <div class="modal fade" id="featureDetailModal" tabindex="-1">
-    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+    <div class="modal-dialog modal-xl modal-dialog-scrollable">
         <div class="modal-content">
             <div class="modal-header">
-                <h5 class="modal-title">特征详情</h5>
+                <h5 class="modal-title">特征详情与精细管理</h5>
                 <button class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body" id="featureDetailBody"></div>
+            <div class="modal-footer py-2 d-flex justify-content-between">
+                <div>
+                    <button type="button" class="btn btn-outline-info btn-sm" id="detailSyncNowBtn" title="立即从云端拉取最新特征、范围、NFC 与墓碑变更到本机">立即同步云端</button>
+                    <span id="detailSyncMsg" class="small text-muted ms-2"></span>
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">关闭</button>
+            </div>
         </div>
     </div>
 </div>
@@ -625,12 +695,13 @@
 
                 <div id="adminKeyPanel" class="border rounded p-2 mb-3 d-none">
                     <div class="fw-semibold mb-1"><i class="fas fa-key me-1"></i>后台登录钥匙</div>
-                    <div class="text-muted small mb-2">只允许人脸 / 签名作为后台登录钥匙；声纹仅在边缘现场通过「数字口令」核验，不用于后台登录。</div>
+                    <div class="text-muted small mb-2">后台登录钥匙允许：人脸 / 声纹口令（数字口令挑战）/ 签名。自由朗读声纹永不用于后台登录。</div>
                     <div class="d-flex flex-wrap gap-3">
                         <label class="form-check"><input class="form-check-input admin-key-check" type="checkbox" value="face" checked> <span class="form-check-label">人脸</span></label>
+                        <label class="form-check"><input class="form-check-input admin-key-check" type="checkbox" value="voice_challenge"> <span class="form-check-label">声纹口令</span></label>
                         <label class="form-check"><input class="form-check-input admin-key-check" type="checkbox" value="signature"> <span class="form-check-label">签名</span></label>
                     </div>
-                    <div class="form-text">声纹（自由朗读）、指纹、虹膜、掌纹、静脉、视网膜、步态不允许作为后台登录钥匙。可只选其中一部分。</div>
+                    <div class="form-text">自由朗读声纹、指纹、虹膜、掌纹、静脉、视网膜、步态、NFC 不允许作为后台登录钥匙。可只选其中一部分，但删除特征时会保留至少一种可用登录方式。</div>
                 </div>
 
                 <label class="form-label">选择特征 <span class="text-danger">*</span></label>
@@ -727,6 +798,6 @@
 
 {% block scripts %}
 <script src="{{ url_for('static', filename='js/signature_pad.js') }}"></script>
-<script src="{{ url_for('static', filename='js/pages/features.js', v=app_version) }}" data-p0='{{ specs|tojson }}' data-p1='{{ subjects|tojson }}' data-p2='{{ all_devices|tojson }}' data-p3='{{ business_templates|tojson }}' data-p4='{{ 'true' if is_super_admin else 'false' }}'></script>
+<script src="{{ url_for('static', filename='js/pages/features.js', v=app_version) }}" data-p0='{{ specs|tojson }}' data-p1='{{ subjects|tojson }}' data-p2='{{ all_devices|tojson }}' data-p3='{{ business_templates|tojson }}' data-p4='{{ 'true' if is_super_admin else 'false' }}' data-p5='{{ current_user|e }}'></script>
 <script src="{{ url_for('static', filename='js/pages/mfa_admin.js', v=app_version) }}"></script>
 {% endblock %}

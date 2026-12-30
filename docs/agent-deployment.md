@@ -809,15 +809,76 @@ python -m deploy.migrate push user@host --apply --target-dir /home/user/CaosBioG
     | 已被换卡注销释放的无主旧卡（回收重用） | 已不在任何人名下，可重新绑定给其他人员 | 直接正常发卡绑定即可（若卡内已有私有 KeyA，绑定时勾 `allow_overwrite=True` 换全新秘密） |
     | 卡丢失、新卡还没到货，想立即挂失 | 手动解绑使本人当前唯一卡立即失效，名下 NFC 卡数变为 0 | Web「多因子管理 → NFC 当前有效卡 → 解绑」或 Qt「解绑/注销此卡」，接口 `POST /api/biometrics/nfc/cards/delete`（body `{"subject": ..., "device_id": ...}`）。权限：匿名 401；超管/受信 Token 解任何人；普通管理员解本人及普通员工（不能解超管或同级管理员）；无管理员角色的普通员工会话不能自助解绑。解绑只删数据库绑定，不能隔空擦除丢失物理卡内字节，但该卡已无法刷过核验 |
   - **「只有这张卡存在有效期」的准确语义**：当前实现保证的是**同一时刻只有当前这一张卡处于有效状态**（一人名下唯一有效卡，其余卡失效注销）；**数据库目前没有卡级独立到期时间（`valid_until`）字段，尚未实现到期自动失效**，不得向现场宣称支持“到期自动过期”。
-  - **云边拓扑对一人一卡与换卡的作用域（云边同机 / 云边分体 / 交叉互联必读）**：NFC 模板保存在本机 `dd/biometrics.db`（设置 `CAOS_DATA_DIR` 时位于该目录下，Qt 与 Web 均经 `BioTemplateStore` 解析到同一库），与人脸/签名等模板一样属于本地库数据；`biometrics/sync.py` **只同步考勤等业务事件（outbox），不跨机同步 `bio_templates` 模板行**：
+  - **云边拓扑对一人一卡与换卡的作用域（v0.10.45-dev 起按操作入口区分，多机部署必读）**：`biometrics/sync.py` 仍只同步考勤等业务事件；跨机同步 `bio_templates`（含 NFC 卡模板、签名、声纹等）、人脸镜像、范围/分组/名单、角色与密码哈希的是本轮新增的 **`web_admin/feature_sync.py`（`bio_sync_outbox` 通道）**。各入口行为不同，现场发卡必须认清入口：
     - **云边同机（同一台机器、同一份代码目录）**：Qt 终端与本地 Web 读写**同一个 `dd/biometrics.db`**，跨进程受 `store._lock`、SQLite 写锁与两个部分唯一索引约束，一人一卡跨界面即时强一致——在本机 Web 换卡，本机 Qt 核验立刻只认新卡。
-    - **云边分体（A 云 + B/C/D 纯边）或交叉互联（A 云连 B 边、B 云连 A 边）**：每台机器各自维护自己的本地 `biometrics.db`。**一人一卡在每台机器各自的本地库内强一致**，但跨机边界要牢记三条：
-      1. **已注销旧卡绝不会被跨机同步“复活”**（同步通道不传输 `bio_templates` 模板行）；
-      2. **在云端 Web 换卡/解绑，不会隔空改写另一台边缘机本地库的 NFC 绑定**——张三在哪台终端上刷卡，就要在哪台**实际承担 NFC 核验的机器的本地库**（该机本地 Web 或 Qt 管理台）执行发卡/换卡/挂失；
-      3. 同一人员若在云 A 绑了卡 X、又在纯边 B 的本地库独立绑了卡 Y，两台机器的库各自都满足“一人一卡”，但各自只认自己库里那张——现场须约定**唯一发卡点**（推荐在承担核验的终端本地发卡/换卡，避免多头发卡导致各人手里拿的卡不一样）。
+    - **入口 ①：Web「特征管理」页及 `/api/features/*`（推荐作为跨机统一发卡/挂失/改范围的唯一入口）**：云权威、云边自动同步。云端执行时业务写入与 `bio_sync_outbox` 同事务提交；纯边缘瘦客户端角色（`feature_sync.should_proxy_write` 为真）会自动把写请求代理到云端 `/api/sync/bio/apply` 重放执行，**云端不可达时返回 503 且本地零写入**，成功后立即拉回本地。边缘后台线程每 **3 秒**自动增量拉取云端变更并先推本地非密码 outbox，因此**在云端 Web 特征管理换卡/解绑/改范围，3 秒级自动改写各在线边缘机本地库，旧卡在各边缘同步失效，绝不会“复活”**（精确行墓碑 + 单调 `origin_seq` LWW + 防回声，NFC 应用 upsert 时同事务清理本机旧卡/旧归属冲突行）。
+    - **入口 ②：Web 本机读卡器现场写卡 `/api/biometrics/nfc/sector/bind` 与通用 `/api/biometrics/enroll`（含 `/api/biometrics/nfc/cards/delete` 解绑）**：加密卡物理写卡必须在插读卡器的机器本机完成。成功后同样写 `bio_sync_outbox`（新卡 upsert + 旧卡精确 `(subject, modality, device_id, backend)` delete 墓碑）并联网经双向同步推云/下发（`/enroll` 非 NFC 录入成功后也会 `sync_after_enroll` 写 outbox）。解绑接口 `/api/biometrics/nfc/cards/delete` 走 `run_action` 代理写云端；现场写卡本机路径在断网时可先落本机并入队，恢复联网后按 `origin_seq` LWW 收敛到云端与其他边缘。
+    - **入口 ③：Qt 屏幕面板本机直接录入（非 Web 请求）**：直接写本机 `dd/biometrics.db`（与同机 Web 共享库即时一致），其中人脸另有 `managers.py` 人脸镜像同步（已支持 `device_scope` 过滤）；**Qt 面板本机直录的非人脸/NFC 模板默认只落本机库、不自动写 `bio_sync_outbox` 上报云端**。因此：**多机统一发卡、跨机换卡/挂失、跨机改范围/删特征，请统一在云端 Web「特征管理」操作**，避免张三在云 A 拿卡 X、又在纯边 B 的 Qt 屏幕独立录卡 Y（那种离线本机直录只在本机一人一卡，不会自动顶掉远端卡）。
   - **实机运维常见误区（树莓派实测确认）**：
     - 桌面按了 `Ctrl+Q` / `Ctrl+Shift+Q` 或窗口管理器关闭消息（如 `Alt+F4`）会让 Qt 返回退出码 `0`；`deploy/launch.py` 设计上把 `code == 0` 视为正常主动退出，会在 `finally` 里**停掉自己拉起的 6100 Web 子进程并退出，不当崩溃自动重启**，于是 443（`caos-https.service`）与 8443（labwc autostart 的 `https_proxy.py`）因上游 6100 不在返回 502。恢复：在项目根执行 `.venv/bin/python deploy/launch.py --autostart`（后台运行需脱离 SSH 会话，如 `setsid nohup ... >> logs/launcher.log 2>&1 < /dev/null &`），或重登桌面触发自启。
     - 双网卡（有线 `eth0` + WiFi `wlan0`）同时启用时，`sideUI/device_identity.py` 的 `hardware_fingerprint()` 包含 `str(uuid.getnode())`，而 Python `uuid.getnode()` 在 Linux 上会跳过未处于 `UP` 状态的网卡：WiFi 被断开（网卡 DOWN）后选中 MAC 会变成 `eth0`，导致硬件指纹与已审批记录不一致、同步报 `device hardware mismatch`；网卡状态恢复后指纹自动恢复。现场固定一种主联网方式，避免频繁切换有线/无线导致同步鉴权抖动。
+---
+
+### 特征精细管理、管理员密码生命周期与云边同步铁律（v0.10.45-dev，Agent 与运维必读）
+
+> 本节所有规则均为后端硬约束（`web_admin/feature_ops.py`、`feature_sync.py`、`admin_security.py` 与 Qt 现场门控），UI 只是入口；直接调 API 也无法绕过。
+
+1. **Web 后台声纹登录仅「声纹·数字口令挑战」，自由朗读永久禁止**
+   - 后台登录页提供「声纹口令」页（`login_type='voice_challenge'`）：先调 `POST /api/login/voice_challenge/start` 获取随机数字挑战（返回 `challenge_id`、`digits`、`text`，有效期 120 秒；单 IP 60 秒最多申请 12 次，超出返回 429），浏览器麦克风录音编码 WAV 提交 `/login`（`login_type=voice_challenge` + `challenge_id` + `audio_data` 或 `audio_file`）。
+   - **一次性消费**：提交登录无论成败都会立即从 `_VOICE_LOGIN_CHALLENGES` 移除该 `challenge_id`——重放旧挑战直接失败，超过 120 秒同样失败；浏览器后退/`pageshow` 不重复提交旧音频逻辑之外，过期挑战也会清掉。
+   - 模板资格：只接受**声纹 v2 数字口令模板**（`meta['feature_backend'] == 'mfcc-vp2'` 且 `vp_version >= 2`）、`device_scope` 允许 `'WEB'`（全局或 `bound_devices` 含 `WEB`）且对应管理员角色 `login_modalities` 包含 `'voice_challenge'` 的已录入主体；旧版自由声纹模板会标注「旧版模板·不支持口令登录」，需重新按数字口令录入。
+   - **`login_type='voiceprint'` 硬拒绝**：后端直接拒绝并计入登录失败限流（15 分钟窗口锁 IP）；HTML/JS 不出现自由声纹录入按钮（回归测试硬断言）。`voiceprint` 模态名仅作模板库存储键，不是认证因子。
+
+2. **管理员密码登录与「撤权即失效、重授不恢复」铁律**
+   - 登录页「密码」页有 `username` 输入框（label「管理员账号 / 姓名」，默认 `admin`）+ 密码框。**所有在管理员角色名单中的管理员**（含内置 `admin` 与其他 `is_admin` 角色账号）都支持密码登录：角色管理员用本人姓名/账号登录（服务端按该姓名查角色与凭据库，非 `admin` 绝不回退读 `config.ini` 的 token）。
+   - 密码策略：8~128 位、必须同时含字母与数字、首尾无空格；只存 PBKDF2-SHA256（20 万次迭代，`pbkdf2_sha256$200000$...`）哈希，绝不存明文。设置/重置/清空权限：**本人且当前为管理员**，或**内置超管 `admin`**；非管理员普通员工不能被设密码（400「只有管理员账号才能设置后台登录密码」），也不能设/清他人密码（403）。前端只有 `permissions.can_set_password` 为真（本人或超管、且目标为管理员）才显示密码编辑框。
+   - **撤去管理员（`scope` 传 `make_admin=False`）或改为黑名单（`list_type='black'`）**：立即执行——物理 `DELETE` 凭据表密码哈希行 + 写入 `password_cleared` 标记 + **递增 `auth_epoch`** + 移除角色（`login_modalities` 清空）+ 拉黑清理人脸管理员标记（`is_admin`）+ 写 `admin_log` 与 outbox 撤权/清密码项。
+     - **会话即刻失效**：已签发的 Cookie 会话带 `auth_epoch`，下一次任意请求由 `check_auth` / `session_matches_subject` 强校验 epoch（及撤权/黑名单/密码已清空状态），不符立即清退 session——`/api/*` 返回 **401** JSON，页面请求重定向 `/login`。
+     - **重新授权绝不恢复旧密码**：之后即便重新授予管理员（`make_admin=True`），旧密码哈希已被物理删除且 `password_cleared` 标记保留，必须重新设置密码；`set_role(..., make_admin=True)` 路径同样清空旧密码。密码登录前会校验 `is_revoked`（非内置 admin）、黑名单与 `is_admin_subject`。
+   - 主动改密/重置密码同样推进 `auth_epoch` 使该账号其他已登录会话失效；本人在页面给自己改密时，`/api/features/password` 与「设置 → 安全」页都会把新 `epoch` 写回当前 session，避免把自己误踢。「设置 → 安全」页改内置 `admin` 密码也已统一收口到凭据库（自动清 `password_cleared` 标记）并同步更新 `WebAdmin.token` 与内存 `ADMIN_TOKEN`、写入 `pass:admin` 同步 outbox。
+   - **密码登录不依赖生物模板加密初始化**：`/login` 密码分支使用 `FeatureContext(..., defer_store=True)`，**不构建 `BioTemplateStore`**——最小 `config.ini`（未生成 Fernet key）下也能正常密码登录；旧版 32 位 MD5 token 登录成功透明升级为 PBKDF2 时通过 `set_web_admin_config` 完整保留 `host/port/salt` 写回，并同步凭据库与内存配置（`marker_cleared` 只认 `password_cleared` 表显式清空记录，不与「尚未设密码」混淆）。
+   - **密码云边同步安全边界**：密码同步项 `entity='password'`（`pass:<subject>`）的 payload **只含 PBKDF2 哈希 `hash`（或 `clear` 清空）与 `epoch`**，绝无明文。密码设置/清空在边缘走 `run_action` **代理到云端鉴权重放**（离线 503 零本地写入），由云端写 `bio_sync_outbox` 下发到各边缘凭据库；**云端接收边缘 outbox 的 `/api/sync/bio/apply_outbox` 明确跳过 `entity == 'password'`**，禁止边缘绕过云端鉴权直推密码哈希。边缘接收远端 `password` 同步项只写本地凭据库（内置 `admin` 同时更新 `WebAdmin.token` 配置与内存 `ADMIN_TOKEN`），**不写本地 outbox**（防回声），并按 `min_epoch` 推进撤权代次。
+
+3. **删特征防自锁、同步收敛 `login_modalities` 与权限矩阵**
+   - **管理员登录钥匙口径**：`login_modalities` 只可能是 `face`、`voice_challenge`、`signature` 的子集（`DEFAULT_ADMIN_MODALITIES`）；`normalize_login_modalities` 会把历史 `'voiceprint'` 归一为 `'voice_challenge'` 并**过滤 `'nfc'`**——NFC 永不作后台登录钥匙。`admin_roles.set_role(..., allow_empty=False)` 默认不允许把非内置角色的钥匙列表设为空。
+   - **防自锁 409**：管理员删除模态（单个或批量）后，系统检查其**剩余已录入、未删除、且 `device_scope` 覆盖当前核验场景的生物登录钥匙**（在 `login_modalities` 内）以及**是否已设置管理员密码**：两者皆空 → 返回 **409** 拒绝本次删除（明确提示「至少保留一种可核验登录方式」）。前端在详情/列表展示「操作被拒绝（防自锁保护）」后端原始原因，不掩盖失败。
+   - **同步收敛角色钥匙**：成功删除某模态后，若角色 `login_modalities` 含该模态（如删人脸移 `face`、删声纹移 `voice_challenge`、删签名移 `signature`），同步从角色钥匙列表移除并写角色同步 outbox。
+   - **权限矩阵（后端 `can_manage_target` 硬约束）**：
+     - 内置 `admin`：可管理所有普通人员与角色管理员（`can_manage_role` 授予/撤销角色仅内置 `admin` 可操作）；但**整人删除禁止删内置 `admin`**（`can_whole_del=False`，后端拒绝），本人可删 `admin` 自己的单项模态/签名通道/NFC（仍受 409 防自锁保护）。
+     - 本人（`actor == subject`）：**可删本人的单项模态、单个签名通道、本人 NFC 解绑/改范围、本人样本回滚/删版本**；但**禁止整人删除自己（`whole_person` / `purge_subjects` 403）**；本人改本人归属名单/角色属 `allow_self=False` 操作同样 403。
+     - 普通管理员（非内置 `admin` 的其他角色管理员）：可管理本人与**普通员工**；**不可整人删/改范围/改密码其他管理员或内置 `admin`**（403「普通管理员可维护本人，不可操作其他管理员」），导出 zip 也只能导普通员工或本人。
+     - 非管理员普通员工：只能管理本人已允许的自项（走特征管理接口）；老多因子 `/api/biometrics/nfc/cards/delete` 有前置 `_policy_subject_guard`，仅管理员/超管/受信 Token 可调（普通员工会话在那里仍 403，需找管理员解绑）。
+
+4. **5 个删除/详情短板修复明细（前端与 API 契约一致）**
+   - **① 按 `device_id` 精确删来源，不误删全部**：`POST /api/features/delete` 传 `modality` + `device_id` 时，对**所有模态**（不再只人脸）都只删该 `(subject, modality, device_id)` 来源行；签名若该来源行只含被删通道，只删该来源行不影响其他来源行。列表模态 chip 的 `×`：该模态只有 1 个来源时直接带精确 `device_id` 删除；有多个来源时弹窗选择「删除该模态全部来源（需二次确认）」或「打开详情精确删」，绝不拿代表行 `device_id` 误导用户。
+   - **② 签名按四通道独立删**：`channels=['mouse'|'touchpad'|'touch'|'pen']` 只从签名 bundle 中移除指定通道的子模型并重新序列化写回；**只有删光最后一个通道才删除整个签名模板行**；删光最后通道后才按规则清理对应行，不误伤同 bundle 其他通道，也不误删该人其他设备来源的签名行。
+   - **③ 删模态同步 `login_modalities`**：见第 3 条。
+   - **④ 样本版本回滚与删除真正生效**：`capture_versions` 固定保留两版——`version=1` 为当前生效版、`version=0` 为上一版归档。`POST /api/features/captures/rollback` 传 `version`（0 或 1）调用 `activate_version` 切活，并**把该版本模板写回 `bio_templates`**（`replace_lower_quality=False` 允许回滚到较低分模板；人脸同步刷新 `faces` 镜像行并写 `template` + `face` 同步 outbox）。若写回 `bio_templates` 阶段异常，会把激活版本补偿恢复回 `_prev_cap` 再报错，绝不出现「样本库切了、模板库没变」的分裂状态。`POST /api/features/captures/delete_version` 删 `version`（仅接受 0 或 1），删除后存活行重编号为 `version=1, is_active=1`；**只剩 1 个样本版本时后端拒绝删除并返回 409**；版本不存在返回 404。老接口 `/api/biometrics/captures/rollback` 不传 `version` 时维持原「回滚到上一版」语义。
+   - **⑤ 详情面板可操作与整人删除彻底清理**：详情接口 `/api/features/detail` 返回扁平 JSON（无外层 `data` 包裹）：顶层含 `subject, is_admin, is_builtin_admin, is_blacklisted, is_revoked, auth_epoch, login_modalities, has_password, groups, list_type, face_mirror_devices, nfc_cards, features, policy, available_devices, permissions:{can_whole_delete, can_set_password, can_manage_role}`；样本版本在各 `features[i].captures` 内（另含 `store_modality`、`signature_channels`、`channel_labels`、`nfc_card`、`scope_label`；孤儿存档项带 `orphan=True` 也有 `captures`）。`features.js` 按此结构渲染并在每次详情操作后先局部刷新列表、再原地刷新详情（保留 `#detailActionMsg` 结果提示）。**整人删除**（`/api/features/delete` 无 `modality/channels/card_slot` 或 `whole_person=True`，或 `batch` 的 `delete_subjects`）在同一事务/补偿链中彻底清理：`bio_templates`、`capture_versions`（含加密原始样本文件）、人脸库 `admins` 行与 `faces` 镜像行/磁盘底图文件（`faces.metadata` 内 `is_admin` 一并清零）、角色（`admin_roles` 与角色库）、**凭据库中的密码哈希、`auth_epochs` 代次推进、`password_cleared` 清空标记与 `revoked_admins` 撤权标记**、MFA 策略（`bio_auth_policies`）、`bio_subject_meta`，写精确墓碑 outbox（`subject_all` 或精确键 + `role`/`password`/`policy`/`subject_meta` 删除项）并写 `admin_log` 审计。
+   - **NFC 绑定与范围打通**：详情页 NFC 区支持输入完整卡号/UID 绑定新卡（`/api/features/nfc/bind` → `bind_nfc_card` → `bind_nfc_card_direct`，物理加密卡写 KeyA 仍需下方多因子页读卡器现场写卡）、解绑当前卡槽（`/api/features/nfc/unbind` 传 `card_slot`/`device_id`）、修改 NFC 范围（`/api/features/scope` 传 `modality='nfc'` + `card_slot` + `device_scope`/`bound_devices` → `_update_nfc_scope_op` 写回加密模板 meta 与 outbox）。`update_scope` 参数白名单：`device_scope, bound_devices, groups, list_type, modality, card_slot, new_device_id, make_admin, login_modalities`（不收客户端任意 `device_id` 键，防止绕过卡槽/来源语义）。注意改普通模态范围（`save_scope`）对**该模态全部来源行**生效；NFC 范围界面只选边缘设备（不含 `WEB`）。
+
+5. **批量勾选、部分失败汇总与局部重绘**
+   - 批量动作名（前端 `data-batch-act` 与后端 `batch_operation` 一一对应）：`delete_modality`（可带 `modality` 与 `channels`）、`delete_subjects`（整人删）、`set_groups`（带 `groups`）、`set_list_type`（带 `list_type`）、`set_scope`（带 `device_scope`、`bound_devices` 与 `modality`——**只改所选模态的范围，不串改其他模态**）。单次批量上限 500 人；逐人独立执行与独立事务。
+   - 返回结构：`{ok: fail_count==0, partial: ok>0 and fail>0, success_count, fail_count, results:[{subject, ok, message, ...}], message}`。例如同时勾选内置 `admin` 与普通员工执行批量改分组：`admin` 项失败、普通员工项成功，`partial=True`，前端在 `#batchResult` 展示成功/失败总数与**逐人失败原因**（无论 HTTP 状态是否 200 都解析响应 JSON），绝不用整页刷新掩盖部分失败。
+   - **局部重绘契约**：列表删除、详情修改、批量操作、`/api/features/import` 导入成功后统一调 `window.refreshSubjectsPartial()`（请求 `GET /api/features/subjects` 返回 `{ok, data}`，用 `refreshSeq` 丢弃过期响应）：原地 `SUBJECTS.splice` 更新内存数据并重建 `#subjectTable` 的 `<tbody>`（10 列结构与 Jinja 初始渲染一致，保留 `#emptyRow`/`#noMatchRow`），随后 `buildFilters()`（回写仍有效勾选）+ `applyFilters()`（触发 `__syncBatchSelectionUI` 更新批量按钮禁用态）并恢复 `window.scrollY` 与 `.table-responsive` 的 `scrollTop`。**全文无 `location.reload()`**，筛选下拉值、搜索词、拼音过滤、滚动位置与仍存在的勾选全部保留。详情弹窗异步请求带 `detailReqSeq` 与 `currentDetailSubject` 双重守卫，防止快速切换人员时旧响应覆盖新弹窗。严格 CSP：所有按钮事件通过 `addEventListener` 事件委托绑定，无 `onclick=` 等内联事件。
+
+6. **导出 zip / 再导入的安全边界（防泄露、防克隆、防提权）**
+   - 导出接口 `POST /api/features/export` 返回 `application/zip`；非超管调用时不能导出超管 `admin` 或其他管理员（403），普通管理员可导普通员工与本人。
+   - 包结构：每人一个目录，内含 `信息.json`（强制 `is_admin: False` 安全默认，**不含密码哈希/盐**）、`templates/<modality>__<device_id>.b64`（`BioTemplate.encode()` 的无损 base64，只含特征数组与 meta，**不含** NFC 明文卡号字段或扇区秘密泄露在说明文件里）、常规媒体快照（`face.jpg`/`signature.png` 等）以及脱敏的 `NFC绑定说明.json`（只写掩码卡号/范围说明）。**NFC 完整卡号、扇区 KeyA、`card_secret` 与密码 PBKDF2 哈希绝不写入导出包**。
+   - 再导入 `/api/features/import`：识别 `信息.json`/`info.json` 并优先无损恢复 `templates/*.b64` 中的生物模板（**NFC `.b64` 明确跳过，禁止用导入文件克隆/恢复 NFC 门禁卡**；NFC 必须用读卡器重新现场写卡绑定），人脸按 meta 中的 `device_scope` 重建 `faces` 镜像并 `sync_after_enroll` 写同步 outbox。**非超管导入会剥离模板 meta 的 `is_admin` 标志且不隐式授予管理员角色**（导入不授管理员），**也不恢复密码**。支持 `overwrite='1'` 覆盖已有模板（前端提供「覆盖已有特征」勾选），导入后展示 `#importStatus` 并局部刷新列表。
+
+7. **NFC 设备使用范围（全局 / 指定多设备）与人、机器绑定关系**
+   - NFC 卡**必须绑定到人**（`subject` 为归属人，不可绑定给匿名「设备公共卡」绕过一人一卡），存储只记卡槽 `device_id = 'nfc_' + hash(uid)[:16]` 与掩码 `masked_uid`，不存完整明文卡号；`card_secret` 只存在加密模板 BLOB 内，API/meta 列表/日志/导出绝不外泄。
+   - **NFC 与机器的关系由 `device_scope` + `bound_devices` 决定，而不是把卡绑死在单一台机器**：`device_scope='global'` 表示全局所有边缘设备可用；`device_scope='devices'` 时 `bound_devices` 列出允许的一台或多台边缘设备编号。**核验按发生刷卡的设备判定**：卡同步到所有边缘，但只有 `bound_devices` 包含当前发生核验设备（含其别名映射）时才允许该卡作为因子参与，其余设备上刷卡判不通过；改范围后立即写 outbox 同步到各边缘，无需重新发卡。
+   - 生物特征（人脸、声纹、签名等）同理支持 `global` / `devices`；其 `bound_devices` 还可包含特殊伪设备 **`WEB`**（代表 Web 后台登录核验）：`bound_devices` 不含 `WEB` 且非 `global` 时，Web 后台人脸/声纹口令登录会拒绝（提示「该特征的适用设备范围未包含 Web 后台登录」）。NFC 没有也不允许 `WEB` 登录用途。
+   - 结合**模组粒度防覆盖**规则（参见内部约定：按 `(主体, 模态)` 判断冲突）：同一人的人脸、声纹、签名、NFC 互相独立，新增其他模态不会提示覆盖已有模态；只有对**已存在的同一模态**再录入才按该模态覆盖/按来源更新（并保留两版样本）。
+
+8. **云边同步一致性与现场端（Qt / Kiosk）即时拒绝**
+   - `feature_sync` 一致性机制：`bio_sync_outbox` 按 `entity_key` 去重压缩只保留最新状态，`bio_sync_lww` 记录实体 `origin_seq` 水位（单调混合时钟 `max(counter+1, time.time()*1e6)`），`bio_sync_tombstones` 记录精确行墓碑（防已删行被旧同步包“复活”）；接收端应用远端同步项时不写本地 outbox（防回声环）。传输走 HMAC V2 签名 + 设备审批校验（`check_sync_operation`）+ 密钥派生 Fernet 加密响应/请求信封，内网 HTTP 下模板与哈希不明文裸奔。
+   - 应用远端模板删除必须携带精确 `(subject, modality, device_id[, backend])`（或显式 `subject_all=True` 的整人删除项），空 `device_id` 绝不执行全模态删除。密码字段在导出、日志、审计详情中均不出现。
+   - 边缘后台同步：仅当 `feature_sync.should_proxy_write(...)` 为真（纯边缘瘦客户端角色）时 `_start_feature_sync_bg` 守护线程运行，每 3 秒 `pull_bio_changes_once`（每轮最多 3 页，先推本地非密码 outbox 再拉云端增量，异常退避 5 秒）；`pytest` 运行中或设 `CAOS_FEATURE_SYNC_DISABLE_BG=1` 不启动。前端详情弹窗「立即同步」按钮调 `/api/features/sync_now` 手动触发一次拉取收敛。
+   - **现场端不开锁/不打卡保证**：同步落到边缘本地 `biometrics.db` / 角色与黑名单后，Kiosk（`sideUI/kiosk/`）与现场终端（`sideUI/terminal/shell.py`）按 0.5 秒短缓存 + 数据库文件签名节流（≤0.6s 一次 `stat`）+ `_faces_version` 变化清缓存感知变化（`device_scope` 纯函数判断与黑名单查询在 SQL 异常时 fail-closed），不在识别热路径每帧解密所有模板；命中黑名单或当前设备不在 `bound_devices` 时现场核验直接拒绝，不下发继电器开锁、不写正常考勤通过记录。
+
 - **不变的安全铁律（Agent 不得因「卡已加密」而放宽）**：
   - MIFARE Classic 底层 Crypto-1 已被密码学界破解，扇区加密提升的是「复制 UID / 手机 NFC 模拟卡号 / 手输卡号 / 抓包重放」的门槛，**不是绝对不可破**。因此后端继续硬限制：**NFC（普通卡与加密卡一样）只能进 `all` 组合当辅助因子，必须与生物特征或声纹数字口令一起通过；禁止单 NFC、禁止 `any` 含 NFC、禁止单独 NFC 开门/登录**（`PolicyStore.validate` 保存期校验 + `evaluate_factors` 运行期 fail-closed 双重强制）。
   - 声纹铁律同样不变：认证**只允许数字口令 `voice_challenge`**，禁止自由朗读 `voiceprint` 当认证因子；**边缘端声纹录入仅允许本机麦克风实采，禁止导入 WAV**（仅 Web 支持导入）。未接麦克风/扬声器时如实报硬件不支持，严禁用文件冒充现场录音。

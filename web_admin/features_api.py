@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import io
 import configparser
 import os
@@ -29,13 +30,16 @@ from biometrics.signature_workflow import (
     validate_and_build_signature_bundle,
 )
 from web_admin.admin_roles import (DEFAULT_ADMIN_MODALITIES, get_role,
-                                   remove_role, set_role)
+                                   normalize_login_modalities, remove_role, set_role)
+from web_admin import admin_security
 
 try:
     from pypinyin import Style, lazy_pinyin
 except Exception:  # 拼音库缺失时搜索自动退回中文子串
     Style = None
     lazy_pinyin = None
+
+logger = logging.getLogger(__name__)
 
 FACE_MODALITIES = {'face'}
 
@@ -64,7 +68,7 @@ def _read_zip_capped(zf: zipfile.ZipFile, path: str, max_bytes: int) -> bytes:
 # 显示出来并标注“暂不可用”，不能因为注册器只成功构造了 4 个引擎就少显示。
 CANONICAL_MODALITIES = [
     ('face', '人脸', '正脸照片，1:1 / 1:N 识别'),
-    ('voiceprint', '声纹', '3-8 秒自然朗读'),
+    ('voiceprint', '声纹口令', '朗读动态数字口令，仅限声纹口令核验（不支持自由朗读登录）'),
     ('fingerprint', '指纹', '指纹采集器导出图'),
     ('palmprint', '掌纹', '掌纹/掌静脉采集图'),
     ('vein', '指静脉', '近红外指静脉图'),
@@ -575,9 +579,37 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
         return None
 
+    def _fctx():
+        from web_admin.feature_ops import FeatureContext
+        return FeatureContext(str(base), config_manager, store=store, captures=captures,
+                              canonical_fn=_canonical_device, ip=str(request.remote_addr or ''))
+
+    def _run_write(action: str, payload: dict):
+        from web_admin import feature_ops
+        ctx = _fctx()
+        actor = str(session.get('user') or '').strip()
+        code, res = feature_ops.run_action(ctx, action, payload, actor, proxy_if_edge=True)
+        return jsonify(res), int(code)
+
+    def _ensure_cloud_reachable_for_local_write():
+        """边缘代理模式下，录入等本地直接写库的动作必须先确认云端在线可达（离线拒绝写、本地零写入），
+        写入后立即推 outbox 并拉取云端最新状态完成收敛。"""
+        from web_admin import feature_sync
+        if not feature_sync.should_proxy_write(_db(), config_manager):
+            return None
+        ok_p, st_p, d_p = feature_sync.pull_bio_changes_once(
+            store, str(base), config_manager, capture_repo=captures, db_manager_obj=_db()), None, None
+        if not ok_p.get('ok'):
+            return jsonify({'ok': False, 'message': f"未连接云端权威节点，离线禁止修改（本地未写入）：{ok_p.get('message') or ''}"}), 503
+        return None
+
     def _db():
-        from web_admin import app as app_module
-        return app_module.db_manager
+        try:
+            from web_admin.feature_ops import _active_web_app_module
+            return getattr(_active_web_app_module(), 'db_manager', None)
+        except Exception:
+            from web_admin import app as app_module
+            return app_module.db_manager
 
     def _business_templates() -> Dict[str, List[dict]]:
         """内置模板 + 设置页保存的自定义模板。"""
@@ -814,23 +846,40 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                     if isinstance(meta, dict):
                         metadata = meta
 
-            # 角色以独立角色文件为准；旧数据从人脸 metadata 兜底
+            # 角色以独立角色文件为准；旧数据从人脸 metadata 兜底；无脸主体分组/名单类型也从 bio_subject_meta 读取
+            subj_meta_groups = ''
+            subj_meta_lt = ''
+            try:
+                with store._lock, store._conn() as _c:
+                    _r = _c.execute('SELECT groups, list_type FROM bio_subject_meta WHERE subject=?', (name,)).fetchone()
+                    if _r:
+                        subj_meta_groups = str(_r[0] or '').strip()
+                        subj_meta_lt = str(_r[1] or '').strip().lower()
+            except Exception:
+                pass
+            if subj_meta_groups and subj_meta_groups != 'all':
+                for _g in subj_meta_groups.split(','):
+                    if _g.strip():
+                        groups.add(_g.strip())
+            if subj_meta_lt == 'black':
+                list_type = 'black'
+
             role = get_role(str(base), name)
             if role:
                 is_admin = True
-                admin_modalities = role.get('login_modalities') or ['face']
-                # 只有声纹/签名、没有脸的管理员，分组和信息模板只能从角色文件取
+                raw_lm = role.get('login_modalities')
+                admin_modalities = normalize_login_modalities(raw_lm if raw_lm is not None else ['face'])
                 if not faces:
                     raw_role_groups = str(role.get('groups') or '').strip()
                     if raw_role_groups and raw_role_groups != 'all':
                         groups.update(g.strip() for g in raw_role_groups.split(',') if g.strip())
-                    list_type = str(role.get('list_type') or list_type)
+                    list_type = str(role.get('list_type') or list_type or subj_meta_lt or 'white')
                     if role.get('info_template'):
                         metadata = {**metadata, 'info_template': role['info_template']}
             else:
                 is_admin = bool(metadata.get('is_admin'))
                 admin_modalities = metadata.get('admin_modalities') or (['face'] if is_admin else [])
-            admin_modalities = [m for m in admin_modalities if m in DEFAULT_ADMIN_MODALITIES]
+            admin_modalities = list(normalize_login_modalities(admin_modalities))
             if list_type == 'black':
                 is_admin = False
                 admin_modalities = []
@@ -848,6 +897,21 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                                 if m['modality'] == 'face'), '')
             can_manage = bool(name and name != 'admin' and name != current_user and
                               (current_user == 'admin' or not is_admin))
+            # 是否允许在列表中勾选进批量操作（本人允许勾选修本人模态；整人删按钮会按权限再拦截）
+            is_actor_admin = current_user == 'admin'
+            if not is_actor_admin:
+                try:
+                    is_actor_admin = get_role(str(base), current_user) is not None
+                except Exception:
+                    is_actor_admin = False
+            can_select = bool(current_user == 'admin' or name == current_user
+                              or (is_actor_admin and not is_admin and name != 'admin'))
+            nfc_cards_count = 0
+            try:
+                from biometrics.nfc import list_nfc_cards
+                nfc_cards_count = len(list_nfc_cards(store, name))
+            except Exception:
+                pass
             group_text = ','.join(sorted(groups)) if groups else 'all'
             info_raw = metadata.get('info_template') or {}
             pinyin_full, pinyin_initials = _pinyin_hints(str(name))
@@ -862,6 +926,9 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 'is_super': is_super,
                 'admin_modalities': admin_modalities,
                 'can_manage': can_manage,
+                'can_select': can_select,
+                'nfc_count': nfc_cards_count,
+                'has_password': bool(admin_security.has_password(str(base), name, config_manager)) if is_admin else False,
                 'metadata': metadata,
                 'info_template': info_raw,
                 'info_sections': _info_sections(info_raw, template_defs, group_text, str(name),
@@ -1057,8 +1124,7 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         groups_str = ','.join(groups) if groups else 'all'
         list_type = str(request.form.get('list_type') or 'white').strip() or 'white'
         is_admin = str(request.form.get('is_admin') or '').lower() in ('1', 'true', 'on', 'yes')
-        admin_modalities = [m for m in _parse_json_field('admin_modalities', [])
-                            if m in DEFAULT_ADMIN_MODALITIES]
+        admin_modalities = list(normalize_login_modalities(_parse_json_field('admin_modalities', [])))
         info_template = _parse_json_field('info_template', {})
         if not isinstance(info_template, dict):
             info_template = {}
@@ -1102,10 +1168,12 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             list_type = 'white'
             is_admin = True
 
-        # 黑名单本身就是“禁止后台登录”，必须同时撤掉旧角色，避免只改名单但钥匙还在
-        if list_type == 'black':
+        # 黑名单本身就是“禁止后台登录”，必须同时撤掉旧角色、清空密码与撤销所有会话
+        if list_type == 'black' and not (is_self_edit and not is_super):
             try:
                 remove_role(str(base), name)
+                admin_security.clear_password(str(base), name, bump=False)
+                admin_security.mark_revoked(str(base), name, reason='blacklist')
             except Exception:
                 pass
 
@@ -1122,7 +1190,7 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                             f'其他未选中的模态特征不受影响。确定继续吗？')
             }), 409
 
-        available = set(modalities) | existing_modalities
+        available = set(normalize_login_modalities(list(set(modalities) | set(existing_modalities))))
         if is_admin:
             if is_self_edit and not is_super:
                 # 本人维护时只把原登录钥匙透传给 metadata 供样本记录参考，绝不做可用性替换或重写角色
@@ -1154,6 +1222,11 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                         raw_bundle, config_manager)
                 except ValueError as exc:
                     return jsonify({'ok': False, 'message': f'签名校准数据未通过：{exc}'}), 400
+
+        # 边缘代理模式：离线禁止录入/覆盖修改（本地零写入），在线录入完成后立刻同步到云端
+        reach_guard = _ensure_cloud_reachable_for_local_write()
+        if reach_guard is not None:
+            return reach_guard
 
         # 覆盖只替换本次选中的同名冲突模态，不会把此人的其他模态一起删掉。
         # 签名不预先删除：service.enroll 成功后原子覆盖，失败时保留旧签名基准。
@@ -1286,22 +1359,66 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         # 角色单独落盘；即使没有录入人脸，声纹/签名管理员也能登记。
         # 本人自助维护非超管账号时跳过角色落盘与人脸角色元数据重写：角色表保持原封不动，
         # 只更新本人生物特征与已保存样本（角色只能由超管 admin 显式变更）。
+        role_sync_extra: List[dict] = []
         if is_self_edit and not is_super:
             pass
         elif is_admin:
             try:
+                if not target_is_admin and name != 'admin':
+                    # 首次授予/撤销后重新授予管理员：绝不继承任何历史密码（旧密码立即物理销毁）
+                    admin_security.clear_password(str(base), name, bump=True)
+                admin_security.clear_revoked(str(base), name)
                 set_role(str(base), name, admin_modalities,
                          extra={'groups': groups_str, 'list_type': list_type,
-                                'info_template': info_template})
+                                'info_template': info_template}, allow_empty=True)
                 _update_face_metadata(name, True, admin_modalities, info_template)
+                role_now = get_role(str(base), name) or {}
+                role_sync_extra.append({
+                    'entity_key': f'role:{name}', 'entity': 'role', 'op': 'set', 'subject': name,
+                    'payload': {'login_modalities': list(role_now.get('login_modalities') or admin_modalities),
+                                'extra': {'groups': groups_str, 'list_type': list_type,
+                                          'info_template': info_template},
+                                'epoch': admin_security.get_auth_epoch(str(base), name)},
+                })
+                if not target_is_admin and name != 'admin':
+                    role_sync_extra.append({
+                        'entity_key': f'pass:{name}', 'entity': 'password', 'op': 'clear', 'subject': name,
+                        'payload': {'epoch': admin_security.get_auth_epoch(str(base), name)}})
             except Exception as exc:  # noqa: BLE001
                 failed.append({'modality': 'admin', 'device_id': '', 'reason': str(exc)})
         elif target_is_admin and is_super:
             try:
+                # 管理员变非管理员：密码即刻物理删除、epoch 递增、撤权标记登记，所有登录途径即刻失效
+                admin_security.clear_password(str(base), name, bump=False)
+                admin_security.mark_revoked(str(base), name, reason='demote_admin')
                 remove_role(str(base), name)
                 _update_face_metadata(name, False, [], info_template)
+                role_sync_extra.append({
+                    'entity_key': f'role:{name}', 'entity': 'role', 'op': 'revoke', 'subject': name,
+                    'payload': {'epoch': admin_security.get_auth_epoch(str(base), name)}})
+                role_sync_extra.append({
+                    'entity_key': f'pass:{name}', 'entity': 'password', 'op': 'clear', 'subject': name,
+                    'payload': {'epoch': admin_security.get_auth_epoch(str(base), name)}})
             except Exception:
                 pass
+        if list_type == 'black' and not (is_self_edit and not is_super):
+            role_sync_extra.append({
+                'entity_key': f'subj_meta:{name}', 'entity': 'subject_meta', 'op': 'set', 'subject': name,
+                'payload': {'subject': name, 'groups': groups_str, 'list_type': 'black'}})
+
+        # 录入/角色/分组变更统一写入同步队列并（边缘模式）立即尝试推云，保证边缘与云端不错乱
+        if saved or role_sync_extra:
+            try:
+                from web_admin import feature_ops, feature_sync
+                fctx = _fctx()
+                if saved and not (list_type == 'black' and not (is_self_edit and not is_super)):
+                    mods_ok = sorted({str(s.get('modality') or '') for s in saved if isinstance(s, dict) and s.get('modality')})
+                    feature_ops.sync_after_enroll(fctx, name, mods_ok)
+                if role_sync_extra:
+                    feature_sync.record_items(store, role_sync_extra)
+                feature_sync.push_bio_outbox_once(store, str(base), config_manager)
+            except Exception as exc:
+                logger.debug('录入后同步队列记录忽略（不影响本地已提交结果）：%s', exc)
 
         message = f'已保存 {len(saved)} 项' + (f'；{len(failed)} 项未通过' if failed else '')
         if is_self_edit and not is_super and saved:
@@ -1320,25 +1437,156 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         guard = _login_required()
         if guard:
             return guard
-        payload = request.get_json(silent=True) or {}
-        subject = str(payload.get('subject') or '').strip()
-        modality = str(payload.get('modality') or '').strip()
-        device_id = str(payload.get('device_id') or '').strip()
-        if not subject:
-            return jsonify({'ok': False, 'message': '缺少 subject'}), 400
-        current_user = str(session.get('user') or '')
-        target_admin = _is_admin_name(subject)
-        if subject == 'admin' or subject == current_user:
-            return jsonify({'ok': False, 'message': '不能删除超级管理员或当前登录的自己'}), 403
-        if target_admin and current_user != 'admin':
-            return jsonify({'ok': False, 'message': '管理员不能删除同级管理员或超级管理员'}), 403
-        deleted = _delete_subject_modalities(subject, modality or None)
-        if not modality:
-            try:
-                _db().database.pop(subject, None)
-            except Exception:
-                pass
-        return jsonify({'ok': True, 'deleted': deleted})
+        payload = request.get_json(silent=True) or request.form.to_dict() or {}
+        return _run_write('delete_feature', payload)
+
+    # ------------------------------------------------------------------
+    # 统一特征详情 / 单项与通道删除 / 范围归属 / 回滚 / 密码 / 批量 / NFC / 导出 / 同步
+    # ------------------------------------------------------------------
+    @bp.route('/api/features/detail', methods=['GET', 'POST'])
+    def api_feature_detail():
+        guard = _login_required()
+        if guard:
+            return guard
+        p = request.get_json(silent=True) if request.method == 'POST' else None
+        subj = str((p or {}).get('subject') or request.args.get('subject') or '').strip()
+        from web_admin import feature_ops
+        ctx = _fctx()
+        actor = str(session.get('user') or '').strip()
+        try:
+            return jsonify(feature_ops.subject_detail(ctx, actor, subj))
+        except feature_ops.OpError as exc:
+            return jsonify({'ok': False, 'message': exc.message}), exc.status
+        except Exception as exc:
+            logger.exception('获取特征详情失败 %s', subj)
+            return jsonify({'ok': False, 'message': f'获取详情失败：{exc}'}), 500
+
+    @bp.post('/api/features/scope')
+    def api_feature_scope():
+        guard = _login_required()
+        if guard:
+            return guard
+        return _run_write('scope', request.get_json(silent=True) or {})
+
+    @bp.post('/api/features/rollback')
+    def api_feature_rollback():
+        guard = _login_required()
+        if guard:
+            return guard
+        return _run_write('rollback_capture', request.get_json(silent=True) or {})
+
+    @bp.post('/api/features/captures/rollback')
+    def api_feature_captures_rollback():
+        guard = _login_required()
+        if guard:
+            return guard
+        return _run_write('rollback_capture', request.get_json(silent=True) or {})
+
+    @bp.post('/api/features/captures/delete_version')
+    def api_feature_captures_delete_version():
+        guard = _login_required()
+        if guard:
+            return guard
+        return _run_write('delete_capture_version', request.get_json(silent=True) or {})
+
+    @bp.post('/api/features/nfc/unbind')
+    def api_feature_nfc_unbind():
+        guard = _login_required()
+        if guard:
+            return guard
+        return _run_write('nfc_unbind', request.get_json(silent=True) or {})
+
+    @bp.post('/api/features/nfc/bind')
+    def api_feature_nfc_bind():
+        guard = _login_required()
+        if guard:
+            return guard
+        # 透传完整卡号按 UID 绑定（加密卡请在读卡器现场用 /api/biometrics/nfc/sector/bind）
+        return _run_write('nfc_bind', request.get_json(silent=True) or {})
+
+    @bp.post('/api/features/password')
+    def api_feature_password():
+        guard = _login_required()
+        if guard:
+            return guard
+        from web_admin import feature_ops
+        p = request.get_json(silent=True) or {}
+        act = 'clear_password' if p.get('clear') else 'set_password'
+        code, res = feature_ops.run_action(_fctx(), act, p, str(session.get('user') or ''), proxy_if_edge=True)
+        if code == 200 and isinstance(res, dict) and res.get('ok') and act == 'set_password':
+            cur_u = str(session.get('user') or '')
+            if cur_u and cur_u == str(p.get('subject') or '').strip():
+                session['auth_epoch'] = int(res.get('epoch') or 0)
+                session.modified = True
+        return jsonify(res), code
+
+    @bp.post('/api/features/batch')
+    def api_feature_batch():
+        guard = _login_required()
+        if guard:
+            return guard
+        p = request.get_json(silent=True) or {}
+        inner_action = str(p.get('action') or p.get('op') or '')
+        inner_payload = {k: v for k, v in p.items() if k not in ('action', 'op')}
+        inner_payload['action'] = inner_action
+        # 批量导出若也走前端，单独走 export 接口；其余批量走 batch
+        return _run_write('batch', p)
+
+    @bp.post('/api/features/export')
+    def api_feature_export():
+        guard = _login_required()
+        if guard:
+            return guard
+        from web_admin import feature_ops
+        p = request.get_json(silent=True) or {}
+        subjects = p.get('subjects') or request.form.getlist('subjects')
+        actor = str(session.get('user') or '').strip()
+        ctx = _fctx()
+        try:
+            if actor != 'admin':
+                # 批量导出包含生物模板密文与个人信息：非超管只能导出普通员工（不可导出其他管理员或超管）
+                for s in subjects:
+                    s_s = str(s or '').strip()
+                    if s_s == 'admin' or (s_s != actor and feature_ops.is_admin_subject(ctx, s_s)):
+                        return jsonify({'ok': False, 'message': '权限不足：普通管理员不可导出超级管理员或其他管理员的特征包'}), 403
+                    if s_s != actor and not feature_ops.is_admin_subject(ctx, actor):
+                        return jsonify({'ok': False, 'message': '权限不足：仅管理员可批量导出他人特征'}), 403
+            raw_zip = feature_ops.export_subjects_zip(ctx, subjects)
+            from flask import send_file
+            bio = io.BytesIO(raw_zip)
+            bio.seek(0)
+            fname = f'features_export_{time.strftime("%Y%m%d_%H%M%S")}.zip'
+            ctx.audit(actor, 'feature_export', ', '.join(str(x) for x in list(subjects)[:20]),
+                      f'导出 {len(subjects)} 人特征包（不含 NFC 密钥与密码）')
+            return send_file(bio, mimetype='application/zip', as_attachment=True, download_name=fname)
+        except feature_ops.OpError as exc:
+            return jsonify({'ok': False, 'message': exc.message}), exc.status
+        except Exception as exc:
+            logger.exception('导出特征包失败')
+            return jsonify({'ok': False, 'message': f'导出失败：{exc}'}), 500
+
+    @bp.route('/api/features/sync_status', methods=['GET'])
+    def api_feature_sync_status():
+        guard = _login_required()
+        if guard:
+            return guard
+        from web_admin import feature_sync
+        st = feature_sync.get_sync_status(store)
+        st['proxy_mode'] = bool(feature_sync.should_proxy_write(_db(), config_manager))
+        return jsonify({'ok': True, 'status': st})
+
+    @bp.post('/api/features/sync_now')
+    def api_feature_sync_now():
+        guard = _login_required()
+        if guard:
+            return guard
+        from web_admin import feature_ops, feature_sync
+        actor = str(session.get('user') or '').strip()
+        if actor != 'admin' and not feature_ops.is_admin_subject(_fctx(), actor):
+            return jsonify({'ok': False, 'message': '仅管理员可手动触发云边同步'}), 403
+        res = feature_sync.pull_bio_changes_once(
+            store, str(base), config_manager, capture_repo=captures, db_manager_obj=_db())
+        return jsonify(res), (200 if res.get('ok') else 503)
 
     @bp.get('/api/features/template.zip')
     def download_template():
@@ -1629,6 +1877,11 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                          for meta_name in ('信息.json', 'info.json')):
                 ignored_items.append({'name': folder, 'reason': '缺少 信息.json'})
 
+        overwrite = str(request.form.get('overwrite') or request.args.get('overwrite') or '').lower() in ('1', 'true', 'on', 'yes')
+        # 边缘代理模式：导入属于写操作，离线禁止导入（本地零写入）
+        reach_guard = _ensure_cloud_reachable_for_local_write()
+        if reach_guard is not None:
+            return reach_guard
         saved, failed = [], []
         if len(folders) > IMPORT_ZIP_MAX_FOLDERS:
             for extra_f in folders[IMPORT_ZIP_MAX_FOLDERS:]:
@@ -1714,11 +1967,108 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                         'admin_modalities': admin_modalities if is_admin else [],
                         'info_template': info_template}
             existing = bool((_db().database or {}).get(name)) or bool(_existing_modalities(name))
-            if existing:
-                failed.append({'name': name, 'modality': '同名', 'reason': '已存在，已跳过（不覆盖）'})
+            if existing and not overwrite:
+                failed.append({'name': name, 'modality': '同名', 'reason': '已存在，已跳过（不覆盖；如需覆盖请勾选覆盖导入）'})
                 continue
+            if existing and overwrite:
+                # 覆盖导入权限校验：非超管不可覆盖管理员/超管，普通员工会话不可覆盖他人
+                from web_admin import feature_ops as _fo_imp
+                try:
+                    if name != current_user:
+                        _fo_imp.can_manage_target(_fctx(), current_user, name, allow_self=False,
+                                                  action_label='覆盖导入')
+                    else:
+                        _fo_imp.can_manage_target(_fctx(), current_user, name, allow_self=True,
+                                                  action_label='覆盖本人')
+                except _fo_imp.OpError as exc:
+                    failed.append({'name': name, 'modality': '权限', 'reason': exc.message})
+                    continue
             person_saved = False
+
+            # 优先恢复导出包携带的无损模板副本（templates/<modality>__<device_id>.b64），完整保留多通道签名与声纹口令特征
+            from biometrics.types import BioTemplate as _BioT
+            import base64 as _b64
+            from web_admin import feature_ops as _fops_b64
+            restored_mods: set = set()
+            b64_prefix = f'{folder}/templates/'
+            b64_files = sorted(p for p in file_set if p.startswith(b64_prefix) and p.endswith('.b64'))
+            for b64_path in b64_files:
+                base_part = b64_path[len(b64_prefix):-4]
+                mod_part = base_part.split('__', 1)[0].strip().lower()
+                dev_part = base_part.split('__', 1)[1].strip() if '__' in base_part else ''
+                if not mod_part or mod_part not in ('face', 'voiceprint', 'signature', 'nfc', 'fingerprint', 'palmprint', 'vein', 'iris', 'gait'):
+                    continue
+                if mod_part == 'nfc':
+                    # 安全红线：NFC 卡不随导出包恢复（防止卡号克隆），导入后需现场重绑
+                    continue
+                try:
+                    b_raw = _read_zip_capped(zf, b64_path, 16 * 1024 * 1024)
+                    total_unpacked += len(b_raw)
+                    raw_blob = _b64.b64decode(b_raw.decode('ascii').strip(), validate=True)
+                    tmpl_obj = _BioT.decode(raw_blob)
+                    if str(tmpl_obj.modality or mod_part) != mod_part:
+                        raise ValueError(f'模板模态不匹配（期望 {mod_part}）')
+                    # 角色属性只由信息.json 显式管理员字段与权限决定，绝不从模板内嵌元数据隐式提权
+                    m_clean = dict(tmpl_obj.meta or {})
+                    if not (is_admin and is_super and list_type != 'black'):
+                        m_clean.pop('is_admin', None)
+                    else:
+                        m_clean['is_admin'] = True
+                    tmpl_obj.meta = m_clean
+                    target_devs = [dev_part] if (mod_part == 'signature' and dev_part) else [dev_part or (devices[0] if devices else 'admin')]
+                    for td in target_devs:
+                        use_td = td if mod_part == 'signature' else (devices[0] if devices else td)
+                        if mod_part == 'face':
+                            # 人脸按模板内设备范围展开镜像设备；模板行本身存 'admin' 权威行（或原槽位），faces 镜像行按下面对齐
+                            pass
+                        store.save(name, tmpl_obj, device_id=(dev_part or use_td) if mod_part == 'signature' else 'admin',
+                                   replace_lower_quality=False, backend='model')
+                        saved.append({'name': name, 'modality': mod_part, 'device_id': (dev_part or use_td) if mod_part == 'signature' else 'admin',
+                                      'quality': round(float(tmpl_obj.quality or 0), 3)})
+                        person_saved = True
+                        restored_mods.add(mod_part)
+                        break
+                except Exception as exc:
+                    failed.append({'name': name, 'modality': mod_part or '模板', 'reason': f'模板副本恢复失败：{exc}'})
+
+            # 若存在无损恢复的人脸模板，按模板 meta 的设备范围同步 faces 镜像行
+            if 'face' in restored_mods:
+                try:
+                    from biometrics.device_scope import scope_from_meta, DEVICES_SCOPE as _DS
+                    fe_row = store.get_entry(name, 'face', device_id='admin')
+                    ft = fe_row.template if fe_row else None
+                    sc_f, bd_f = scope_from_meta(ft.meta if ft else {})
+                    if sc_f != _DS:
+                        mirror_devs = ['admin']
+                    else:
+                        mirror_devs = [ctx_d for ctx_d in (_canonical_device(b) for b in bd_f) if ctx_d != 'WEB']
+                        mirror_devs = list(dict.fromkeys(mirror_devs)) or []
+                    # 覆盖导入时先清理旧的 face 镜像（随后按新范围重建，保留其他模态与 NFC 卡不动）
+                    for f_old in list(((_db().database or {}).get(name) or [])):
+                        d_old = str(f_old.get('device_id') or 'admin')
+                        if d_old not in mirror_devs:
+                            _fops_b64._delete_face_device_mirror(_fctx(), name, d_old)
+                    if ft is not None and (ft.arrays or {}).get('embedding') is not None:
+                        face_img_import = None
+                        face_path_imp = f'{folder}/face.jpg'
+                        if face_path_imp in file_set:
+                            try:
+                                face_img_import = _decode_image(_read_zip_capped(zf, face_path_imp, IMPORT_ZIP_MAX_IMAGE_BYTES))
+                            except Exception:
+                                face_img_import = None
+                        for md_ev in mirror_devs:
+                            _fops_b64._mirror_face_from_template(
+                                _fctx(), name, ft, md_ev, groups_str, list_type,
+                                {**metadata, 'device_scope': sc_f, **({'bound_devices': list(bd_f)} if sc_f == _DS else {})})
+                except Exception as exc:
+                    logger.warning('导入人脸镜像对齐异常 %s: %s', name, exc)
+            if 'face' not in restored_mods and overwrite and existing:
+                # 媒体方式覆盖导入前清理旧 face 行，避免残留多个同名重复镜像
+                pass
+
             for modality, filename in modality_files.items():
+                if modality in restored_mods:
+                    continue
                 path = f'{folder}/{filename}'
                 if path not in file_set:
                     continue
@@ -1807,12 +2157,23 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             success_names.append(name)
             if is_admin:
                 try:
-                    set_role(str(base), name, admin_modalities,
+                    set_role(str(base), name, normalize_login_modalities(admin_modalities),
                              extra={'groups': groups_str, 'list_type': list_type,
                                     'info_template': info_template})
                     _update_face_metadata(name, True, admin_modalities, info_template)
                 except Exception as exc:
                     failed.append({'name': name, 'modality': '管理员', 'reason': str(exc)})
+            # 记录分组/名单元数据并写同步 outbox（立即尝试推云）
+            try:
+                with store._lock, store._conn() as _mc:
+                    _mc.execute(
+                        'INSERT INTO bio_subject_meta (subject, groups, list_type, updated_at) VALUES (?,?,?,?) '
+                        'ON CONFLICT(subject) DO UPDATE SET groups=excluded.groups, list_type=excluded.list_type, updated_at=excluded.updated_at',
+                        (name, groups_str, list_type, time.time()))
+                from web_admin import feature_ops as _fo_end
+                _fo_end.sync_after_enroll(_fctx(), name, sorted(restored_mods))
+            except Exception as exc:
+                logger.debug('导入后同步元数据写入忽略：%s', exc)
 
         log_record = {
             'time': started_at,
