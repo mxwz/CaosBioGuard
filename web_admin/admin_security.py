@@ -337,6 +337,44 @@ def clear_all_credentials_for_subject(base_dir: str, subject: str) -> int:
     return clear_password(base_dir, subject, bump=True)
 
 
+def _bio_key_has_web_template(base_dir: str, user: str, login_kind: str) -> bool:
+    """内置超管生物会话专用：检查其名下是否仍有允许 Web 后台登录的该模态有效模板。
+
+    只读 ``bio_templates.meta`` 明文列（不解密模板大向量），单次毫秒级查询；
+    库文件不存在（无库单元测试场景）返回 True 保持兼容，查询异常按安全优先拒绝。
+    """
+    store_mod = 'voiceprint' if login_kind == 'voice_challenge' else str(login_kind)
+    db_file = Path(base_dir) / 'dd' / 'biometrics.db'
+    if not db_file.exists():
+        return True
+    try:
+        from biometrics.device_scope import meta_allows_web_login
+        uri = f'{db_file.resolve().as_uri()}?mode=ro'
+        with sqlite3.connect(uri, uri=True, timeout=2.0) as conn:
+            rows = conn.execute(
+                'SELECT meta FROM bio_templates WHERE subject=? AND modality=? LIMIT 64',
+                (str(user), store_mod)).fetchall()
+        for (raw_m,) in rows:
+            try:
+                m = json.loads(raw_m) if isinstance(raw_m, str) else (raw_m or {})
+            except Exception:
+                m = {}
+            if not isinstance(m, dict) or not meta_allows_web_login(m):
+                continue
+            if store_mod == 'voiceprint':
+                try:
+                    v2 = (str(m.get('feature_backend') or '') == 'mfcc-vp2'
+                          and int(m.get('vp_version') or 0) >= 2)
+                except Exception:
+                    v2 = False
+                if not v2:
+                    continue
+            return True
+        return False
+    except Exception:
+        return False
+
+
 def session_matches_subject(base_dir: str, sess: Dict[str, Any],
                             config_manager: Any = None) -> tuple:
     """校验一个已登录 session 是否仍有效（供 ``check_auth`` 跨进程强制吊销调用）。
@@ -373,6 +411,9 @@ def session_matches_subject(base_dir: str, sess: Dict[str, Any],
     if login_kind_early == 'password' and not has_password(base_dir, user, config_manager):
         return False, 'password_cleared'
     if user == 'admin':
+        if login_kind_early in ('face', 'voice_challenge', 'signature'):
+            if not _bio_key_has_web_template(base_dir, user, login_kind_early):
+                return False, 'login_modality_revoked'
         return True, ''
     if is_revoked(base_dir, user):
         return False, 'admin_revoked'

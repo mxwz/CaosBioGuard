@@ -1298,8 +1298,8 @@ class TerminalWindow(QMainWindow):
             self.view.set_frame(frame)
         if self._live_feed is not None:
             self._live_feed.publish(frame)
-        # 跟踪在独立线程：这里只投最新帧，不等它算完，重绘不会被模板匹配拖住
-        if not self._suspended:
+        # 跟踪在独立线程：浅待机屏保盖住画面且不画框，暂停投递减少空转；唤醒后下一帧立即恢复
+        if not self._suspended and self._tracker is not None and not in_light_standby:
             self._tracker.push(frame, seq, time.time())
         if self._loading is not None:
             self._set_loading_status('画面已就绪')

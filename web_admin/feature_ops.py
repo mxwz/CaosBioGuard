@@ -302,25 +302,44 @@ def _current_login_keys(ctx: FeatureContext, subject: str) -> List[str]:
 
 def _sim_key_survives(ctx: FeatureContext, conn: sqlite3.Connection, subject: str,
                       key: str, removing: Dict[str, Any]) -> bool:
+    """模拟 ``removing`` 操作落库后，登录钥匙 ``key`` 是否仍有可用生物模板。
+
+    ``removing`` 约定（必须与 delete_items 的实际 SQL 删除分支严格一致）：
+    - ``{}``：仅校验当前是否存在该模态有效模板（用于保存 login_modalities 时校验候选钥匙）；
+    - ``{'modality': sm, 'device_id': ''}``：整模态删除该模态全部来源行；
+    - ``{'modality': sm, 'device_id': dev}``（dev 非空）：只删该来源设备的行，其他设备来源行保留；
+    - ``{'modality': 'signature', 'signature_channels': [...], 'signature_row_id': id}``：
+      通道级精确删除：仅修改主键 ``id == signature_row_id`` 的那一行模板（移除其中指定通道），
+      其他来源/后端的签名行不受影响；该行只要还剩任一通道即认为签名钥匙仍有效。
+    """
     if removing.get('purge_all'):
         return False
     sm = _store_mod(key)
+    target_mod = removing.get('modality')
+    target_dev = str(removing.get('device_id') or '').strip()
+
     if sm == 'face':
-        if removing.get('modality') == 'face' and not removing.get('device_id'):
+        if target_mod == 'face':
+            if target_dev:
+                r = conn.execute(
+                    'SELECT 1 FROM bio_templates WHERE subject=? AND modality=? AND device_id!=? LIMIT 1',
+                    (subject, 'face', target_dev)).fetchone()
+                return r is not None
             return False
-        dev = removing.get('device_id') if removing.get('modality') == 'face' else None
-        if dev:
-            r = conn.execute('SELECT 1 FROM bio_templates WHERE subject=? AND modality=? AND device_id!=? LIMIT 1',
-                             (subject, 'face', dev)).fetchone()
-            return r is not None
         r = conn.execute('SELECT 1 FROM bio_templates WHERE subject=? AND modality=? LIMIT 1',
                          (subject, 'face')).fetchone()
         return r is not None
+
     if sm == 'voiceprint':
-        if removing.get('modality') == 'voiceprint':
+        if target_mod == 'voiceprint' and not target_dev:
             return False
-        rows = conn.execute('SELECT template FROM bio_templates WHERE subject=? AND modality=? ORDER BY quality DESC',
-                            (subject, 'voiceprint')).fetchall()
+        sql = 'SELECT template FROM bio_templates WHERE subject=? AND modality=?'
+        args: List[Any] = [subject, 'voiceprint']
+        if target_mod == 'voiceprint' and target_dev:
+            sql += ' AND device_id!=?'
+            args.append(target_dev)
+        sql += ' ORDER BY quality DESC'
+        rows = conn.execute(sql, tuple(args)).fetchall()
         for r in rows:
             try:
                 if is_v2_voice_template(_dec_row_template(ctx, r)):
@@ -328,9 +347,21 @@ def _sim_key_survives(ctx: FeatureContext, conn: sqlite3.Connection, subject: st
             except Exception:
                 continue
         return False
+
     if sm == 'signature':
+        if target_mod == 'signature' and not ch_list_nonempty(removing.get('signature_channels')) and not removing.get('signature_row_id'):
+            # 整模态删除或未指定通道的按来源行删除（与 delete_items 整行 DELETE 对应）
+            if target_dev:
+                r = conn.execute(
+                    'SELECT 1 FROM bio_templates WHERE subject=? AND modality=? AND device_id!=? LIMIT 1',
+                    (subject, 'signature', target_dev)).fetchone()
+            else:
+                r = None
+            return r is not None if target_dev else False
+
         chans_del = set(removing.get('signature_channels') or [])
-        rows = conn.execute('SELECT template FROM bio_templates WHERE subject=? AND modality=?',
+        row_id_del = removing.get('signature_row_id')
+        rows = conn.execute('SELECT id, template FROM bio_templates WHERE subject=? AND modality=?',
                             (subject, 'signature')).fetchall()
         for r in rows:
             try:
@@ -338,14 +369,23 @@ def _sim_key_survives(ctx: FeatureContext, conn: sqlite3.Connection, subject: st
                 ch_map = dict((t.meta or {}).get('channels') or {})
                 if not ch_map:
                     ch_map = {k.split('__', 1)[0]: {'count': 1} for k in t.arrays if '__' in k}
-                remain = [c for c in ch_map if not (removing.get('modality') == 'signature' and not chans_del) and c not in chans_del]
+                is_target_row = (row_id_del is not None and int(r['id']) == int(row_id_del))
+                if chans_del and not is_target_row:
+                    remain = list(ch_map.keys())
+                elif chans_del:
+                    remain = [c for c in ch_map if c not in chans_del]
+                else:
+                    remain = list(ch_map.keys())
                 if remain:
                     return True
             except Exception:
-                if not chans_del and removing.get('modality') != 'signature':
-                    return True
+                continue
         return False
     return False
+
+
+def ch_list_nonempty(v: Any) -> bool:
+    return bool(list(v)) if v is not None and not isinstance(v, (str, bytes)) else bool(str(v or '').strip())
 
 
 def _check_keep_login_and_collect_role_update(
@@ -610,12 +650,14 @@ def delete_items(ctx: FeatureContext, actor: str, *,
 
     new_sig_t: Optional[Tuple[BioTemplate, str, str]] = None  # (tmpl, store_dev, backend)
     sig_only_dev: str = ''
+    sig_only_row_id: Optional[int] = None
+    sig_target_row_id: Optional[int] = None
     effective_channels: List[str] = []
     if mod_key == 'signature' and chans_in:
         rows_pre = []
         with ctx.store._lock, ctx.store._conn() as conn:
             rows_pre = conn.execute(
-                'SELECT device_id, backend, template FROM bio_templates WHERE subject=? AND modality=?',
+                'SELECT id, device_id, backend, template FROM bio_templates WHERE subject=? AND modality=?',
                 (subj, 'signature')).fetchall()
         if not rows_pre:
             raise OpError('该人员尚未录入签名特征', 404)
@@ -633,6 +675,7 @@ def delete_items(ctx: FeatureContext, actor: str, *,
         if not hit_ch:
             raise OpError('所选签名输入通道不存在（可能已被删除）', 404)
         effective_channels = hit_ch
+        sig_target_row_id = int(row_s['id'])
         remain_ch_map = {k: v for k, v in ch_map.items() if k not in hit_ch}
         if remain_ch_map:
             new_arrays = {}
@@ -650,8 +693,9 @@ def delete_items(ctx: FeatureContext, actor: str, *,
                                 meta=new_meta, quality=t_old.quality)
             new_sig_t = (t_new, str(row_s['device_id']), str(row_s['backend'] or 'model'))
         else:
-            new_sig_t = None  # 所有通道删光 -> 只删除该签名所在行的模板（不影响其他来源行的同名模态）
+            new_sig_t = None  # 该行所有通道删光 -> 只删除该行（按主键 id 精确删，不影响其他来源/backend 行）
             sig_only_dev = str(row_s['device_id'])
+            sig_only_row_id = int(row_s['id'])
 
     # 事务前快照角色钥匙，以便 SQLite 失败回滚时还原角色文件
     old_role = admin_roles.get_role(ctx.base_dir, subj) if subj != 'admin' else None
@@ -664,10 +708,14 @@ def delete_items(ctx: FeatureContext, actor: str, *,
 
     try:
         with _bio_tx(ctx) as conn:
-            removing = {'modality': sm, 'signature_channels': effective_channels}
-            if new_sig_t is not None:
-                # 仍有剩余签名通道 -> signature 模态本身保留
-                removing['signature_channels'] = []
+            removing: Dict[str, Any] = {'modality': sm}
+            if sm == 'signature' and chans_in:
+                # 通道级删除：明确把待删通道与目标行主键传给模拟器，剩余通道与其他来源行仍保留
+                removing['signature_channels'] = list(effective_channels)
+                removing['signature_row_id'] = sig_target_row_id
+            elif dev:
+                # 按来源设备精确删除：非空 device_id 只删该来源，其他来源行保留
+                removing['device_id'] = dev
             _check_keep_login_and_collect_role_update(ctx, conn, subj, removing, role_sync_items)
             # 把已写好的角色钥匙同步项放入本批 outbox
             outbox_items.extend(role_sync_items)
@@ -679,9 +727,21 @@ def delete_items(ctx: FeatureContext, actor: str, *,
                 outbox_items.append(_template_upsert_item(subj, t_new, s_dev, be))
                 templates_deleted = len(effective_channels)
                 cap_ops.append({'op': 'note_only'})
-            elif dev or sig_only_dev:
+            elif sig_only_row_id is not None:
+                # 签名通道删光该行所有通道：按主键 id 精确删除该行，绝不波及同 device_id 的其他 backend 行
+                rows = conn.execute(
+                    'SELECT id, device_id, backend FROM bio_templates WHERE id=? AND subject=? AND modality=?',
+                    (sig_only_row_id, subj, sm)).fetchall()
+                for r in rows:
+                    rid, r_dev, r_be = r['id'], str(r['device_id']), str(r['backend'])
+                    conn.execute('DELETE FROM bio_templates WHERE id=?', (rid,))
+                    outbox_items.append(make_item(f'tmpl:{subj}|{sm}|{r_dev}|{r_be}', 'template', 'delete', subj, {
+                        'subject': subj, 'modality': sm, 'device_id': r_dev, 'backend': r_be}))
+                    templates_deleted += 1
+                cap_ops.append({'op': 'delete_slot', 'modality': sm, 'device_id': sig_only_dev})
+            elif dev:
                 # 精确删指定来源设备（device_id）匹配的模板行（人脸/声纹/签名等全部模态通用，绝不误删其他设备）
-                target_dev = dev or sig_only_dev
+                target_dev = dev
                 rows = conn.execute(
                     'SELECT id, device_id, backend FROM bio_templates WHERE subject=? AND modality=? AND device_id=?',
                     (subj, sm, target_dev)).fetchall()
@@ -740,9 +800,11 @@ def delete_items(ctx: FeatureContext, actor: str, *,
     for s_d, d_d in face_deletes:
         _delete_face_device_mirror(ctx, s_d, d_d)
     _apply_capture_ops_local(ctx, subj, cap_ops)
-    if mod_key in ('face', 'voiceprint', 'signature'):
-        # 生物登录模板被删除后递增 auth_epoch，该主体所有已登录会话下一请求立即清退
-        admin_security.bump_auth_epoch(ctx.base_dir, subj)
+    # 生物特征删除不递增全局 auth_epoch（避免把密码会话与其他仍有效的生物会话一起连坐踢下线）：
+    # - 非内置角色：整体删光某模态时 _check_keep_login 已从 login_modalities 移除该钥匙，
+    #   由 session_matches_subject 以 login_modality_revoked 精确清退该模态旧会话；
+    # - 内置超管 admin：由 session_matches_subject 实时检查名下是否仍有 Web 可用模板精确清退；
+    # - 只删签名部分通道或人脸单一来源（模态仍在）时，原有效会话与密码会话均保持不变。
 
     label = MOD_LABELS_CN.get(mod_key, mod_key)
     if mod_key == 'signature' and chans_in:

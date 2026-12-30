@@ -1,4 +1,4 @@
-# 特征管理、管理员密码、NFC 与云边同步边界规则（v0.10.46-dev）
+# 特征管理、管理员密码、NFC 与云边同步边界规则（v0.10.47-dev）
 
 本文说明后台「特征管理」、管理员登录与密码、NFC 一人一卡、云边同步和设备进程守护的行为边界，供管理员、部署人员和二次开发者对照排查问题。
 
@@ -81,6 +81,11 @@
   - **只有删光最后一个剩余通道**，才会删除整个签名模板并把 `signature` 从 `login_modalities` 移除。
   - 若调用方传入了非法通道名（过滤后一个有效通道都不剩），后端**直接报 400 拒绝**，绝不把「参数写错」静默当成「删除整个签名」（防误删）。
 - **NFC 解绑**：解绑指定卡槽会清理对应 `bio_templates` 行、写 NFC 墓碑与 outbox，并同步下发边缘注销该卡。
+- **删特征后的会话精确清退（不连坐、不漏杀）**：
+  - 删除特征**不递增全局 `auth_epoch`**，因此**不会误踢该管理员的密码会话或其他仍有效的生物模态会话**。
+  - 整体删光某登录模态（人脸 / 数字口令声纹 / 签名最后一个通道）时，角色的 `login_modalities` 同步移除该钥匙，该模态的旧登录会话在下一次请求时立即以 `login_modality_revoked` 失效。
+  - **内置超管 `admin`** 不受普通角色表约束，系统在其生物会话每次请求时直接只读核查名下是否仍有允许 Web 登录的该模态有效模板（声纹还要求 `mfcc-vp2`），删光后立即以 `login_modality_revoked` 清退（同时修复了历史键名不一致导致删声纹未清退内置超管旧声纹会话的隐患）。
+  - 只删签名某一个输入通道、或只删人脸的某一个来源设备（模态本身仍在且仍在 `login_modalities` 中）时，对应模态会话与密码会话均保持有效。
 
 ### 4.2 权限与本人操作边界
 
@@ -180,4 +185,5 @@
 
 - **现场认脸库只读 `bio_templates`**（`BioTemplateStore.gallery('face', for_device=本机设备, aliases=本机别名)`），并以 `meta_allows_device` 二次校验 `device_scope`/`bound_devices`。任何改人脸范围、名单类型、黑名单或删人脸的动作都会同步 `bio_templates`（因此现场 `maybe_reload_faces` 通过 `biometrics.db` / `-wal` 文件 mtime+size 签名在 0.3–0.6 秒节流内感知变更并清理范围缓存；同时也把真实镜像库 `sideUI/dd/records.db` 纳入文件签名）。
 - 黑名单判定 `is_blacklisted_subject` 同时查真实镜像库 `<root>/sideUI/dd/records.db`（和 `CAOS_DATA_DIR` 指定目录）的 `faces` 表 `list_type='black'`，不再被根目录下历史遗留的 0 字节 `dd/records.db` 空文件挡住。`managers._face_row_belongs_to_device` 已修复字符串 JSON `metadata` 先判 `dict` 导致永远不解析的死代码问题。
-- **浅待机屏保省电**：浅待机时全屏屏保层盖在最上方，底层检测界面 `view` 与 `console` 的画面逐帧转换（BGR→QImage→QPixmap）和重绘完全不可见。现在浅待机期间只跳过这层不可见的底层 UI 画面重绘与检测框重绘，**摄像头抓帧、跟踪线程、低频活体/人脸巡检唤醒（`set_standby_pacing` 按待机 fps 限速）以及 Web 远程实时画面流照常工作**；人脸唤醒后下一帧立即恢复绘制。用户的 `standby_anim` / `standby_anim_fps` 配置不被强制改写。
+- **浅待机屏保省电（v0.10.47-dev 二次优化）**：浅待机时全屏屏保层盖在最上方，底层检测界面 `view` 与 `console` 的画面逐帧转换（BGR→QImage→QPixmap）和检测框重绘完全不可见，跟踪框也不绘制——因此浅待机期间跳过底层画面重绘、跳过跟踪器（tracker）投递，**保留摄像头抓帧、Web 远程实时画面流**。
+- **浅待机「存在性巡检」安全边界**：浅待机唤醒条件只消费 `result.faces > 0`（画面里有没有足够大的正脸），且代码明确规定**屏保期间绝不打卡/开门**。因此浅待机下 `InferenceWorker.set_standby_pacing(True, fps)` 自动切换为**仅人脸框存在性检测**（SCRFD `input_size` 默认 256，可由 `Kiosk.standby_det_size` 调整，夹取在 `[160, 640]`；保留与正常模式相同的「短边 12% 最小尺寸 + 宽高比 0.55–1.9」背景杂框过滤），**跳过 ArcFace 512 维特征提取、跳过 1:N 身份比对、跳过 PAD 活体模型**，返回结果硬编码 `passed=False`、`name=''`、`liveness=0.0`、`embedding=None`。退出浅待机时 `set_standby_pacing(False)` 立即恢复完整「检测 + 特征提取 + 活体」链路。默认巡检频率仍按用户的 `standby_fps`（默认 2 fps）与 `standby_anim` / `standby_anim_fps` 运行，不改写 `edge.ini`。实测在树莓派 5 上，仅 SCRFD 检测在 `256` 输入下单帧约 90–103ms（原 416 全链路空景约 260ms、有人含特征与活体约 400–500ms），浅待机推理 CPU 占用预期下降约 70%–85%。

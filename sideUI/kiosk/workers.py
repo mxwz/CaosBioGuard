@@ -229,6 +229,8 @@ class InferenceWorker(QThread):
         self._last_infer_duration = 0.0
         # 浅待机实例级限频（0.0 表示未在待机；绝不写入 Kiosk.idle_fps/infer_fps 配置）
         self._standby_fps = 0.0
+        # 浅待机仅做“人脸框存在性巡检”（只唤醒屏保，绝不比对身份/跑活体/开门）
+        self._standby_presence_only = False
         self._standby_lock = threading.Lock()
         self._last_sb_submit_ts = 0.0
         self._last_repo_check_mono = 0.0
@@ -243,6 +245,7 @@ class InferenceWorker(QThread):
             target = 2.0
         with self._standby_lock:
             self._standby_fps = target if active else 0.0
+            self._standby_presence_only = bool(active)
 
     def _build_gate(self) -> FacePadGate:
         mode = self.config.get('Kiosk', 'liveness_mode', 'strict')
@@ -486,6 +489,45 @@ class InferenceWorker(QThread):
     def _process(self, frame: np.ndarray) -> FaceResult:
         if self._model is None:
             return FaceResult(reason='人脸引擎未加载')
+        # 浅待机唤醒只消费 result.faces > 0（屏保期间绝不打卡/开门，见 terminal.shell._on_result）。
+        # 跳过 ArcFace 512 维特征提取与 PAD 活体模型，并降低 SCRFD 检测输入尺寸，
+        # 把浅待机单帧约 250–500ms 的开销压到约 90ms，避免屏保下 CPU 长期 50%+。
+        if getattr(self, '_standby_presence_only', False):
+            return self._process_presence(frame)
+        return self._process_full(frame)
+
+    def _process_presence(self, frame: np.ndarray) -> FaceResult:
+        det = (getattr(self._model, 'det_model', None)
+               or (getattr(self._model, 'models', {}) or {}).get('detection'))
+        if det is None or not hasattr(det, 'detect'):
+            return self._process_full(frame)
+        try:
+            size = int(self.config.get_int('Kiosk', 'standby_det_size', 256) or 256)
+        except Exception:
+            size = 256
+        size = max(160, min(640, size))
+        bboxes, _kpss = det.detect(frame, input_size=(size, size))
+        if bboxes is None or len(bboxes) == 0:
+            return FaceResult(faces=0, passed=False, reason='')
+        height, width = frame.shape[:2]
+        short = float(min(height, width)) or 1.0
+        valid_boxes = []
+        for raw_b in bboxes:
+            bx1, by1, bx2, by2 = [float(v) for v in raw_b[:4]]
+            fw, fh = max(1.0, bx2 - bx1), max(1.0, by2 - by1)
+            if min(fw, fh) < short * 0.12:
+                continue
+            if fw / fh < 0.55 or fw / fh > 1.9:
+                continue
+            valid_boxes.append((bx1, by1, bx2, by2, fw * fh))
+        if not valid_boxes:
+            return FaceResult(faces=0, passed=False, reason='')
+        best = max(valid_boxes, key=lambda b: b[4])
+        # 硬约束：浅待机巡检输出永不携带身份、embedding 或 passed=True，杜绝误解锁路径
+        return FaceResult(bbox=list(best[:4]), faces=len(valid_boxes),
+                          passed=False, liveness=0.0, name='', reason='')
+
+    def _process_full(self, frame: np.ndarray) -> FaceResult:
         faces = self._model.get(frame)
         if not faces:
             return FaceResult(faces=0)
