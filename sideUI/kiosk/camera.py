@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import gc
 import glob
 import os
 import threading
@@ -333,6 +334,7 @@ def _dispose_picam(picam) -> None:
     # 按身份清理全局注册表项：只有当前槽位里放的还是本实例才删，绝不误伤同 index 的新实例
     cm_mgr = getattr(picam, '_cm', None)
     idx = getattr(picam, 'camera_idx', None)
+    stopped_listener = False
     if cm_mgr is not None and idx is not None:
         stop_thread = False
         try:
@@ -359,6 +361,7 @@ def _dispose_picam(picam) -> None:
                         th.join(timeout=2.0)
                     except Exception:
                         pass
+                stopped_listener = True
         except Exception:
             pass
 
@@ -392,6 +395,14 @@ def _dispose_picam(picam) -> None:
             pass
         try:
             picam.notifyme_w = None
+        except Exception:
+            pass
+    # picamera2 的 listen() 退出时不调用 sel.close()：EpollSelector 被线程帧局部变量引用环
+    # 挂着，纯引用计数收不掉，必须靠分代 GC 回收帧才释放 epoll fd。刚停掉 listen 线程时
+    # 立刻做一次确定性回收，防止后台每次重试失败累积一个 eventpoll fd 最终耗尽句柄。
+    if stopped_listener:
+        try:
+            gc.collect()
         except Exception:
             pass
 
