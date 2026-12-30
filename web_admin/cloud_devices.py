@@ -17,7 +17,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 _LOCK = threading.RLock()
 _STATUSES = {'pending', 'approved', 'silent', 'blocked'}
@@ -98,6 +98,7 @@ def touch(device_id: str, uid: str = '', pubkey: str = '',
     with _LOCK:
         data = _load()
         now = time.time()
+        dirty = False
         item = data.get(key)
         if item is None and uid and device_id:
             legacy = data.get(device_id)
@@ -107,6 +108,7 @@ def touch(device_id: str, uid: str = '', pubkey: str = '',
                 item['key'] = key
                 data[key] = item
                 data.pop(device_id, None)
+                dirty = True
         if item is None:
             item = {
                 'key': key,
@@ -115,25 +117,39 @@ def touch(device_id: str, uid: str = '', pubkey: str = '',
                 'status': 'pending',
                 'first_seen': _stamp(now),
                 'last_seen': _stamp(now),
+                'last_seen_ts': now,
             }
             data[key] = item
+            dirty = True
         else:
-            item['last_seen'] = _stamp(now)
+            last_ts = float(item.get('last_seen_ts') or 0)
+            if now - last_ts >= 60.0 or 'last_seen_ts' not in item:
+                item['last_seen'] = _stamp(now)
+                item['last_seen_ts'] = now
+                dirty = True
             # 未显式传新标签时（device_id 回落成 uid），绝不把已绑定的标签覆盖成 uid 串
             if device_id and not (uid and device_id == uid and item.get('device_id') and item['device_id'] != uid):
-                item['device_id'] = device_id
-            if uid:
+                if item.get('device_id') != device_id:
+                    item['device_id'] = device_id
+                    dirty = True
+            if uid and item.get('uid') != uid:
                 item['uid'] = uid
+                dirty = True
         if pubkey and not item.get('pubkey'):
             item['pubkey'] = pubkey
+            dirty = True
         if hardware and not item.get('hardware'):
             item['hardware'] = hardware
+            dirty = True
         # 已批准的老记录不在 touch 里补主板哈希，避免未验签的请求先绑定；
         # 首次验签通过后由 app._device_access 调 set_board 补。
         if board and not item.get('board') and str(item.get('status')) != 'approved':
             item['board'] = board
-        _normalize(item, now)
-        _save(data)
+            dirty = True
+        if _normalize(item, now):
+            dirty = True
+        if dirty:
+            _save(data)
         status = str(item.get('status') or 'pending')
         return status if status in _STATUSES else 'pending'
 
@@ -150,6 +166,44 @@ def set_board(key: str, board: str) -> bool:
         if not item:
             return False
         item['board'] = board
+        item['updated_at'] = _stamp()
+        _save(data)
+    return True
+
+
+def update_hardware(key: str, hardware: str, *,
+                    aliases: Optional[List[str]] = None,
+                    board: Optional[str] = None) -> bool:
+    """硬件指纹 v2 无感迁移：把旧指纹与签名声明的历史指纹并入 ``hardware_aliases`` 后落盘新指纹。
+
+    幂等、原子写盘（新值与已存一致且无新增别名/board 时不写盘），返回是否实际写入。
+    """
+    key = (key or '').strip()
+    hardware = (hardware or '').strip()
+    if not key or not hardware:
+        return False
+    with _LOCK:
+        data = _load()
+        item = data.get(key)
+        if not item:
+            return False
+        cur_hw = str(item.get('hardware') or '').strip()
+        hist: List[str] = []
+        merged = (list(item.get('hardware_aliases') or [])
+                  + ([cur_hw] if cur_hw else [])
+                  + list(aliases or []))
+        for h in merged:
+            hs = str(h or '').strip()
+            if hs and hs != hardware and hs not in hist:
+                hist.append(hs)
+        hist = hist[-12:]
+        need_board = bool(board and not item.get('board'))
+        if cur_hw == hardware and list(item.get('hardware_aliases') or []) == hist and not need_board:
+            return False
+        item['hardware'] = hardware
+        item['hardware_aliases'] = hist
+        if need_board:
+            item['board'] = board
         item['updated_at'] = _stamp()
         _save(data)
     return True

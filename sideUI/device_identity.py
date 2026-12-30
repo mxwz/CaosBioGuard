@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import platform
 import subprocess
@@ -119,30 +120,214 @@ def board_serial_hash() -> str:
     return hashlib.sha256(serial.encode('utf-8')).hexdigest()
 
 
-def hardware_fingerprint() -> str:
-    """尽量稳定的机器指纹；不追求绝对不可伪造，目标是阻止配置整体拷机。"""
-    parts = [
-        platform.node(),
-        platform.machine(),
-        str(uuid.getnode()),
-        _read_text('/etc/machine-id'),
-        _read_text('/sys/class/dmi/id/product_uuid'),
-    ]
-    # 树莓派序列号
-    cpuinfo = _read_text('/proc/cpuinfo')
-    for line in cpuinfo.splitlines():
+_BOARD_HASH_CACHE: list = []
+
+
+def board_serial_hash_cached() -> str:
+    """带进程内缓存的主板序列哈希（避免每次签名重复读 sysfs/子进程；物理主板序列不变）。"""
+    if not _BOARD_HASH_CACHE:
+        _BOARD_HASH_CACHE.append(board_serial_hash())
+    return _BOARD_HASH_CACHE[0]
+
+
+def _windows_machine_guid() -> str:
+    try:
+        import winreg  # type: ignore
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\Cryptography') as key:
+            val, _ = winreg.QueryValueEx(key, 'MachineGuid')
+            return str(val or '').strip()
+    except Exception:
+        return ''
+
+
+def _windows_product_uuid() -> str:
+    try:
+        out = subprocess.check_output(
+            ['wmic', 'csproduct', 'get', 'UUID'], text=True, timeout=3, stderr=subprocess.DEVNULL)
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        if len(lines) >= 2:
+            return _clean_serial(lines[-1])
+    except Exception:
+        pass
+    return ''
+
+
+_INVALID_UUIDS = {
+    '', '00000000-0000-0000-0000-000000000000',
+    'ffffffff-ffff-ffff-ffff-ffffffffffff',
+    '03000200-0400-0500-0006-000700080009',
+}
+
+
+def _cpu_serial_value() -> str:
+    for line in _read_text('/proc/cpuinfo').splitlines():
         if line.lower().startswith('serial'):
-            parts.append(line.split(':', 1)[-1].strip())
-            break
+            return _clean_serial(line.split(':', 1)[-1].strip())
+    return ''
+
+
+def _machine_id_value() -> str:
+    sysname = platform.system()
+    if sysname == 'Linux':
+        return _read_text('/etc/machine-id') or _read_text('/var/lib/dbus/machine-id')
+    if sysname == 'Windows':
+        return _windows_machine_guid()
+    return ''
+
+
+def _product_uuid_value() -> str:
+    val = _clean_serial(_read_text('/sys/class/dmi/id/product_uuid'))
+    if val.lower() in _INVALID_UUIDS:
+        return ''
     if platform.system() == 'Windows':
+        wu = _windows_product_uuid()
+        if wu and wu.lower() not in _INVALID_UUIDS:
+            return wu
+    return val
+
+
+def _norm_mac_text(raw: str) -> str:
+    text = str(raw or '').strip().lower().replace('-', ':')
+    if len(text) == 12 and all(c in '0123456789abcdef' for c in text):
+        text = ':'.join(text[i:i + 2] for i in range(0, 12, 2))
+    parts = text.split(':')
+    if len(parts) != 6 or any(len(p) != 2 for p in parts):
+        return ''
+    try:
+        first = int(parts[0], 16)
+    except ValueError:
+        return ''
+    if text == '00:00:00:00:00:00' or (first & 0x01):
+        # 全零或组播 MAC 不是单播硬件地址
+        return ''
+    return text
+
+
+def _physical_macs(*, include_nonperm: bool = False) -> list:
+    """读取物理网卡永久 MAC 排序集合：绝不检查网卡 UP/DOWN/连接状态，也不含主机名。
+
+    - 排除 lo / docker / bridge / veth / tun / tap / WireGuard 等虚拟接口；
+    - Linux 下要求存在 ``/sys/class/net/<if>/device``（真实总线设备）且 realpath 不含 ``/usb``
+      （热插拔 USB 网卡/U盘网卡插拔绝不改变指纹）；
+    - 默认只收 ``addr_assign_type == 0``（NET_ADDR_PERM 永久硬件地址）且非本地管理位 MAC，
+      避免 NetworkManager 扫描随机化 MAC 漂移。
+    """
+    sysname = platform.system()
+    virtual_prefixes = ('lo', 'docker', 'br-', 'br0', 'veth', 'virbr', 'tun', 'tap',
+                        'tailscale', 'zt', 'wg', 'bond', 'cni', 'flannel', 'cali')
+    found = set()
+    if sysname == 'Linux':
+        sys_net = Path('/sys/class/net')
         try:
-            out = subprocess.check_output(
-                ['wmic', 'csproduct', 'get', 'UUID'], text=True, timeout=3)
-            parts.append(out.strip().splitlines()[-1].strip())
+            names = sorted(p.name for p in sys_net.iterdir())
         except Exception:
-            pass
-    raw = '|'.join(part for part in parts if part)
+            names = []
+        for name in names:
+            lname = name.lower()
+            if lname.startswith(virtual_prefixes) or lname == 'lo':
+                continue
+            base = sys_net / name
+            try:
+                dev_link = base / 'device'
+                if not dev_link.exists():
+                    continue  # 无物理总线后端的是纯软件虚拟接口
+                real_dev = os.path.realpath(str(dev_link))
+                if '/usb' in real_dev.lower():
+                    continue  # USB 外接网卡插拔会改变指纹集合，排除
+                if not include_nonperm:
+                    assign_type = _read_text(str(base / 'addr_assign_type'))
+                    if assign_type and assign_type != '0':
+                        continue
+                    mac = _norm_mac_text(_read_text(str(base / 'address')))
+                    if mac and (int(mac[:2], 16) & 0x02):
+                        continue
+                else:
+                    mac = _norm_mac_text(_read_text(str(base / 'address')))
+                if mac:
+                    found.add(mac)
+            except Exception:
+                continue
+        return sorted(found)
+    # Windows / macOS：优先 psutil（纯系统调用，无子进程）
+    try:
+        import psutil  # type: ignore
+        virtual_kw = ('loopback', 'vethernet', 'vmware', 'virtualbox', 'hyper-v', 'tailscale',
+                      'docker', 'tap', 'tun', 'vpn', 'bluetooth', 'wan miniport')
+        for name, addrs in (psutil.net_if_addrs() or {}).items():
+            lname = str(name).lower()
+            if any(k in lname for k in virtual_kw):
+                continue
+            for a in addrs:
+                if a.family == psutil.AF_LINK:
+                    mac = _norm_mac_text(a.address)
+                    if mac and not (include_nonperm is False and (int(mac[:2], 16) & 0x02)):
+                        found.add(mac)
+    except Exception:
+        pass
+    return sorted(found)
+
+
+def hardware_fingerprint() -> str:
+    """硬件指纹 v2：只由固定物理/系统身份量构成，网络切换、WiFi 断开、插拔网线、改主机名均不变。
+
+    组成：machine-id（Windows 为 MachineGuid）+ 有效 product_uuid + CPU 序列（树莓派）+
+    物理非 USB 网卡永久 MAC 排序集合。JSON 排序序列化后 SHA-256。
+    """
+    sysname = platform.system()
+    payload = {
+        'v': 2,
+        'arch': platform.machine(),
+        'machine_id': _machine_id_value(),
+        'product_uuid': _product_uuid_value(),
+        'cpu_serial': _cpu_serial_value(),
+        'macs': _physical_macs(include_nonperm=False),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(',', ':'))
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def legacy_hardware_fingerprints() -> list:
+    """复现旧版 ``uuid.getnode()`` 公式的候选指纹集合（供已审批设备首次无感迁移校验）。
+
+    覆盖当前 ``uuid.getnode()`` 以及各物理网卡（含当前 DOWN 的 WiFi / 有线网卡）对应的旧公式值，
+    使设备无论当初是在 WiFi 连着还是断开时登记的，都能被云端安全识别并完成一次性迁移。
+    """
+    sysname = platform.system()
+    node_cands = []
+    try:
+        node_cands.append(str(uuid.getnode()))
+    except Exception:
+        pass
+    for mac in _physical_macs(include_nonperm=True):
+        try:
+            dec = str(int(mac.replace(':', ''), 16))
+            if dec not in node_cands:
+                node_cands.append(dec)
+        except Exception:
+            continue
+    wmic_tail = None
+    if sysname == 'Windows':
+        wmic_tail = _windows_product_uuid()
+
+    out = []
+    for node_val in node_cands[:12]:
+        parts = [
+            platform.node(),
+            platform.machine(),
+            str(node_val),
+            _read_text('/etc/machine-id'),
+            _read_text('/sys/class/dmi/id/product_uuid'),
+        ]
+        cs = _cpu_serial_value()
+        if cs:
+            parts.append(cs)
+        if sysname == 'Windows' and wmic_tail:
+            parts.append(wmic_tail)
+        raw = '|'.join(part for part in parts if part)
+        h = hashlib.sha256(raw.encode('utf-8')).hexdigest()
+        if h not in out:
+            out.append(h)
+    return out
 
 
 class DeviceIdentity:
@@ -195,7 +380,7 @@ class DeviceIdentity:
 
     def board_serial_hash(self) -> str:
         if self._board_hash is None:
-            self._board_hash = board_serial_hash()
+            self._board_hash = board_serial_hash_cached()
         return self._board_hash
 
     def key_id(self) -> str:

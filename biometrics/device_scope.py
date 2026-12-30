@@ -224,8 +224,25 @@ def is_blacklisted_subject(subject: str, db_dir: Optional[str] = None,
             finally:
                 c1.close()
         if not result:
-            for rec_name in ('records.db', 'face_records.db'):
-                rec = dd / rec_name
+            # 真实人脸镜像库在 <root>/sideUI/dd/records.db（app.py SQLITE_PATH），旧代码只查根 dd/records.db
+            # 导致 0 字节的根 dd/records.db 掩盖了真实 faces 黑名单记录；这里同时覆盖 CAOS_DATA_DIR 配置。
+            rec_cands = [
+                dd / 'records.db',
+                dd / 'face_records.db',
+                dd.parent / 'sideUI' / 'dd' / 'records.db',
+            ]
+            env_data = os.environ.get('CAOS_DATA_DIR')
+            if env_data:
+                rec_cands.append(Path(env_data) / 'sideUI' / 'dd' / 'records.db')
+            seen_rec = set()
+            for rec in rec_cands:
+                try:
+                    rec_key = str(rec.resolve())
+                except Exception:
+                    rec_key = str(rec)
+                if rec_key in seen_rec:
+                    continue
+                seen_rec.add(rec_key)
                 if not rec.exists():
                     continue
                 try:

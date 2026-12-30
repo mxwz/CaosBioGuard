@@ -364,6 +364,23 @@ def score_content(source: Any, sr: Optional[int] = None, target_digits: str = ''
     }
 
 
+def prepare_voice_factor_audio(audio_source: Any, target_digits: Optional[str] = None,
+                               content_threshold: float = DEFAULT_CONTENT_THRESHOLD) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[np.ndarray, int]]]:
+    """为同一音频的多候选声纹循环预先计算口令内容分数与 16kHz 重采样波形（只算一次）。"""
+    content = None
+    if target_digits is not None:
+        content = score_content(audio_source, target_digits=target_digits,
+                                content_threshold=content_threshold)
+    pair = None
+    try:
+        w, sr = audio_utils.read_wav(audio_source)
+        w16, sr16 = audio_utils.resample(w, sr, 16000)
+        pair = (np.asarray(w16, dtype=np.float32).reshape(-1), int(sr16 or 16000))
+    except Exception:
+        pair = None
+    return content, pair
+
+
 def verify_voice_factor(
     service: Any,
     store: Any,
@@ -374,11 +391,15 @@ def verify_voice_factor(
     voice_threshold: Optional[float] = None,
     content_threshold: float = DEFAULT_CONTENT_THRESHOLD,
     require_liveness: bool = False,
+    precomputed_content: Optional[Dict[str, Any]] = None,
+    precomputed_pair: Optional[Tuple[np.ndarray, int]] = None,
 ) -> Dict[str, Any]:
     """组合核验声纹因子：指定 ``target_digits`` 时先做文本挑战，再做 1:1 声纹比对。
 
     仅接受 ``mfcc-vp2`` 新版声纹模板；旧版 ``mfcc-stats+pitch`` 模板因区分度不足拒绝使用。
     ``device_id=None`` 跨设备匹配 Web/边缘已录入模板。
+    多候选循环调用方可先算一次口令内容校验（``precomputed_content``）与重采样波形
+    （``precomputed_pair``）复用，避免每个候选重复跑内容识别与 WAV 解码。
     """
     from biometrics.engines.voiceprint import (
         find_v2_voice_template, has_any_voice_template,
@@ -403,17 +424,20 @@ def verify_voice_factor(
                 'reason': '该人员尚未录入可用的新版声纹模板'}
 
     content = None
-    if target_digits is not None:
-        content = score_content(audio_source, target_digits=target_digits,
-                                content_threshold=content_threshold)
-        if not content['passed']:
+    if target_digits is not None or precomputed_content is not None:
+        if precomputed_content is not None:
+            content = precomputed_content
+        else:
+            content = score_content(audio_source, target_digits=target_digits,
+                                    content_threshold=content_threshold)
+        if not content.get('passed'):
             return {
                 'passed': False, 'content_passed': False, 'voice_passed': None,
-                'content': content, 'reason': content['reason'],
+                'content': content, 'reason': content.get('reason', '口令内容不匹配'),
             }
 
     try:
-        wav, sr = _load_pair(audio_source)
+        wav, sr = precomputed_pair if precomputed_pair is not None else _load_pair(audio_source)
     except Exception as exc:
         return {
             'passed': False,

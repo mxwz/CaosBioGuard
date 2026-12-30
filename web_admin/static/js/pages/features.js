@@ -1544,7 +1544,7 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
     'use strict';
     const CURRENT_USER = __J_31269337('p5') || '';
     const SELECTED_SUBJECTS = new Set();
-    const CHANNEL_NAMES = {mouse: '鼠标', touchpad: '触控板', touch: '触屏', pen: '手写笔'};
+    const CHANNEL_NAMES = {mouse: '鼠标', touchpad: '触控板', touch: '触屏', pen: '手写笔', default: '默认通道'};
     const GROUP_NAMES = {all: '全部', attendance: '考勤', access: '门禁', 'attendance,access': '考勤+门禁', 'access,attendance': '考勤+门禁'};
     const MOD_LABEL_CN = {face: '人脸', voiceprint: '声纹', voice_challenge: '声纹口令', signature: '签名', nfc: 'NFC',
                           fingerprint: '指纹', palmprint: '掌纹', vein: '指静脉', iris: '虹膜', retina: '视网膜', gait: '步态'};
@@ -1895,7 +1895,7 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
                         <span class="fw-semibold small text-warning-emphasis"><i class="fas fa-user-shield me-1"></i>管理员角色与后台登录钥匙</span>
                         <div class="d-flex gap-2">
                             ${detail.is_admin ? `<button type="button" class="btn btn-outline-danger btn-sm" data-fact="revoke_admin">撤销管理员</button>` : ''}
-                            <button type="button" class="btn btn-outline-success btn-sm" data-fact="grant_admin">${detail.is_admin ? '重置授权' : '授予管理员'}</button>
+                            <button type="button" class="btn btn-outline-success btn-sm" data-fact="grant_admin">${detail.is_admin ? '保存角色授权' : '授予管理员'}</button>
                         </div>
                     </div>
                     <div class="small mb-1">后台登录钥匙（可多选；不含自由朗读声纹与 NFC）：</div>
@@ -1907,7 +1907,7 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
                     </div>
                     <div class="d-flex align-items-center gap-2 mt-2">
                         <button type="button" class="btn btn-primary btn-sm" data-fact="save_keys">保存登录钥匙</button>
-                        <span class="text-muted small">撤销管理员或改黑名单会立即物理删除密码、递增会话代次强制下线；重新授权后旧密码绝不恢复。</span>
+                        <span class="text-muted small">在职保存钥匙或角色授权不清除密码；撤销管理员/拉黑/转非管理员会立即物理删除密码、递增会话代次强制下线，重授后旧密码绝不恢复。至少保留一种可核验登录方式。</span>
                     </div>
                 </div>
             </div>`;
@@ -2277,8 +2277,14 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
             } else if (fact === 'grant_admin') {
                 url = '/api/features/scope';
                 const checkedKeys = [...body.querySelectorAll('.detail-key-cb:checked')].map(c => c.value);
-                payload = {subject: subj, make_admin: true, login_modalities: checkedKeys.length ? checkedKeys : ['face']};
-                confirmMsg = `确认授予 ${subj} 管理员权限？\n按安全规则，重新授予管理员不会恢复旧密码（需授予后由本人或超管重新设置密码），登录钥匙取下方勾选（默认至少人脸）。`;
+                if (detail.is_admin) {
+                    payload = {subject: subj, login_modalities: checkedKeys};
+                    confirmMsg = `确认更新 ${subj} 的角色与登录钥匙为：${checkedKeys.length ? checkedKeys.map(k => ADMIN_KEY_LABELS[k] || k).join('、') : '（仅密码）'}？\n在职更新不清除现有密码、不踢出无关会话；被取消勾选的钥匙对应会话会被精确清退。`;
+                } else {
+                    payload = {subject: subj, make_admin: true};
+                    if (checkedKeys.length) payload.login_modalities = checkedKeys;
+                    confirmMsg = `确认授予 ${subj} 管理员权限？\n按安全规则，新授管理员绝不继承或恢复任何历史密码（须授予后由本人或超管重设密码），登录钥匙取下方勾选（未勾选时由后端自动挑选已录入的可用特征）。`;
+                }
             } else if (fact === 'revoke_admin') {
                 url = '/api/features/scope';
                 payload = {subject: subj, make_admin: false};
@@ -2286,9 +2292,10 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
             } else if (fact === 'save_keys') {
                 url = '/api/features/scope';
                 const checkedKeys = [...body.querySelectorAll('.detail-key-cb:checked')].map(c => c.value);
-                if (!checkedKeys.length) { setDetailMsg('管理员至少保留一种登录钥匙（人脸 / 声纹口令 / 签名），或先确保已设密码；不允许空钥匙列表', 'warning'); return; }
                 payload = {subject: subj, login_modalities: checkedKeys};
-                confirmMsg = `确认调整 ${subj} 的后台登录钥匙为：${checkedKeys.map(k => ADMIN_KEY_LABELS[k] || k).join('、')}？\n自由朗读声纹与 NFC 永不作为后台登录钥匙。`;
+                confirmMsg = checkedKeys.length
+                    ? `确认调整 ${subj} 的后台登录钥匙为：${checkedKeys.map(k => ADMIN_KEY_LABELS[k] || k).join('、')}？\n密码保持不变；被取消钥匙对应的已登录会话会立即清退。自由朗读声纹与 NFC 永不作为后台登录钥匙。`
+                    : `确认清空 ${subj} 的全部生物登录钥匙（仅保留密码登录）？\n后端会严格校验：若没有可用管理员密码（不满足至少一种可核验登录方式），将拒绝保存（409）。`;
             } else if (fact === 'save_ownership') {
                 url = '/api/features/scope';
                 const g = document.getElementById('detailGroupsSel')?.value || 'all';

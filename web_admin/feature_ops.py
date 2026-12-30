@@ -47,7 +47,7 @@ from web_admin.feature_sync import ensure_sync_schema, make_item, write_items_in
 
 logger = logging.getLogger(__name__)
 
-CHANNEL_LABELS_CN = {'mouse': '鼠标', 'touchpad': '触控板', 'touch': '手指触控', 'pen': '手写笔'}
+CHANNEL_LABELS_CN = {'mouse': '鼠标', 'touchpad': '触控板', 'touch': '手指触控', 'pen': '手写笔', 'default': '默认通道'}
 MOD_LABELS_CN = {
     'face': '人脸', 'voice_challenge': '声纹口令', 'voiceprint': '声纹口令',
     'signature': '签名', 'nfc': 'NFC卡', 'fingerprint': '指纹', 'palmprint': '掌纹',
@@ -509,17 +509,34 @@ def _mirror_face_from_template(ctx: FeatureContext, subject: str, tmpl: BioTempl
         pass
 
 
+def _desired_face_mirror_devices(ctx: FeatureContext, scope: str,
+                                 bound: Optional[Sequence[str]]) -> set:
+    """计算 ``faces`` 镜像行应存在的 ``device_id`` 集合（本地与 outbox 共用，保证完全对称）。
+
+    - 全局：``{'admin'}``；
+    - 指定设备：按绑定列表规范化（含 ``WEB``）。仅绑定 ``WEB`` 时也必须写入 ``device_id='WEB'``
+      的镜像行，否则 Web 人脸登录候选库（读 ``faces``）找不到候选人；
+      现场终端读取镜像时会用 ``meta_allows_device`` 按 ``device_scope='devices'`` +
+      ``bound_devices`` 过滤，因此 ``WEB`` 镜像行不会让终端越权识别。
+    """
+    if scope != DEVICES_SCOPE:
+        return {'admin'}
+    out = set()
+    for b in (bound or []):
+        s = str(b or '').strip()
+        if not s:
+            continue
+        out.add(WEB_DEVICE_ID if s.upper() == WEB_DEVICE_ID else ctx.canonical_device(s))
+    out.discard('')
+    return out
+
+
 def _face_sync_items_for_scope(ctx: FeatureContext, subject: str, scope: str,
                                bound: Sequence[str], groups: str, list_type: str,
                                tmpl: Optional[BioTemplate], is_admin_flag: bool) -> List[Dict[str, Any]]:
     """按设备范围生成 faces 镜像行的删除/新增同步项（与本地镜像增删完全对称）。"""
     out: List[Dict[str, Any]] = []
-    if scope != DEVICES_SCOPE:
-        desired = {'admin'}
-    else:
-        desired = {ctx.canonical_device(b) for b in (bound or [])
-                   if str(b).strip().upper() != WEB_DEVICE_ID}
-        desired = {d for d in desired if d}
+    desired = _desired_face_mirror_devices(ctx, scope, bound)
     old_devs = {str(f.get('device_id') or 'admin') for f in _face_rows_for(ctx, subject)}
     for d in sorted(old_devs - desired):
         out.append(make_item(f'face:{subject}|{d}', 'face', 'delete', subject, {
@@ -562,10 +579,14 @@ def delete_items(ctx: FeatureContext, actor: str, *,
     mod_in = str(modality or '').strip()
     card = str(card_slot or '').strip()
     chans_in = []
-    for c in (channels or []):
+    ch_list = list(channels) if channels is not None else []
+    for c in ch_list:
         cs = str(c or '').strip().lower()
-        if cs in INPUT_CHANNELS and cs not in chans_in:
+        if (cs in INPUT_CHANNELS or cs == 'default') and cs not in chans_in:
             chans_in.append(cs)
+    if ch_list and not chans_in:
+        raise OpError(
+            '未识别到有效的签名输入通道（仅支持 mouse/touchpad/touch/pen/default），已拒绝操作以防误删整个签名', 400)
     if not mod_in and not card and not chans_in:
         raise OpError('请指定要删除的模态、签名通道或 NFC 卡（整人删除请使用整人删除）', 400)
 
@@ -986,6 +1007,8 @@ def update_scope(ctx: FeatureContext, actor: str, subject: str, *,
 
     if subj == 'admin' and list_type is not None and str(list_type).lower() == 'black':
         raise OpError('内置超级管理员 admin 不可加入黑名单', 400)
+    if subj == 'admin' and (make_admin is not None or login_modalities is not None):
+        raise OpError('内置超级管理员 admin 的角色与登录钥匙固定为默认三种，不支持裁剪或授予变更', 400)
 
     lt_norm: Optional[str] = None
     if list_type is not None:
@@ -1020,13 +1043,13 @@ def update_scope(ctx: FeatureContext, actor: str, subject: str, *,
     face_after: List[Tuple[str, dict]] = []  # (dev, face_item_payload)
     face_to_delete: List[str] = []
     need_face_mirror_align = False
+    was_admin = is_admin_subject(ctx, subj)
+    cur_ep = admin_security.get_auth_epoch(ctx.base_dir, subj)
 
     with _bio_tx(ctx) as conn:
         if sm:
             sql = 'SELECT id, device_id, backend, template FROM bio_templates WHERE subject=? AND modality=?'
             args: List[Any] = [subj, sm]
-            if new_device_id is None and False:
-                pass
             rows = conn.execute(sql, tuple(args)).fetchall()
             if not rows:
                 raise OpError(f'未找到该人员的{MOD_LABELS_CN.get(sm, sm)}特征模板', 404)
@@ -1038,6 +1061,15 @@ def update_scope(ctx: FeatureContext, actor: str, subject: str, *,
         cur_groups = groups_norm if groups_norm is not None else _cur_subject_groups(ctx, subj)
         cur_lt = lt_norm if lt_norm is not None else _cur_subject_list_type(ctx, subj)
         changed_meta_keys = (groups_norm is not None or lt_norm is not None)
+        if subj == 'admin':
+            final_is_admin = True
+        elif (lt_norm == 'black' and (was_admin or make_admin is True)) or make_admin is False:
+            final_is_admin = False
+        elif make_admin is True:
+            final_is_admin = True
+        else:
+            final_is_admin = was_admin
+        target_is_admin_flag = bool(final_is_admin and cur_lt != 'black')
 
         # 纯 NFC/声纹人员无 face 行但允许改 groups/list_type（落到 bio_subject_meta）；
         # 若 mod 未指定且仅改 groups/list_type，不强制要求 face 模板存在！
@@ -1049,6 +1081,7 @@ def update_scope(ctx: FeatureContext, actor: str, subject: str, *,
         first_face_scope = (GLOBAL_SCOPE, [])
         for r in rows:
             rd, rbe = str(r['device_id']), str(r['backend'])
+            target_dev = rd
             t = _dec_row_template(ctx, r)
             m = dict(t.meta or {})
             if new_scope is not None:
@@ -1062,15 +1095,26 @@ def update_scope(ctx: FeatureContext, actor: str, subject: str, *,
             else:
                 sc, bd = scope_from_meta(m)
             m = apply_scope_to_meta(m, sc, bd)
+            if t.modality == 'face':
+                m['is_admin'] = target_is_admin_flag
             t.meta = m
-            target_dev = rd
             if new_device_id and not sm == 'face':
                 cand = str(new_device_id).strip()
                 if cand and cand != rd:
                     target_dev = cand
+            if target_dev != rd:
+                # 先检查目标来源设备是否已有同模态模板，拒绝静默覆盖他人/其他来源行
+                dup = conn.execute(
+                    'SELECT id FROM bio_templates WHERE subject=? AND modality=? AND device_id=? AND backend=? LIMIT 1',
+                    (subj, sm or t.modality, target_dev, rbe)).fetchone()
+                if dup is not None and int(dup['id']) != int(r['id']):
+                    raise OpError('目标来源设备已存在同模态模板，拒绝静默覆盖；请先删除目标来源旧模板或改用其他来源标识', 409)
             ctx.store.save(subj, t, device_id=target_dev, replace_lower_quality=False,
                            backend=rbe, conn=conn)
             if target_dev != rd:
+                # 本地同步删除旧来源行（原实现只 INSERT 新行不 DELETE 旧行，而 outbox 发了 delete+upsert，
+                # 会导致云端只剩新行、边缘残留新旧两行，云边库永久分叉）
+                conn.execute('DELETE FROM bio_templates WHERE id=? AND device_id=?', (int(r['id']), rd))
                 outbox_items.append(make_item(f'tmpl:{subj}|{sm or t.modality}|{rd}|{rbe}', 'template', 'delete', subj, {
                     'subject': subj, 'modality': sm or t.modality, 'device_id': rd, 'backend': rbe}))
             outbox_items.append(_template_upsert_item(subj, t, target_dev, rbe))
@@ -1098,17 +1142,13 @@ def update_scope(ctx: FeatureContext, actor: str, subject: str, *,
                 }))
 
         if need_face_mirror_align and first_face_t is not None:
-            is_adm_flag = is_admin_subject(ctx, subj)
+            is_adm_flag = target_is_admin_flag
             sync_face_items = _face_sync_items_for_scope(
                 ctx, subj, first_face_scope[0], first_face_scope[1],
                 cur_groups, cur_lt, first_face_t, is_adm_flag)
             outbox_items.extend(sync_face_items)
-            # 收集本地镜像对齐清单
-            if first_face_scope[0] != DEVICES_SCOPE:
-                desired_devs = {'admin'}
-            else:
-                desired_devs = {ctx.canonical_device(b) for b in first_face_scope[1] if str(b).upper() != WEB_DEVICE_ID}
-                desired_devs = {d for d in desired_devs if d}
+            # 收集本地镜像对齐清单（与 _face_sync_items_for_scope 完全同源）
+            desired_devs = _desired_face_mirror_devices(ctx, first_face_scope[0], first_face_scope[1])
             old_devs = {str(f.get('device_id') or 'admin') for f in _face_rows_for(ctx, subj)}
             face_to_delete = sorted(old_devs - desired_devs)
             for d in sorted(desired_devs):
@@ -1117,69 +1157,97 @@ def update_scope(ctx: FeatureContext, actor: str, subject: str, *,
                     md['bound_devices'] = list(first_face_scope[1])
                 face_after.append((d, {'groups': cur_groups, 'list_type': cur_lt, 'metadata': md}))
 
-        # 角色同步处理
+        # 角色与登录钥匙处理：
+        # - 撤职（make_admin=False）或加入黑名单：销毁密码、epoch 精确推进到 cur_ep+1（本地与 outbox 完全一致）；
+        # - 新授予管理员（此前非在职角色管理员）：清空残留旧密码、epoch 精确推进到 cur_ep+1（旧密码绝不复活）；
+        # - 在职管理员保存登录钥匙 / 重复保存角色授权 / 改分组名单：绝不销毁密码、绝不递增 epoch，
+        #   被移除的登录钥匙由 session_matches_subject 的 login_modality_revoked 精确清退对应会话。
         role_action: Optional[Tuple[str, Any]] = None
-        if lt_norm == 'black' and is_admin_subject(ctx, subj) and subj != 'admin':
-            role_action = ('revoke', ('black', admin_security.get_auth_epoch(ctx.base_dir, subj) + 1))
-            cap_post_revoke = True
-        elif make_admin is False and subj != 'admin':
-            role_action = ('revoke', ('white', admin_security.get_auth_epoch(ctx.base_dir, subj) + 1))
-        elif make_admin is True and subj != 'admin':
-            lm = normalize_login_modalities(login_modalities or [])
-            if not lm:
-                # 默认按已有模板挑可用钥匙
-                cand = []
-                if _sim_key_survives(ctx, conn, subj, 'face', {}):
-                    cand.append('face')
-                if _sim_key_survives(ctx, conn, subj, 'voice_challenge', {}):
-                    cand.append('voice_challenge')
-                if _sim_key_survives(ctx, conn, subj, 'signature', {}):
-                    cand.append('signature')
-                lm = cand
-            if not lm and not _has_usable_password(ctx, subj):
-                raise OpError('授予管理员前请至少选择一种已录入的登录方式，或先设置管理员密码', 409)
-            role_action = ('set', (lm, cur_groups, cur_lt))
-        if role_action is not None:
-            if role_action[0] == 'revoke':
-                ep = int(role_action[1][1])
-                outbox_items.append(make_item(f'role:{subj}', 'role', 'revoke', subj, {'epoch': ep}))
-                outbox_items.append(make_item(f'pass:{subj}', 'password', 'clear', subj, {'epoch': ep}))
+        target_ep: Optional[int] = None
+        to_black = (lt_norm == 'black')
+        want_revoke = (
+            (lt_norm == 'black' and was_admin and subj != 'admin') or
+            (make_admin is False and subj != 'admin')
+        )
+        want_role_set = (
+            (make_admin is True and subj != 'admin' and lt_norm != 'black') or
+            (login_modalities is not None and make_admin is not True and subj != 'admin' and lt_norm != 'black')
+        )
+        if want_revoke:
+            target_ep = int(cur_ep) + 1
+            role_action = ('revoke', (to_black, target_ep))
+            outbox_items.append(make_item(f'role:{subj}', 'role', 'revoke', subj, {'epoch': target_ep}))
+            outbox_items.append(make_item(f'pass:{subj}', 'password', 'clear', subj, {'epoch': target_ep}))
+        elif want_role_set:
+            is_save_keys_only = (login_modalities is not None and make_admin is not True)
+            if is_save_keys_only and not was_admin:
+                raise OpError('目标当前不是管理员，请先授予管理员角色', 400)
+            if is_save_keys_only and lt_norm == 'black':
+                raise OpError('黑名单人员不能配置管理员登录钥匙', 400)
+            if login_modalities is None:
+                # 未显式传钥匙列表（如纯 make_admin=True 授权按钮）：按库里已录入且可用的模板自动挑选
+                lm = []
+                for cand_k in ('face', 'voice_challenge', 'signature'):
+                    if _sim_key_survives(ctx, conn, subj, cand_k, {}):
+                        lm.append(cand_k)
             else:
-                lm, g_s, lt_s = role_action[1]
-                outbox_items.append(make_item(f'role:{subj}', 'role', 'set', subj, {
-                    'login_modalities': lm, 'extra': {'groups': g_s, 'list_type': lt_s},
-                    'epoch': admin_security.get_auth_epoch(ctx.base_dir, subj)}))
-        elif admin_roles.get_role(ctx.base_dir, subj) is not None and changed_meta_keys:
+                raw_in = [str(x or '').strip() for x in login_modalities]
+                raw_non_empty = [x for x in raw_in if x]
+                lm = normalize_login_modalities(login_modalities)
+                if raw_non_empty and not lm:
+                    raise OpError('所选登录钥匙不受支持（仅支持人脸、声纹口令、签名；NFC 不可作 Web 登录钥匙）', 400)
+            for k in lm:
+                if not _sim_key_survives(ctx, conn, subj, k, {}):
+                    raise OpError(
+                        f'所选登录钥匙「{MOD_LABELS_CN.get(k, k)}」尚未录入对应特征或已不可用，请勾选已录入的钥匙', 409)
+            if not lm and not _has_usable_password(ctx, subj):
+                raise OpError('管理员至少需要保留一种登录方式（人脸 / 声纹口令 / 签名，或已设置的管理员密码）；当前无可用密码，不能清空全部生物钥匙', 409)
+            new_grant = not was_admin
+            target_ep = (int(cur_ep) + 1) if new_grant else int(cur_ep)
+            role_action = ('set', (lm, cur_groups, cur_lt, new_grant, target_ep))
+            extra_set = _role_extra(admin_roles.get_role(ctx.base_dir, subj))
+            extra_set.update({'groups': cur_groups, 'list_type': cur_lt})
+            outbox_items.append(make_item(f'role:{subj}', 'role', 'set', subj, {
+                'login_modalities': lm, 'extra': extra_set,
+                'epoch': target_ep}))
+            if new_grant:
+                # 新授职必须物理清除旧密码（本地与云端 post-action epoch 都是 target_ep，精确一致）
+                outbox_items.append(make_item(f'pass:{subj}', 'password', 'clear', subj, {
+                    'epoch': target_ep}))
+        elif admin_roles.get_role(ctx.base_dir, subj) is not None and (changed_meta_keys or new_scope is not None):
             role_now = admin_roles.get_role(ctx.base_dir, subj)
             extra_now = _role_extra(role_now)
             extra_now.update({'groups': cur_groups, 'list_type': cur_lt})
             outbox_items.append(make_item(f'role:{subj}', 'role', 'set', subj, {
                 'login_modalities': list(role_now.get('login_modalities') or []),
-                'extra': extra_now, 'epoch': admin_security.get_auth_epoch(ctx.base_dir, subj)}))
+                'extra': extra_now, 'epoch': cur_ep}))
 
         write_items_in_conn(conn, outbox_items)
 
     # 提交后执行外部文件与人脸镜像变更
     if role_action is not None and role_action[0] == 'revoke':
-        to_black = str(lt_norm or '') == 'black'
-        try:
-            admin_security.clear_password(ctx.base_dir, subj, bump=False)
-            admin_roles.remove_role(ctx.base_dir, subj)
-            admin_security.mark_revoked(ctx.base_dir, subj, reason='blacklist' if to_black else 'demote_admin')
-        except Exception as exc:
-            logger.error('撤管理员外部状态清理异常 %s: %s', subj, exc)
+        to_black, ep = role_action[1]
+        admin_security.clear_password(ctx.base_dir, subj, bump=True, min_epoch=ep, exact=True)
+        admin_roles.remove_role(ctx.base_dir, subj)
+        admin_security.mark_revoked(ctx.base_dir, subj,
+                                    reason='blacklist' if to_black else 'demote_admin',
+                                    min_epoch=ep, exact=True)
         _safe_clear_face_admin_flag(ctx, subj)
         ctx.audit(actor, 'admin_revoke', subj, '撤销管理员并立即销毁密码与全部旧会话' + ('，加入黑名单' if to_black else ''))
     elif role_action is not None and role_action[0] == 'set':
-        lm, g_s, lt_s = role_action[1]
+        lm, g_s, lt_s, new_grant, ep = role_action[1]
+        extra_local = _role_extra(admin_roles.get_role(ctx.base_dir, subj))
+        extra_local.update({'groups': g_s, 'list_type': lt_s})
         admin_roles.set_role(ctx.base_dir, subj, lm,
-                             extra={'groups': g_s, 'list_type': lt_s}, allow_empty=True)
+                             extra=extra_local, allow_empty=True)
         admin_security.clear_revoked(ctx.base_dir, subj)
-        # 重新授管理员绝不恢复旧密码：确保密码已物理清空
-        admin_security.clear_password(ctx.base_dir, subj, bump=True)
-        record_items_safe(ctx, [make_item(f'pass:{subj}', 'password', 'clear', subj, {
-            'epoch': admin_security.get_auth_epoch(ctx.base_dir, subj)})])
-        ctx.audit(actor, 'admin_grant', subj, f'授予管理员角色（登录钥匙 {lm}），历史密码已销毁需重新设置')
+        if new_grant:
+            # 新授管理员绝不恢复旧密码：epoch 已在事务内通过 outbox 精确设为 ep，本地同步精确对齐
+            admin_security.clear_password(ctx.base_dir, subj, bump=True, min_epoch=ep, exact=True)
+            ctx.audit(actor, 'admin_grant', subj, f'授予管理员角色（登录钥匙 {lm}），历史密码已销毁需重新设置')
+        else:
+            # 在职保存登录钥匙：密码原样保留，不递增 epoch；被移除钥匙的会话由 login_modality_revoked 精确清退
+            ctx.audit(actor, 'admin_keys_update', subj, f'更新管理员登录钥匙为 {lm}（密码保持不变）')
 
     for d in face_to_delete:
         _delete_face_device_mirror(ctx, subj, d)
@@ -1200,7 +1268,7 @@ def update_scope(ctx: FeatureContext, actor: str, subject: str, *,
     if new_device_id and sm and sm != 'face':
         parts.append(f'来源设备改为 {new_device_id}')
     if role_action is not None and role_action[0] == 'set':
-        parts.append('已授予管理员角色')
+        parts.append('已授予管理员角色' if role_action[1][3] else '登录钥匙已更新（密码不变）')
     elif role_action is not None and role_action[0] == 'revoke':
         parts.append('已撤销管理员角色与密码')
     ctx.audit(actor, 'feature_scope_update', subj, '；'.join(parts) or '修改归属范围')
@@ -1863,7 +1931,7 @@ def sync_after_enroll(ctx: FeatureContext, subject: str,
                       modalities: Sequence[str]) -> None:
     """录入完成后把最新模板/人脸镜像行/角色信息写入同步队列（幂等压缩 outbox）。"""
     subj = str(subject or '').strip()
-    if not subj or not modalities:
+    if not subj:
         return
     mods_sm = set()
     for m in modalities:
@@ -1915,6 +1983,160 @@ def sync_after_enroll(ctx: FeatureContext, subject: str,
             'extra': _role_extra(role),
             'epoch': admin_security.get_auth_epoch(ctx.base_dir, subj)}))
     record_items_safe(ctx, items)
+
+
+# ---------------------------------------------------------------------------
+# Web 人脸添加统一原子动作（bio_templates 权威库 + faces 镜像 + outbox 一致写入）
+# ---------------------------------------------------------------------------
+def add_face_template(ctx: FeatureContext, actor: str, *,
+                      subject: str, embedding: Any,
+                      image_b64: Optional[str] = None,
+                      image_mime: str = 'image/jpeg',
+                      groups: Optional[Any] = None,
+                      list_type: Optional[str] = None,
+                      device_scope: Optional[str] = None,
+                      bound_devices: Optional[Sequence[str]] = None,
+                      device_ids: Optional[Sequence[str]] = None,
+                      source_device_id: str = 'admin',
+                      extra_meta: Optional[dict] = None) -> Dict[str, Any]:
+    """录入/重录 Web 人脸并同步现场终端认脸库与云端 outbox。
+
+    现场终端只认 ``bio_templates``，旧 ``/faces/add`` 只写 ``faces`` 镜像导致加了不认。
+    本动作统一写 ``bio_templates``（加密）、对齐全部既有来源行的范围/分组/名单、
+    对齐 ``faces`` 镜像、写入 ``bio_sync_outbox``；纯边缘代理走 ``run_action`` 云不可达 503 零写入。
+    """
+    import numpy as np
+    subj = str(subject or '').strip()
+    if not subj or len(subj) > 64:
+        raise OpError('姓名不能为空且不能超过 64 字符', 400)
+    can_manage_target(ctx, actor, subj, allow_self=True, action_label='添加/重录人脸')
+    if actor == subj and actor != 'admin' and (groups is not None or list_type is not None):
+        raise OpError('不能自行修改本人的分组或名单类型，请由其他管理员操作', 403)
+    if subj == 'admin' and list_type is not None and str(list_type).lower() == 'black':
+        raise OpError('内置超级管理员 admin 不可加入黑名单', 400)
+
+    emb = np.asarray(embedding, dtype=np.float32).reshape(-1)
+    if emb.size < 64 or emb.size > 65536 or not np.isfinite(emb).all():
+        raise OpError('人脸特征向量无效', 400)
+
+    lt_norm: Optional[str] = None
+    if list_type is not None:
+        lt_s = str(list_type).strip().lower()
+        if lt_s in ('white', '白名单'):
+            lt_norm = 'white'
+        elif lt_s in ('black', '黑名单'):
+            lt_norm = 'black'
+        else:
+            raise OpError('名单类型只能是 white 或 black', 400)
+
+    if device_scope is not None:
+        sc = normalize_scope(device_scope)
+        raw_bd = bound_devices or []
+    elif device_ids is not None:
+        ids = [str(d or '').strip() for d in device_ids if str(d or '').strip()]
+        if not ids or 'admin' in ids:
+            sc, raw_bd = GLOBAL_SCOPE, []
+        else:
+            sc, raw_bd = DEVICES_SCOPE, ids
+    else:
+        sc, raw_bd = GLOBAL_SCOPE, []
+    bd = [WEB_DEVICE_ID if str(b).strip().upper() == WEB_DEVICE_ID else ctx.canonical_device(str(b).strip())
+          for b in normalize_bound_devices(raw_bd)] if sc == DEVICES_SCOPE else []
+    if sc == DEVICES_SCOPE and not bd:
+        raise OpError('指定设备使用范围不能为空（至少勾选一个设备或 WEB）', 400)
+
+    src_dev = str(source_device_id or '').strip() or 'admin'
+    src_dev = WEB_DEVICE_ID if src_dev.upper() == WEB_DEVICE_ID else ctx.canonical_device(src_dev)
+
+    cur_groups = _norm_groups_input(groups) if groups is not None else _cur_subject_groups(ctx, subj)
+    cur_lt = lt_norm if lt_norm is not None else _cur_subject_list_type(ctx, subj)
+    is_adm_flag = bool(is_admin_subject(ctx, subj) and cur_lt != 'black')
+
+    img_bytes = b''
+    if image_b64:
+        try:
+            img_bytes = base64.b64decode(str(image_b64), validate=False)
+        except Exception:
+            img_bytes = b''
+
+    outbox_items: List[Dict[str, Any]] = []
+    with _bio_tx(ctx) as conn:
+        rows = conn.execute(
+            'SELECT device_id, backend, template FROM bio_templates WHERE subject=? AND modality=?',
+            (subj, 'face')).fetchall()
+        preserved_info = {}
+        for r in rows:
+            rd, rbe = str(r['device_id']), str(r['backend'] or 'model')
+            t_old = _dec_row_template(ctx, r)
+            if not preserved_info and isinstance((t_old.meta or {}).get('info_template'), dict):
+                preserved_info = dict(t_old.meta['info_template'])
+            m_old = dict(t_old.meta or {})
+            m_old = apply_scope_to_meta(m_old, sc, bd)
+            m_old['groups'] = cur_groups
+            m_old['list_type'] = cur_lt
+            m_old['is_admin'] = is_adm_flag
+            t_old.meta = m_old
+            ctx.store.save(subj, t_old, device_id=rd, replace_lower_quality=False,
+                           backend=rbe, conn=conn)
+            outbox_items.append(_template_upsert_item(subj, t_old, rd, rbe))
+
+        # 新模板写入 src_dev 行（若同名同来源行已存在，上面已更新其范围，这里用新特征覆盖嵌入向量）
+        m = {'info_template': preserved_info} if preserved_info else {}
+        if extra_meta and isinstance(extra_meta.get('info_template'), dict):
+            m['info_template'] = extra_meta['info_template']
+        if extra_meta:
+            for k, v in extra_meta.items():
+                if k != 'info_template' and k not in ('device_scope', 'bound_devices', 'is_admin'):
+                    m[k] = v
+        m.update({'groups': cur_groups, 'list_type': cur_lt, 'is_admin': is_adm_flag})
+        m = apply_scope_to_meta(m, sc, bd)
+        t_new = BioTemplate(modality='face',
+                            arrays={'embedding': np.asarray(emb, dtype=np.float32)},
+                            quality=0.85, meta=m)
+        ctx.store.save(subj, t_new, device_id=src_dev, replace_lower_quality=False,
+                       backend='model', conn=conn)
+        outbox_items.append(_template_upsert_item(subj, t_new, src_dev, 'model'))
+
+        if lt_norm is not None or groups is not None:
+            conn.execute(
+                'INSERT INTO bio_subject_meta (subject, groups, list_type, updated_at) VALUES (?,?,?,?) '
+                'ON CONFLICT(subject) DO UPDATE SET groups=excluded.groups, list_type=excluded.list_type, updated_at=excluded.updated_at',
+                (subj, cur_groups, cur_lt, time.time()),
+            )
+            outbox_items.append(make_item(f'subj_meta:{subj}', 'subject_meta', 'set', subj, {
+                'subject': subj, 'groups': cur_groups, 'list_type': cur_lt}))
+
+        outbox_items.extend(_face_sync_items_for_scope(
+            ctx, subj, sc, bd, cur_groups, cur_lt, t_new, is_adm_flag))
+        write_items_in_conn(conn, outbox_items)
+
+    # 本地镜像对齐（云端收到代理写时也是在云端执行本地分支，确保云端 faces 同步更新）
+    desired_devs = _desired_face_mirror_devices(ctx, sc, bd)
+    old_devs = {str(f.get('device_id') or 'admin') for f in _face_rows_for(ctx, subj)}
+    for d in sorted(old_devs - desired_devs):
+        _delete_face_device_mirror(ctx, subj, d)
+    md_mirror = {'is_admin': is_adm_flag, 'device_scope': sc}
+    if extra_meta:
+        for k, v in extra_meta.items():
+            if k not in ('device_scope', 'bound_devices', 'is_admin'):
+                md_mirror[k] = v
+    if sc == DEVICES_SCOPE:
+        md_mirror['bound_devices'] = list(bd)
+    for d in sorted(desired_devs):
+        _mirror_face_from_template(ctx, subj, t_new, d, cur_groups, cur_lt, md_mirror)
+
+    if img_bytes:
+        try:
+            ctx.captures.save_capture(subj, 'face', img_bytes, t_new, device_id=src_dev,
+                                      image_mime=str(image_mime or 'image/jpeg'),
+                                      meta={'source': 'web_face_add'})
+        except Exception as exc:
+            logger.warning('保存人脸原图版本失败 %s: %s', subj, exc)
+
+    ctx.audit(actor, 'add_face', subj,
+              f'添加/更新人脸模板（范围={"全局" if sc != DEVICES_SCOPE else "指定设备:" + ",".join(bd)}，分组 {cur_groups}，名单 {cur_lt}）')
+    return {'ok': True, 'subject': subj, 'device_scope': sc,
+            'bound_devices': bd, 'message': f'已成功写入 {subj} 的人脸特征并同步到认脸库与同步队列'}
 
 
 # ---------------------------------------------------------------------------
@@ -2018,6 +2240,16 @@ def run_action_local(ctx: FeatureContext, action: str, payload: Dict[str, Any],
                             card_label=str(p.get('card_label') or p.get('label') or ''),
                             device_scope=str(p.get('device_scope') or GLOBAL_SCOPE),
                             bound_devices=p.get('bound_devices'))
+    if action == 'face_add':
+        return add_face_template(
+            ctx, actor, subject=str(p.get('subject') or ''),
+            embedding=p.get('embedding') if p.get('embedding') is not None else [],
+            image_b64=p.get('image_b64'), image_mime=str(p.get('image_mime') or 'image/jpeg'),
+            groups=p.get('groups'), list_type=p.get('list_type'),
+            device_scope=p.get('device_scope'), bound_devices=p.get('bound_devices'),
+            device_ids=p.get('device_ids'),
+            source_device_id=str(p.get('source_device_id') or 'admin'),
+            extra_meta=p.get('extra_meta') if isinstance(p.get('extra_meta'), dict) else None)
     if action == 'batch':
         return batch_operation(ctx, actor, str(p.get('action') or p.get('op') or ''),
                                subjects=p.get('subjects') or [],
@@ -2036,6 +2268,7 @@ def run_action(ctx: FeatureContext, action: str, payload: Dict[str, Any], actor:
     write_actions = {
         'delete_feature', 'purge_subjects', 'scope', 'set_password', 'clear_password',
         'rollback_capture', 'delete_capture_version', 'nfc_unbind', 'nfc_bind', 'batch',
+        'face_add',
     }
     if proxy_if_edge and action in write_actions and fsync.should_proxy_write(ctx.db(), ctx.config_manager):
         ok_p, st_p, data_p = fsync.proxy_action_to_cloud(ctx.config_manager, action, payload, actor)
@@ -2159,16 +2392,21 @@ def export_subjects_zip(ctx: FeatureContext, subjects: Sequence[str]) -> bytes:
                 # 非人脸人员的来源设备（取模板的 device_id 中非 WEB/admin 的，或回退 admin）
                 face_devs = ['admin']
             info_meta = {}
+            exp_scope, exp_bd = GLOBAL_SCOPE, []
             try:
                 fe = ctx.store.get_entry(subj, 'face')
                 if fe is not None:
                     info_meta = dict((fe.template.meta or {}).get('info_template') or {})
+                    from biometrics.device_scope import scope_from_meta as _sfm
+                    exp_scope, exp_bd = _sfm(fe.template.meta)
             except Exception:
                 info_meta = {}
             # 现有导入器对 info_template 必填项做校验：若系统定义了必填字段而原记录为空，导入端会提示缺必填项（合理）
             info_payload = {
                 'name': subj,
                 'device_ids': face_devs,
+                'device_scope': exp_scope,
+                'bound_devices': list(exp_bd),
                 'groups': groups_list,
                 'list_type': 'white' if lt != 'black' else 'black',
                 'is_admin': False,  # 安全默认：导出再导入不隐式授予管理员；导入后由 admin 单独授权
@@ -2184,11 +2422,16 @@ def export_subjects_zip(ctx: FeatureContext, subjects: Sequence[str]) -> bytes:
                     (subj,)).fetchall()
             for r in trows:
                 sm = str(r['modality'])
+                if sm == 'nfc':
+                    # 安全红线：NFC 模板含卡密钥 card_secret，且 device_id 含完整卡 UID 哈希，
+                    # 绝不写入导出 zip（文件名与内容都会泄密）；只保留脱敏说明供现场重绑。
+                    continue
                 rdev = str(r['device_id'])
                 t = _dec_row_template(ctx, r)
                 b64 = base64.b64encode(t.encode()).decode('ascii')
                 zf.writestr(f'{folder}/templates/{sm}__{rdev}.b64', b64)
-                exported_mods.append(f'{MOD_LABELS_CN.get(sm, sm)}')
+                if MOD_LABELS_CN.get(sm, sm) not in exported_mods:
+                    exported_mods.append(f'{MOD_LABELS_CN.get(sm, sm)}')
 
             # 原始样本媒体：便于兼容只认图片/WAV 的旧导入接口
             cap_rows = ctx.captures.list_meta_rows(subj)
@@ -2228,15 +2471,17 @@ def export_subjects_zip(ctx: FeatureContext, subjects: Sequence[str]) -> bytes:
                     'note': '出于安全考虑，导出包不包含完整卡号与扇区密钥，导入后请到读卡器现场重新绑卡（一人一卡）。',
                     'cards_count': len(nfc_cards), 'cards': nfc_safe,
                 }, ensure_ascii=False, indent=2))
-            manifest.append({'name': subj, 'features_count': len(trows), 'nfc_count': len(nfc_cards)})
+            manifest.append({'name': subj, 'features_count': len(exported_mods), 'nfc_count': len(nfc_cards)})
 
         readme = (
             'CaosBioGuard 特征批量导出包\n'
             '====================================\n'
             '1. 本包可直接在「特征管理」页面点击「导入 ZIP」重新导入（兼容现有导入接口）。\n'
-            '2. 导入默认跳过已存在的同名人员（防误覆盖）。如需覆盖旧记录，请先删除旧记录或勾选覆盖选项。\n'
-            '3. 本包内的 templates/*.b64 为无损加密特征模板编码副本，重新导入时系统优先无损恢复全部生物特征与设备范围。\n'
-            '4. 安全红线：导出包绝不包含 NFC 完整卡号、扇区密钥与登录密码；请妥善保管导出文件并仅传给授权管理员。\n'
+            '2. 导入默认跳过已存在的同名人员（防误覆盖）。如需覆盖旧记录，请勾选覆盖导入选项。\n'
+            '3. 本包内的 templates/*.b64 为无损序列化特征模板编码副本（Base64 编码，未单独加密，'
+            '内含人脸/签名/声纹生物特征向量），请像保管生物特征数据一样妥善保管；重新导入时优先无损恢复。\n'
+            '4. 安全红线：导出包绝不包含 NFC 模板（含扇区密钥与完整卡号）、NFC 完整卡号与登录密码；'
+            'NFC 仅附脱敏卡尾号说明，跨机导入后须现场重新刷卡绑定（一人一卡）。\n'
         )
         zf.writestr('说明.txt', readme)
         zf.writestr('导出清单.json', json.dumps({'exported_at': time.time(), 'people': manifest}, ensure_ascii=False, indent=2))

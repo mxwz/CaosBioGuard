@@ -78,6 +78,19 @@ _DDL = (
         updated_at REAL NOT NULL
     )
     ''',
+    '''
+    CREATE TABLE IF NOT EXISTS bio_sync_deadletter (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        entity_key TEXT NOT NULL,
+        entity TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        origin_seq INTEGER NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL DEFAULT '',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        created_at REAL NOT NULL
+    )
+    ''',
+    'CREATE INDEX IF NOT EXISTS idx_bio_sync_deadletter_key ON bio_sync_deadletter(entity_key)',
 )
 
 _SCHEMA_READY: set = set()
@@ -143,6 +156,11 @@ def get_sync_status(store: Any) -> Dict[str, Any]:
         row = conn.execute('SELECT COALESCE(MAX(seq),0) AS m, COUNT(*) AS n FROM bio_sync_outbox').fetchone()
         max_seq = int(row[0] if not isinstance(row, sqlite3.Row) else row['m'])
         pending = int(row[1] if not isinstance(row, sqlite3.Row) else row['n'])
+        try:
+            dl = conn.execute('SELECT COUNT(*) FROM bio_sync_deadletter').fetchone()
+            deadletter_count = int(dl[0] if not isinstance(dl, sqlite3.Row) else dl[0])
+        except Exception:
+            deadletter_count = 0
         return {
             'node_id': _state_get(conn, 'node_id', ''),
             'pull_cursor': int(_state_get(conn, 'pull_cursor', '0') or 0),
@@ -151,6 +169,7 @@ def get_sync_status(store: Any) -> Dict[str, Any]:
             'last_pull_msg': _state_get(conn, 'last_pull_msg', ''),
             'outbox_entities': pending,
             'max_outbox_seq': max_seq,
+            'deadletter_count': deadletter_count,
         }
 
 
@@ -338,6 +357,63 @@ def _upsert_lww_only(conn: sqlite3.Connection, it: Dict[str, Any]) -> None:
     )
 
 
+# 与设备签名头 300s 时间窗一致的 LWW 未来偏度上限：防止时钟跳变节点写入超未来 origin_seq
+# 污染云端/其他节点 LWW，导致后续正常写入永远输给「未来包」。
+MAX_ORIGIN_SEQ_SKEW_US = 300 * 1_000_000
+
+# 确定性坏载荷异常（同一数据重试多少次都会同样失败）-> 隔离进死信表并推进 LWW，绝不阻塞整页游标。
+# 其余异常（sqlite3.Error / PermissionError / OSError / RuntimeError 等系统/IO/临时异常）一律不吞、
+# 不推进游标，交由外层重试，确保「绝不在数据没落库时丢失同步项」。
+_DETERMINISTIC_SYNC_EXC = (ValueError, KeyError, TypeError, IndexError, AttributeError, UnicodeError)
+
+
+def _max_allowed_origin_seq() -> int:
+    return int(time.time() * 1_000_000) + MAX_ORIGIN_SEQ_SKEW_US
+
+
+def _clamp_origin_seq(val: Any) -> int:
+    try:
+        oseq = int(val or 0)
+    except Exception:
+        return 0
+    cap = _max_allowed_origin_seq()
+    return min(oseq, cap) if oseq > cap else max(0, oseq)
+
+
+def _record_deadletter_in_conn(conn: sqlite3.Connection, it: Dict[str, Any], reason: str) -> None:
+    try:
+        payload_json = json.dumps(it.get('payload') or {}, ensure_ascii=False)[:65536]
+    except Exception:
+        payload_json = '{}'
+    conn.execute(
+        'INSERT INTO bio_sync_deadletter (entity_key, entity, subject, origin_seq, reason, payload_json, created_at) '
+        'VALUES (?,?,?,?,?,?,?)',
+        (str(it.get('entity_key') or ''), str(it.get('entity') or ''), str(it.get('subject') or ''),
+         int(it.get('origin_seq') or 0), str(reason or '')[:500], payload_json, time.time()),
+    )
+    conn.execute(
+        'DELETE FROM bio_sync_deadletter WHERE id NOT IN '
+        '(SELECT id FROM bio_sync_deadletter ORDER BY id DESC LIMIT 500)')
+
+
+def _record_deadletter_standalone(store: Any, it: Dict[str, Any], reason: str,
+                                 *, mark_lww: bool = False) -> None:
+    ensure_sync_schema(store)
+    with store._lock:
+        conn = sqlite3.connect(store.db_path, timeout=15.0, check_same_thread=False)
+        conn.execute('PRAGMA busy_timeout=15000')
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            _record_deadletter_in_conn(conn, it, reason)
+            if mark_lww:
+                _upsert_lww_only(conn, it)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+        finally:
+            conn.close()
+
+
 def _apply_template_in_conn(store: Any, conn: sqlite3.Connection, it: Dict[str, Any]) -> None:
     p = it['payload']
     subj = str(p.get('subject') or it.get('subject') or '').strip()
@@ -479,21 +555,22 @@ def _safe_clear_legacy_admin(db_obj: Any, subject: str) -> None:
 
 
 def _apply_face_in_conn_mirror(db_obj: Any, it: Dict[str, Any]) -> None:
-    """把 face 行同步写入边缘本地内存/人脸库镜像（``proxy=False``，绝不向上游回声）。"""
+    """把 face 行同步写入边缘本地内存/人脸库镜像（``proxy=False``，绝不向上游回声）。
+
+    真实 SQLite / 数据库写入异常一律向外抛出（由上层决定是否重试且不推进游标），
+    绝不吞错后标记 LWW 已应用造成「其他节点有、本机永远没有」的永久漏同步。
+    """
     p = it['payload']
     name = str(p.get('name') or it.get('subject') or '').strip()
     dev = str(p.get('device_id') or 'admin').strip() or 'admin'
     if not name:
         return
     if it['op'] == 'delete':
-        if db_obj is None:
-            return
-        try:
-            db_obj.delete_face(name, dev, proxy=False)
-        except TypeError:
-            db_obj.delete_face(name, dev)
-        except Exception as exc:
-            logger.warning('同步删除人脸镜像失败 %s/%s: %s', name, dev, exc)
+        if db_obj is not None:
+            try:
+                db_obj.delete_face(name, dev, proxy=False)
+            except TypeError:
+                db_obj.delete_face(name, dev)
         # 即使 fake/无 name 时也清理 database 字典与 faces 表残留
         try:
             if getattr(db_obj, 'database', None) and name in db_obj.database:
@@ -525,37 +602,33 @@ def _apply_face_in_conn_mirror(db_obj: Any, it: Dict[str, Any]) -> None:
     applied_db = False
     if db_obj is not None and hasattr(db_obj, 'add_face'):
         try:
-            try:
-                db_obj.add_face(name, emb, face_image=image_bgr, groups=groups, list_type=list_type,
-                                metadata=metadata, device_id=dev, proxy=False)
-            except TypeError:
-                db_obj.add_face(name, emb, face_image=image_bgr, device_id=dev)
-            applied_db = True
-        except Exception as exc:
-            logger.warning('同步写入人脸镜像失败 %s/%s: %s', name, dev, exc)
-    if not applied_db:
-        # 无 db_manager（单测）时直接落 SQLite faces 表
+            db_obj.add_face(name, emb, face_image=image_bgr, groups=groups, list_type=list_type,
+                            metadata=metadata, device_id=dev, proxy=False)
+        except TypeError:
+            db_obj.add_face(name, emb, face_image=image_bgr, device_id=dev)
+        applied_db = True
+    if not applied_db and getattr(db_obj, 'sqlite_path', None):
+        # 无 db_manager（单测）但有明确 sqlite_path 时直接落 SQLite faces 表
+        sqlite_path = getattr(db_obj, 'sqlite_path', None)
+        conn = sqlite3.connect(str(sqlite_path), timeout=8.0)
+        conn.execute('PRAGMA busy_timeout=15000')
         try:
-            from managers import encrypt_embedding
-            sqlite_path = getattr(db_obj, 'sqlite_path', None)
-            if sqlite_path:
-                conn = sqlite3.connect(str(sqlite_path), timeout=8.0)
-                conn.execute('PRAGMA busy_timeout=15000')
-                try:
-                    conn.execute(
-                        'INSERT INTO faces (user_name, embedding, groups, list_type, metadata, device_id, sync_status, updated_at) '
-                        'VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP) '
-                        'ON CONFLICT(user_name, device_id) DO UPDATE SET embedding=excluded.embedding, '
-                        'groups=excluded.groups, list_type=excluded.list_type, metadata=excluded.metadata, '
-                        'sync_status=\'synced\', updated_at=CURRENT_TIMESTAMP',
-                        (name, sqlite3.Binary(emb.tobytes()), groups, list_type,
-                         json.dumps(metadata, ensure_ascii=False), dev, 'synced'),
-                    )
-                    conn.commit()
-                finally:
-                    conn.close()
-        except Exception as exc:
-            logger.warning('人脸 SQLite 兜底写入失败: %s', exc)
+            conn.execute(
+                'INSERT INTO faces (user_name, embedding, groups, list_type, metadata, device_id, sync_status, updated_at) '
+                'VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP) '
+                'ON CONFLICT(user_name, device_id) DO UPDATE SET embedding=excluded.embedding, '
+                'groups=excluded.groups, list_type=excluded.list_type, metadata=excluded.metadata, '
+                'sync_status=\'synced\', updated_at=CURRENT_TIMESTAMP',
+                (name, sqlite3.Binary(emb.tobytes()), groups, list_type,
+                 json.dumps(metadata, ensure_ascii=False), dev, 'synced'),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        applied_db = True
     # 关键：把该行 sync_status 标为 synced，避免旧版 reconcile_faces_from_cloud 把它当成本地 pending 冲突推回云端
     sqlite_path = getattr(db_obj, 'sqlite_path', None)
     if sqlite_path and os.path.exists(str(sqlite_path)):
@@ -570,8 +643,8 @@ def _apply_face_in_conn_mirror(db_obj: Any, it: Dict[str, Any]) -> None:
                 conn.commit()
             finally:
                 conn.close()
-        except Exception:
-            pass
+        except sqlite3.OperationalError as exc:
+            logger.debug('标记 faces synced 延迟（库忙）: %s', exc)
     try:
         if list_type == 'black':
             _safe_clear_legacy_admin(db_obj, name)
@@ -599,7 +672,11 @@ def apply_remote_items(
     for it in items or []:
         if not isinstance(it, dict) or not it.get('entity_key') or it.get('origin_seq') is None:
             continue
-        valid_items.append(it)
+        it_c = dict(it)
+        it_c['origin_seq'] = _clamp_origin_seq(it_c.get('origin_seq'))
+        if it_c['origin_seq'] <= 0:
+            continue
+        valid_items.append(it_c)
     valid_items.sort(key=lambda x: (_ENTITY_ORDER.get(str(x.get('entity')), 99), int(x['seq']) if x.get('seq') else 0))
 
     # 先去重（同批次内同一 entity_key 只取 origin_seq 最大的一条，origin_seq 相同取 seq 最大者）
@@ -611,6 +688,12 @@ def apply_remote_items(
                 int(prev['origin_seq']), int(prev.get('seq') or 0)):
             latest_by_key[k] = it
 
+    applied_db_keys: List[Dict[str, Any]] = []
+    deferred: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    skipped_old = 0
+    deadletter_count = 0
+
     with store._lock:
         conn = sqlite3.connect(store.db_path, timeout=20.0, check_same_thread=False)
         conn.execute('PRAGMA busy_timeout=15000')
@@ -619,21 +702,25 @@ def apply_remote_items(
             conn.execute('BEGIN IMMEDIATE')
             cur_lww = _lww_map(conn, list(latest_by_key.keys()))
             to_apply: List[Dict[str, Any]] = []
-            skipped_old = 0
             for k, it in latest_by_key.items():
                 seen_seq = cur_lww.get(k, -1)
-                # 严格更小 -> 旧包忽略；相等 -> 幂等重放（同一状态再写一次无副作用，不重复叠加 role 密码等）
-                if int(it['origin_seq']) < int(seen_seq):
+                oseq = int(it['origin_seq'])
+                # 带精确 epoch 的密码/角色重放幂等（origin_seq == seen_seq 允许重写对齐，结果完全一致）；
+                # 无 epoch 的旧格式 bump 型条目必须严格大于已应用水位，防重放多 bump 踢会话。
+                ent0 = str(it.get('entity'))
+                p0 = it.get('payload') or {}
+                non_exact_legacy = (ent0 == 'password' and p0.get('epoch') is None) or (
+                    ent0 == 'role' and it.get('op') == 'revoke' and p0.get('epoch') is None)
+                if (oseq <= seen_seq) if non_exact_legacy else (oseq < seen_seq):
                     skipped_old += 1
                     continue
                 to_apply.append(it)
 
-            applied_db_keys: List[Dict[str, Any]] = []
-            deferred: List[Dict[str, Any]] = []
-            errors: List[str] = []
-
             for it in to_apply:
                 ent = str(it.get('entity'))
+                # SAVEPOINT 按条隔离：单条确定性坏数据回滚本条所有部分 SQL 写入后隔离死信，
+                # 绝不污染同批其他正常数据；sqlite3.Error / 未知系统异常整批 rollback 交由上层重试。
+                conn.execute('SAVEPOINT caos_bio_item_sp')
                 try:
                     if ent == 'template':
                         _apply_template_in_conn(store, conn, it)
@@ -646,14 +733,22 @@ def apply_remote_items(
                         applied_db_keys.append(it)
                     else:
                         deferred.append(it)
-                except Exception as exc:
-                    logger.warning('应用同步实体失败 %s/%s: %s', ent, it.get('subject'), exc)
-                    errors.append(f"{it.get('subject')}: {exc}")
-                    # 坏记录隔离：推进 LWW 防毒丸死循环，其余正常项不受影响
-                    try:
-                        _upsert_lww_only(conn, it)
-                    except Exception:
-                        pass
+                    conn.execute('RELEASE caos_bio_item_sp')
+                except sqlite3.Error:
+                    conn.execute('ROLLBACK TO caos_bio_item_sp')
+                    conn.execute('RELEASE caos_bio_item_sp')
+                    raise
+                except _DETERMINISTIC_SYNC_EXC as exc:
+                    conn.execute('ROLLBACK TO caos_bio_item_sp')
+                    conn.execute('RELEASE caos_bio_item_sp')
+                    logger.warning('应用同步实体确定性失败（已隔离死信） %s/%s: %s', ent, it.get('subject'), exc)
+                    _record_deadletter_in_conn(conn, it, f'{type(exc).__name__}: {exc}')
+                    _upsert_lww_only(conn, it)
+                    deadletter_count += 1
+                except Exception:
+                    conn.execute('ROLLBACK TO caos_bio_item_sp')
+                    conn.execute('RELEASE caos_bio_item_sp')
+                    raise
 
             for it in applied_db_keys:
                 _upsert_lww_only(conn, it)
@@ -680,15 +775,20 @@ def apply_remote_items(
 
     applied_deferred_keys: List[Dict[str, Any]] = []
     deferred_errors: List[str] = []
+    transient_failed = False
+    deferred_deadletters: List[Tuple[Dict[str, Any], str]] = []
     for it in deferred:
         ent = str(it.get('entity'))
         p = it.get('payload') or {}
         subj = str(p.get('subject') or it.get('subject') or '').strip()
         try:
             if ent == 'password':
+                ep_val = p.get('epoch')
+                has_exact_ep = ep_val is not None
+                ep_int = int(ep_val) if has_exact_ep else None
                 if it['op'] in ('clear', 'revoke'):
                     admin_security.clear_password(base_dir, subj, bump=True,
-                                                  min_epoch=p.get('epoch'))
+                                                  min_epoch=ep_int, exact=has_exact_ep)
                     if subj == 'admin':
                         try:
                             admin_security.save_admin_web_token(config_manager, '')
@@ -701,17 +801,18 @@ def apply_remote_items(
                         except Exception:
                             pass
                 else:
-                    admin_security.set_password_hash(base_dir, subj, str(p.get('hash') or ''),
-                                                     bump=True, min_epoch=p.get('epoch'))
-                    if subj == 'admin' and str(p.get('hash') or '').startswith('pbkdf2_sha256$'):
+                    _ph_str = str(p.get('hash') or p.get('password_hash') or '').strip()
+                    admin_security.set_password_hash(base_dir, subj, _ph_str,
+                                                     bump=True, min_epoch=ep_int, exact=has_exact_ep)
+                    if subj == 'admin' and _ph_str.startswith('pbkdf2_sha256$'):
                         try:
-                            admin_security.save_admin_web_token(config_manager, str(p.get('hash') or ''))
+                            admin_security.save_admin_web_token(config_manager, _ph_str)
                         except Exception:
                             pass
                         try:
                             from web_admin import app as app_module
-                            app_module.app.config['ADMIN_TOKEN'] = str(p.get('hash') or '')
-                            admin_security.sync_admin_token_runtime(str(p.get('hash') or ''))
+                            app_module.app.config['ADMIN_TOKEN'] = _ph_str
+                            admin_security.sync_admin_token_runtime(_ph_str)
                         except Exception:
                             pass
             elif ent == 'role':
@@ -723,19 +824,30 @@ def apply_remote_items(
                     else:
                         admin_security.sync_revoke_or_set_role(
                             base_dir, subj, revoked=False,
-                            login_modalities=p.get('login_modalities') or [],
-                            extra=p.get('extra') or {})
-                        # 密码独立由 password 同步项管；若载荷带 epoch 水位只做单调保底
+                            login_modalities=p.get('login_modalities'),
+                            extra=p.get('extra') if isinstance(p.get('extra'), dict) else None)
+                        # epoch 只向上精确对齐到目标水位（max(cur, epoch)），绝不二次 +1 导致与云端 epoch 错位
                         if p.get('epoch') is not None:
-                            admin_security.bump_auth_epoch(base_dir, subj, min_epoch=int(p['epoch']))
+                            admin_security.bump_auth_epoch(base_dir, subj, min_epoch=int(p['epoch']), exact=True)
             elif ent == 'face':
                 _apply_face_in_conn_mirror(db_manager_obj, it)
             elif ent == 'capture':
                 _apply_capture_op(capture_repo, it)
             applied_deferred_keys.append(it)
+        except _DETERMINISTIC_SYNC_EXC as exc:
+            logger.warning('后置同步实体确定性失败（隔离死信） %s/%s: %s', ent, subj, exc)
+            deferred_deadletters.append((it, f'{type(exc).__name__}: {exc}'))
+            deadletter_count += 1
+            applied_deferred_keys.append(it)
         except Exception as exc:
-            logger.warning('应用后置同步实体失败 %s/%s: %s', ent, subj, exc)
+            # 临时/IO/数据库锁失败：不推进该项 LWW，也不推进 pull_cursor，下一轮原游标重拉幂等重放
+            logger.warning('后置同步实体临时失败（保留游标下轮重试） %s/%s: %s', ent, subj, exc)
             deferred_errors.append(f'{subj}: {exc}')
+            transient_failed = True
+
+    if deferred_deadletters:
+        for _dit, _dwhy in deferred_deadletters:
+            _record_deadletter_standalone(store, _dit, _dwhy, mark_lww=False)
 
     if applied_deferred_keys:
         with store._lock:
@@ -746,14 +858,23 @@ def apply_remote_items(
                 for it in applied_deferred_keys:
                     _upsert_lww_only(conn, it)
                 conn.commit()
+            except sqlite3.OperationalError as exc:
+                # LWW 水位落库失败也不能谎报成功推进游标
+                conn.rollback()
+                transient_failed = True
+                deferred_errors.append(f'lww_commit: {exc}')
             except Exception:
                 conn.rollback()
+                raise
             finally:
                 conn.close()
 
     return {
-        'applied': len(applied_db_keys) + len(applied_deferred_keys),
+        'ok': (not transient_failed),
+        'transient_failed': transient_failed,
+        'applied': len(applied_db_keys) + len(applied_deferred_keys) - len(deferred_deadletters),
         'skipped_old': skipped_old,
+        'deadletter': deadletter_count,
         'errors': errors + deferred_errors,
     }
 
@@ -865,15 +986,32 @@ def should_proxy_write(db_manager_obj: Any = None, config_manager: Any = None) -
 def _send_signed_json(method: str, url: str, cm: Any, device_id: str,
                       json_body: Optional[dict], params: Optional[dict] = None,
                       timeout: float = 15.0):
+    """发送签名同步请求：连接超时收紧到 4s（切网时不黑屏等 SYN 超时），连接中断/超时立即换全新连接重试一次。
+
+    每次重试内部都会重新生成 HMAC nonce/时间戳与设备 Ed25519 签名，不会被云端防重放缓存拒绝；
+    同步接口按 LWW / origin_seq 幂等，单次重试安全。
+    """
+    import requests as _rq
     from managers import send_signed_request, local_edge_device_headers
-    dev_headers = local_edge_device_headers(cm) or {}
-    if json_body is not None:
-        payload = dict(json_body)
-        payload.setdefault('device_id', device_id)
-    else:
-        payload = None
-    return send_signed_request(method, url, cm, json=payload, params=params or {},
-                               timeout=timeout, extra_headers=dev_headers)
+    req_timeout = (4.05, float(timeout)) if isinstance(timeout, (int, float)) else timeout
+    last_exc = None
+    for attempt in (0, 1):
+        dev_headers = local_edge_device_headers(cm) or {}
+        if json_body is not None:
+            payload = dict(json_body)
+            payload.setdefault('device_id', device_id)
+        else:
+            payload = None
+        try:
+            return send_signed_request(method, url, cm, json=payload, params=params or {},
+                                       timeout=req_timeout, extra_headers=dev_headers)
+        except (_rq.exceptions.ConnectionError, _rq.exceptions.Timeout) as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.2)
+                continue
+            raise
+    raise last_exc
 
 
 def push_bio_outbox_once(store: Any, base_dir: str, config_manager: Any,
@@ -993,19 +1131,37 @@ def pull_bio_changes_once(
                 return {'ok': False, 'applied': total_applied, 'message': msg}
 
             items = data.get('items') or []
+            deadletters_total = 0
             if items:
-                res = apply_remote_items(
-                    store, base_dir, items,
-                    capture_repo=capture_repo, db_manager_obj=db_manager_obj,
-                    config_manager=config_manager,
-                )
+                try:
+                    res = apply_remote_items(
+                        store, base_dir, items,
+                        capture_repo=capture_repo, db_manager_obj=db_manager_obj,
+                        config_manager=config_manager,
+                    )
+                except Exception as exc:
+                    msg = f'本地应用云端同步项失败（游标保持不变，稍后重试）：{exc}'
+                    logger.warning(msg)
+                    try:
+                        set_sync_state(store, last_pull_at=time.time(), last_pull_ok=False, last_pull_msg=msg)
+                    except Exception:
+                        pass
+                    return {'ok': False, 'applied': total_applied, 'message': msg, 'transient_failed': True}
+                if not res.get('ok', True) or res.get('transient_failed'):
+                    msg = f"部分同步项本地写入未成功（游标保持不变，稍后重试）：{'; '.join(res.get('errors') or [])[:200]}"
+                    set_sync_state(store, last_pull_at=time.time(), last_pull_ok=False, last_pull_msg=msg)
+                    return {'ok': False, 'applied': total_applied, 'message': msg, 'transient_failed': True}
                 total_applied += int(res.get('applied') or 0)
                 total_skipped += int(res.get('skipped_old') or 0)
+                deadletters_total += int(res.get('deadletter') or 0)
             next_cursor = int(data.get('cursor') or 0)
             if next_cursor < cursor:
                 next_cursor = cursor
+            msg_ok = f'正常（应用 {total_applied} 项）'
+            if deadletters_total:
+                msg_ok += f'，隔离死信 {deadletters_total} 条'
             set_sync_state(store, pull_cursor=str(next_cursor), last_pull_at=time.time(),
-                           last_pull_ok=True, last_pull_msg=f'正常（应用 {total_applied} 项）')
+                           last_pull_ok=True, last_pull_msg=msg_ok)
             if not data.get('has_more') or not items:
                 break
         return {'ok': True, 'applied': total_applied, 'skipped_old': total_skipped,
@@ -1169,10 +1325,9 @@ def register_sync_routes(app: Any, config_manager: Any, base_dir: str,
         base_str = str(base)
         dbm_obj = db_manager_getter() if db_manager_getter is not None else None
 
-        from web_admin.feature_ops import _role_extra
         accepted: List[Dict[str, Any]] = []
-        db_items: List[Dict[str, Any]] = []
         file_items: List[Dict[str, Any]] = []
+        deadlettered_count_srv = 0
         with store._lock:
             conn = sqlite3.connect(store.db_path, timeout=20.0, check_same_thread=False)
             conn.execute('PRAGMA busy_timeout=15000')
@@ -1189,7 +1344,7 @@ def register_sync_routes(app: Any, config_manager: Any, base_dir: str,
                     # subject_meta/role 的 admin 防篡改：边缘只改 global/devices 或普通分组/白黑名单，超管修改仍由云端角色为准
                     ekey = str(it['entity_key'])
                     origin = str(it.get('origin') or info.get('effective_device_id') or 'edge')
-                    oseq = int(it.get('origin_seq') or 0)
+                    oseq = _clamp_origin_seq(it.get('origin_seq'))
                     r = conn.execute('SELECT origin_seq FROM bio_sync_lww WHERE entity_key=?', (ekey,)).fetchone()
                     cur_seq = int((r['origin_seq'] if isinstance(r, sqlite3.Row) else r[0]) or 0) if r else 0
                     if oseq <= 0 or oseq < cur_seq:
@@ -1199,6 +1354,13 @@ def register_sync_routes(app: Any, config_manager: Any, base_dir: str,
                         'subject': str(it.get('subject') or ''), 'origin': origin, 'origin_seq': oseq,
                         'payload': it.get('payload') if isinstance(it.get('payload'), dict) else {},
                     }
+                    # 无需写库的类型在开启 SAVEPOINT 之前直接跳过，避免同批跳过项嵌套累积 savepoint
+                    if ent == 'role' and it_clean['op'] == 'revoke' and str(it_clean.get('subject') or '') == 'admin':
+                        continue  # 禁止撤内置超管
+                    if ent not in ('template', 'subject_meta', 'policy', 'capture', 'role', 'face'):
+                        continue
+                    # 按条 SAVEPOINT：确定性坏载荷隔离死信且不卡边缘 outbox 队列；数据库错误整批回滚并返回 503
+                    conn.execute('SAVEPOINT caos_outbox_item_sp')
                     try:
                         if ent == 'template':
                             _apply_template_in_conn(store, conn, it_clean)
@@ -1208,30 +1370,40 @@ def register_sync_routes(app: Any, config_manager: Any, base_dir: str,
                             _apply_policy_in_conn(conn, it_clean, store)
                         elif ent == 'capture':
                             pass  # 样本辅助操作事务外做（若失败不影响权威模板）
-                        elif ent in ('role',):
-                            if it_clean['op'] == 'revoke' and str(it_clean.get('subject') or '') == 'admin':
-                                continue  # 禁止撤内置超管
+                        elif ent == 'role':
                             file_items.append(it_clean)
                         elif ent == 'face':
                             file_items.append(it_clean)
-                        else:
-                            continue
                         _upsert_lww_only(conn, it_clean)
                         accepted.append(it_clean)
-                        if ent in ('template', 'subject_meta', 'policy', 'capture'):
-                            db_items.append(it_clean)
-                    except Exception as exc:
-                        logger.warning('接收 outbox 单项失败 %s: %s', ekey, exc)
+                        conn.execute('RELEASE caos_outbox_item_sp')
+                    except sqlite3.Error as exc:
+                        conn.execute('ROLLBACK TO caos_outbox_item_sp')
+                        conn.execute('RELEASE caos_outbox_item_sp')
+                        logger.warning('云端 outbox 落库遇到数据库错误（整批回滚返回 503，边缘保留 outbox 重试）: %s', exc)
+                        raise
+                    except _DETERMINISTIC_SYNC_EXC as exc:
+                        conn.execute('ROLLBACK TO caos_outbox_item_sp')
+                        conn.execute('RELEASE caos_outbox_item_sp')
+                        logger.warning('云端接收 outbox 确定性坏载荷（隔离死信并跳过） %s: %s', ekey, exc)
+                        _record_deadletter_in_conn(conn, it_clean, f'{type(exc).__name__}: {exc}')
+                        # 标记云端已见水位防止其他节点重复广播同一毒包；边缘本批正常出队（坏包重推也永不会成功）
+                        _upsert_lww_only(conn, it_clean)
+                        deadlettered_count_srv += 1
                 # 写入云端自己的 outbox（保留原始 origin_seq），供其他边缘增量拉取
                 write_items_in_conn(conn, accepted, origin='cloud-relay', preserve_origin_seq=True)
                 conn.commit()
             except Exception:
                 conn.rollback()
-                return jsonify({'ok': False, 'message': '云端写入同步队列事务失败，稍后重试'}), 500
+                return jsonify(encrypt_envelope(
+                    edge_secret_srv or cands[0],
+                    {'ok': False, 'message': '云端写入同步队列事务失败，请稍后重试'})), 503
             finally:
                 conn.close()
 
         # 事务外应用需要文件/独立库写入的类型（face 镜像、角色文件、样本存档）
+        # 若这些后置写入发生临时失败，返回非 200 让边缘保留 outbox 重推（上述 SQL 项幂等，重推无副作用）。
+        file_transient_failed = False
         for it in file_items:
             try:
                 ent = it['entity']
@@ -1248,18 +1420,21 @@ def register_sync_routes(app: Any, config_manager: Any, base_dir: str,
                         elif it['op'] == 'set':
                             admin_security.sync_revoke_or_set_role(
                                 base_str, subj, revoked=False,
-                                login_modalities=p.get('login_modalities') or [],
-                                extra=p.get('extra') or {})
+                                login_modalities=p.get('login_modalities'),
+                                extra=p.get('extra') if isinstance(p.get('extra'), dict) else None)
+                            if p.get('epoch') is not None:
+                                admin_security.bump_auth_epoch(base_str, subj,
+                                                              min_epoch=int(p['epoch']), exact=True)
+            except _DETERMINISTIC_SYNC_EXC as exc:
+                logger.warning('应用 outbox 后置实体确定性失败 %s: %s', it.get('entity_key'), exc)
+                _record_deadletter_standalone(store, it, f'{type(exc).__name__}: {exc}', mark_lww=False)
             except Exception as exc:
-                logger.warning('应用 outbox 后置实体失败 %s: %s', it.get('entity_key'), exc)
+                logger.warning('应用 outbox 后置实体临时失败 %s: %s（稍后由边缘重推）', it.get('entity_key'), exc)
+                file_transient_failed = True
+
         try:
-            from web_admin.feature_ops import _apply_capture_ops_local
-            class _MiniCtx:
-                pass
-            mc = _MiniCtx()
             for it in accepted:
                 if it['entity'] == 'capture':
-                    p = it['payload']
                     _apply_capture_op(_capture_repo(), it)
                 elif it['entity'] == 'template' and it['op'] == 'delete':
                     p = it['payload']
@@ -1269,10 +1444,18 @@ def register_sync_routes(app: Any, config_manager: Any, base_dir: str,
                                                    str(p.get('device_id') or '') or None)
                     except Exception:
                         pass
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning('样本存档清理失败（下轮可重试）：%s', exc)
+
+        if file_transient_failed:
+            return jsonify(encrypt_envelope(
+                edge_secret_srv or cands[0],
+                {'ok': False, 'message': '云端后置同步写入暂时失败，请稍后重试'})), 503
         _ = edge_secret_srv
-        return jsonify(encrypt_envelope(edge_secret_srv or cands[0], {'ok': True, 'accepted': len(accepted)}))
+        return jsonify(encrypt_envelope(edge_secret_srv or cands[0], {
+            'ok': True, 'accepted': len(accepted),
+            'deadlettered': deadlettered_count_srv,
+        }))
 
     decorators: List[Callable] = []
     if require_bearer is not None:

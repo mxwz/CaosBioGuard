@@ -1288,7 +1288,14 @@ class TerminalWindow(QMainWindow):
         self._seq += 1
         seq = self._seq
         self._last_frame = frame
-        self.view.set_frame(frame)
+        # 浅待机时全屏不透明屏保层盖在最上方，底层 view/console 画面刷新完全不可见：
+        # 跳过逐帧 BGR->QImage/QPixmap 转换与重绘（树莓派主线程 CPU 大头），
+        # 摄像头抓帧、跟踪、低频活体/人脸唤醒与 Web 实时流照常运行；唤醒后下一帧立即恢复绘制。
+        in_light_standby = bool(
+            self._standby_sm is not None and self._standby_sm.active
+            and not self._deep_standby_camera_stopped)
+        if not in_light_standby:
+            self.view.set_frame(frame)
         if self._live_feed is not None:
             self._live_feed.publish(frame)
         # 跟踪在独立线程：这里只投最新帧，不等它算完，重绘不会被模板匹配拖住
@@ -1297,7 +1304,7 @@ class TerminalWindow(QMainWindow):
         if self._loading is not None:
             self._set_loading_status('画面已就绪')
             QTimer.singleShot(180, self._finish_loading)
-        if self.console is not None and self.console.isVisible() and self._frame_count % 3 == 0:
+        if self.console is not None and not in_light_standby and self.console.isVisible() and self._frame_count % 3 == 0:
             self.console.set_frame(frame)
         # 推理只负责“是谁/活体”，队列只有 1 格，旧帧自动丢
         if not self._suspended and self._inference is not None:
@@ -1313,10 +1320,12 @@ class TerminalWindow(QMainWindow):
         if box:
             self._last_box_ts = time.time()
             self._last_box = list(box)
-            self.view.set_detection(box)
+            if not (self._standby_sm is not None and self._standby_sm.active):
+                self.view.set_detection(box)
         else:
             self._last_box = None
-            if time.time() - self._last_result_ts > 1.5:
+            if time.time() - self._last_result_ts > 1.5 and not (
+                    self._standby_sm is not None and self._standby_sm.active):
                 self.view.set_detection(None)
 
     def _probe_cloud(self) -> None:

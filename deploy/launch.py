@@ -23,6 +23,7 @@ import argparse
 import configparser
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -115,8 +116,91 @@ def _node_services_label() -> str:
     return ','.join(sorted(s for s in services if s in ('cloud', 'edge')))
 
 
+def _is_orphan_project_web(pid: int) -> bool:
+    """判断 /proc/<pid> 是否为本项目上一代启动器崩溃遗留的孤儿 web_admin 进程。
+
+    严格条件（缺一不可，绝不错杀其他项目或其他用户手工启动的存活受管进程）：
+    1. cmdline 含独立参数 ``web_admin.app``（匹配 ``python -m web_admin.app``）；
+    2. 进程工作目录 realpath 等于本仓库 ROOT；
+    3. PPid == 1，或其环境变量 ``CAOS_LAUNCHER_PID`` 指向的启动器进程已不存在。
+    """
+    if not sys.platform.startswith('linux') or pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        with open(f'/proc/{pid}/cmdline', 'rb') as fh:
+            args = [a.decode('utf-8', errors='ignore') for a in fh.read().split(b'\x00') if a]
+        if 'web_admin.app' not in args:
+            return False
+        cwd = os.path.realpath(os.readlink(f'/proc/{pid}/cwd'))
+        if cwd != os.path.realpath(str(ROOT)):
+            return False
+        ppid = 0
+        with open(f'/proc/{pid}/status', encoding='utf-8', errors='ignore') as fh:
+            for line in fh:
+                if line.startswith('PPid:'):
+                    ppid = int(line.split()[1])
+                    break
+        if ppid == 1:
+            return True
+        with open(f'/proc/{pid}/environ', 'rb') as fh:
+            env_pairs = fh.read().decode('utf-8', errors='ignore').split('\x00')
+        env_map = {}
+        for kv in env_pairs:
+            if '=' in kv:
+                k, v = kv.split('=', 1)
+                env_map[k] = v
+        launcher_pid_str = str(env_map.get('CAOS_LAUNCHER_PID') or '').strip()
+        if launcher_pid_str.isdigit() and int(launcher_pid_str) > 0:
+            lpid = int(launcher_pid_str)
+            if not os.path.isdir(f'/proc/{lpid}'):
+                return True
+            # 启动器还在但子进程的 PPid 既不是它也不是 1（异常双重 fork），且启动器不是自己的父进程
+            if lpid != ppid and not os.path.isdir(f'/proc/{ppid}'):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _cleanup_orphan_project_web() -> int:
+    """启动 Web 子进程前清理上一代异常退出遗留的本项目孤儿后台，返回清理数量。"""
+    if not sys.platform.startswith('linux'):
+        return 0
+    victims: list[int] = []
+    try:
+        pids = [int(name) for name in os.listdir('/proc') if name.isdigit()]
+    except Exception:
+        return 0
+    for pid in pids:
+        if _is_orphan_project_web(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                victims.append(pid)
+            except Exception:
+                continue
+    if not victims:
+        return 0
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        alive = [p for p in victims if os.path.isdir(f'/proc/{p}')]
+        if not alive:
+            return len(victims)
+        time.sleep(0.1)
+    for p in list(victims):
+        if os.path.isdir(f'/proc/{p}'):
+            try:
+                os.kill(p, signal.SIGKILL)
+            except Exception:
+                pass
+    time.sleep(0.2)
+    return len(victims)
+
+
 def start_web_admin(port: int, effective_services: str = '') -> subprocess.Popen | None:
     """后台已在跑就不重复拉；返回子进程句柄，用于退出时回收。"""
+    cleaned = _cleanup_orphan_project_web()
+    if cleaned:
+        print(f'[launch] 已清理上一代异常退出遗留的孤儿 Web 后台进程 {cleaned} 个', flush=True)
     if _port_open(port):
         print(f'[launch] Web 后台已在 {port} 端口运行，跳过启动')
         return None
@@ -127,6 +211,8 @@ def start_web_admin(port: int, effective_services: str = '') -> subprocess.Popen
     log = open(LOG_DIR / 'web_admin.log', 'a', encoding='utf-8', buffering=1)
     env = dict(os.environ)
     env['CAOS_SUPERVISED'] = '1'
+    env['CAOS_PDEATHSIG'] = '1'
+    env['CAOS_LAUNCHER_PID'] = str(os.getpid())
     # 运行模式跟配置走：[WebAdmin] debug=1 用 Flask 调试服务器，否则 Waitress 生产模式
     debug_mode = _value(_read_cloud_config(), 'WebAdmin', 'debug', '0').strip().lower() in {
         '1', 'true', 'yes', 'on'
@@ -372,22 +458,30 @@ def main() -> int:
                          name='web-watchdog', daemon=True).start()
         threading.Thread(target=_watch_face_store_mode, args=(port, holder, stop),
                          name='face-store-mode-watchdog', daemon=True).start()
+    def _handle_sigterm(signum, frame):
+        raise SystemExit(0)
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except Exception:
+        pass
+
     if kind == 'web':
         print('[launch] 仅云端服务：后台已启动，无终端 UI', flush=True)
-        rc = 0
         try:
-            proc = holder.get('proc')
-            if proc is not None:
-                while proc.poll() is None:
+            while True:
+                proc = holder.get('proc')
+                if proc is None or proc.poll() is not None:
                     time.sleep(1.0)
-                rc = proc.returncode or 1
-        except KeyboardInterrupt:
+                    continue
+                time.sleep(1.0)
+        except (KeyboardInterrupt, SystemExit):
             pass
         finally:
             stop.set()
             stop_web_admin(holder.get('proc'))
             lock.release()
-        return rc
+        return 0
 
     try:
         # 终端异常退出（崩溃/被杀）自动拉起；正常退出（返回 0）就真的退出。

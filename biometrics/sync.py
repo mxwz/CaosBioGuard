@@ -311,8 +311,16 @@ def verify_device_signature_headers(headers: Any, max_skew: int = 300) -> Tuple[
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
         raw_key = base64.b64decode(pubkey, validate=True)
         public = Ed25519PublicKey.from_public_bytes(raw_key)
-        public.verify(base64.b64decode(sig, validate=True),
-                      f'{uid}.{ts}.'.encode('utf-8'))
+        sig_ver = str(headers.get('X-Device-SigVer') or '').strip()
+        if sig_ver == '2':
+            # v2 签名绑定机器指纹、主板哈希与旧指纹候选：防止明文头伪造触发指纹自动迁移
+            hw = str(headers.get('X-Device-Hardware') or '').strip()
+            board = str(headers.get('X-Device-Board') or '').strip()
+            hw_alt = str(headers.get('X-Device-Hardware-Alt') or '').strip()
+            msg = f'v2.{uid}.{ts}.{hw}.{board}.{hw_alt}.'.encode('utf-8')
+        else:
+            msg = f'{uid}.{ts}.'.encode('utf-8')
+        public.verify(base64.b64decode(sig, validate=True), msg)
         return True, 'ok'
     except Exception:
         return False, '设备签名校验失败'

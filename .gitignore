@@ -99,6 +99,7 @@ docs/*
 !docs/terminal-ui.md
 !docs/terminal-ui-selection.md
 !docs/小白部署与使用指南.md
+!docs/feature-admin-and-nfc-boundaries.md
 # 已入库架构图与 README 截图：必须显式白名单，否则已跟踪文件命中忽略规则会导致普通 git add 静默失效
 !docs/architecture-diagram_en.svg
 !docs/screenshots/

@@ -168,16 +168,39 @@ class CloudSyncClient:
         return endpoint
 
     # -- 请求 -----------------------------------------------------
-    def _signed_request(self, method: str, url: str, *, data=None, files=None,
-                        params=None, timeout: int = 6,
-                        secret_override: Optional[str] = None) -> requests.Response:
+    def _get_http_session(self) -> requests.Session:
+        """进程内复用 keep-alive 连接池；切网后首次连接异常会自动丢弃旧池重建。"""
+        sess = getattr(self, '_http_session', None)
+        if sess is None:
+            sess = requests.Session()
+            try:
+                from requests.adapters import HTTPAdapter
+                adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8, max_retries=0)
+                sess.mount('http://', adapter)
+                sess.mount('https://', adapter)
+            except Exception:
+                pass
+            self._http_session = sess
+        return sess
+
+    def _reset_http_session(self) -> None:
+        old = getattr(self, '_http_session', None)
+        self._http_session = None
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+
+    def _build_prepared_request(self, method: str, url: str, *, data=None, files=None,
+                                params=None, secret_override: Optional[str] = None):
         headers = {}
         token = self.token()
         if token:
             headers['Authorization'] = f'Bearer {token}'
         request = requests.Request(method, url, headers=headers,
                                    data=data, files=files, params=params)
-        prepared = requests.Session().prepare_request(request)
+        prepared = self._get_http_session().prepare_request(request)
         body = prepared.body
         if body is None:
             body = b''
@@ -195,30 +218,62 @@ class CloudSyncClient:
         # 设备身份签名：UID + 公钥 + 机器指纹 + 私钥签名，四者一起证明“同一台设备”。
         for k, v in self.device_auth_headers().items():
             prepared.headers[k] = v
-        return requests.Session().send(prepared, timeout=timeout)
+        return prepared
+
+    def _signed_request(self, method: str, url: str, *, data=None, files=None,
+                        params=None, timeout: int = 6,
+                        secret_override: Optional[str] = None) -> requests.Response:
+        # 连接超时收紧到 <=4s（网络切换后旧路由尽快失败重试），读取超时保留原配置给大数据包
+        eff_timeout: Any = timeout
+        if isinstance(timeout, (int, float)) and float(timeout) > 4.05:
+            eff_timeout = (4.05, float(timeout))
+        last_exc: Optional[BaseException] = None
+        for attempt in (0, 1):
+            try:
+                # _build_prepared_request 每次新建 prepared request 并重算 HMAC nonce 与 Ed25519 时间戳/签名，
+                # 因此重试天然携带全新签名，不会撞防重放 nonce。
+                prepared = self._build_prepared_request(
+                    method, url, data=data, files=files, params=params,
+                    secret_override=secret_override)
+                return self._get_http_session().send(prepared, timeout=eff_timeout)
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                last_exc = exc
+                # 网络切换（WiFi <-> 有线）后旧 keep-alive 连接可能假死：丢弃整个旧连接池立即重连一次
+                self._reset_http_session()
+        assert last_exc is not None
+        raise last_exc
 
     def device_auth_headers(self) -> dict:
-        """生成当前设备的 Ed25519 身份签名头（供命令拉取/确认等请求复用）。
+        """生成当前设备的 Ed25519 身份签名头 v2（签名绑定硬件指纹、主板哈希与旧指纹候选）。
 
-        静态部分（uid、公钥、机器/主板指纹）每次客户端实例只算一次，避免轮询时每 10s 调用 wmic 等子进程。
+        静态部分每次客户端实例只算一次，避免轮询时重复读取 sysfs。
         """
         static = getattr(self, '_dev_static_headers', None)
         if static is None:
+            from sideUI.device_identity import legacy_hardware_fingerprints
             identity = self.identity()
+            hw = identity.hardware_fingerprint()
             static = {
                 'X-Device-UID': self.uid(),
                 'X-Device-PubKey': identity.public_key_b64(),
-                'X-Device-Hardware': identity.hardware_fingerprint(),
+                'X-Device-Hardware': hw,
+                'X-Device-SigVer': '2',
             }
             board_hash = identity.board_serial_hash()
-            if board_hash:
-                static['X-Device-Board'] = board_hash
+            static['X-Device-Board'] = board_hash or ''
+            hw_alt_list = [h for h in legacy_hardware_fingerprints() if h and h != hw]
+            static['X-Device-Hardware-Alt'] = ','.join(hw_alt_list[:10])
             self._dev_static_headers = static
         headers = dict(static)
         device_timestamp = str(time.time())
         headers['X-Device-Timestamp'] = device_timestamp
-        headers['X-Device-Signature'] = self.identity().sign_b64(
-            f"{headers['X-Device-UID']}.{device_timestamp}.".encode('utf-8'))
+        sign_msg = (
+            f"v2.{headers['X-Device-UID']}.{device_timestamp}."
+            f"{headers.get('X-Device-Hardware', '')}."
+            f"{headers.get('X-Device-Board', '')}."
+            f"{headers.get('X-Device-Hardware-Alt', '')}."
+        ).encode('utf-8')
+        headers['X-Device-Signature'] = self.identity().sign_b64(sign_msg)
         return headers
 
     def probe(self, parts: Optional[EndpointParts] = None,

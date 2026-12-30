@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -24,6 +25,8 @@ from biometrics.sync import (
     verify_device_signature_headers,
     verify_request_signature,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def secret_candidates(config_manager: Any = None) -> List[str]:
@@ -148,6 +151,8 @@ def evaluate_device_access(req: Any, device_id_param: Optional[str] = None) -> T
     pubkey = str(req.headers.get('X-Device-PubKey') or '').strip()
     hardware = str(req.headers.get('X-Device-Hardware') or '').strip()
     board = str(req.headers.get('X-Device-Board') or '').strip()
+    sig_ver = str(req.headers.get('X-Device-SigVer') or '').strip()
+    hw_alt_list = [h.strip() for h in str(req.headers.get('X-Device-Hardware-Alt') or '').split(',') if h.strip()]
 
     cd = _registry()
     # 2) 防标签冒用：改名撞上名单中其他 uid 的 device_id 时拒绝覆盖/冒领
@@ -166,12 +171,43 @@ def evaluate_device_access(req: Any, device_id_param: Optional[str] = None) -> T
     info = {'uid': uid, 'device_id': str(record.get('device_id') or dev_param or uid),
             'record': record, 'legacy': False}
 
+    # 硬件指纹 v2 无感迁移（仅已审批 + 私钥签名 v2 绑定指纹/主板/候选 才允许）：
+    # - 若本机主板哈希与登记一致（物理机未换，只是 WiFi 开关/网卡集合变化导致 v2 初算不同），直接迁移；
+    # - 或登记无 board 且请求方签名声明的旧公式候选指纹里包含登记的旧指纹（证明同一台机当年就是用旧算法登记的）。
+    # 迁移一次后新指纹与旧指纹都进别名，之后任何网络切换都直接命中、零写盘。
+    hw_aliases = [str(x or '').strip() for x in (record.get('hardware_aliases') or []) if str(x or '').strip()]
+    if state == 'approved' and sig_ver == '2' and hardware:
+        rec_hw = str(record.get('hardware') or '').strip()
+        rec_board = str(record.get('board') or '').strip()
+        pubkey_ok = bool(record.get('pubkey')) and record.get('pubkey') == pubkey
+        board_blocks = bool(rec_board) and rec_board != board
+        is_new_hw = hardware != rec_hw and hardware not in hw_aliases
+        can_migrate = False
+        if is_new_hw and pubkey_ok and not board_blocks:
+            if rec_board and rec_board == board:
+                can_migrate = True
+            elif not rec_board and rec_hw and rec_hw in hw_alt_list:
+                can_migrate = True
+            elif not rec_hw:
+                can_migrate = True
+        if can_migrate:
+            try:
+                if cd.update_hardware(uid, hardware, aliases=hw_alt_list[:10], board=board or None):
+                    record = cd.get(uid) or record
+                    info['record'] = record
+                    info['hardware_migrated'] = True
+                    logger.info('设备硬件指纹无感迁移完成 uid=%s dev=%s（已保留旧指纹别名，网络切换免重审）',
+                                uid[:8], touch_label)
+            except Exception as exc:
+                logger.warning('设备硬件指纹迁移写盘失败（本次按原规则校验）: %s', exc)
+            hw_aliases = [str(x or '').strip() for x in (record.get('hardware_aliases') or []) if str(x or '').strip()]
+
     if state != 'approved':
         return _store((state, True, state, info))
 
     if not record.get('pubkey') or record.get('pubkey') != pubkey:
         result = (state, False, 'device public key mismatch', info)
-    elif not record.get('hardware') or record.get('hardware') != hardware:
+    elif not record.get('hardware') or (hardware != record.get('hardware') and hardware not in hw_aliases):
         result = (state, False, 'device hardware mismatch', info)
     elif record.get('board') and record.get('board') != board:
         result = (state, False, 'device board mismatch', info)

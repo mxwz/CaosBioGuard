@@ -1,5 +1,17 @@
 import sys
 import os
+
+# 受控后台子进程防孤儿：仅当 launch.py 注入 CAOS_PDEATHSIG=1 时生效（pytest 直接 import 不触发）
+if os.environ.get('CAOS_PDEATHSIG') == '1':
+    try:
+        _root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if _root_dir not in sys.path:
+            sys.path.insert(0, _root_dir)
+        from process_guard import arm_parent_death_signal as _arm_pds
+        _exp_ppid = int(str(os.environ.get('CAOS_LAUNCHER_PID') or '0') or 0) or None
+        _arm_pds(expected_ppid=_exp_ppid)
+    except Exception:
+        pass
 import json
 import logging
 import hmac
@@ -581,6 +593,7 @@ _CORS_ALLOW_HEADERS = (
     'X-Sync-Version, X-Sync-Nonce, X-Caos-Timestamp, X-Caos-Signature, '
     'X-Caos-Version, X-Caos-Nonce, X-Caos-Device, X-Device-UID, X-Device-PubKey, '
     'X-Device-Hardware, X-Device-Board, X-Device-Timestamp, X-Device-Signature, '
+    'X-Device-SigVer, X-Device-Hardware-Alt, '
     'X-Auth-Token, X-Mobile-Subject'
 )
 
@@ -1002,8 +1015,12 @@ def health():
         cloud_id = str((config_manager.get_section('Deployment') or {}).get('cloud_id') or '')
     except Exception:
         pass
+    try:
+        from version import CURRENT_VERSION as _app_ver
+    except Exception:
+        _app_ver = ''
     return jsonify({'ok': True, 'service': 'caos-web-admin',
-                    'time': time.time(), 'version': os.environ.get('CAOS_VERSION', ''),
+                    'time': time.time(), 'version': os.environ.get('CAOS_VERSION') or _app_ver,
                     'services': services, 'cloud_id': cloud_id})
 
 
@@ -1025,8 +1042,9 @@ def check_auth():
         try:
             _sess_ok, _sess_reason = admin_security.session_matches_subject(
                 BASE_DIR, dict(session), config_manager)
-        except Exception:
-            _sess_ok, _sess_reason = True, ''
+        except Exception as _guard_exc:
+            logger.warning('会话吊销守卫异常，按安全策略清退会话: %s', _guard_exc)
+            _sess_ok, _sess_reason = False, 'session_guard_error'
         if not _sess_ok:
             session.clear()
             if request.path.startswith('/api/'):
@@ -1255,6 +1273,47 @@ def _admin_bio_modalities() -> list:
     ]
 
 
+def _subject_allows_web_login(store, subject: str, modality: str, voice_v2_only: bool = False) -> bool:
+    """登录完成前对单个主体单模态做范围/版本复核（只查该人该模态几行，不做全库模板解密）。
+
+    全量 ``_load_web_eligible_subjects`` 用于登录页候选统计；登录核验收尾阶段无需解密
+    全库上千份签名向量（签名模板含大量轨迹数组，全量解密在树莓派上会拖慢每次登录数百毫秒）。
+    """
+    from biometrics.engines.voiceprint import is_v2_voice_template
+    from biometrics.device_scope import meta_allows_web_login
+    try:
+        with store._lock, store._conn() as conn:
+            rows = conn.execute(
+                'SELECT meta, template FROM bio_templates WHERE subject=? AND modality=?',
+                (str(subject), str(modality))).fetchall()
+    except Exception:
+        return False
+    saw_allowed = False
+    for r in rows:
+        m_plain = {}
+        try:
+            raw_m = r['meta'] if isinstance(r['meta'], dict) else json.loads(r['meta'] or '{}')
+            m_plain = raw_m if isinstance(raw_m, dict) else {}
+        except Exception:
+            m_plain = {}
+        # 明文 meta 若声明了设备范围，先按明文筛掉明显不在 Web 范围的行（无需解密）
+        if 'device_scope' in m_plain or 'bound_devices' in m_plain:
+            if not meta_allows_web_login(m_plain):
+                continue
+        try:
+            t = BioTemplate.decode(store.cipher.decrypt(r['template']))
+        except Exception:
+            continue
+        md = t.meta if isinstance(t.meta, dict) else {}
+        if not meta_allows_web_login(md):
+            continue
+        if voice_v2_only and not is_v2_voice_template(t):
+            continue
+        saw_allowed = True
+        break
+    return saw_allowed
+
+
 def _face_db_allows_web(name: str) -> bool:
     """Web 人脸登录范围判定：以实际参与比对的 ``db_manager`` 人脸镜像范围为准（无镜像行时依赖匹配接口自身的范围筛选）。"""
     from managers import _face_row_belongs_to_device
@@ -1368,8 +1427,8 @@ def _complete_feature_login(name: str, modality: str):
                 _ok_scope = _face_db_allows_web(name)
             else:
                 _st = BioTemplateStore(db_path, config_manager=config_manager)
-                _ok_scope = name in _load_web_eligible_subjects(
-                    _st, store_mod, voice_v2_only=(store_mod == 'voiceprint'))
+                _ok_scope = _subject_allows_web_login(
+                    _st, name, store_mod, voice_v2_only=(store_mod == 'voiceprint'))
             if not _ok_scope:
                 flash('该特征的适用设备范围未包含 Web 后台登录（请在特征管理中开启全局或勾选 Web 后台）', 'error')
                 return redirect(url_for('login'))
@@ -1461,7 +1520,7 @@ def _try_voice_challenge_login(form, files):
             tf.write(wav_bytes)
             tmp_path = tf.name
         from biometrics.store import BioTemplateStore
-        from biometrics.voice_challenge import verify_voice_factor
+        from biometrics import voice_challenge as _vc_mod
         vc_store = BioTemplateStore(os.path.join(BASE_DIR, 'dd', 'biometrics.db'),
                                     config_manager=config_manager)
         vc_svc = _voice_login_service(vc_store)
@@ -1477,13 +1536,24 @@ def _try_voice_challenge_login(form, files):
                     candidates.append(nm)
             candidates = candidates[:40]
         last_reason = '声纹相似度或口令朗读不匹配'
+        # 性能与防爆破优化：仅对真实可解码 WAV 预计算一次口令内容与 16k 重采样波形，
+        # 供多候选复用（内容不匹配直接拒绝）；不可预解码的音频仍走原 verify_voice_factor 内部解码路径。
+        try:
+            content_res, pair_res = _vc_mod.prepare_voice_factor_audio(tmp_path, target_digits=digits)
+        except Exception:
+            content_res, pair_res = None, None
+        if pair_res is not None and content_res is not None and not content_res.get('passed'):
+            return False, (candidates[0] if len(candidates) == 1 else ''), str(content_res.get('reason') or '口令内容不匹配'), ''
+        extra_pre_kw = ({'precomputed_content': content_res, 'precomputed_pair': pair_res}
+                        if pair_res is not None else {})
         for subj in candidates:
             role = _admin_role_for_login(subj)
             if not role or 'voice_challenge' not in (role.get('login_modalities') or []):
                 last_reason = '该账号未启用「声纹口令」管理员登录权限'
                 continue
             try:
-                res = verify_voice_factor(vc_svc, vc_store, subj, tmp_path, target_digits=digits)
+                res = _vc_mod.verify_voice_factor(
+                    vc_svc, vc_store, subj, tmp_path, target_digits=digits, **extra_pre_kw)
             except Exception as exc:
                 logger.warning('声纹口令核验异常 subject=%s: %s', subj, exc)
                 continue
@@ -2406,261 +2476,214 @@ def faces():
     """旧人脸库入口已并入特征管理，保留跳转兼容书签。"""
     return redirect(url_for('features.features_page'))
 
+def _legacy_face_ops_ctx():
+    """为旧 /faces/* 路由与同步删除构造 FeatureContext（复用统一加密密钥与 store 初始化）。"""
+    from web_admin.feature_ops import FeatureContext
+    return FeatureContext(str(BASE_DIR), config_manager,
+                          ip=str(request.remote_addr or ''))
+
+
 @app.route('/faces/add', methods=['POST'])
 def add_face():
-    """Add new face"""
-    user = session.get('user', 'admin')
-    name = request.form.get('name')
+    """旧录入表单兼容入口：统一委托 feature_ops face_add 原子动作（bio_templates + 镜像 + outbox）。"""
+    user = str(session.get('user') or '')
+    name = str(request.form.get('name') or '').strip()
     if not name:
         flash('姓名不能为空', 'error')
         return redirect(url_for('faces'))
-        
-    groups = request.form.getlist('groups') # Multi-select
+
+    groups = request.form.getlist('groups')
     groups_str = ",".join(groups) if groups else "all"
     list_type = request.form.get('list_type', 'white')
-    # 多设备：为每个所选设备分别登记一条记录；勾选“全局(admin)”则只登记一份全局人脸
     device_ids = [d.strip() for d in request.form.getlist('device_id') if d and d.strip()]
     if not device_ids or 'admin' in device_ids:
         device_ids = ['admin']
-    
-    # Check image file
+
     if 'image' not in request.files:
         flash('未找到图片文件', 'error')
         return redirect(url_for('faces'))
-        
     file = request.files['image']
     if file.filename == '':
         flash('未选择图片', 'error')
         return redirect(url_for('faces'))
 
-    # Collect dynamic metadata based on config
     metadata = {}
     templates = config_manager.get_templates()
-    
-    # We collect from ALL possible templates, because user might have filled both sections
     for template_type in templates:
         for field in templates[template_type]:
             field_name = field['name']
-            # Try prefixed name first, then raw name
             prefixed_key = f"{template_type}_{field_name}"
-            
-            # Handle multiselect
             if field['type'] == 'multiselect':
-                if prefixed_key in request.form or (prefixed_key not in request.form and request.form.getlist(prefixed_key)):
-                     values = request.form.getlist(prefixed_key)
-                     if not values: # Try fallback
-                         values = request.form.getlist(field_name)
-                     if values:
-                         metadata[prefixed_key] = ",".join(values)
+                values = request.form.getlist(prefixed_key) or request.form.getlist(field_name)
+                if values:
+                    metadata[prefixed_key] = ",".join(values)
             else:
-                value = request.form.get(prefixed_key)
-                if not value:
-                    value = request.form.get(field_name) # Fallback
-                
+                value = request.form.get(prefixed_key) or request.form.get(field_name)
                 if value:
-                    metadata[prefixed_key] = value # Store with prefix to avoid collision
-    
-    if file:
-        try:
-            # Read image for face detection
-            import numpy as np
-            import cv2
+                    metadata[prefixed_key] = value
 
-            # Reset pointer
-            file.seek(0)
-            img_bytes = file.read()
-            nparr = np.frombuffer(img_bytes, np.uint8)
-            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-            
-            if img is None:
-                 flash('无效的图片文件', 'error')
-                 return redirect(url_for('faces'))
-            
-            if not hasattr(app, 'face_app') or app.face_app is None:
-                load_face_model()
+    try:
+        import numpy as np
+        import cv2
+        file.seek(0)
+        img_bytes = file.read()
+        img = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            flash('无效的图片文件', 'error')
+            return redirect(url_for('faces'))
+        if not hasattr(app, 'face_app') or app.face_app is None:
+            load_face_model()
+        faces_found = app.face_app.get(img)
+        if not faces_found:
+            flash('未检测到人脸，请更换图片', 'error')
+            return redirect(url_for('faces'))
+        if len(faces_found) > 1:
+            flash('检测到多张人脸，请确保图片只有一个人', 'error')
+            return redirect(url_for('faces'))
 
-            # Detect face
-            faces = app.face_app.get(img)
-            
-            if not faces:
-                flash('未检测到人脸，请更换图片', 'error')
-                return redirect(url_for('faces'))
-            
-            if len(faces) > 1:
-                flash('检测到多张人脸，请确保图片只有一个人', 'error')
-                return redirect(url_for('faces'))
-            
-            # Add face to DB（支持多设备：每个设备一条记录，图片/特征独立存储）
-            for did in device_ids:
-                db_manager.add_face(name, faces[0].embedding, face_image=img, groups=groups_str, list_type=list_type, metadata=metadata, device_id=did, proxy=False)
-                face_template = BioTemplate(
-                    modality='face',
-                    arrays={'embedding': np.asarray(faces[0].embedding, dtype=np.float32)},
-                    quality=float(getattr(faces[0], 'det_score', 0.8) or 0.8),
-                    meta={'groups': groups_str, 'list_type': list_type},
-                )
-                capture_repo.save_capture(
-                    name, 'face', img_bytes, face_template, device_id=did,
-                    image_mime=file.mimetype or 'image/jpeg',
-                    meta={'source': 'web_face_management', **metadata},
-                )
-            device_desc = '全局' if device_ids == ['admin'] else ",".join(device_ids)
-            db_manager.add_admin_log(user, 'add_face', name, f'Groups: {groups_str}, List: {list_type}, Device: {device_desc}', 'high')
-            flash(f'成功添加用户: {name}（设备: {device_desc}）', 'success')
-            
-        except Exception as e:
-            db_manager.add_admin_log(user, 'add_face_failed', name, str(e), 'medium')
-            flash(f'添加失败: {e}', 'error')
-            
+        from web_admin import feature_ops as _fops
+        payload = {
+            'subject': name,
+            'embedding': [float(x) for x in np.asarray(faces_found[0].embedding, dtype=np.float32).reshape(-1)],
+            'image_b64': base64.b64encode(img_bytes).decode('ascii'),
+            'image_mime': file.mimetype or 'image/jpeg',
+            'groups': groups_str,
+            'list_type': list_type,
+            'device_ids': device_ids,
+            'source_device_id': 'admin',
+            'extra_meta': metadata,
+        }
+        code, res = _fops.run_action(_legacy_face_ops_ctx(), 'face_add', payload, user, proxy_if_edge=True)
+        flash(res.get('message') or ('添加成功' if res.get('ok') else '添加失败'),
+              'success' if (res.get('ok') and code == 200) else 'error')
+    except Exception as e:
+        logger.error(f'添加人脸失败: {e}', exc_info=True)
+        db_manager.add_admin_log(user, 'add_face_failed', name, str(e), 'medium')
+        flash(f'添加失败: {e}', 'error')
     return redirect(url_for('faces'))
+
 
 @app.route('/faces/edit', methods=['POST'])
 def edit_face():
-    """Edit face metadata"""
-    user = session.get('user', 'admin')
-    name = request.form.get('name')
+    """旧编辑表单兼容入口：范围/分组/名单统一走 scope 原子动作，保证与现场库和 outbox 同步一致。"""
+    user = str(session.get('user') or '')
+    name = str(request.form.get('name') or '').strip()
     old_device_id = request.form.get('old_device_id', 'admin')
     if not name:
         flash('姓名不能为空', 'error')
         return redirect(url_for('faces'))
 
-    # 新设备集合（多选）；为空则保持原设备归属
     new_device_ids = [d.strip() for d in request.form.getlist('device_id') if d and d.strip()]
     if not new_device_ids:
         new_device_ids = [old_device_id]
     if 'admin' in new_device_ids:
         new_device_ids = ['admin']
 
-    # Permission Check: Sub-admin cannot edit Web admins (device_id == 'admin')
-    if user != 'admin' and (old_device_id == 'admin' or 'admin' in new_device_ids):
-        flash('您没有权限编辑Web管理员的信息', 'error')
+    if user != 'admin' and ('admin' in new_device_ids or old_device_id == 'admin'):
+        flash('权限不足：只有内置超级管理员 admin 可以把特征设为全局（admin）设备范围', 'error')
         return redirect(url_for('faces'))
-        
-    user_faces = db_manager.database.get(name, [])
-    user_data = next((f for f in user_faces if f.get('device_id', 'admin') == old_device_id), None)
-    
-    if not user_data:
-        flash(f'用户 {name} 在设备 {old_device_id} 未找到', 'error')
-        return redirect(url_for('faces'))
-    
-    # Existing data
-    embedding = user_data.get('embedding')
-    
-    # Get groups from form or existing
+
     if 'groups' in request.form:
         groups_list = request.form.getlist('groups')
         groups = ",".join(groups_list) if groups_list else "all"
     else:
-        groups = user_data.get('groups', 'all')
-        
-    # Get list_type from form or existing
-    list_type = request.form.get('list_type', user_data.get('list_type', 'white'))
-    
-    current_metadata = user_data.get('metadata', {})
-    # No need to get device_id from form again, we already have it from the query
-    
-    # Collect new metadata
-    new_metadata = current_metadata.copy()
-    templates = config_manager.get_templates()
-    
-    for template_type in templates:
-        for field in templates[template_type]:
-            field_name = field['name']
-            prefixed_key = f"{template_type}_{field_name}"
-            
-            # Handle multiselect
-            if field['type'] == 'multiselect':
-                if prefixed_key in request.form or (prefixed_key not in request.form and request.form.getlist(prefixed_key)):
-                     # Checkboxes are tricky: if unchecked, they don't send anything.
-                     # But we iterate templates. If it's a multiselect, we should check getlist
-                     values = request.form.getlist(prefixed_key)
-                     new_metadata[prefixed_key] = ",".join(values) # Update even if empty string
-            
-            # Check if field exists in form (even if empty)
-            elif prefixed_key in request.form:
-                value = request.form.get(prefixed_key)
-                new_metadata[prefixed_key] = value
-                
+        groups = 'all'
+    list_type = request.form.get('list_type', 'white')
+
     try:
-        # 迁移原图，避免改设备后新记录缺头像
-        face_image = db_manager.load_face_image(name, old_device_id)
-        for did in new_device_ids:
-            db_manager.add_face(name, embedding, face_image=face_image, groups=groups, list_type=list_type, metadata=new_metadata, device_id=did, proxy=False)
-        # 原设备不再属于新集合时删除旧记录
-        if old_device_id not in new_device_ids:
-            db_manager.delete_face(name, old_device_id)
-        device_desc = '全局' if new_device_ids == ['admin'] else ",".join(new_device_ids)
-        db_manager.add_admin_log(user, 'edit_face', name, f'Devices: {device_desc}', 'normal')
-        flash(f'更新成功: {name}（设备: {device_desc}）', 'success')
+        from web_admin import feature_ops as _fops
+        sc = 'global' if new_device_ids == ['admin'] else 'devices'
+        code, res = _fops.run_action(_legacy_face_ops_ctx(), 'scope', {
+            'subject': name,
+            'device_scope': sc,
+            'bound_devices': [] if sc == 'global' else new_device_ids,
+            'groups': groups,
+            'list_type': list_type,
+        }, user, proxy_if_edge=True)
+        flash(res.get('message') or ('更新成功' if res.get('ok') else '更新失败'),
+              'success' if (res.get('ok') and code == 200) else 'error')
     except Exception as e:
-        db_manager.add_admin_log(user, 'edit_face_failed', name, str(e), 'medium')
+        logger.error(f'编辑人脸失败: {e}', exc_info=True)
         flash(f'更新失败: {e}', 'error')
-        
     return redirect(url_for('faces'))
+
 
 @app.route('/faces/delete/<name>/<device_id>', methods=['GET', 'POST'])
 def delete_face(name, device_id):
-    """Delete face"""
-    user = session.get('user', 'admin')
-    
-    # Permission Check: Sub-admin cannot delete Web admins
-    if user != 'admin' and device_id == 'admin':
-        flash('您没有权限删除Web管理员', 'error')
-        return redirect(url_for('faces'))
-        
-    if db_manager.delete_face(name, device_id):
-        db_manager.add_admin_log(user, 'delete_face', name, f'Face deleted on device {device_id}', 'high')
-        flash(f'Deleted user: {name} from {device_id}', 'success')
-    else:
-        db_manager.add_admin_log(user, 'delete_face_failed', name, 'Failed to delete face', 'medium')
-        flash(f'Failed to delete user: {name}', 'error')
+    """旧删除链接兼容入口：GET 绝不执行变更；POST 走精细删除统一删现场库与镜像。"""
+    if request.method != 'POST':
+        flash('为避免链接预取误删，请登录后在「特征管理」页面选择特征并点击删除', 'info')
+        return redirect(url_for('features.features_page'))
+    user = str(session.get('user') or '')
+    from web_admin import feature_ops as _fops
+    try:
+        code, res = _fops.run_action(_legacy_face_ops_ctx(), 'delete_feature', {
+            'subject': name, 'modality': 'face',
+        }, user, proxy_if_edge=True)
+        flash(res.get('message') or ('删除完成' if res.get('ok') else '删除失败'),
+              'success' if (res.get('ok') and code == 200) else 'error')
+    except Exception as e:
+        logger.error(f'删除人脸异常: {e}', exc_info=True)
+        flash(f'删除失败: {e}', 'error')
     return redirect(url_for('faces'))
+
 
 @app.route('/faces/toggle_admin/<name>', methods=['GET', 'POST'])
 def toggle_admin(name):
-    """Toggle edge device admin status via metadata"""
-    user = session.get('user', 'admin')
-    
-    device_id = request.args.get('device_id')
-    action = request.args.get('action', '')
-    
-    # Permission Check: Sub-admin cannot toggle Web admins
-    if user != 'admin' and device_id == 'admin':
-        flash('您没有权限操作Web管理员', 'error')
+    """旧设备管理员标志切换：GET 不变更；POST 仅内置 admin 可操作，并同步 face upsert outbox。"""
+    if request.method != 'POST':
+        flash('请登录后在「特征管理」页面操作管理员授权', 'info')
+        return redirect(url_for('features.features_page'))
+    user = str(session.get('user') or '')
+    if user != 'admin':
+        flash('权限不足：只有内置超级管理员 admin 可以切换设备管理员标志', 'error')
         return redirect(url_for('faces'))
-    
+
+    device_id = request.args.get('device_id') or request.form.get('device_id') or ''
+    action = request.args.get('action') or request.form.get('action') or ''
     if not device_id:
         flash('未指定设备ID', 'error')
         return redirect(url_for('faces'))
-        
-    user_faces = db_manager.database.get(name, [])
-    user_data = next((f for f in user_faces if f.get('device_id') == device_id), None)
-    
-    if not user_data:
-        flash('未找到该设备下的人脸', 'error')
-        return redirect(url_for('faces'))
-        
-    metadata = user_data.get('metadata', {})
-    is_admin = metadata.get('is_admin', False)
-        
-    if is_admin:
-        if action == 'grant':
-            flash('该用户已经是该设备的管理员', 'info')
+    try:
+        user_faces = db_manager.database.get(name, [])
+        user_data = next((f for f in user_faces if str(f.get('device_id')) == str(device_id)), None)
+        if not user_data:
+            flash('未找到该设备下的人脸', 'error')
             return redirect(url_for('faces'))
-            
-        metadata['is_admin'] = False
-        db_manager.add_face(name, user_data['embedding'], face_image=None, groups=user_data.get('groups', 'all'), list_type=user_data.get('list_type', 'white'), metadata=metadata, device_id=device_id, proxy=False)
-        db_manager.add_admin_log(user, 'remove_admin', name, f'Removed admin rights on {device_id}', 'high')
-        flash(f'已移除 {name} 在设备 {device_id} 上的管理员权限', 'success')
-    else:
-        if action == 'revoke':
+        metadata = dict(user_data.get('metadata') or {})
+        if isinstance(user_data.get('metadata'), str):
+            try:
+                metadata = dict(json.loads(user_data.get('metadata') or '{}'))
+            except Exception:
+                metadata = {}
+        cur_flag = bool(metadata.get('is_admin'))
+        if (cur_flag and action == 'grant') or ((not cur_flag) and action == 'revoke'):
+            flash('状态未变化', 'info')
             return redirect(url_for('faces'))
-            
-        metadata['is_admin'] = True
-        db_manager.add_face(name, user_data['embedding'], face_image=None, groups=user_data.get('groups', 'all'), list_type=user_data.get('list_type', 'white'), metadata=metadata, device_id=device_id, proxy=False)
-        db_manager.add_admin_log(user, 'add_admin', name, f'Granted admin rights on {device_id}', 'high')
-        flash(f'已将 {name} 设为设备 {device_id} 的管理员', 'success')
-        
+        metadata['is_admin'] = not cur_flag
+        db_manager.add_face(name, user_data['embedding'], face_image=None,
+                            groups=user_data.get('groups', 'all'),
+                            list_type=user_data.get('list_type', 'white'),
+                            metadata=metadata, device_id=device_id, proxy=False)
+        try:
+            import numpy as _np
+            from web_admin import feature_ops as _fops
+            from web_admin import feature_sync as _fsync
+            emb_list = _np.asarray(user_data['embedding'], dtype=_np.float32).reshape(-1).tolist()
+            ctx_tmp = _fops.FeatureContext(str(BASE_DIR), config_manager)
+            _fsync.record_items(ctx_tmp.store, [_fsync.make_item(
+                f'face:{name}|{device_id}', 'face', 'upsert', name, {
+                    'name': name, 'device_id': str(device_id),
+                    'embedding_json': json.dumps(emb_list),
+                    'groups': user_data.get('groups', 'all'),
+                    'list_type': user_data.get('list_type', 'white'),
+                    'metadata': metadata,
+                })])
+        except Exception as _se:
+            logger.warning('记录 face 标志同步 outbox 失败: %s', _se)
+        flash(f'已{"授予" if metadata["is_admin"] else "移除"} {name} 在 {device_id} 的管理员标志', 'success')
+    except Exception as e:
+        flash(f'操作失败: {e}', 'error')
     return redirect(url_for('faces'))
 
 @app.route('/face_image/<name>')
@@ -3921,18 +3944,57 @@ def api_face_delete(name):
         if not device_id:
             return jsonify({'message': 'device_id 不能为空'}), 400
 
-        # Check if the user exists
-        if not db_manager.name_exists(name):
-            return jsonify({'message': 'User not found'}), 404
+        # 同步删生物权威库 bio_templates 对应来源行 + faces 镜像，避免「删了 faces 现场照样识别」
+        # 调用方为已验签的同步节点而非本人自删，故不套自删防锁保护；删除幂等可重试。
+        from web_admin import feature_sync as _fsync
+
+        store = _legacy_face_ops_ctx().store
+        _fsync.ensure_sync_schema(store)
+        outbox_items = []
+        removed_templates = 0
+        with store._lock:
+            with store._conn() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                try:
+                    rows = conn.execute(
+                        'SELECT id, device_id, backend FROM bio_templates WHERE subject=? AND modality=? AND device_id=?',
+                        (name, 'face', device_id)).fetchall()
+                    for r in rows:
+                        r_dev, r_be = str(r['device_id']), str(r['backend'] or 'model')
+                        conn.execute('DELETE FROM bio_templates WHERE id=?', (int(r['id']),))
+                        outbox_items.append(_fsync.make_item(
+                            f'tmpl:{name}|face|{r_dev}|{r_be}', 'template', 'delete', name, {
+                                'subject': name, 'modality': 'face', 'device_id': r_dev, 'backend': r_be}))
+                        removed_templates += 1
+                    outbox_items.append(_fsync.make_item(
+                        f'face:{name}|{device_id}', 'face', 'delete', name, {
+                            'name': name, 'device_id': device_id}))
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
 
         try:
             deleted = db_manager.delete_face(name, device_id, proxy=False)
         except TypeError:
             deleted = db_manager.delete_face(name, device_id)
-        if deleted:
+        if not deleted and getattr(db_manager, 'database', None) and name in db_manager.database:
+            # 内存字典兜底清理（与 _apply_face_in_conn_mirror 一致）
+            db_manager.database[name] = [f for f in db_manager.database[name]
+                                         if str(f.get('device_id') or 'admin') != device_id]
+            if not db_manager.database[name]:
+                db_manager.database.pop(name, None)
+
+        if outbox_items:
+            try:
+                _fsync.record_items(store, outbox_items)
+            except Exception as _oe:
+                logger.warning('记录删除同步 outbox 失败: %s', _oe)
+        if deleted or removed_templates:
+            db_manager.add_admin_log('sync', 'delete_face', name,
+                                     f'Sync delete face on {device_id} (mirror={deleted}, templates={removed_templates})', 'high')
             return jsonify({'message': f'User {name} deleted successfully'})
-        else:
-            return jsonify({'message': 'Failed to delete user'}), 500
+        return jsonify({'message': 'User not found on this device'}), 404
     except Exception as e:
         logger.error(f"Sync Delete Error: {e}")
         return jsonify({'message': str(e)}), 500
@@ -4257,9 +4319,20 @@ def _start_feature_sync_bg() -> None:
         _store = None
         _caps = None
         _t.sleep(5.0)
+        # 启动即懒建同步表（bio_sync_* 与 bio_subject_meta），不再等第一次录入/同步请求才建
+        try:
+            from biometrics.store import BioTemplateStore as _BTS
+            _dd_dir = os.path.join(BASE_DIR, 'dd')
+            os.makedirs(_dd_dir, exist_ok=True)
+            _store = _BTS(os.path.join(_dd_dir, 'biometrics.db'), config_manager=config_manager)
+            _fsync.ensure_sync_schema(_store)
+        except Exception as _init_exc:
+            logger.debug('同步表初始化延迟重试: %s', _init_exc)
+        fail_backoff = 3.0
         while True:
             try:
-                if _fsync.should_proxy_write(db_manager, config_manager):
+                is_edge_client = _fsync.should_proxy_write(db_manager, config_manager)
+                if is_edge_client:
                     if _store is None:
                         from biometrics.store import BioTemplateStore as _BTS
                         from biometrics.capture_store import CaptureRepository as _CR
@@ -4267,13 +4340,23 @@ def _start_feature_sync_bg() -> None:
                         os.makedirs(_dd_dir, exist_ok=True)
                         _store = _BTS(os.path.join(_dd_dir, 'biometrics.db'), config_manager=config_manager)
                         _caps = _CR(os.path.join(_dd_dir, 'capture_versions.db'), config_manager=config_manager)
-                    _fsync.pull_bio_changes_once(
+                    _res = _fsync.pull_bio_changes_once(
                         _store, BASE_DIR, config_manager,
                         capture_repo=_caps, db_manager_obj=db_manager, max_pages=3)
-                _t.sleep(3.0)
+                    if isinstance(_res, dict) and _res.get('ok'):
+                        fail_backoff = 3.0
+                        _t.sleep(3.0)
+                    else:
+                        fail_backoff = min(60.0, fail_backoff * 2.0 if fail_backoff > 3.0 else 5.0)
+                        _t.sleep(fail_backoff)
+                else:
+                    # 云边同机/权威云角色无需拉取，低功耗低频检查角色切换（10s 一次，避免空转轮询）
+                    fail_backoff = 3.0
+                    _t.sleep(10.0)
             except Exception as _exc:
                 logger.debug('后台生物同步本轮跳过: %s', _exc)
-                _t.sleep(5.0)
+                fail_backoff = min(60.0, fail_backoff * 2.0 if fail_backoff > 3.0 else 5.0)
+                _t.sleep(fail_backoff)
 
     _start_feature_sync_bg._started = True
     _th.Thread(target=_loop, name='caos-bio-sync-pull', daemon=True).start()

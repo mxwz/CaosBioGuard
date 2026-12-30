@@ -431,9 +431,21 @@ class SubjectRepository:
         dd = Path(self._db_dd_dir())
         base_root = dd.parent
         sig_parts = []
-        for fp in (dd / 'biometrics.db', dd / 'biometrics.db-wal',
-                   dd / 'admin_roles.json', base_root / 'dd' / 'admin_roles.json',
-                   dd / 'records.db'):
+        raw_paths = [
+            dd / 'biometrics.db', dd / 'biometrics.db-wal',
+            dd / 'admin_roles.json', base_root / 'dd' / 'admin_roles.json',
+            dd / 'records.db', dd / 'records.db-wal',
+            # faces 镜像与 admin 旧表的真实位置在 <root>/sideUI/dd/records.db（不是根 dd/records.db）
+            base_root / 'sideUI' / 'dd' / 'records.db',
+            base_root / 'sideUI' / 'dd' / 'records.db-wal',
+        ]
+        if os.environ.get('CAOS_DATA_DIR'):
+            p_extra = Path(str(os.environ['CAOS_DATA_DIR'])) / 'sideUI' / 'dd'
+            raw_paths.extend([p_extra / 'records.db', p_extra / 'records.db-wal'])
+        uniq_paths = list(dict.fromkeys(str(p) for p in raw_paths))
+        sig_parts = []
+        for p_str in uniq_paths:
+            fp = Path(p_str)
             try:
                 st = fp.stat()
                 sig_parts.append((str(fp), st.st_mtime_ns, st.st_size))

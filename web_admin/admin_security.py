@@ -129,10 +129,14 @@ def get_auth_epoch(base_dir: str, subject: str) -> int:
         return 0
 
 
-def _bump_epoch_in_conn(conn: sqlite3.Connection, subject: str, min_epoch: Optional[int] = None) -> int:
+def _bump_epoch_in_conn(conn: sqlite3.Connection, subject: str, min_epoch: Optional[int] = None,
+                        exact: bool = False) -> int:
     row = conn.execute('SELECT epoch FROM auth_epochs WHERE subject=?', (subject,)).fetchone()
     cur = int(row['epoch']) if row else 0
-    nxt = max(cur + 1, int(min_epoch)) if min_epoch is not None else cur + 1
+    if min_epoch is not None:
+        nxt = max(cur, int(min_epoch)) if exact else max(cur + 1, int(min_epoch))
+    else:
+        nxt = cur + 1
     nxt = max(nxt, cur)
     conn.execute(
         'INSERT INTO auth_epochs (subject, epoch, updated_at) VALUES (?,?,?) '
@@ -142,10 +146,11 @@ def _bump_epoch_in_conn(conn: sqlite3.Connection, subject: str, min_epoch: Optio
     return nxt
 
 
-def bump_auth_epoch(base_dir: str, subject: str, min_epoch: Optional[int] = None) -> int:
+def bump_auth_epoch(base_dir: str, subject: str, min_epoch: Optional[int] = None,
+                    exact: bool = False) -> int:
     subject = str(subject or '').strip()
     with _LOCK, _conn(base_dir) as conn:
-        return _bump_epoch_in_conn(conn, subject, min_epoch)
+        return _bump_epoch_in_conn(conn, subject, min_epoch, exact=exact)
 
 
 def get_stored_password_hash(base_dir: str, subject: str,
@@ -242,8 +247,12 @@ def save_admin_web_token(config_manager: Any, token_hash: str) -> bool:
 
 
 def set_password_hash(base_dir: str, subject: str, password_hash: str,
-                      bump: bool = True, min_epoch: Optional[int] = None) -> int:
-    """直接写入 PBKDF2 哈希（供本人设密码或同步重放使用），返回推进后的 epoch。"""
+                      bump: bool = True, min_epoch: Optional[int] = None,
+                      exact: bool = False) -> int:
+    """直接写入 PBKDF2 哈希（供本人设密码或同步重放使用），返回推进后的 epoch。
+
+    ``exact=True`` 时按同步包携带的目标 epoch 精确对齐（幂等重放不重复递增）。
+    """
     subject = str(subject or '').strip()
     password_hash = str(password_hash or '').strip()
     if not subject or not password_hash.startswith('pbkdf2_sha256$'):
@@ -257,7 +266,7 @@ def set_password_hash(base_dir: str, subject: str, password_hash: str,
             (subject, password_hash, time.time()),
         )
         if bump or min_epoch is not None:
-            return _bump_epoch_in_conn(conn, subject, min_epoch)
+            return _bump_epoch_in_conn(conn, subject, min_epoch, exact=exact)
     return get_auth_epoch(base_dir, subject)
 
 
@@ -269,7 +278,7 @@ def set_password(base_dir: str, subject: str, password: str) -> int:
 
 
 def clear_password(base_dir: str, subject: str, bump: bool = True,
-                   min_epoch: Optional[int] = None) -> int:
+                   min_epoch: Optional[int] = None, exact: bool = False) -> int:
     """物理删除密码哈希（撤管理员时调用，确保重新成为管理员后旧密码不可恢复）。"""
     subject = str(subject or '').strip()
     if not subject:
@@ -282,12 +291,12 @@ def clear_password(base_dir: str, subject: str, bump: bool = True,
             (subject, time.time()),
         )
         if bump or min_epoch is not None:
-            return _bump_epoch_in_conn(conn, subject, min_epoch)
+            return _bump_epoch_in_conn(conn, subject, min_epoch, exact=exact)
     return get_auth_epoch(base_dir, subject)
 
 
 def mark_revoked(base_dir: str, subject: str, reason: str = 'revoke_admin',
-                 min_epoch: Optional[int] = None) -> int:
+                 min_epoch: Optional[int] = None, exact: bool = False) -> int:
     """登记撤权标记并递增 auth_epoch（密码哈希的物理删除由 revoke 流程同事完成）。"""
     subject = str(subject or '').strip()
     if not subject:
@@ -298,7 +307,7 @@ def mark_revoked(base_dir: str, subject: str, reason: str = 'revoke_admin',
             'ON CONFLICT(subject) DO UPDATE SET revoked_at=excluded.revoked_at, reason=excluded.reason',
             (subject, time.time(), str(reason or '')),
         )
-        return _bump_epoch_in_conn(conn, subject, min_epoch=min_epoch)
+        return _bump_epoch_in_conn(conn, subject, min_epoch=min_epoch, exact=exact)
 
 
 def clear_revoked(base_dir: str, subject: str) -> None:
@@ -389,21 +398,40 @@ def session_matches_subject(base_dir: str, sess: Dict[str, Any],
 def sync_revoke_or_set_role(base_dir: str, subject: str, revoked: bool,
                             login_modalities: Optional[list] = None,
                             extra: Optional[dict] = None,
-                            min_epoch: Optional[int] = None) -> int:
-    """同步通道专用：在本地应用 ``role_set`` / ``role_revoke``（幂等、单调 epoch）。"""
-    from web_admin.admin_roles import remove_role, set_role
+                            min_epoch: Optional[int] = None,
+                            bump_epoch: bool = False) -> int:
+    """同步通道专用：在本地应用 ``role_set`` / ``role_revoke``。
+
+    幂等与 epoch 规则（v0.10.46 修订）：
+    - ``revoked=True``：物理删密码、删角色、标撤权，epoch 精确对齐 ``min_epoch``（无 ``min_epoch`` 时 +1），重放不连跳；
+    - ``revoked=False``：更新角色/登录钥匙/分组名单并清撤权标记，**默认不递增 epoch**——
+      改分组、改范围、保存登录钥匙不会把在职管理员全部会话踢下线；被移除的登录钥匙由
+      ``session_matches_subject`` 的 ``login_modality_revoked`` 精确清退对应会话。
+      只有显式传 ``bump_epoch=True``（兼容外部显式要求 bump 的调用）才递增。
+    """
+    from web_admin.admin_roles import get_role, remove_role, set_role
     subject = str(subject or '').strip()
     if not subject or subject == 'admin':
         return get_auth_epoch(base_dir, subject or '')
     if revoked:
         clear_password(base_dir, subject, bump=False)
         remove_role(base_dir, subject)
-        return mark_revoked(base_dir, subject, 'sync_role_revoke', min_epoch=min_epoch)
+        return mark_revoked(base_dir, subject, 'sync_role_revoke', min_epoch=min_epoch, exact=True)
     # role_set 绝不恢复或生成密码；若本地本来无密码，保持无密码状态。
     clear_revoked(base_dir, subject)
-    lm = ['face'] if login_modalities is None else list(login_modalities)
-    set_role(base_dir, subject, lm, extra=extra, allow_empty=True)
-    if min_epoch is not None:
+    cur_role = get_role(base_dir, subject) or {}
+    # login_modalities=None 表示本次未指定钥匙变更 -> 保留已有钥匙（无角色时才回退 ['face']）；
+    # 显式传 [] 才表示清空钥匙（由上层防自锁校验把关）。
+    if login_modalities is None:
+        lm = list(cur_role.get('login_modalities')) if cur_role.get('login_modalities') else ['face']
+    else:
+        lm = list(login_modalities)
+    reserved = {'is_admin', 'is_super', 'login_modalities', 'updated_at'}
+    merged_extra = {k: v for k, v in cur_role.items() if k not in reserved}
+    if isinstance(extra, dict):
+        merged_extra.update(extra)
+    set_role(base_dir, subject, lm, extra=merged_extra, allow_empty=True)
+    if bump_epoch:
         return bump_auth_epoch(base_dir, subject, min_epoch=min_epoch)
     return get_auth_epoch(base_dir, subject)
 

@@ -4668,15 +4668,13 @@ def _face_row_belongs_to_device(device_id_col, metadata, target_device) -> bool:
     target = str(target_device or '').strip()
     if not target:
         return True
-    meta = metadata if isinstance(metadata, dict) else {}
-    if isinstance(meta, str):
+    if isinstance(metadata, str):
         try:
             import json as _json
-            meta = _json.loads(meta)
+            metadata = _json.loads(metadata)
         except Exception:
-            meta = {}
-        if not isinstance(meta, dict):
-            meta = {}
+            metadata = {}
+    meta = metadata if isinstance(metadata, dict) else {}
     scope = str(meta.get('device_scope') or '').strip().lower()
     if scope == 'global':
         return True
