@@ -51,6 +51,7 @@ from biometrics import voice_challenge as vc_mod
 from biometrics import nfc as nfc_mod
 from biometrics import nfc_reader
 from biometrics import nfc_crypto
+from biometrics import totp as totp_mod
 
 FACE_MODALITIES = {'face'}
 logger = logging.getLogger(__name__)
@@ -1347,6 +1348,112 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             'deleted': True, 'subject': subject,
             'nfc_cards': nfc_mod.list_nfc_cards(store, subject),
         }})
+
+    @bp.get('/totp/status')
+    def totp_status():
+        guard = _guard()
+        if guard:
+            return guard
+        subject = str(request.args.get('subject') or '').strip()
+        if not subject:
+            return _err('缺少 subject')
+        try:
+            st = totp_mod.status(store, subject)
+        except Exception as exc:
+            return _err(f'读取动态码状态失败: {exc}', 500)
+        return jsonify({'status': 'ok', 'data': st})
+
+    @bp.post('/totp/begin')
+    def totp_begin():
+        payload = _payload()
+        subject = str(payload.get('subject') or '').strip()
+        guard = _policy_subject_guard(subject)
+        if guard:
+            return guard
+        if not subject:
+            return _err('缺少 subject')
+        if len(subject) > 64:
+            return _err('subject 过长')
+        try:
+            if _rate_limited('totp_begin', subject, per_subject_limit=20, per_ip_limit=60):
+                return _err('动态码绑定请求过于频繁，请稍后再试', 429)
+        except NameError:
+            pass
+        label = str(payload.get('label') or '').strip()[:64]
+        try:
+            data = totp_mod.begin_enroll(store, subject, label=label)
+        except ValueError as exc:
+            return _err(str(exc), 400)
+        except Exception as exc:
+            logger.warning('动态码绑定二维码生成失败: %s', exc)
+            return _err(f'生成动态码绑定二维码失败（请确认服务端已安装 qrcode）: {exc}', 500)
+        # 仅返回扫码/手动录入所需材料，绝不写日志或回传内部加密数据
+        return jsonify({'status': 'ok', 'data': data})
+
+    @bp.post('/totp/confirm')
+    def totp_confirm():
+        payload = _payload()
+        subject = str(payload.get('subject') or '').strip()
+        guard = _policy_subject_guard(subject)
+        if guard:
+            return guard
+        if not subject:
+            return _err('缺少 subject')
+        code = str(payload.get('code') or '').strip()
+        try:
+            if _rate_limited('totp_confirm', subject, per_subject_limit=10, per_ip_limit=30):
+                return _err('动态码确认过于频繁，请稍后再试', 429)
+        except NameError:
+            pass
+        try:
+            out = totp_mod.confirm_enroll(store, subject, code)
+        except ValueError as exc:
+            return _err(str(exc), 400)
+        except Exception as exc:
+            logger.warning('动态码确认失败: %s', exc)
+            return _err('动态码确认失败，请稍后重试', 500)
+        if not out.get('ok'):
+            return jsonify({'status': 'error', 'error': out.get('reason') or '动态码验证失败',
+                            'data': {k: v for k, v in out.items() if k not in ('ok', 'reason')}}), 400
+        try:
+            from web_admin import feature_ops as _fops_totp
+            _fops_totp.sync_after_totp(_fctx_bio(), subject)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('动态码已绑定，但写入同步队列失败: %s', exc)
+        try:
+            _fctx_bio().audit(_actor_for_ops(), 'totp_bind', subject, '绑定动态码 2FA 身份验证器')
+        except Exception:
+            pass
+        return jsonify({'status': 'ok', 'data': out.get('status') or totp_mod.status(store, subject)})
+
+    @bp.post('/totp/delete')
+    def totp_delete():
+        payload = _payload()
+        subject = str(payload.get('subject') or '').strip()
+        guard = _policy_subject_guard(subject)
+        if guard:
+            return guard
+        if not subject:
+            return _err('缺少 subject')
+        try:
+            removed = totp_mod.unbind(store, subject)
+        except ValueError as exc:
+            return _err(str(exc), 400)
+        except Exception as exc:
+            logger.warning('动态码解绑失败: %s', exc)
+            return _err('解绑动态码失败，请稍后重试', 500)
+        if removed:
+            try:
+                from web_admin import feature_ops as _fops_totp
+                _fops_totp.sync_after_totp(_fctx_bio(), subject, deleted=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning('动态码已解绑，但写入同步队列失败: %s', exc)
+            try:
+                _fctx_bio().audit(_actor_for_ops(), 'totp_unbind', subject, '解绑动态码 2FA 身份验证器')
+            except Exception:
+                pass
+        return jsonify({'status': 'ok', 'data': {'subject': subject, 'deleted': bool(removed),
+                                                 'totp': totp_mod.status(store, subject)}})
 
     @bp.get('/nfc/readers')
     def nfc_readers_probe():

@@ -2056,6 +2056,25 @@ def sync_after_policy(ctx: FeatureContext, subject: str,
     record_items_safe(ctx, items)
 
 
+def sync_after_totp(ctx: FeatureContext, subject: str, deleted: bool = False) -> bool:
+    """动态码 2FA 绑定/解绑后写入 outbox，让云端与边缘节点拿到同一份已确认密钥。
+
+    仅同步已确认凭据（未确认的待绑定材料只存在本机）；删除走 delete 墓碑项。
+    """
+    subj = str(subject or '').strip()
+    if not subj:
+        return False
+    if deleted:
+        record_items_safe(ctx, [make_item(f'totp:{subj}', 'totp', 'delete', subj, {'subject': subj})])
+        return True
+    from biometrics import totp as totp_mod
+    payload = totp_mod.export_sync_payload(ctx.store, subj)
+    if not payload:
+        return False
+    record_items_safe(ctx, [make_item(f'totp:{subj}', 'totp', 'set', subj, payload)])
+    return True
+
+
 def sync_after_enroll(ctx: FeatureContext, subject: str,
                       modalities: Sequence[str]) -> None:
     """录入完成后把最新模板/人脸镜像行/角色信息写入同步队列（幂等压缩 outbox）。"""

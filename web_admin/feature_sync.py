@@ -569,6 +569,12 @@ def _apply_policy_in_conn(conn: sqlite3.Connection, it: Dict[str, Any], store: A
     )
 
 
+def _apply_totp_in_conn(store: Any, conn: sqlite3.Connection, it: Dict[str, Any]) -> None:
+    """应用动态码 2FA 凭据同步项（云端/边缘端共享同一人员密钥；密钥按本机 cipher 重新加密落库）。"""
+    from biometrics import totp as _totp
+    _totp.apply_sync_item_conn(store, conn, it)
+
+
 def _safe_clear_legacy_admin(db_obj: Any, subject: str) -> None:
     try:
         users = getattr(db_obj, 'admin_users', None)
@@ -784,6 +790,9 @@ def apply_remote_items(
                         applied_db_keys.append(it)
                     elif ent == 'policy':
                         _apply_policy_in_conn(conn, it, store)
+                        applied_db_keys.append(it)
+                    elif ent == 'totp':
+                        _apply_totp_in_conn(store, conn, it)
                         applied_db_keys.append(it)
                     else:
                         deferred.append(it)
@@ -1411,7 +1420,7 @@ def register_sync_routes(app: Any, config_manager: Any, base_dir: str,
                     # 无需写库的类型在开启 SAVEPOINT 之前直接跳过，避免同批跳过项嵌套累积 savepoint
                     if ent == 'role' and it_clean['op'] == 'revoke' and str(it_clean.get('subject') or '') == 'admin':
                         continue  # 禁止撤内置超管
-                    if ent not in ('template', 'subject_meta', 'policy', 'capture', 'role', 'face'):
+                    if ent not in ('template', 'subject_meta', 'policy', 'totp', 'capture', 'role', 'face'):
                         continue
                     # 按条 SAVEPOINT：确定性坏载荷隔离死信且不卡边缘 outbox 队列；数据库错误整批回滚并返回 503
                     conn.execute('SAVEPOINT caos_outbox_item_sp')
@@ -1422,6 +1431,8 @@ def register_sync_routes(app: Any, config_manager: Any, base_dir: str,
                             _apply_subject_meta_in_conn(conn, it_clean)
                         elif ent == 'policy':
                             _apply_policy_in_conn(conn, it_clean, store)
+                        elif ent == 'totp':
+                            _apply_totp_in_conn(store, conn, it_clean)
                         elif ent == 'capture':
                             pass  # 样本辅助操作事务外做（若失败不影响权威模板）
                         elif ent == 'role':

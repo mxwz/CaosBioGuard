@@ -21,7 +21,7 @@ import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
-                              QHBoxLayout, QLabel, QLineEdit, QPushButton, QRadioButton,
+                              QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QRadioButton,
                               QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
 
 from ui_kit import THEME_MANAGER
@@ -794,7 +794,7 @@ class FeatureEnrollPanel(_BaseModalPanel):
             for f in factor_catalog(self.store, context='edge', registry=svc.registry,
                                     config_manager=self.config):
                 k = f['key']
-                if k in ('face', 'signature', 'voiceprint', 'voice_challenge', 'nfc', 'fingerprint'):
+                if k in ('face', 'signature', 'voiceprint', 'voice_challenge', 'nfc', 'fingerprint', 'totp'):
                     continue
                 # 厂商因子当前无传感器实时取像驱动：保留下拉用于导入文件联调，但明确标注非实时采集
                 if self.config.get_bool('Terminal', 'show_all_vendor_enroll', True):
@@ -1882,6 +1882,77 @@ class MfaSessionDialog(QDialog):
                 av.addLayout(row)
                 ref['fp_panel'] = fpp
                 ref['submit_btns'] = [b_submit]
+            elif key == 'totp':
+                hint = QLabel('打开已绑定的 Microsoft Authenticator / 动态码应用，输入当前 6 位动态码（30 秒刷新）。'
+                              '每个动态码只能使用一次；触屏可直接点下方数字键盘。')
+                hint.setWordWrap(True)
+                hint.setStyleSheet('color:#9fb0d0; font-size:12px;')
+                av.addWidget(hint)
+                totp_edit = QLineEdit()
+                totp_edit.setMaxLength(6)
+                totp_edit.setPlaceholderText('6 位动态码')
+                totp_edit.setAlignment(Qt.AlignCenter)
+                totp_edit.setMinimumHeight(54)
+                totp_edit.setStyleSheet(
+                    'QLineEdit { font-size: 30px; font-weight: 800; letter-spacing: 12px;'
+                    ' background: #0d1626; color: #5fd3ff; border: 1px solid #2a3b58;'
+                    ' border-radius: 10px; padding: 4px 10px; }')
+                totp_edit.setMaximumWidth(360)
+
+                def _totp_sanitize(text: str, _edit=totp_edit) -> None:
+                    digits = ''.join(ch for ch in str(text) if ch.isdigit())[:6]
+                    if digits != _edit.text():
+                        _edit.blockSignals(True)
+                        _edit.setText(digits)
+                        _edit.blockSignals(False)
+
+                totp_edit.textChanged.connect(_totp_sanitize)
+                inp_row = QHBoxLayout()
+                inp_row.addStretch(1)
+                inp_row.addWidget(totp_edit)
+                inp_row.addStretch(1)
+                av.addLayout(inp_row)
+
+                pad = QGridLayout()
+                pad.setHorizontalSpacing(8)
+                pad.setVerticalSpacing(8)
+                pad_keys = [('1', '1'), ('2', '2'), ('3', '3'),
+                            ('4', '4'), ('5', '5'), ('6', '6'),
+                            ('7', '7'), ('8', '8'), ('9', '9'),
+                            ('清除', 'clear'), ('0', '0'), ('⌫', 'back')]
+                for idx, (txt, act) in enumerate(pad_keys):
+                    kb = QPushButton(txt)
+                    kb.setMinimumSize(74, 46)
+                    kb.setStyleSheet('QPushButton { font-size: 18px; font-weight: 700; padding: 4px; }')
+
+                    def _hit(_=False, a=act, e=totp_edit):
+                        cur = e.text()
+                        if a == 'clear':
+                            e.setText('')
+                        elif a == 'back':
+                            e.setText(cur[:-1])
+                        elif len(cur) < 6:
+                            e.setText(cur + a)
+                    kb.clicked.connect(_hit)
+                    pad.addWidget(kb, idx // 3, idx % 3)
+                pad_wrap = QHBoxLayout()
+                pad_wrap.addStretch(1)
+                pad_box = QWidget(area)
+                pad_box.setLayout(pad)
+                pad_wrap.addWidget(pad_box)
+                pad_wrap.addStretch(1)
+                av.addLayout(pad_wrap)
+
+                row = QHBoxLayout()
+                row.addStretch(1)
+                b_submit = QPushButton('提交动态码核验')
+                b_submit.setObjectName('PrimaryMfaBtn')
+                b_submit.clicked.connect(lambda _=False, k=key, e=totp_edit: self._submit_totp(k, e))
+                totp_edit.returnPressed.connect(lambda k=key, e=totp_edit: self._submit_totp(k, e))
+                row.addWidget(b_submit)
+                av.addLayout(row)
+                ref['totp_edit'] = totp_edit
+                ref['submit_btns'] = [b_submit]
             else:
                 hint = QLabel('该硬件因子需由对应外接模组采集；若未接入模组且规则为 all，本项不会自动放行。')
                 hint.setWordWrap(True)
@@ -1955,6 +2026,19 @@ class MfaSessionDialog(QDialog):
             self.msg_label.setText('请先点击「按压采集指纹」并把手指按在采集器上完成采集，再提交核验。')
             return
         self._evaluate_one(key, BioSample.image(np.asarray(img).copy()))
+
+    def _submit_totp(self, key: str, edit: QLineEdit) -> None:
+        if key in self._passed:
+            return
+        code = ''.join(ch for ch in str(edit.text() or '') if ch.isdigit())
+        if len(code) != 6:
+            self.msg_label.setText('请输入 6 位数字动态码。')
+            edit.setFocus()
+            return
+        edit.setText('')
+        self._evaluate_one(key, BioSample('totp', {'code': code}))
+        if key not in self._passed:
+            edit.setFocus()
 
     def _evaluate_one(self, key: str, sample: BioSample, digits: Optional[str] = None,
                       nfc_live_secret: Optional[bytes] = None) -> Dict[str, Any]:

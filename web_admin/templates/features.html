@@ -345,6 +345,7 @@
             <li class="nav-item"><button type="button" class="nav-link active" data-mfa-tab="sig">手写签名录入</button></li>
             <li class="nav-item"><button type="button" class="nav-link" data-mfa-tab="voice">声纹口令录入与参数</button></li>
             <li class="nav-item"><button type="button" class="nav-link" data-mfa-tab="nfc">NFC 卡管理</button></li>
+            <li class="nav-item"><button type="button" class="nav-link" data-mfa-tab="totp">动态码 2FA</button></li>
             <li class="nav-item"><button type="button" class="nav-link" data-mfa-tab="fingerprint">指纹现场录入</button></li>
             <li class="nav-item"><button type="button" class="nav-link" data-mfa-tab="verify">因子核验测试（防重放验证）</button></li>
             <li class="nav-item"><button type="button" class="nav-link" data-mfa-tab="calib">声纹阈值实测校准</button></li>
@@ -501,6 +502,84 @@
                             数据库只保存域分离哈希、尾号掩码与 Fernet 加密的卡内密钥模板，不在 meta/日志/接口回显秘密。即便做了扇区密钥加密，MIFARE Classic Crypto-1 仍有已知算法弱点，
                             因此加密卡也只用于提高复制门槛，不替代强生物因子。
                         </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 动态码 2FA（TOTP / Microsoft Authenticator 兼容） -->
+        <div id="mfaTabTotp" hidden>
+            <div class="row g-3">
+                <div class="col-lg-7">
+                    <div class="border rounded p-3 h-100">
+                        <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+                            <strong class="small"><i class="fas fa-shield-halved me-1"></i>动态码 2FA（Microsoft Authenticator / TOTP）</strong>
+                            <span id="mfaTotpStatus" class="badge text-bg-secondary">未选择人员</span>
+                        </div>
+                        <div id="mfaTotpMsg" class="small text-muted mb-2">请先在页面上方选择人员并加载，然后在此绑定身份验证器。</div>
+
+                        <div id="mfaTotpBoundBox" class="alert alert-success py-2 px-3 small d-none mb-3">
+                            <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
+                                <div>
+                                    <div><i class="fas fa-circle-check me-1"></i>当前已绑定动态码身份验证器<span id="mfaTotpBoundInfo"></span></div>
+                                    <div class="text-muted mt-1">重新生成二维码并确认新动态码会替换旧密钥；解绑后该因子在策略中会立即失效。</div>
+                                </div>
+                                <button type="button" class="btn btn-outline-danger btn-sm" id="mfaTotpDeleteBtn">解绑动态码</button>
+                            </div>
+                        </div>
+
+                        <div class="d-flex flex-wrap gap-2 align-items-end mb-3">
+                            <div class="flex-grow-1" style="min-width:180px;max-width:280px;">
+                                <label class="form-label small mb-1" for="mfaTotpLabelInput">验证器备注（可选）</label>
+                                <input type="text" id="mfaTotpLabelInput" class="form-control form-control-sm" maxlength="40" placeholder="例如：杨海琦的 iPhone / 备用手机">
+                            </div>
+                            <button type="button" class="btn btn-primary btn-sm" id="mfaTotpBeginBtn">生成绑定二维码</button>
+                        </div>
+
+                        <div id="mfaTotpPendingBox" class="border rounded p-3" hidden>
+                            <div class="row g-3">
+                                <div class="col-md-5">
+                                    <div id="mfaTotpQr" class="border rounded bg-white p-2 text-center"></div>
+                                    <div class="small text-muted text-center mt-1">用身份验证器扫描二维码</div>
+                                </div>
+                                <div class="col-md-7">
+                                    <ol class="small ps-3 mb-2">
+                                        <li>打开手机上的 <strong>Microsoft Authenticator</strong>（或 Google Authenticator / 其他标准 TOTP 应用）。</li>
+                                        <li>选择「添加账户 / 其他账户」→「其他（Google Authenticator 兼容）」→ 扫描左侧二维码。</li>
+                                        <li>若摄像头不可用，可在验证器中选择「手动输入密钥」，填写下方密钥，类型选择「基于时间」。</li>
+                                        <li>把验证器当前显示的 <strong>6 位数字</strong>填入下方并点击「确认绑定」。</li>
+                                    </ol>
+                                    <div class="mb-2">
+                                        <div class="small text-muted">手动密钥（Base32）</div>
+                                        <code id="mfaTotpManualKey" class="d-block p-2 bg-light border rounded text-break fs-6"></code>
+                                    </div>
+                                    <div class="mb-2">
+                                        <div class="small text-muted">otpauth 导入链接（可复制到支持的应用/二维码工具）</div>
+                                        <textarea id="mfaTotpUri" class="form-control form-control-sm font-monospace" rows="2" readonly></textarea>
+                                    </div>
+                                    <label class="form-label small mb-1" for="mfaTotpCode">输入验证器当前 6 位动态码</label>
+                                    <div class="input-group input-group-sm">
+                                        <input type="text" id="mfaTotpCode" class="form-control font-monospace" maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位数字">
+                                        <button type="button" class="btn btn-success" id="mfaTotpConfirmBtn">确认绑定</button>
+                                    </div>
+                                    <div class="small text-muted mt-2">二维码 10 分钟内有效；连续输错 5 次本次绑定作废需重新生成。确认成功前不影响该人员原有的动态码。</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div class="col-lg-5">
+                    <div class="border rounded p-3 h-100 small">
+                        <div class="fw-bold mb-2"><i class="fas fa-circle-info me-1"></i>使用与安全说明</div>
+                        <ul class="ps-3 mb-2">
+                            <li><strong>新认证因子：</strong>绑定后在「认证因子配置」因子列表中会出现「动态码（2FA）」，可单独使用，也可与其它因子组成嵌套策略，例如「人脸 且 动态码（2FA）」或「（指纹 或 动态码）且 NFC」。</li>
+                            <li><strong>边缘端核验：</strong>策略包含动态码时，边缘主屏不再纯无感放行，会弹出核验面板，其中出现 6 位动态码输入框与触屏数字键盘；其余被动因子（人脸/指纹/NFC）仍可先自动感应通过。</li>
+                            <li><strong>防重放：</strong>同一 6 位码只能使用一次（按 30 秒时间步记录），重复提交会被拒绝，需等验证器刷新下一个码。</li>
+                            <li><strong>防爆破：</strong>连续输错 5 次锁定 60 秒；Web 接口另有按人员/来源 IP 限流。</li>
+                            <li><strong>密钥保护：</strong>密钥以 Fernet 加密存储在独立表，状态接口永不回传密钥；二维码与手动密钥仅在生成绑定时展示一次。</li>
+                            <li><strong>同步：</strong>绑定/解绑会写入同步队列；云端与边缘端各自使用本机加密密钥存储同一份密钥。</li>
+                        </ul>
+                        <div class="text-muted">兼容 Microsoft Authenticator、Google Authenticator 及任意标准 RFC 6238 TOTP 应用（SHA1 / 6 位 / 30 秒）。服务器与手机时间需保持 NTP 同步。</div>
                     </div>
                 </div>
             </div>

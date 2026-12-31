@@ -219,7 +219,9 @@
         fpBusy: false,
         fpHand: 'right',
         fpEnrolledSlots: [],
-        fpLastSlot: ''
+        fpLastSlot: '',
+        totpPending: false,
+        totpStatus: null
     };
 
     function activeSubject() {
@@ -273,6 +275,9 @@
             return eh.nfc_auto_reader
                 ? { text: '边缘自动读卡器：已就绪', cls: 'text-bg-success', ok: true }
                 : { text: '未接自动读卡器（可键盘刷卡）', cls: 'text-bg-warning', ok: true };
+        }
+        if (key === 'totp') {
+            return { text: '边缘动态码输入：可用', cls: 'text-bg-success', ok: true };
         }
         return es[key] === false
             ? { text: '边缘当前不可用', cls: 'text-bg-warning', ok: false }
@@ -577,6 +582,8 @@
             top.appendChild(el('span', 'fw-semibold small', f.label || f.key));
             if (f.key === 'nfc') {
                 top.appendChild(f.enrolled ? badge('已绑 1 张有效卡', 'text-bg-success') : badge('未绑卡', 'text-bg-secondary'));
+            } else if (f.key === 'totp') {
+                top.appendChild(f.enrolled ? badge('已绑定动态码', 'text-bg-success') : badge('未绑定动态码', 'text-bg-secondary'));
             } else {
                 top.appendChild(f.enrolled ? badge('已录入', 'text-bg-success') : badge('未录入', 'text-bg-secondary'));
             }
@@ -588,6 +595,7 @@
             var noteText = f.note || '';
             if (f.key === 'face') noteText = '人脸模板请在上方特征列表/人脸管理或边缘端录入；把「人脸」加入组合后即表示该人员需要刷脸。';
             if (f.key === 'nfc') noteText = '一人一卡：绑定新卡成功会同步注销本人其余旧卡。NFC 仅作辅助因子：只能放在必须与其他生物特征同时满足的位置（如 NFC 且（人脸 或 指纹）），不能单独通过或放进可绕过的「或」分支。绑定/解卡请切到「NFC 卡管理」页签。';
+            if (f.key === 'totp') noteText = '标准 TOTP 动态码（Microsoft Authenticator 等，6 位 / 30 秒刷新）。请先切到「动态码 2FA」页签扫码绑定身份验证器并输入 6 位码确认；可与其它因子组成「且 / 或」规则，如「人脸 且 动态码（2FA）」。含动态码的策略在边缘端会弹出核验面板输入动态码，不走纯无感放行。';
             if (f.key === 'voiceprint') noteText = '自由朗读声纹无随机口令内容校验，禁止用于任何认证策略与后台登录；声纹核验请使用「声纹·数字口令」。下方声纹模板仍可用于数字口令比对。';
             if (f.legacy_voice_only) noteText = '存在旧版声纹模板（区分度不足），请在本页重新录入新版声纹后再用于数字口令核验。';
             card.appendChild(el('div', 'small text-muted', noteText));
@@ -873,6 +881,7 @@
             setMsg($('mfaPolicyMsg'), '请先输入或选择人员姓名。', 'warn');
             return;
         }
+        if (state.subject !== subject) resetTotpPanel();
         state.subject = subject;
         $('mfaPersonInput').value = subject;
         return get('/api/biometrics/factors?subject=' + encodeURIComponent(subject) + '&context=web')
@@ -895,6 +904,7 @@
                     : '当前未配置专属策略，默认使用人脸单因子。';
                 setMsg($('mfaPolicyMsg'), ruleTxt, 'ok');
                 if ($('mfaFpSlots')) loadFpSlots(subject);
+                loadTotpStatus(subject);
             })
             .catch(function (e) {
                 setMsg($('mfaPolicyMsg'), '加载失败：' + errText(e), 'error');
@@ -1329,9 +1339,154 @@
         });
     }
 
+    /* ---------- 动态码 2FA（TOTP / Authenticator） ---------- */
+    function resetTotpPanel() {
+        state.totpPending = false;
+        state.totpStatus = null;
+        if ($('mfaTotpPendingBox')) $('mfaTotpPendingBox').hidden = true;
+        if ($('mfaTotpCode')) $('mfaTotpCode').value = '';
+        if ($('mfaTotpQr')) $('mfaTotpQr').textContent = '';
+        if ($('mfaTotpManualKey')) $('mfaTotpManualKey').textContent = '';
+        if ($('mfaTotpUri')) $('mfaTotpUri').value = '';
+        if ($('mfaTotpBoundBox')) $('mfaTotpBoundBox').classList.add('d-none');
+        if ($('mfaTotpStatus')) {
+            $('mfaTotpStatus').className = 'badge text-bg-secondary';
+            $('mfaTotpStatus').textContent = '未选择人员';
+        }
+    }
+
+    function renderTotpStatus(s, st) {
+        var badgeEl = $('mfaTotpStatus');
+        if (!badgeEl) return;
+        badgeEl.className = 'badge text-bg-secondary';
+        if (!s || !st) {
+            badgeEl.textContent = '未选择人员';
+            $('mfaTotpBoundBox').classList.add('d-none');
+            return;
+        }
+        if (st.bound) {
+            badgeEl.className = 'badge text-bg-success';
+            badgeEl.textContent = '已绑定动态码';
+            $('mfaTotpBoundBox').classList.remove('d-none');
+            var info = '';
+            if (st.label) info += ' · 备注：' + st.label;
+            if (st.confirmed_at) {
+                try { info += ' · 绑定于 ' + new Date(st.confirmed_at * 1000).toLocaleString(); } catch (e) { /* ignore */ }
+            }
+            $('mfaTotpBoundInfo').textContent = info;
+        } else {
+            badgeEl.textContent = st.pending ? '待确认绑定' : '未绑定动态码';
+            $('mfaTotpBoundBox').classList.add('d-none');
+        }
+    }
+
+    function loadTotpStatus(subject) {
+        var s = (subject || activeSubject() || '').trim();
+        if (!s) {
+            resetTotpPanel();
+            return Promise.resolve(null);
+        }
+        if (!$('mfaTotpStatus')) return Promise.resolve(null);
+        return get('/api/biometrics/totp/status?subject=' + encodeURIComponent(s)).then(function (st) {
+            if (activeSubject() && activeSubject() !== s) return null;
+            state.totpStatus = st;
+            renderTotpStatus(s, st);
+            return st;
+        }).catch(function (e) {
+            setMsg($('mfaTotpMsg'), '读取动态码状态失败：' + errText(e), 'error');
+            return null;
+        });
+    }
+
+    function beginTotpEnroll() {
+        var s = ensureSubject('绑定动态码 2FA');
+        if (!s) return;
+        var btn = $('mfaTotpBeginBtn');
+        var label = ($('mfaTotpLabelInput').value || '').trim();
+        btn.disabled = true;
+        setMsg($('mfaTotpMsg'), '正在生成动态码绑定二维码…', '');
+        post('/api/biometrics/totp/begin', {subject: s, label: label}).then(function (d) {
+            btn.disabled = false;
+            state.totpPending = true;
+            $('mfaTotpQr').innerHTML = d.qr_svg || '';
+            $('mfaTotpManualKey').textContent = d.manual_key || '';
+            $('mfaTotpUri').value = d.otpauth_uri || '';
+            $('mfaTotpCode').value = '';
+            $('mfaTotpPendingBox').hidden = false;
+            setMsg($('mfaTotpMsg'), '二维码已生成（10 分钟内有效）：请用 Microsoft Authenticator 扫码或手动输入密钥，再把验证器当前 6 位动态码填入右侧下方并点击「确认绑定」。', 'ok');
+            $('mfaTotpCode').focus();
+            loadTotpStatus(s);
+        }).catch(function (e) {
+            btn.disabled = false;
+            setMsg($('mfaTotpMsg'), '生成绑定二维码失败：' + errText(e), 'error');
+        });
+    }
+
+    function confirmTotpEnroll() {
+        var s = ensureSubject('确认绑定动态码 2FA');
+        if (!s) return;
+        if (!state.totpPending) {
+            setMsg($('mfaTotpMsg'), '请先点击「生成绑定二维码」，再用身份验证器扫码后输入动态码。', 'warn');
+            return;
+        }
+        var code = ($('mfaTotpCode').value || '').replace(/\D+/g, '');
+        $('mfaTotpCode').value = code;
+        if (code.length !== 6) {
+            setMsg($('mfaTotpMsg'), '请输入验证器上显示的 6 位数字动态码。', 'warn');
+            $('mfaTotpCode').focus();
+            return;
+        }
+        var btn = $('mfaTotpConfirmBtn');
+        btn.disabled = true;
+        setMsg($('mfaTotpMsg'), '正在校验动态码并确认绑定…', '');
+        post('/api/biometrics/totp/confirm', {subject: s, code: code}).then(function (st) {
+            btn.disabled = false;
+            state.totpPending = false;
+            $('mfaTotpPendingBox').hidden = true;
+            $('mfaTotpQr').textContent = '';
+            $('mfaTotpManualKey').textContent = '';
+            $('mfaTotpUri').value = '';
+            $('mfaTotpCode').value = '';
+            state.totpStatus = st;
+            renderTotpStatus(s, st);
+            setMsg($('mfaTotpMsg'), '✔ 动态码 2FA 绑定成功。现在可把「动态码（2FA）」加入该人员的认证策略，或直接打开核验测试页签验证动态码。', 'ok');
+            loadSubject(s);
+        }).catch(function (e) {
+            btn.disabled = false;
+            $('mfaTotpCode').value = '';
+            setMsg($('mfaTotpMsg'), '绑定失败：' + errText(e), 'error');
+            $('mfaTotpCode').focus();
+        });
+    }
+
+    function deleteTotp() {
+        var s = ensureSubject('解绑动态码 2FA');
+        if (!s) return;
+        if (!window.confirm('确定解绑「' + s + '」的动态码 2FA 身份验证器吗？\n解绑后该人员将无法用手机动态码通过认证，需重新扫码绑定。')) return;
+        var btn = $('mfaTotpDeleteBtn');
+        btn.disabled = true;
+        post('/api/biometrics/totp/delete', {subject: s}).then(function (d) {
+            btn.disabled = false;
+            state.totpPending = false;
+            $('mfaTotpPendingBox').hidden = true;
+            $('mfaTotpQr').textContent = '';
+            $('mfaTotpManualKey').textContent = '';
+            $('mfaTotpUri').value = '';
+            $('mfaTotpCode').value = '';
+            var st = d.totp || {subject: s, bound: false, pending: false};
+            state.totpStatus = st;
+            renderTotpStatus(s, st);
+            setMsg($('mfaTotpMsg'), d.deleted ? ('已解绑「' + s + '」的动态码身份验证器。') : '该人员当前未绑定动态码。', d.deleted ? 'ok' : '');
+            loadSubject(s);
+        }).catch(function (e) {
+            btn.disabled = false;
+            setMsg($('mfaTotpMsg'), '解绑失败：' + errText(e), 'error');
+        });
+    }
+
     /* ---------- Tab 切换 ---------- */
     function switchTab(name) {
-        var tabs = {sig: 'mfaTabSig', voice: 'mfaTabVoice', nfc: 'mfaTabNfc', fingerprint: 'mfaTabFingerprint', verify: 'mfaTabVerify', calib: 'mfaTabCalib'};
+        var tabs = {sig: 'mfaTabSig', voice: 'mfaTabVoice', nfc: 'mfaTabNfc', totp: 'mfaTabTotp', fingerprint: 'mfaTabFingerprint', verify: 'mfaTabVerify', calib: 'mfaTabCalib'};
         Object.keys(tabs).forEach(function (k) {
             $(tabs[k]).hidden = (k !== name);
         });
@@ -1341,6 +1496,7 @@
         });
         if (name === 'sig') ensureSigPad();
         if (name === 'nfc') loadSectorConfig();
+        if (name === 'totp') loadTotpStatus();
         if (name === 'fingerprint') loadFpSlots();
         if (name === 'verify') {
             ensureVerifySigPad();
@@ -1819,6 +1975,26 @@
                     $('mfaFpCaptureMsg').className = 'small text-muted';
                     $('mfaFpCaptureMsg').textContent = '尚未采集。点击「按压采集指纹」后，请把手指按在采集器上并保持不动。';
                 }
+            });
+        }
+
+        // 动态码 2FA（TOTP / Authenticator）
+        if ($('mfaTotpBeginBtn')) {
+            $('mfaTotpBeginBtn').addEventListener('click', beginTotpEnroll);
+        }
+        if ($('mfaTotpConfirmBtn')) {
+            $('mfaTotpConfirmBtn').addEventListener('click', confirmTotpEnroll);
+        }
+        if ($('mfaTotpDeleteBtn')) {
+            $('mfaTotpDeleteBtn').addEventListener('click', deleteTotp);
+        }
+        if ($('mfaTotpCode')) {
+            $('mfaTotpCode').addEventListener('input', function () {
+                var clean = ($('mfaTotpCode').value || '').replace(/\D+/g, '').slice(0, 6);
+                if (clean !== $('mfaTotpCode').value) $('mfaTotpCode').value = clean;
+            });
+            $('mfaTotpCode').addEventListener('keydown', function (ev) {
+                if (ev.key === 'Enter') { ev.preventDefault(); confirmTotpEnroll(); }
             });
         }
 
