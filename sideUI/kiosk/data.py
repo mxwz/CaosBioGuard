@@ -510,7 +510,7 @@ class SubjectRepository:
             quality=float(quality),
             meta={'source': 'kiosk_face_enroll'},
         )
-        self.bio_store.save(name, template, device_id=device_id)
+        self.bio_store.save(name, template, device_id=device_id, replace_lower_quality=False)
         with self._lock:
             self._faces[name] = np.asarray(embedding, dtype=np.float32)
             self._faces_version = getattr(self, '_faces_version', 0) + 1

@@ -1336,7 +1336,9 @@ class FeatureEnrollPanel(_BaseModalPanel):
                 out = enroll_with_capture(
                     service, self.store, self.capture_repo, subject, modality, samples, raw_bytes,
                     device_id=device_id, image_mime=mime, min_quality=0.45,
-                    replace_lower_quality=True,
+                    # 管理台是用户明确发起的重新录入：同一手指/模态应直接覆盖旧模板，
+                    # 不能因本机细节点质量分偶尔低 0.01 就拒绝更新（采集器 SDK 质量分与本机模板质量分不是同一口径）。
+                    replace_lower_quality=False,
                     capture_meta={
                         'source': 'terminal_admin', 'operator': 'admin_console',
                         **({'finger_slot': str(self.fp_picker.current_slot() or DEFAULT_FINGER_SLOT)}

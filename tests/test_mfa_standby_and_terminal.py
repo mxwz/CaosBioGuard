@@ -604,3 +604,43 @@ def test_admin_modal_panels_and_standby_card_smoke(qapp, store_env):
         win.close()
         win.deleteLater()
         _flush_qt_deletes(qapp)
+
+
+def test_terminal_reenroll_overwrites_regardless_of_fingerprint_quality(qapp, store_env, monkeypatch):
+    """边缘管理台明确重新录入同一手指时，必须传 replace_lower_quality=False 覆盖旧模板。"""
+    import sideUI.terminal.mfa_widgets as mw
+    temp_root, cfg, store, cap_repo, service = store_env
+    win = _make_window(qapp, temp_root, cfg, exposure='hidden')
+    try:
+        console = win.console
+        console._open_fingerprint_enroll()
+        panel = console._mfa_modal_panel
+        assert isinstance(panel, FeatureEnrollPanel)
+        panel.subject_combo.setCurrentText('张三')
+        panel.fp_picker.set_slot('right_index')
+        panel.fp_panel.image = np.zeros((400, 300), dtype=np.uint8)
+        panel.fp_panel.raw_bytes = b'raw-fp'
+        panel.fp_panel.sdk_template_b64 = ''
+
+        import biometrics.hardware as hw_mod
+        monkeypatch.setattr(hw_mod, 'fingerprint_live_status',
+                            lambda *a, **k: (True, 'ok'))
+        captured = {}
+
+        def fake_enroll(*args, **kwargs):
+            captured.update(kwargs)
+            captured['args'] = args
+            return {'ok': False, 'error': '', 'result': None, 'rolled_back': False}
+
+        monkeypatch.setattr(mw, 'enroll_with_capture', fake_enroll)
+        panel._submit()
+        assert captured.get('replace_lower_quality') is False
+        assert captured['args'][4] == 'fingerprint'
+    finally:
+        try:
+            console._close_mfa_modal(True)
+        except Exception:
+            pass
+        win.close()
+        win.deleteLater()
+        _flush_qt_deletes(qapp)
