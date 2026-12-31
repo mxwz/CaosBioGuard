@@ -31,7 +31,9 @@ from . import nfc as nfc_mod
 from . import nfc_reader
 from .hardware import (
     EDGE_LIVE_VERIFY_MODALITIES,
+    LIVE_CAPABLE_VENDOR_MODALITIES,
     UNWIRED_VENDOR_MODALITIES,
+    fingerprint_live_status,
     probe_camera_nodes,
     probe_fingerprint,
     probe_ir_camera,
@@ -233,7 +235,16 @@ class PolicyStore:
         if not clean:
             errors.append('至少选择一个认证因子（如仅人脸可删除策略恢复默认）')
         if enforce_live_drivers:
-            unwired = [f for f in clean if f in FACTOR_MAP and FACTOR_MAP[f]['modality'] in UNWIRED_VENDOR_MODALITIES]
+            def _vendor_unwired(f: str) -> bool:
+                """未接实时采集驱动的厂商因子一律拦截；Live 20R 指纹在驱动+设备就绪时放行。"""
+                modul = FACTOR_MAP[f]['modality']
+                if modul not in UNWIRED_VENDOR_MODALITIES:
+                    return False
+                if modul in LIVE_CAPABLE_VENDOR_MODALITIES:
+                    live_ok, _live_reason = fingerprint_live_status(None)
+                    return not live_ok
+                return True
+            unwired = [f for f in clean if f in FACTOR_MAP and _vendor_unwired(f)]
             if unwired:
                 names = '、'.join(f'{FACTOR_MAP[f]["label"]}({f})' for f in unwired)
                 errors.append(
@@ -389,12 +400,27 @@ def factor_catalog(store: Any, subject: Optional[str] = None, *,
             live_ver_supported = False
             hw_ok = False
             selectable = False
-            hw_reason = (f"算法引擎{'可用' if vendor_ok else '未就绪'}；采集硬件：{hp.get('detail') or vendor_reason}；"
-                         '实时核验控件：未接入')
-            note = (
-                f'尚未接入{fdef["label"]}的现场实时采集驱动与核验控件：当前仅支持导入采集器导出文件做模板联调。'
-                '为避免配入门禁策略后现场无法完成核验（尤其「全部通过」锁死门禁），暂不开放勾选。'
-            )
+            live_ok, live_reason = (False, '')
+            if k in LIVE_CAPABLE_VENDOR_MODALITIES:
+                live_ok, live_reason = fingerprint_live_status(config_manager)
+            if k in LIVE_CAPABLE_VENDOR_MODALITIES and live_ok:
+                # 已接入实时采集驱动且采集器在线可读写：按真实实时能力放行（目前仅 ZKTeco Live 20R 指纹）
+                hw_ok = True
+                selectable = True
+                live_ver_supported = True
+                hw_reason = (f"算法引擎{'可用' if vendor_ok else '未就绪'}；现场硬件：{hp.get('detail') or live_reason}；"
+                             f'实时采集：{live_reason}')
+                note = ('现场实时采集已接入（ZKTeco Live 20R）：录入与核验均在本机按压采集器完成，'
+                        '采集 300×400 灰度图交指纹引擎提取细节点模板；建议与人脸或声纹组成「全部通过」提升安全性。')
+            else:
+                hw_reason = (f"算法引擎{'可用' if vendor_ok else '未就绪'}；采集硬件：{hp.get('detail') or vendor_reason}；"
+                             '实时核验控件：未接入')
+                if live_reason:
+                    hw_reason += f'（{live_reason}）'
+                note = (
+                    f'尚未接入{fdef["label"]}的现场实时采集驱动与核验控件：当前仅支持导入采集器导出文件做模板联调。'
+                    '为避免配入门禁策略后现场无法完成核验（尤其「全部通过」锁死门禁），暂不开放勾选。'
+                )
         item = dict(fdef)
         nfc_cards = nfc_mod.list_nfc_cards(store, subject) if (subject and k == 'nfc') else []
         policy_selectable = True

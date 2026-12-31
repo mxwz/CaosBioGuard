@@ -2,6 +2,8 @@
 
 [**简体中文**](hardware-design.md) | [**English**](hardware-design_en.md)
 
+> 硬件怎么选、怎么配对（含 ZKTeco Live 20R 指纹采集器部署与实机验收），见 [硬件选型与配对参考](hardware-selection-and-pairing.md)。
+
 ## 1. 总体结构
 
 ```text
@@ -39,7 +41,7 @@
 | 边缘主机 | x86 小主机、RK3588、Jetson Orin Nano 等 | 至少保留 2 核 CPU、4GB 内存和 8GB 本地存储 |
 | 人脸摄像头 | 1080P、宽动态、低照度 | 门禁场景建议支持红外补光或双目结构光 |
 | 麦克风 | 全向/定向麦克风 | 用于声纹，噪声环境需做降噪和回声处理 |
-| 指纹模块 | USB/UART 指纹仪 | 真实精度需接入厂商 SDK 和真实人员数据评估 |
+| 指纹模块 | **ZKTeco Live 20R**（USB 2.0，`1b55:0120`，已接入实时采集）；或串口指纹模组（`[Hardware] fingerprint_port`） | Live 20R 免串口直插 USB，udev 规则见 [硬件选型与配对参考 §3](hardware-selection-and-pairing.md)；树莓派 aarch64 已实机验证（500 dpi / 300×400 / 8 bit 灰度 / 模板 ≤2048 B） |
 | 虹膜/视网膜 | 专用红外采集器 | 当前软件仅提供接口与离线链路，不等同真实设备验收 |
 | 掌纹/静脉 | 掌静脉/掌纹模组 | 通常需要厂商 SDK、授权和固定安装距离 |
 | 电锁 | 磁力锁、电插锁、阴极锁 | 根据消防要求选择断电开锁或断电上锁 |
@@ -124,3 +126,6 @@ lock_name=door-lock
 - 真实人员样本与 FAR/FRR/EER 指标；
 - 长时间压力测试、断电恢复测试、消防联动测试；
 - 现场防雷、防浪涌、备用电源和安装维护规范。
+
+> 已实机验证的单点：**ZKTeco Live 20R 指纹采集器**已接入实时采集链路（树莓派 5 aarch64 实测枚举/打开/采集/提模板，见
+> [硬件选型与配对参考 §3、§6](hardware-selection-and-pairing.md)）；其余厂商模组仍为选型参考或文件联调。

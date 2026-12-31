@@ -119,7 +119,7 @@ Web 管理端默认采用 **Biometric Deck** 仪器视觉（默认「墨绿深�
 |---|---|---|---|---|
 | 人脸 `face` | InsightFace 512 维特征，质量自适应 + 多帧聚合 | UVC 摄像头 | 门禁与考勤主链路 | 生产主链路 |
 | 声纹 `voiceprint`（仅模板库） | MFCC 统计池化，可接 ECAPA-TDNN 深度嵌入 | 边缘端仅限本机麦克风实采；Web 云端录入可实采或导入 WAV | 声纹数字口令 `voice_challenge` 的特征底座（模板本身**不作认证因子**） | 模板库就绪；认证请用 `voice_challenge` |
-| 指纹 `fingerprint` | 方向场增强 + 细节点匹配，支持 500 dpi | 指纹仪图像 | 指纹仪通行 | 软件链路就绪 |
+| 指纹 `fingerprint` | 方向场增强 + 细节点匹配，支持 500 dpi | **ZKTeco Live 20R**（USB `1b55:0120`）边缘端现场按压实采 300×400 灰度图（`live20r/` ctypes 驱动 + `biometrics/fingerprint_capture.py` 子进程桥）；Web 端可导入图像联调 | 指纹仪通行、人脸 + 指纹多因子 | 已接入 Live 20R 实时采集（录入 + 1:1 核验，树莓派 5 实测） |
 | 虹膜 `iris` | Daugman 定位 + Log-Gabor 相位编码，容忍旋转 | 近红外虹膜图像 | 高安全区域 | 软件链路就绪 |
 | 掌纹 `palmprint` | Gabor 竞争编码，支持 ±4 像素平移 | 掌纹 / 掌静脉图像 | 非接触掌纹通行 | 软件链路就绪 |
 | 静脉 `vein` | Frangi 管状增强 + 多视角纹理 | 近红外指静脉 / 掌静脉 | 指静脉、掌静脉门禁 | 软件链路就绪 |
@@ -134,7 +134,8 @@ Web 管理端默认采用 **Biometric Deck** 仪器视觉（默认「墨绿深�
 - **签名通道按输入源隔离**：`mouse`（鼠标）、`touchpad`（触控板）、`touch`（触摸屏 / 手机手指）、`pen`（触控笔 / 数位笔）各自独立建模与比对，不混用基准。手机、平板等粗指针触屏设备在 Web 端默认且优先选择 `touch`（签名板锁定 `touch-action: none`，单指直接画线）；桌面与有鼠标/触控板悬停能力的触屏笔记本默认 `mouse`。Web 端所有签名录入入口（特征管理、特征比对、多因子策略维护、登录页）均按当前设备自动选择默认通道，也可手动勾选通道分开采集。
 - **边缘端声纹只准麦克风实采**：边缘现场 PySide6 录入（终端特征录入面板与自助终端多模态页）不弹出文件选择框、不接受 WAV 导入；必须先检测到本机可用麦克风并现场录制约 3 秒语音，无麦时明确提示并禁用提交（麦克风插入后点「重新检测」）。导入已有 WAV 仅在 Web 云端录入通道开放（仍校验 WAV 格式与时长）。Web 云端做声纹挑战策略时，若边缘端当前无麦克风会在保存前弹出提示（策略可先预配置保存，现场核验仍需接麦）。
 - **NFC 属持有物因子（非生物特征）**：支持 USB HID 键盘模式读卡器（读卡号）与 PN532 串口读卡器自动轮询读 UID 绑定 / 刷卡核验；配置时只认键盘读卡器或专用串口，CH340 等通用 `/dev/ttyUSB*` 不再被误判为指纹仪，也不与 NFC 串口抢端口。
-- **未接现场采集驱动的厂商模组禁入门禁策略**：指纹、掌纹、静脉、虹膜、视网膜、步态目前支持模板库管理与文件联调，但尚未接入现场实时取像驱动与门禁弹窗采集控件，统一标记为「文件联调·非实时采集」，`hardware_ok` 按真实硬件探针如实返回，`PolicyStore` 与 Web API 均拒绝将它们保存进门禁策略，防止配入「全部因子通过」后现场无控件可刷而锁死门禁。
+- **指纹已接入 ZKTeco Live 20R 现场实时采集**：`live20r/` 用标准库 `ctypes` 封装 ZKFinger 10.0 Linux SDK（官方无 Python SDK），`biometrics/fingerprint_capture.py` 以子进程（自带 `LD_LIBRARY_PATH`、隔离原生库崩溃）采集 300×400 8 bit 灰度 RAW，交给 `FingerprintEngine` 提细节点模板并以 `enroll_with_capture` 原子入库。`probe_fingerprint()` 在 Linux 读 sysfs 识别纯 USB 设备 `1b55:0120`（Live 20R）/`0124`（Live 10R），不占串口；只有「驱动库就绪 + 采集器在线可读写（udev 规则 `90-zkfinger.rules`）」时，能力矩阵才把指纹标为现场实时录入/核验可用并允许写入 `PolicyStore`；否则仍按文件联调标注并拦截。终端管理台录入页与多因子核验弹窗均已内置按压采集面板（缩略图 + SDK 质量分）。部署、选型与实测记录见 [硬件选型与配对参考](docs/hardware-selection-and-pairing.md)。
+- **其余未接现场采集驱动的厂商模组禁入门禁策略**：掌纹、静脉、虹膜、视网膜、步态目前支持模板库管理与文件联调，但尚未接入现场实时取像驱动与门禁弹窗采集控件，统一标记为「文件联调·非实时采集」，`hardware_ok` 按真实硬件探针如实返回，`PolicyStore` 与 Web API 均拒绝将它们保存进门禁策略，防止配入「全部因子通过」后现场无控件可刷而锁死门禁。
 
 `biometrics/hardware.py` 的 `edge_hardware_capability_bundle()` 与 `probe_all()` 默认提供非侵入式边缘硬件盘点（`/api/hardware/status` 等轮询接口亦走非侵入探测）：只枚举摄像头采集节点与 Linux sysfs 输入设备能力位（区分真触屏 `INPUT_PROP_DIRECT`、触控板 `INPUT_PROP_POINTER`、鼠标、笔），**默认绝不打开 `VideoCapture`** 以免抢占或干扰现场正在运行的人脸识别画面；Linux 视频节点会自动剔除 `pispbe-*`、`rpi-hevc-dec`、`rp1-cfe-fe_*`、`embedded` 等非摄像头 ISP/编解码节点并合并 `rp1-cfe-csi2` 多通道；声纹探测用 `sounddevice` 查询输入设备，扬声器测试用设备原生采样率播放双音提示（兼容 44100Hz 单声道回退与 `winsound` 备用，不向 `sounddevice.play` 传 `channels=` 关键字）。
 
@@ -498,10 +499,10 @@ CaosBioGuard/
 - 待机、识别、通行结果、考勤签到 / 签退、管理页和授权弹窗。
 - 本地 SQLite、本地模板、离线考勤和同步状态指示。
 - 可选 X2000 人脸 / 掌静脉模组，通过 UART 接入；摄像头、继电器和门磁仍由本机管理。
-- 边缘现场多模态特征录入在录入前先做硬件检查并显示当前模态硬件状态（可一键重新检测）；声纹无麦克风时禁止提交，支持麦克风实采即时加入样本队列。
+- 边缘现场多模态特征录入在录入前先做硬件检查并显示当前模态硬件状态（可一键重新检测）；声纹无麦克风时禁止提交，支持麦克风实采即时加入样本队列；指纹在接有 **ZKTeco Live 20R**（USB `1b55:0120`）时可现场按压采集（300×400 灰度，含缩略图预览与 SDK 质量分），无采集器时禁用提交并提示原因；多因子核验弹窗支持现场按压指纹 1:1 核验。
 - 内置 NFC 认证（非生物特征）：支持 USB 键盘读卡器与 PN532 串口自动读卡，卡片绑定 / 解绑 / 挂失与防重放挑战核验。
 
-接线、串口参数、Wiegand26 时序和现场安装要求见[硬件端设计说明](docs/hardware-design.md)与[终端部署](docs/terminal-deployment.md)。
+接线、串口参数、Wiegand26 时序和现场安装要求见[硬件端设计说明](docs/hardware-design.md)、[硬件选型与配对参考](docs/hardware-selection-and-pairing.md)与[终端部署](docs/terminal-deployment.md)。
 
 ## 接口与集成
 
@@ -558,7 +559,7 @@ CaosBioGuard/
 |---|---|
 | 部署与使用 | [从零部署与使用指南](docs/小白部署与使用指南.md) · [环境安装](docs/environment-setup.md) · [部署要求](docs/deployment-requirements.md) · [部署模式](docs/deployment-modes.md) |
 | 架构与同步 | [架构说明](docs/architecture.md) · [云边同步协议](docs/cloud-edge-sync.md) · [同步架构](docs/sync-architecture.md) · [特征/密码/NFC 边界](docs/feature-admin-and-nfc-boundaries.md) |
-| 端侧与硬件 | [终端 UI](docs/terminal-ui.md) · [终端选型](docs/terminal-ui-selection.md) · [终端部署](docs/terminal-deployment.md) · [硬件设计](docs/hardware-design.md) |
+| 端侧与硬件 | [终端 UI](docs/terminal-ui.md) · [终端选型](docs/terminal-ui-selection.md) · [终端部署](docs/terminal-deployment.md) · [硬件设计](docs/hardware-design.md) · [硬件选型与配对参考](docs/hardware-selection-and-pairing.md)（含 ZKTeco Live 20R 指纹采集器接入实录） |
 | 接口与扩展 | [多模态 API](docs/biometrics-api.md) · [Agent 部署](docs/agent-deployment.md) · [Agent 中心](docs/agent-center.md) · [AI 助手](docs/ai-assistant.md) · [运行统计](docs/telemetry.md) · [插件 SDK](docs/plugin-sdk.md) |
 | 运维与发布 | [Docker 与 CI](docs/docker-cicd.md) · [发布指南](docs/release-guide.md) · [HTTPS 与证书](docs/https-and-certificates.md) · [Web 服务端](web_admin/README.md) |
 | 安全与合规 | [同意与 PIA](docs/consent-and-pia.md) · [安全策略](.github/SECURITY.md) · [免责声明](DISCLAIMER.md) |

@@ -14,7 +14,7 @@ import struct
 import subprocess
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # 模态对采集硬件的要求；label 用中文，方便直接展示。
 # 注意：签名只要求任一种指针输入（鼠标/触控板/触屏/手写笔），不要求必须有触控屏。
@@ -31,11 +31,17 @@ MODALITY_HARDWARE = {
 }
 
 # 边缘端核验会话（MfaSessionDialog）当前真正有实时采集控件的模态。
-# 指纹/掌纹/静脉/虹膜/视网膜/步态目前只有算法匹配与图像文件联调，未接现场实时采集驱动；
+# 指纹：已接入 ZKTeco Live 20R（USB 1b55:0120）实时采集——仅当「live20r 驱动就绪 + 设备在线可读写」
+# 同时满足时才在能力矩阵里放行（见 fingerprint_live_status 与 modality_capability_report）。
+# 掌纹/静脉/虹膜/视网膜/步态目前只有算法匹配与图像文件联调，未接现场实时采集驱动；
 # 若允许把它们配进 all 门禁策略，现场核验弹窗没有任何可提交控件，会把人锁在门外。
 EDGE_LIVE_VERIFY_MODALITIES = frozenset({'face', 'signature', 'voiceprint', 'nfc'})
 EDGE_LIVE_ENROLL_MODALITIES = frozenset({'face', 'signature', 'voiceprint'})
 UNWIRED_VENDOR_MODALITIES = frozenset({'fingerprint', 'palmprint', 'vein', 'iris', 'retina', 'gait'})
+# 已接入实时采集驱动、但依赖硬件/驱动是否就绪的厂商模态（目前只有 Live 20R 指纹）
+LIVE_CAPABLE_VENDOR_MODALITIES = frozenset({'fingerprint'})
+_ZKTECO_USB_VID = '1b55'
+_ZKTECO_FP_PIDS = {'0120': 'Live20R', '0124': 'Live10R'}
 
 _CACHE: Dict[str, tuple] = {}
 _CACHE_LOCKS: Dict[str, threading.RLock] = {}
@@ -227,6 +233,159 @@ def _serial_ports() -> List[str]:
     if _is_macos():
         return sorted(glob.glob('/dev/cu.*'))
     return ports
+
+
+def _zkteco_fp_from_sysfs(devdir: str) -> Optional[Dict[str, Any]]:
+    """解析单个 Linux sysfs USB 设备目录；只认熵基（ZKTeco）VID 1b55 的指纹采集器。
+
+    Live 20R = ``1b55:0120``，Live 10R = ``1b55:0124``（《ZKFinger SDK 接口开发手册》支持设备表）。
+    返回的 ``node`` 是 /dev/bus/usb/BBB/DDD 设备节点，``node_accessible`` 表示当前用户能否读写它
+    （False 时 SDK 的 sensorOpen 会失败，需装 udev 规则放开权限）。
+    """
+    def _rd(name: str) -> str:
+        try:
+            with open(os.path.join(devdir, name), encoding='utf-8', errors='replace') as fh:
+                return fh.read().strip().strip('\x00')
+        except Exception:
+            return ''
+
+    vid = _rd('idVendor').lower()
+    pid = _rd('idProduct').lower()
+    if vid != _ZKTECO_USB_VID or pid not in _ZKTECO_FP_PIDS:
+        return None
+    bus, dev = _rd('busnum'), _rd('devnum')
+    node = ''
+    try:
+        if bus and dev:
+            node = f'/dev/bus/usb/{int(bus):03d}/{int(dev):03d}'
+    except ValueError:
+        node = ''
+    accessible = bool(node) and os.path.exists(node) and os.access(node, os.R_OK | os.W_OK)
+    return {
+        'vendor': 'zkteco',
+        'model': _ZKTECO_FP_PIDS[pid],
+        'product': _rd('product') or _ZKTECO_FP_PIDS[pid],
+        'manufacturer': _rd('manufacturer') or 'ZKTeco Inc.',
+        'vid': vid,
+        'pid': pid,
+        'serial': _rd('serial'),
+        'speed': _rd('speed'),
+        'busnum': bus,
+        'devnum': dev,
+        'node': node,
+        'node_accessible': accessible,
+        'sysfs': devdir,
+    }
+
+
+def _linux_zkteco_fingerprint_devices() -> List[Dict[str, Any]]:
+    """Linux：扫 sysfs 找 ZKTeco USB 指纹采集器（纯 USB 设备，不占串口）。"""
+    out: List[Dict[str, Any]] = []
+    try:
+        for devdir in sorted(glob.glob('/sys/bus/usb/devices/*')):
+            item = _zkteco_fp_from_sysfs(devdir)
+            if item is not None:
+                out.append(item)
+    except Exception:
+        pass
+    return out
+
+
+def _windows_zkteco_fingerprint_devices() -> List[Dict[str, Any]]:
+    """Windows：按 PnP InstanceId 查 ``VID_1B55&PID_0120/0124``（Live 20R/Live 10R）。
+
+    未在真实 Windows 设备上实机验证；若 Windows 侧未装好 ZKTeco 驱动则查不到，会退回原有探测路径。
+    """
+    def fetch():
+        shell = shutil.which('powershell') or shutil.which('pwsh')
+        if not shell:
+            return []
+        script = (
+            "$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+            "Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.InstanceId -match 'VID_1B55&PID_(0120|0124)' } | "
+            "Select-Object FriendlyName,Status,InstanceId | ConvertTo-Json -Compress"
+        )
+        text = _run([shell, '-NoProfile', '-NonInteractive', '-Command', script]).strip()
+        if not text:
+            return []
+        try:
+            data = json.loads(text)
+        except Exception:
+            return []
+        if isinstance(data, dict):
+            data = [data]
+        rows: List[Dict[str, Any]] = []
+        for d in data:
+            if not isinstance(d, dict):
+                continue
+            iid = str(d.get('InstanceId') or '')
+            model = 'Live10R' if 'pid_0124' in iid.lower() else 'Live20R'
+            status = str(d.get('Status') or '')
+            rows.append({
+                'vendor': 'zkteco', 'model': model, 'product': model,
+                'manufacturer': 'ZKTeco Inc.', 'vid': _ZKTECO_USB_VID,
+                'pid': '0124' if model == 'Live10R' else '0120',
+                'serial': '', 'node': '', 'node_accessible': True if status == 'OK' else None,
+                'instance_id': iid, 'windows_name': str(d.get('FriendlyName') or model),
+                'status': status,
+            })
+        return rows
+    return _cached('win_zkteco_fp', 60.0, fetch)
+
+
+def _zkteco_fingerprint_devices() -> List[Dict[str, Any]]:
+    if _is_windows():
+        return _windows_zkteco_fingerprint_devices()
+    if _is_macos():
+        return []
+    return _cached('zkteco_fp_usb', 5.0, _linux_zkteco_fingerprint_devices)
+
+
+def _zkteco_probe_result(dev: Dict[str, Any]) -> Dict[str, Any]:
+    """把 ZKTeco USB 设备信息整理成 probe_fingerprint 的统一返回结构。"""
+    model = str(dev.get('model') or 'Live20R')
+    vid = str(dev.get('vid') or _ZKTECO_USB_VID)
+    pid = str(dev.get('pid') or '0120')
+    parts = [f'USB {vid}:{pid}']
+    if dev.get('serial'):
+        parts.append(f'序列号 {dev["serial"]}')
+    if dev.get('node'):
+        parts.append(f'节点 {dev["node"]}')
+    detail = f"ZKTeco {model} 指纹采集器已连接（{'，'.join(parts)}）"
+    if dev.get('node_accessible') is False:
+        detail += ('；当前用户对该 USB 节点无读写权限（SDK 会 sensorOpen 失败，'
+                   '需安装 udev 规则 /etc/udev/rules.d/90-zkfinger.rules，'
+                   '见 docs/hardware-selection-and-pairing.md）')
+    elif dev.get('node_accessible') is True and dev.get('node'):
+        detail += '；当前用户可读写'
+    elif dev.get('status'):
+        detail += f"；Windows 设备状态 {dev.get('status')}"
+    label = f'ZKTeco {model}（USB {vid}:{pid}）'
+    return {
+        'ok': True,
+        'device': label,
+        'detail': detail,
+        'devices': [label],
+        'vendor': 'zkteco',
+        'model': model,
+        'serial': str(dev.get('serial') or ''),
+        'usb_node': str(dev.get('node') or ''),
+        'node_accessible': dev.get('node_accessible'),
+        'candidate_ports': [],
+    }
+
+
+def fingerprint_live_status(config_manager: Any = None, *, force: bool = False) -> Tuple[bool, str]:
+    """指纹是否具备「边缘端现场实时采集 + 核验」条件（Live 20R 驱动就绪 + 设备在线可读写）。
+
+    供能力矩阵、``live_modality_status``、``mfa.factor_catalog`` 与策略校验共用，保证三处口径一致。
+    """
+    try:
+        from biometrics.fingerprint_capture import fingerprint_live_support
+        return fingerprint_live_support(config_manager, force=force)
+    except Exception as exc:  # noqa: BLE001
+        return False, f'指纹实时采集不可用：{exc}'
 
 
 def _memory_gb() -> Optional[float]:
@@ -841,6 +1000,11 @@ def probe_fingerprint(config_manager: Any = None) -> Dict[str, Any]:
             'detail': (f'按配置启用指纹串口 {cfg_port}（节点存在；具体实时取像能力以已接入驱动为准）'
                        if exists else f'配置的指纹串口 {cfg_port} 当前不存在（设备未接好或路径变化）'),
         }
+    # 熵基 ZKTeco USB 指纹采集器（Live 20R 1b55:0120 / Live 10R 1b55:0124）：纯 USB、不占串口，
+    # 是当前仓库唯一接入了实时采集驱动的指纹硬件（biometrics/fingerprint_capture.py）。
+    zk_devs = _zkteco_fingerprint_devices()
+    if zk_devs:
+        return _zkteco_probe_result(zk_devs[0])
     if _is_windows():
         devices = _windows_pnp()
         names = [str(d.get('FriendlyName') or '') for d in devices
@@ -1309,6 +1473,7 @@ def modality_capability_report(
     pi = probe_pointer_inputs()
     touch = probe_touch_panel()
     fp = probe_fingerprint(config_manager)
+    fp_live_ok, fp_live_reason = fingerprint_live_status(config_manager)
     ir = probe_ir_camera()
     nfc = probe_nfc_summary(config_manager)
     cam_nodes = _camera_devices()
@@ -1407,8 +1572,27 @@ def modality_capability_report(
                                                                     else '；当前未接自动读卡器时依赖免驱键盘读卡器'))
             wb = {'supported': False, 'kind': '', 'allow_file_import': False,
                   'reason': '普通电脑/手机浏览器不能直接读取门禁 IC 卡芯片 UID；请在 Web「NFC 卡管理」手动填卡号或在边缘端读卡器刷卡绑定'}
+        elif mod == 'fingerprint':
+            # 指纹：已接入 ZKTeco Live 20R 实时采集（biometrics/fingerprint_capture.py）。
+            # 只有「驱动就绪 + 采集器在线可读写」时才算现场实时录入/核验可用；否则如实按文件联调标注。
+            en_ok = bool(fp_live_ok and hok)
+            ver_ok = bool(fp_live_ok and hok)
+            if en_ok:
+                en_reason = (f'本机 ZKTeco 指纹采集器现场实时采集可用（{fp_live_reason}）：'
+                             '按压采集 300×400 灰度图后由指纹引擎提取细节点模板入库')
+                en_entry = '终端管理台「录入认证特征与 NFC 卡 → 指纹」现场按压采集'
+                ver_reason = f'主屏多因子核验弹窗「指纹」现场按压采集并 1:1 比对（{fp_live_reason}）'
+            else:
+                en_reason = ('指纹实时采集不可用：当前仅支持导入采集器导出的图像文件做算法联调，'
+                             '不支持边缘端从硬件实时录入（原因：' + (fp_live_reason or hdetail) + '）')
+                en_entry = '终端管理台「录入认证特征与 NFC 卡 → 指纹 → 导入文件联调」（非实时硬件采集）'
+                ver_reason = ('边缘端指纹实时核验不可用（' + (fp_live_reason or hdetail) +
+                              '）；为避免配入门禁策略后现场无控件可采，暂不开放作为门禁现场策略因子')
+            wb = {'supported': False, 'kind': '', 'allow_file_import': True,
+                  'reason': '浏览器无法直接访问 USB 指纹采集器：Web 端仅支持导入采集器导出的 500dpi 灰度指纹图像'
+                            '（PNG/JPG/BMP）做模板联调，现场实时采集请在接有 Live 20R 的边缘终端完成'}
         else:
-            # 指纹 / 掌纹 / 静脉 / 虹膜 / 视网膜 / 步态：算法可用，但尚未接传感器实时采集驱动
+            # 掌纹 / 静脉 / 虹膜 / 视网膜 / 步态：算法可用，但尚未接传感器实时采集驱动
             en_ok = False
             src_kind = '视频文件' if mod == 'gait' else '图像文件'
             en_reason = (f'尚未接入{label}传感器的实时取像驱动：当前仅支持导入采集器导出的{src_kind}做算法联调，'
@@ -1431,9 +1615,11 @@ def modality_capability_report(
             'hardware_label': hlabel,
             'hardware_ok': bool(hok),
             'hardware_detail': hdetail,
-            'edge_live_enroll': {'supported': bool(en_ok and (mod == 'nfc' or mod in EDGE_LIVE_ENROLL_MODALITIES)),
+            'edge_live_enroll': {'supported': bool(en_ok and (mod == 'nfc' or mod in EDGE_LIVE_ENROLL_MODALITIES
+                                                               or (mod == 'fingerprint' and fp_live_ok))),
                                  'reason': en_reason, 'entry': en_entry},
-            'edge_live_verify': {'supported': bool(ver_ok and mod in EDGE_LIVE_VERIFY_MODALITIES),
+            'edge_live_verify': {'supported': bool(ver_ok and (mod in EDGE_LIVE_VERIFY_MODALITIES
+                                                                or (mod == 'fingerprint' and fp_live_ok))),
                                  'reason': ver_reason},
             'web_browser_enroll': wb,
             'signature_channels': channels_info,
@@ -1478,10 +1664,20 @@ def live_modality_status(modality: str, config_manager: Any = None) -> Dict[str,
             'live_verify_supported': bool(c.get('ok')),
             'detail': (str(c.get('detail') or '') + '；实时人脸采集请使用边缘端「注册 / 人脸管理」入口。'),
         }
-    # 未接实时采集驱动的厂商模态
+    # 指纹：Live 20R 已接入实时采集（驱动 + 采集器在线可读写才算可用）
     if mod == 'fingerprint':
         hp = probe_fingerprint(config_manager)
-    elif mod == 'gait':
+        live_ok, live_reason = fingerprint_live_status(config_manager)
+        ok = bool(live_ok and hp.get('ok'))
+        return {
+            'modality': mod, 'hardware_ok': bool(hp.get('ok')),
+            'live_enroll_supported': ok, 'live_verify_supported': ok,
+            'detail': ((f'ZKTeco 指纹采集器现场实时采集可用（{live_reason}）。按压采集器取 300×400 灰度图，'
+                        '由指纹引擎提取细节点模板。') if ok else
+                       (f"硬件状态：{hp.get('detail') or '未检测到指纹采集器'}；"
+                        f'实时采集不可用：{live_reason}。当前仅支持导入采集器导出的图像文件做算法联调。')),
+        }
+    if mod == 'gait':
         hp = probe_camera_nodes()
     else:
         hp = probe_ir_camera()

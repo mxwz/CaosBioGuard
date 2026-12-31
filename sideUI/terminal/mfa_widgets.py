@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 import cv2
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
                               QHBoxLayout, QLabel, QLineEdit, QPushButton, QRadioButton,
                               QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
@@ -218,6 +219,154 @@ class VoiceCapturePanel(QWidget):
             self._set_status('未录到声音，请检查麦克风。', 'error')
             return
         self._accept_mic_wav(bytes(payload), label='麦克风实采')
+
+    def cleanup(self) -> None:
+        self._closed = True
+
+
+class FingerprintCapturePanel(QWidget):
+    """边缘端 ZKTeco Live 20R 指纹现场实采面板（子进程采集，不卡 UI）。
+
+    铁律：边缘端只支持采集器硬件现场实采，不支持导入指纹图像文件；采集到的 300×400 灰度图
+    交给 ``FingerprintEngine``（方向场增强 + 细节点）提模板，原始图像随采集事务加密入库。
+    """
+
+    _captureFinished = Signal(object)
+
+    def __init__(self, parent: Optional[QWidget] = None, timeout: float = 15.0) -> None:
+        super().__init__(parent)
+        self.image: Optional[np.ndarray] = None
+        self.raw_bytes: bytes = b''
+        self._timeout = float(timeout)
+        self._capturing = False
+        self._closed = False
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        row = QHBoxLayout()
+        self.cap_btn = _button('按压采集指纹（Live 20R）')
+        self.sec_spin = QSpinBox()
+        self.sec_spin.setRange(5, 30)
+        self.sec_spin.setValue(int(timeout))
+        self.sec_spin.setSuffix(' 秒')
+        self.sec_spin.setToolTip('等待手指按压的超时时间')
+        self.cap_btn.clicked.connect(self._start_capture)
+        self.sec_spin.valueChanged.connect(self._on_timeout_changed)
+        row.addWidget(self.cap_btn)
+        row.addWidget(self.sec_spin)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        self.preview_label = QLabel('未采集')
+        self.preview_label.setFixedSize(120, 160)
+        self.preview_label.setAlignment(Qt.AlignCenter)
+        self.preview_label.setStyleSheet(
+            'border: 1px dashed rgba(128,140,170,0.45); border-radius: 6px; color:#8f9bb3; font-size:11px;')
+        lay.addWidget(self.preview_label)
+
+        self.status_label = QLabel('')
+        self.status_label.setWordWrap(True)
+        lay.addWidget(self.status_label)
+        self._captureFinished.connect(self._on_capture_done)
+        self.refresh_state()
+
+    def _on_timeout_changed(self, v: int) -> None:
+        self._timeout = float(v)
+
+    def _set_status(self, text: str, tone: str = 'text') -> None:
+        theme = THEME_MANAGER.current
+        color = {'ok': theme.accent, 'warn': '#e6b450', 'error': '#ff6b6b', 'text': theme.text_muted}.get(tone, theme.text)
+        self.status_label.setStyleSheet(f'color:{color}; font-size:12px;')
+        self.status_label.setText(text)
+
+    def refresh_state(self, force: bool = False) -> None:
+        try:
+            from biometrics.hardware import fingerprint_live_status
+            ok, reason = fingerprint_live_status(None, force=force)
+        except Exception as exc:  # noqa: BLE001
+            ok, reason = False, str(exc)
+        self.cap_btn.setEnabled(bool(ok and not self._capturing))
+        if ok:
+            self.cap_btn.setToolTip(f'指纹采集器可用：{reason}（现场实采）')
+            if self.image is None and not self._capturing:
+                self._set_status(f'已检测到指纹采集器（{reason}），点击上方按钮后把手指按在采集器上。', 'ok')
+        elif self.image is None and not self._capturing:
+            self._set_status(f'指纹采集器不可用：{reason}', 'warn')
+
+    def _start_capture(self) -> None:
+        if self._capturing or self._closed:
+            return
+        try:
+            from biometrics.hardware import fingerprint_live_status
+            ok, reason = fingerprint_live_status(None, force=True)
+        except Exception as exc:  # noqa: BLE001
+            ok, reason = False, str(exc)
+        if not ok:
+            self.cap_btn.setEnabled(False)
+            self._set_status(f'指纹采集器不可用：{reason}', 'error')
+            return
+        self._capturing = True
+        self.cap_btn.setEnabled(False)
+        secs = int(round(self._timeout))
+        self._set_status(f'请把手指按在指纹采集器上（等待最多 {secs} 秒）…', 'warn')
+
+        def worker() -> None:
+            res: Any
+            try:
+                from biometrics.fingerprint_capture import capture_fingerprint
+                res = capture_fingerprint(timeout=float(secs))
+            except Exception as exc:  # noqa: BLE001
+                res = {'ok': False, 'error': str(exc)}
+            if not self._closed:
+                try:
+                    self._captureFinished.emit(res)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=worker, daemon=True, name='fp-capture').start()
+
+    def _on_capture_done(self, res: Any) -> None:
+        self._capturing = False
+        self.cap_btn.setEnabled(True)
+        if not isinstance(res, dict) or not res.get('ok'):
+            err = res.get('error') if isinstance(res, dict) else '采集失败'
+            self.image = None
+            self.raw_bytes = b''
+            self._set_status(f'采集失败：{err or "未知原因"}', 'error')
+            return
+        img = res.get('image')
+        if img is None or getattr(img, 'size', 0) == 0:
+            self.image = None
+            self.raw_bytes = b''
+            self._set_status('采集失败：未取到有效指纹图像', 'error')
+            return
+        img = np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
+        self.image = img
+        try:
+            ok_png, buf = cv2.imencode('.png', img)
+            self.raw_bytes = bytes(buf.tobytes()) if ok_png else b''
+        except Exception:
+            self.raw_bytes = b''
+        h, w = img.shape[:2]
+        try:
+            qimg = QImage(img.data, w, h, int(img.strides[0]), QImage.Format_Grayscale8).copy()
+            self.preview_label.setPixmap(QPixmap.fromImage(qimg).scaled(
+                112, 152, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        except Exception:
+            pass
+        self._set_status(
+            f'✔ 已采集指纹（{w}×{h} 灰度，SDK 质量 {res.get("quality", 0)}/100），可重新采集或提交。', 'ok')
+
+    def clear(self) -> None:
+        self.image = None
+        self.raw_bytes = b''
+        try:
+            self.preview_label.clear()
+            self.preview_label.setText('未采集')
+        except Exception:
+            pass
+        self.refresh_state()
 
     def cleanup(self) -> None:
         self._closed = True
@@ -597,11 +746,11 @@ class FeatureEnrollPanel(_BaseModalPanel):
         self._enrolled_any = False
 
         body, foot = self._make_scroll_body()
-        title = QLabel('录入认证特征与 NFC 卡（手写签名、声纹、NFC 门禁卡）')
+        title = QLabel('录入认证特征与 NFC 卡（手写签名、声纹、指纹、NFC 门禁卡）')
         title.setStyleSheet('font-size:18px; font-weight:700;')
         body.addWidget(title)
         sub = QLabel('录入与策略分离：先在这里把某人的特征/卡片录入模板库，再到「认证因子配置」决定用哪些因子核验。'
-                     '边缘端声纹仅限本机麦克风现场实采（不支持导入文件）。')
+                     '边缘端声纹仅限本机麦克风现场实采、指纹仅限本机 ZKTeco Live 20R 采集器现场按压采集（均不支持导入文件）。')
         sub.setWordWrap(True)
         sub.setStyleSheet('font-size:12px; color:#9aa6bd;')
         body.addWidget(sub)
@@ -625,6 +774,14 @@ class FeatureEnrollPanel(_BaseModalPanel):
         self.mod_combo.addItem(
             '声纹（voiceprint，麦克风实采）' if _mic0.get('ok') else '声纹（voiceprint，未检测到麦克风）',
             'voiceprint')
+        try:
+            from biometrics.hardware import fingerprint_live_status
+            _fp0_ok, _ = fingerprint_live_status(self.config)
+        except Exception:
+            _fp0_ok = False
+        self.mod_combo.addItem(
+            '指纹（fingerprint，Live 20R 实时采集）' if _fp0_ok else '指纹（fingerprint，未检测到 Live 20R）',
+            'fingerprint')
         self.mod_combo.addItem('NFC 门禁卡（nfc）', 'nfc')
         self._vendor_items: Dict[str, str] = {}
         try:
@@ -632,7 +789,7 @@ class FeatureEnrollPanel(_BaseModalPanel):
             for f in factor_catalog(self.store, context='edge', registry=svc.registry,
                                     config_manager=self.config):
                 k = f['key']
-                if k in ('face', 'signature', 'voiceprint', 'voice_challenge', 'nfc'):
+                if k in ('face', 'signature', 'voiceprint', 'voice_challenge', 'nfc', 'fingerprint'):
                     continue
                 # 厂商因子当前无传感器实时取像驱动：保留下拉用于导入文件联调，但明确标注非实时采集
                 if self.config.get_bool('Terminal', 'show_all_vendor_enroll', True):
@@ -729,6 +886,20 @@ class FeatureEnrollPanel(_BaseModalPanel):
         body.addWidget(self.nfc_box)
         self.subject_combo.currentTextChanged.connect(lambda _t: self._refresh_nfc_cards())
 
+        self.fp_box = QWidget(self)
+        fpv = QVBoxLayout(self.fp_box)
+        fpv.setContentsMargins(0, 0, 0, 0)
+        fpv.setSpacing(8)
+        fphint = QLabel('指纹采集（ZKTeco Live 20R）：点击「按压采集指纹」后把手指按在采集器上（500dpi，300×400 灰度图）。'
+                        '采集到的图像由指纹引擎（方向场增强 + 细节点）提取模板入库，原始图像加密保存；'
+                        '边缘端仅支持采集器现场实采，不支持导入图像文件。')
+        fphint.setWordWrap(True)
+        fphint.setStyleSheet('font-size:12px; color:#9aa6bd;')
+        fpv.addWidget(fphint)
+        self.fp_panel = FingerprintCapturePanel(self, timeout=15.0)
+        fpv.addWidget(self.fp_panel)
+        body.addWidget(self.fp_box)
+
         self.file_box = QWidget(self)
         fb = QHBoxLayout(self.file_box)
         fb.setContentsMargins(0, 0, 0, 0)
@@ -802,7 +973,8 @@ class FeatureEnrollPanel(_BaseModalPanel):
         self.sig_box.setVisible(mod == 'signature')
         self.voice_box.setVisible(mod == 'voiceprint')
         self.nfc_box.setVisible(mod == 'nfc')
-        self.file_box.setVisible(mod not in ('signature', 'voiceprint', 'nfc'))
+        self.fp_box.setVisible(mod == 'fingerprint')
+        self.file_box.setVisible(mod not in ('signature', 'voiceprint', 'nfc', 'fingerprint'))
         self._refresh_mod_hw(force=False)
 
     def _refresh_mod_hw(self, force: bool = False) -> None:
@@ -810,12 +982,27 @@ class FeatureEnrollPanel(_BaseModalPanel):
         if not hasattr(self, 'hw_status_label'):
             return
         mod = str(self.mod_combo.currentData() or 'signature')
+        live_mods = ('signature', 'voiceprint', 'nfc', 'fingerprint')
         if force and mod == 'voiceprint':
             # 显式重检不走硬件 TTL 缓存
             from biometrics.hardware import clear_probe_cache
             clear_probe_cache()
         from biometrics.hardware import live_modality_status
         st = live_modality_status(mod, self.config)
+        if mod == 'fingerprint':
+            from biometrics.hardware import fingerprint_live_status
+            fp_ok, fp_why = fingerprint_live_status(self.config, force=force)
+            st = {'hardware_ok': fp_ok, 'live_enroll_supported': fp_ok, 'detail': fp_why}
+            f_idx = self.mod_combo.findData('fingerprint')
+            if f_idx >= 0:
+                new_txt = ('指纹（fingerprint，Live 20R 实时采集）' if fp_ok
+                           else '指纹（fingerprint，未检测到 Live 20R）')
+                if self.mod_combo.itemText(f_idx) != new_txt:
+                    self.mod_combo.blockSignals(True)
+                    self.mod_combo.setItemText(f_idx, new_txt)
+                    self.mod_combo.blockSignals(False)
+            if hasattr(self, 'fp_panel'):
+                self.fp_panel.refresh_state(force=force)
         # 声纹麦克风状态在 mfa_widgets 模块级 cached_mic_probe 缓存中，也一并刷新
         if mod == 'voiceprint':
             mic = cached_mic_probe(ttl=0.0 if force else 5.0)
@@ -835,14 +1022,14 @@ class FeatureEnrollPanel(_BaseModalPanel):
             if hasattr(self, 'voice_panel'):
                 self.voice_panel.refresh_mic_state(force=force)
         ok = bool(st.get('live_enroll_supported'))
-        color = '#4cd137' if ok else ('#e6b450' if mod not in ('signature', 'voiceprint', 'nfc') else '#ff6b6b')
+        color = '#4cd137' if ok else ('#e6b450' if mod not in live_mods else '#ff6b6b')
         prefix = '硬件先检（支持现场实时录入）：' if ok else (
-            '硬件/链路先检（暂不支持硬件实时录入）：' if mod not in ('signature', 'voiceprint', 'nfc')
+            '硬件/链路先检（暂不支持硬件实时录入）：' if mod not in live_mods
             else '硬件先检（当前硬件不支持实时录入）：')
         self.hw_status_label.setStyleSheet(f'font-size:12px; color:{color};')
         self.hw_status_label.setText(prefix + str(st.get('detail') or ''))
         if hasattr(self, 'submit_btn'):
-            self.submit_btn.setEnabled(ok if mod in ('signature', 'voiceprint') else True)
+            self.submit_btn.setEnabled(ok if mod in ('signature', 'voiceprint', 'fingerprint') else True)
 
     def _pick_vendor_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, '选择特征图像', '', '图片 (*.png *.jpg *.jpeg *.bmp)')
@@ -915,6 +1102,24 @@ class FeatureEnrollPanel(_BaseModalPanel):
                     audio, sr = read_wav(wav)
                     samples = [BioSample.audio(audio, sr)]
                     raw_bytes, mime = wav, 'audio/wav'
+                elif modality == 'fingerprint':
+                    # 边缘铁律：必须由本机 Live 20R 采集器现场按压采集，不接受文件导入
+                    from biometrics.hardware import fingerprint_live_status
+                    fp_ok, fp_reason = fingerprint_live_status(self.config)
+                    if not fp_ok:
+                        self._set_result(
+                            f'边缘端指纹录入必须使用本机 ZKTeco Live 20R 采集器现场实采，当前不可用：{fp_reason}', False)
+                        return
+                    img = self.fp_panel.image
+                    if img is None or getattr(img, 'size', 0) == 0:
+                        self._set_result('请先点击「按压采集指纹」并把手指按在采集器上完成现场实采。', False)
+                        return
+                    samples = [BioSample.image(np.asarray(img).copy())]
+                    raw_bytes = self.fp_panel.raw_bytes or b''
+                    if not raw_bytes:
+                        ok_png, buf = cv2.imencode('.png', img)
+                        raw_bytes = bytes(buf.tobytes()) if ok_png else b''
+                    mime = 'image/png'
                 else:
                     path = self._vendor_file_path
                     if not path:
@@ -955,6 +1160,8 @@ class FeatureEnrollPanel(_BaseModalPanel):
                         True)
                 if modality == 'signature':
                     self.sig_box.reset_collected()
+                if modality == 'fingerprint':
+                    self.fp_panel.clear()
             else:
                 detail = out.get('error') or ''
                 if not detail and out.get('payload'):
@@ -1519,6 +1726,23 @@ class MfaSessionDialog(QDialog):
                 row.addWidget(b_submit)
                 av.addLayout(row)
                 ref['submit_btns'] = [b_submit]
+            elif key == 'fingerprint':
+                hint = QLabel('请点击下方「按压采集指纹」，把已录入指纹的那根手指按在 ZKTeco Live 20R 采集器上，'
+                              '再点「提交指纹核验」（采集 500dpi 灰度图，与已录入模板 1:1 比对）。')
+                hint.setWordWrap(True)
+                hint.setStyleSheet('color:#9fb0d0; font-size:12px;')
+                av.addWidget(hint)
+                fpp = FingerprintCapturePanel(area, timeout=15.0)
+                av.addWidget(fpp)
+                row = QHBoxLayout()
+                row.addStretch(1)
+                b_submit = QPushButton('提交指纹核验')
+                b_submit.setObjectName('PrimaryMfaBtn')
+                b_submit.clicked.connect(lambda _=False, k=key, p=fpp: self._submit_fingerprint(k, p))
+                row.addWidget(b_submit)
+                av.addLayout(row)
+                ref['fp_panel'] = fpp
+                ref['submit_btns'] = [b_submit]
             else:
                 hint = QLabel('该硬件因子需由对应外接模组采集；若未接入模组且规则为 all，本项不会自动放行。')
                 hint.setWordWrap(True)
@@ -1585,6 +1809,13 @@ class MfaSessionDialog(QDialog):
             self.msg_label.setText('主摄像头当前无画面（若摄像头已交给管理台，请先返回识别界面再刷脸）。')
             return
         self._evaluate_one(key, BioSample.image(np.asarray(frame).copy()))
+
+    def _submit_fingerprint(self, key: str, panel: 'FingerprintCapturePanel') -> None:
+        img = panel.image
+        if img is None or getattr(img, 'size', 0) == 0:
+            self.msg_label.setText('请先点击「按压采集指纹」并把手指按在采集器上完成采集，再提交核验。')
+            return
+        self._evaluate_one(key, BioSample.image(np.asarray(img).copy()))
 
     def _evaluate_one(self, key: str, sample: BioSample, digits: Optional[str] = None,
                       nfc_live_secret: Optional[bytes] = None) -> Dict[str, Any]:
@@ -1701,3 +1932,6 @@ class MfaSessionDialog(QDialog):
             nc = ref.get('nfc_panel')
             if nc is not None:
                 nc.cleanup()
+            fpp = ref.get('fp_panel')
+            if fpp is not None:
+                fpp.cleanup()

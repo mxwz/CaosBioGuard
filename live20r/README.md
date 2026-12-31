@@ -103,12 +103,28 @@ firmware_version / status / reboot / set_parameter`。
   登记模板要自己落库保存（CaosBioGuard 里应走 `biometrics/store.py` 的加密存储链路）。
 - 未插设备时 `sensorEnumDevices` 返回 0 是正常现象（0 台设备）。
 
-## 与 CaosBioGuard 现状的衔接
+## 与 CaosBioGuard 的衔接（已接入）
 
-- `biometrics/engines/fingerprint.py` 的指纹引擎吃图像（500dpi 灰度图），本驱动 `capture()` 的输出正好是
-  300×400 8bit RAW（可转灰度 ndarray / BMP），`extract()` 给的是 ZKFinger 私有模板（≤2048B，可走模板库比对）。
-- `biometrics/hardware.py` 的 `probe_fingerprint()` 在 Linux 下目前只枚举串口（`/dev/ttyUSB*`），
-  看不到 `1b55:0120` 这类纯 USB 采集器 —— 接入时需在探测里补上 VID 1B55。
+- `biometrics/fingerprint_capture.py`：采集桥。`capture_fingerprint(timeout=15)` 起子进程 `live20r/capture_one.py`
+  （子进程自己设置 `LD_LIBRARY_PATH` 再 exec 自己，主进程无需改 ldconfig，SDK 崩溃也隔离在子进程），
+  stdout 最后一行 JSON → 读 RAW → 还原 `numpy uint8 (400, 300)` 灰度图；`driver_status()` 检查库是否齐全；
+  `fingerprint_live_support()` 综合「驱动就绪 + ZKTeco 设备在线 + USB 节点可读写」。
+- `biometrics/hardware.py::probe_fingerprint()`：Linux 读 sysfs 识别 `1b55:0120/0124`（纯 USB，不占串口），
+  `fingerprint_live_status()` 供能力矩阵 / 策略校验 / 界面共用；`modality_capability_report()` 仅在实时可用时把指纹标为
+  `edge_live_enroll/verify.supported=True`。
+- `sideUI/terminal/mfa_widgets.py`：`FeatureEnrollPanel`（录入）与 `MfaSessionDialog`（核验）的 `FingerprintCapturePanel`
+  现场按压采集控件（缩略图 + SDK 质量分），采集结果交 `biometrics/engines/fingerprint.py` 的 `FingerprintEngine`。
+- 正式模板走 `biometrics/store.py` 的加密存储与同步链路；本目录的 `extract()` / `BIOKEY_*` 模板只在 demo 中使用。
+- 完整选型、部署、排障与实测记录见 [`docs/hardware-selection-and-pairing.md`](../docs/hardware-selection-and-pairing.md)。
+
+## 单帧采集助手（`capture_one.py`，供宿主程序子进程调用）
+
+```bash
+python3 live20r/capture_one.py --raw /tmp/fp.raw --timeout 15 [--index 0] [--lib-dir DIR]
+# stdout 最后一行：{"ok": true, "width": 300, "height": 400, "quality": 100, "template_len": 1186,
+#                    "serial": "1972264802971", "firmware": 777, "error": ""}
+# 失败：{"ok": false, ..., "error": "等待 15 秒未检测到手指（请把手指按在采集器上再试）"}，退出码 1
+```
 
 ## Windows 用户看这里
 

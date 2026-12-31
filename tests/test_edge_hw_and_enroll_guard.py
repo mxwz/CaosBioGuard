@@ -507,13 +507,23 @@ def test_qt_enroll_panel_hardware_precheck(qapp, env, monkeypatch):
         qapp.processEvents()
         assert panel.submit_btn.isEnabled() is True
 
-        # 切到指纹（厂商模态）：文案标注「文件联调·非实时采集」与 hw_status_label 非实时说明
+        # 切到指纹（Live 20R 实时采集通道）：本机无采集器/驱动 → 明确提示未检测到、不可提交
         idx_fp = panel.mod_combo.findData('fingerprint')
-        if idx_fp >= 0:
-            panel.mod_combo.setCurrentIndex(idx_fp)
-            qapp.processEvents()
-            assert '非实时采集' in panel.mod_combo.currentText()
-            assert '非实时' in panel.hw_status_label.text() or '联调' in panel.hw_status_label.text()
+        assert idx_fp >= 0
+        panel.mod_combo.setCurrentIndex(idx_fp)
+        qapp.processEvents()
+        assert '未检测到 Live 20R' in panel.mod_combo.currentText()
+        assert panel.submit_btn.isEnabled() is False
+        assert '不支持实时录入' in panel.hw_status_label.text()
+
+        # Live 20R 在线可采集 → 文案改为「Live 20R 实时采集」、可提交按压采集
+        monkeypatch.setattr('biometrics.hardware.fingerprint_live_status',
+                            lambda cm=None, force=False: (True, 'ZKTeco Live20R（USB 1b55:0120） 在线可采集'))
+        panel.hw_recheck_btn.click()
+        qapp.processEvents()
+        assert 'Live 20R 实时采集' in panel.mod_combo.currentText()
+        assert panel.submit_btn.isEnabled() is True
+        assert '支持现场实时录入' in panel.hw_status_label.text()
     finally:
         panel.cleanup()
         panel.close()

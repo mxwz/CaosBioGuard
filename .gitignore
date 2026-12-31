@@ -65,6 +65,7 @@ docs/*
 !docs/biometrics-api.md
 !docs/deployment-modes.md
 !docs/hardware-design.md
+!docs/hardware-selection-and-pairing.md
 !docs/application-guide.md
 !docs/vendor-sdk-backends.md
 !docs/plugin-sdk.md
