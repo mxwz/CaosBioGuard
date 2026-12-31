@@ -521,6 +521,31 @@ def test_terminal_mfa_routing_and_backward_compat(qapp, store_env, monkeypatch):
         _flush_qt_deletes(qapp)
 
 
+def test_mfa_pill_hidden_for_passive_only_and_shown_for_interactive(qapp, store_env):
+    """被动因子（人脸/指纹/NFC）策略走无感认证不显示「其他核验」；仅签名/声纹才保留兜底入口。"""
+    temp_root, cfg, store, cap_repo, service = store_env
+    ps = PolicyStore(store)
+    ps.save('无感指纹用户', ['fingerprint'], rule='all', enforce_enrolled=False, enforce_live_drivers=False)
+    ps.save('无感组合用户', ['nfc', 'fingerprint'], rule='all', enforce_enrolled=False, enforce_live_drivers=False)
+    win = _make_window(qapp, temp_root, cfg, exposure='hidden')
+    try:
+        assert win._has_manual_verify_policies() is False
+        assert win.mfa_pill.isHidden() is True
+        win.preview = False
+        win._refresh_mfa_pill_visibility()
+        assert win.mfa_pill.isHidden() is True
+
+        # 同一台设备若有人配置了签名/声纹口令等无法被动采集的策略，才重新显示人工核验入口
+        ps.save('签名兜底用户', ['signature'], rule='all', enforce_enrolled=False, enforce_live_drivers=False)
+        assert win._has_manual_verify_policies() is True
+        win._refresh_mfa_pill_visibility()
+        assert win.mfa_pill.isHidden() is False
+    finally:
+        win.close()
+        win.deleteLater()
+        _flush_qt_deletes(qapp)
+
+
 def test_admin_modal_panels_and_standby_card_smoke(qapp, store_env):
     temp_root, cfg, store, cap_repo, service = store_env
     win = _make_window(qapp, temp_root, cfg, exposure='hidden')

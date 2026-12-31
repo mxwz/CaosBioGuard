@@ -42,7 +42,7 @@ from .standby import StandbyOverlay, StandbyStateMachine
 from .tokens import (LAYOUTS, TerminalTheme, admin_metrics, metrics_for, safe_layout)
 from .tracking import TrackingWorker
 from .seamless_auth import (
-    FingerprintWatchThread, HidBurstDecoder, NfcPollThread, SeamlessAuthEngine,
+    ACTIVE_FACTORS, FingerprintWatchThread, HidBurstDecoder, NfcPollThread, SeamlessAuthEngine,
     passive_policy_expr, policy_needs_passive_factor,
 )
 from .view import build_view
@@ -351,7 +351,7 @@ class TerminalWindow(QMainWindow):
 
         self.mfa_pill: Optional[ControlPill] = ControlPill('其他核验', hold_ms=0, parent=self.view, min_width=110, height=44)
         self.mfa_pill.tapped.connect(self._open_other_verify)
-        self.mfa_pill.setVisible(self._has_nonface_policies())
+        self.mfa_pill.setVisible(self._has_manual_verify_policies())
 
         self._standby_overlay = StandbyOverlay(
             central,
@@ -1579,7 +1579,7 @@ class TerminalWindow(QMainWindow):
         if self._inference is not None:
             self._inference.refresh_gallery()
         if getattr(self, 'mfa_pill', None) is not None:
-            self.mfa_pill.setVisible(self._has_nonface_policies())
+            self.mfa_pill.setVisible(self._has_manual_verify_policies())
             self._place_overlays()
         self.view.camera.set_mirror(self.config.get_bool('Terminal', 'mirror', False))
         if not self.preview and not self._shutting_down:
@@ -1633,6 +1633,23 @@ class TerminalWindow(QMainWindow):
         try:
             for p in self._policy_store_obj().list_all():
                 if p.get('enabled') and any(f != 'face' for f in (p.get('factors') or [])):
+                    return True
+        except Exception:
+            return False
+        return False
+
+    def _has_manual_verify_policies(self) -> bool:
+        """是否存在必须人工到屏操作的因子（签名 / 声纹口令）。
+
+        仅含 face / fingerprint / nfc 的策略（单一或任意嵌套组合）已全部由主屏无感认证
+        自动采集判定，不应再显示「其他核验」按钮；只有含签名 / 声纹口令等无法被动采集
+        因子的策略才保留显式核验入口作为兜底。
+        """
+        try:
+            for p in self._policy_store_obj().list_all():
+                if not p.get('enabled') or not p.get('factors'):
+                    continue
+                if any(policy_needs_passive_factor(p, f) for f in ACTIVE_FACTORS):
                     return True
         except Exception:
             return False
@@ -1769,7 +1786,7 @@ class TerminalWindow(QMainWindow):
         if pill is None:
             return
         try:
-            want = bool(self._has_nonface_policies()) and not self.preview
+            want = bool(self._has_manual_verify_policies()) and not self.preview
             if bool(pill.isVisible()) != want:
                 pill.setVisible(want)
                 self._place_overlays()
@@ -1812,7 +1829,7 @@ class TerminalWindow(QMainWindow):
         did = str(act.get('driver_id') or coll.get('driver_id') or '')
         if did != 'zkteco_live20r':
             name = coll.get('name') or did or '未知采集器'
-            return None, f'当前采集器（{name}）暂不支持主屏常驻无感监听；可点「其他核验」手动采集'
+            return None, f'当前采集器（{name}）暂不支持主屏常驻无感监听；请更换受支持的指纹采集器（如 Live 20R）'
         args = []
         key = str(coll.get('device_key') or '')
         serial = ''
@@ -2377,13 +2394,14 @@ class TerminalWindow(QMainWindow):
         candidates = []
         try:
             for p in self._policy_store_obj().list_all():
-                if p.get('enabled') and any(f != 'face' for f in (p.get('factors') or [])):
+                if (p.get('enabled') and p.get('factors')
+                        and any(policy_needs_passive_factor(p, f) for f in ACTIVE_FACTORS)):
                     candidates.append(p)
         except Exception:
             pass
         candidates.sort(key=lambda x: x['subject'])
         if not candidates:
-            self.toast_message('暂未配置含非人脸因子的多因子人员，请先在管理台「认证因子」中配置', 'info')
+            self.toast_message('暂未配置含签名或声纹口令等需人工核验的人员；人脸/指纹/NFC 组合已在主屏无感认证', 'info')
             return
         if len(candidates) == 1:
             self._start_mfa_session(candidates[0]['subject'])
