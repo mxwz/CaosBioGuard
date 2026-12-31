@@ -215,7 +215,10 @@
         verifyNfcUid: '',
         edgeHardware: {},
         fpCapture: null,
-        fpBusy: false
+        fpBusy: false,
+        fpHand: 'right',
+        fpEnrolledSlots: [],
+        fpLastSlot: ''
     };
 
     function activeSubject() {
@@ -878,16 +881,105 @@
         return (opt && opt.textContent) || '指纹';
     }
 
+    function fpHandOfSlot(slot) {
+        return String(slot || '').indexOf('left_') === 0 ? 'left' : 'right';
+    }
+
+    function syncFpHandPicker() {
+        var sel = $('mfaFpSlot');
+        if (!sel) return;
+        var slot = sel.value || 'right_thumb';
+        var hand = fpHandOfSlot(slot);
+        var finger = slot.split('_')[1] || 'thumb';
+        state.fpHand = hand;
+        state.fpLastSlot = slot;
+        var stage = $('mfaFpHandStage');
+        if (stage) stage.setAttribute('data-hand', hand);
+        [['left', $('mfaFpHandLeft')], ['right', $('mfaFpHandRight')]].forEach(function (pair) {
+            var h = pair[0], btn = pair[1];
+            if (!btn) return;
+            var on = h === hand;
+            btn.classList.toggle('active', on);
+            btn.classList.toggle('btn-primary', on);
+            btn.classList.toggle('btn-outline-primary', !on);
+            btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        var groups = document.querySelectorAll('#mfaFpHandStage [data-fp-finger]');
+        Array.prototype.forEach.call(groups, function (g) {
+            var f = g.getAttribute('data-fp-finger');
+            var s = hand + '_' + f;
+            var selNow = f === finger;
+            g.classList.toggle('selected', selNow);
+            g.classList.toggle('enrolled', state.fpEnrolledSlots.indexOf(s) >= 0);
+            g.setAttribute('aria-pressed', selNow ? 'true' : 'false');
+            g.setAttribute('aria-label', (hand === 'left' ? '左手' : '右手') + (g.getAttribute('data-fp-zh') || f));
+        });
+        if ($('mfaFpSlotLabel')) $('mfaFpSlotLabel').textContent = '当前选中：' + fpSlotLabel();
+    }
+
+    function selectFpSlot(slot, opts) {
+        var sel = $('mfaFpSlot');
+        if (!sel) return;
+        var exists = Array.prototype.some.call(sel.options, function (o) { return o.value === slot; });
+        if (!exists) return;
+        var prev = state.fpLastSlot;
+        sel.value = slot;
+        syncFpHandPicker();
+        if ((!opts || opts.announce !== false) && prev && prev !== slot) {
+            clearFpCapture('');
+            if ($('mfaFpCaptureMsg')) {
+                $('mfaFpCaptureMsg').className = 'small text-muted';
+                $('mfaFpCaptureMsg').textContent = '已选择「' + fpSlotLabel() + '」。点击「按压采集指纹」后，请把该手指按在采集器上并保持不动。';
+            }
+        }
+    }
+
+    function setFpHand(hand) {
+        var sel = $('mfaFpSlot');
+        if (!sel) return;
+        var finger = (sel.value || 'right_thumb').split('_')[1] || 'thumb';
+        selectFpSlot((hand === 'left' ? 'left' : 'right') + '_' + finger);
+    }
+
+    function bindFpHandPicker() {
+        [['left', $('mfaFpHandLeft')], ['right', $('mfaFpHandRight')]].forEach(function (pair) {
+            var hand = pair[0], btn = pair[1];
+            if (!btn || btn._fpBound) return;
+            btn._fpBound = true;
+            btn.addEventListener('click', function () { setFpHand(hand); });
+        });
+        var groups = document.querySelectorAll('#mfaFpHandStage [data-fp-finger]');
+        Array.prototype.forEach.call(groups, function (g) {
+            if (g._fpBound) return;
+            g._fpBound = true;
+            var pick = function () { selectFpSlot(state.fpHand + '_' + g.getAttribute('data-fp-finger')); };
+            g.addEventListener('click', pick);
+            g.addEventListener('keydown', function (ev) {
+                if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pick(); }
+            });
+        });
+        var sel = $('mfaFpSlot');
+        if (sel && !sel._fpBound) {
+            sel._fpBound = true;
+            sel.addEventListener('change', function () { selectFpSlot(sel.value); });
+        }
+        syncFpHandPicker();
+    }
+
     function loadFpSlots(subject) {
         var node = $('mfaFpSlots');
         if (!node) return Promise.resolve();
         var s = (subject !== undefined ? subject : (activeSubject() || '')).trim();
         if (!s) {
+            state.fpEnrolledSlots = [];
             node.textContent = '该人员已录入手指：请先在上方选中人员。';
+            syncFpHandPicker();
             return Promise.resolve();
         }
         return get('/api/biometrics/fingerprint/slots?subject=' + encodeURIComponent(s)).then(function (d) {
             var slots = (d && d.slots) || [];
+            state.fpEnrolledSlots = slots.map(function (x) { return x.slot; });
+            syncFpHandPicker();
             if (!slots.length) {
                 node.textContent = '「' + s + '」尚未录入指纹。';
                 return;
@@ -898,6 +990,8 @@
             });
             node.textContent = '「' + s + '」已录入手指：' + parts.join('、');
         }).catch(function (e) {
+            state.fpEnrolledSlots = [];
+            syncFpHandPicker();
             node.textContent = '读取已录入手指失败：' + errText(e);
         });
     }
@@ -1454,6 +1548,7 @@
         $('mfaVerifyNfcSectorBtn').addEventListener('click', function () { verifySectorCardLive($('mfaVerifyNfcSectorBtn')); });
 
         // 指纹现场录入（服务端采集器）
+        bindFpHandPicker();
         if ($('mfaFpCaptureBtn')) {
             $('mfaFpCaptureBtn').addEventListener('click', captureFingerprintLive);
         }

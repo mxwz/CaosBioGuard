@@ -28,9 +28,8 @@ from ui_kit import THEME_MANAGER
 from ui_kit.widgets import SignaturePad
 
 from biometrics.enroll_tx import enroll_with_capture
-from biometrics.fingerprint_slots import (
-    DEFAULT_FINGER_SLOT, FINGER_SLOTS, finger_slot_label,
-)
+from biometrics.fingerprint_slots import DEFAULT_FINGER_SLOT, finger_slot_label
+from .finger_hand_picker import FingerHandPicker
 from biometrics import nfc as nfc_mod
 from biometrics import nfc_reader
 from biometrics import nfc_crypto
@@ -916,24 +915,16 @@ class FeatureEnrollPanel(_BaseModalPanel):
         fpv = QVBoxLayout(self.fp_box)
         fpv.setContentsMargins(0, 0, 0, 0)
         fpv.setSpacing(8)
-        fphint = QLabel('指纹采集（ZKTeco Live 20R）：先选「录入哪根手指」，再点击「按压采集指纹」把对应手指按在采集器上（500dpi，300×400 灰度图）。'
+        fphint = QLabel('指纹采集（ZKTeco Live 20R）：先在下方手型上选择「左手 / 右手」并点击对应手指的指尖，'
+                        '再点击「按压采集指纹」把该手指按在采集器上（500dpi，300×400 灰度图）。'
                         '同一个人可录入多根手指（左右手各五指），每根手指单独一条模板互不覆盖；核验时任意一根已录入手指通过即可。'
                         '边缘端仅支持采集器现场实采，不支持导入图像文件。')
         fphint.setWordWrap(True)
         fphint.setStyleSheet('font-size:12px; color:#9aa6bd;')
         fpv.addWidget(fphint)
-        fp_slot_row = QHBoxLayout()
-        fp_slot_row.setSpacing(8)
-        fp_slot_row.addWidget(QLabel('录入哪根手指：'))
-        self.fp_slot_combo = QComboBox()
-        self.fp_slot_combo.setMinimumHeight(34)
-        for _slot_key, _slot_label in FINGER_SLOTS:
-            self.fp_slot_combo.addItem(_slot_label, _slot_key)
-        _default_idx = self.fp_slot_combo.findData(DEFAULT_FINGER_SLOT)
-        if _default_idx >= 0:
-            self.fp_slot_combo.setCurrentIndex(_default_idx)
-        fp_slot_row.addWidget(self.fp_slot_combo, 1)
-        fpv.addLayout(fp_slot_row)
+        self.fp_picker = FingerHandPicker(self, slot=DEFAULT_FINGER_SLOT)
+        self.fp_picker.slotChanged.connect(self._on_fp_slot_changed)
+        fpv.addWidget(self.fp_picker)
         self.fp_slots_label = QLabel('该人员已录入手指：尚未录入')
         self.fp_slots_label.setWordWrap(True)
         self.fp_slots_label.setStyleSheet('font-size:12px; color:#9aa6bd;')
@@ -984,17 +975,31 @@ class FeatureEnrollPanel(_BaseModalPanel):
         except Exception:
             return []
 
+    def _on_fp_slot_changed(self, _slot: str = '') -> None:
+        # 切换手指后此前采集的预览属于旧手指，清空避免误提交到新槽位
+        if hasattr(self, 'fp_panel'):
+            try:
+                self.fp_panel.clear()
+            except Exception:
+                pass
+        if hasattr(self, 'fp_picker'):
+            self._refresh_fp_slots()
+
     def _refresh_fp_slots(self) -> None:
         if not hasattr(self, 'fp_slots_label'):
             return
         subj = self.subject_combo.currentText().strip()
         if not subj:
             self.fp_slots_label.setText('该人员已录入手指：请先选择或输入人员')
+            if hasattr(self, 'fp_picker'):
+                self.fp_picker.set_enrolled([])
             return
         try:
             slots = self.store.finger_slots(subj) if hasattr(self.store, 'finger_slots') else []
         except Exception:
             slots = []
+        if hasattr(self, 'fp_picker'):
+            self.fp_picker.set_enrolled([s.get('slot') for s in slots])
         if not slots:
             self.fp_slots_label.setText('该人员已录入手指：尚未录入（至少录入一根，建议左右手各录一根备用）')
             return
@@ -1191,7 +1196,7 @@ class FeatureEnrollPanel(_BaseModalPanel):
                     if img is None or getattr(img, 'size', 0) == 0:
                         self._set_result('请先点击「按压采集指纹」并把手指按在采集器上完成现场实采。', False)
                         return
-                    fp_slot = str(self.fp_slot_combo.currentData() or DEFAULT_FINGER_SLOT)
+                    fp_slot = str(self.fp_picker.current_slot() or DEFAULT_FINGER_SLOT)
                     samples = [BioSample.image(np.asarray(img).copy(), finger_slot=fp_slot)]
                     raw_bytes = self.fp_panel.raw_bytes or b''
                     if not raw_bytes:
@@ -1218,7 +1223,7 @@ class FeatureEnrollPanel(_BaseModalPanel):
                     replace_lower_quality=True,
                     capture_meta={
                         'source': 'terminal_admin', 'operator': 'admin_console',
-                        **({'finger_slot': str(self.fp_slot_combo.currentData() or DEFAULT_FINGER_SLOT)}
+                        **({'finger_slot': str(self.fp_picker.current_slot() or DEFAULT_FINGER_SLOT)}
                            if modality == 'fingerprint' else {}),
                     },
                     require_capture=True,

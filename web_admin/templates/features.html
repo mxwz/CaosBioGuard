@@ -507,10 +507,57 @@
                             浏览器本身不能直接读 USB 指纹仪，这里由<strong>运行本页面的服务器</strong>调用本机拔插式指纹采集器（ZKTeco Live 20R 或已注册的其它驱动）现场采集。
                             如果本页在云端打开而云端服务器没有接采集器，会明确报错；请改用树莓派本机的 Web 管理端，或到边缘终端「人员与模板 → ＋ 录入指纹」。
                         </div>
-                        <div class="row g-2 align-items-end mb-2">
-                            <div class="col-sm-5">
-                                <label class="form-label small mb-1" for="mfaFpSlot">录入哪根手指</label>
-                                <select id="mfaFpSlot" class="form-select form-select-sm">
+                        <div class="d-flex flex-wrap gap-3 align-items-start mb-2">
+                            <div class="fp-hand-picker">
+                                <div class="d-flex align-items-center justify-content-between gap-2 mb-1">
+                                    <span class="small fw-semibold text-nowrap">点击指尖选择手指</span>
+                                    <div class="btn-group btn-group-sm flex-shrink-0" role="group" aria-label="选择左手或右手">
+                                        <button type="button" class="btn btn-outline-primary text-nowrap" id="mfaFpHandLeft" data-hand="left" aria-pressed="false">左手</button>
+                                        <button type="button" class="btn btn-primary active text-nowrap" id="mfaFpHandRight" data-hand="right" aria-pressed="true">右手</button>
+                                    </div>
+                                </div>
+                                <div class="fp-hand-stage" id="mfaFpHandStage" data-hand="right">
+                                    <svg viewBox="0 0 240 280" class="fp-hand-svg" role="group" aria-label="手型选指：点击指尖选择要录入的手指">
+                                        <path class="fp-palm" d="M78 148 C62 162 60 196 68 222 C72 240 78 258 88 274 L184 274 C194 258 200 240 204 222 C210 196 206 162 192 148 Z"/>
+                                        <path class="fp-palm-line" d="M92 262 Q135 271 178 262"/>
+                                        <path class="fp-palm-line" d="M88 212 Q135 228 195 208"/>
+                                        <g class="fp-svg-finger" data-fp-finger="thumb" data-fp-zh="拇指" transform="translate(66 198) rotate(-35)" tabindex="0" role="button" aria-label="拇指" aria-pressed="false">
+                                            <title>拇指</title>
+                                            <rect class="fp-finger-body" x="-15" y="-49" width="30" height="98" rx="15"/>
+                                            <g class="fp-finger-ridges"><ellipse cx="0" cy="-34" rx="14" ry="10.5"/><ellipse cx="0" cy="-34" rx="10" ry="7.5"/><ellipse cx="0" cy="-34" rx="6" ry="4.5"/></g>
+                                            <circle class="fp-enrolled-dot" cx="9" cy="-41" r="4"/>
+                                        </g>
+                                        <g class="fp-svg-finger" data-fp-finger="index" data-fp-zh="食指" transform="translate(96 128)" tabindex="0" role="button" aria-label="食指" aria-pressed="false">
+                                            <title>食指</title>
+                                            <rect class="fp-finger-body" x="-15.5" y="-63" width="31" height="126" rx="15.5"/>
+                                            <g class="fp-finger-ridges"><ellipse cx="0" cy="-44" rx="14" ry="10.5"/><ellipse cx="0" cy="-44" rx="10" ry="7.5"/><ellipse cx="0" cy="-44" rx="6" ry="4.5"/></g>
+                                            <circle class="fp-enrolled-dot" cx="9" cy="-55" r="4"/>
+                                        </g>
+                                        <g class="fp-svg-finger" data-fp-finger="middle" data-fp-zh="中指" transform="translate(128 114)" tabindex="0" role="button" aria-label="中指" aria-pressed="false">
+                                            <title>中指</title>
+                                            <rect class="fp-finger-body" x="-16" y="-75" width="32" height="150" rx="16"/>
+                                            <g class="fp-finger-ridges"><ellipse cx="0" cy="-56" rx="14" ry="10.5"/><ellipse cx="0" cy="-56" rx="10" ry="7.5"/><ellipse cx="0" cy="-56" rx="6" ry="4.5"/></g>
+                                            <circle class="fp-enrolled-dot" cx="9" cy="-66" r="4"/>
+                                        </g>
+                                        <g class="fp-svg-finger" data-fp-finger="ring" data-fp-zh="无名指" transform="translate(160 126)" tabindex="0" role="button" aria-label="无名指" aria-pressed="false">
+                                            <title>无名指</title>
+                                            <rect class="fp-finger-body" x="-15.5" y="-65" width="31" height="130" rx="15.5"/>
+                                            <g class="fp-finger-ridges"><ellipse cx="0" cy="-46" rx="14" ry="10.5"/><ellipse cx="0" cy="-46" rx="10" ry="7.5"/><ellipse cx="0" cy="-46" rx="6" ry="4.5"/></g>
+                                            <circle class="fp-enrolled-dot" cx="9" cy="-57" r="4"/>
+                                        </g>
+                                        <g class="fp-svg-finger" data-fp-finger="little" data-fp-zh="小指" transform="translate(189 146)" tabindex="0" role="button" aria-label="小指" aria-pressed="false">
+                                            <title>小指</title>
+                                            <rect class="fp-finger-body" x="-14" y="-50" width="28" height="100" rx="14"/>
+                                            <g class="fp-finger-ridges"><ellipse cx="0" cy="-32" rx="12" ry="9"/><ellipse cx="0" cy="-32" rx="8.5" ry="6.5"/><ellipse cx="0" cy="-32" rx="5" ry="4"/></g>
+                                            <circle class="fp-enrolled-dot" cx="8" cy="-42" r="4"/>
+                                        </g>
+                                    </svg>
+                                </div>
+                                <div class="small text-muted text-center mt-1"><span class="fp-legend-dot fp-legend-dot-enrolled"></span>绿色=已录入 <span class="fp-legend-dot fp-legend-dot-selected ms-2"></span>蓝色=当前选中</div>
+                            </div>
+                            <div class="flex-grow-1" style="min-width:190px">
+                                <label class="form-label small mb-1" for="mfaFpSlot">精确选择（与手型联动）</label>
+                                <select id="mfaFpSlot" class="form-select form-select-sm mb-2">
                                     <option value="left_thumb">左手拇指</option>
                                     <option value="left_index">左手食指</option>
                                     <option value="left_middle">左手中指</option>
@@ -522,9 +569,9 @@
                                     <option value="right_ring">右手无名指</option>
                                     <option value="right_little">右手小指</option>
                                 </select>
-                            </div>
-                            <div class="col-sm-7 small text-muted">
-                                同一个人可录入多根手指（左右手各五指），每根手指独立一条模板互不覆盖；核验时任意一根已录入手指通过即可。
+                                <div id="mfaFpSlotLabel" class="fw-semibold text-primary mb-1">当前选中：右手拇指</div>
+                                <div class="small text-muted">先点「左手 / 右手」，再点手型上对应的指尖（带指纹纹路处）即可选中该手指。同一个人可录入多根手指，每根手指独立一条模板互不覆盖；核验时任意一根已录入手指通过即可。</div>
+                                <div id="mfaFpSlots" class="small text-muted mt-2">该人员已录入手指：请先在上方选中人员。</div>
                             </div>
                         </div>
                         <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
@@ -536,7 +583,6 @@
                             <span class="small text-muted">秒（5–30）</span>
                         </div>
                         <div id="mfaFpCaptureMsg" class="small text-muted">尚未采集。点击「按压采集指纹」后，请把所选手指按在采集器上并保持不动。</div>
-                        <div id="mfaFpSlots" class="small text-muted mt-2">该人员已录入手指：请先在上方选中人员。</div>
                     </div>
                 </div>
                 <div class="col-lg-6">
@@ -888,6 +934,29 @@
 @media (max-width: 576px) {
     .fs-style-result .caos-sig-score-bars { grid-template-columns: 1fr; }
 }
+/* 指纹手指选择：手型图 + 指尖可点击 */
+.fp-hand-picker { width: 236px; max-width: 100%; flex: 0 0 auto; }
+.fp-hand-picker .btn-group { flex-shrink: 0; }
+.fp-hand-picker .btn { white-space: nowrap; }
+.fp-hand-stage { width: 200px; max-width: 100%; margin: 0 auto; user-select: none; }
+.fp-hand-svg { display: block; width: 100%; height: auto; }
+.fp-hand-stage[data-hand="left"] .fp-hand-svg { transform: scaleX(-1); }
+.fp-hand-svg .fp-palm { fill: #eef3fa; stroke: #aebdd3; stroke-width: 2; }
+.fp-hand-svg .fp-palm-line { fill: none; stroke: #c3d0e1; stroke-width: 1.4; stroke-linecap: round; pointer-events: none; }
+.fp-hand-svg .fp-svg-finger { cursor: pointer; outline: none; }
+.fp-hand-svg .fp-svg-finger .fp-finger-body { fill: #eef3fa; stroke: #aebdd3; stroke-width: 2; transition: fill .15s ease, stroke .15s ease; }
+.fp-hand-svg .fp-svg-finger .fp-finger-ridges { fill: none; stroke: #93a6c0; stroke-width: 1.6; pointer-events: none; transition: stroke .15s ease; }
+.fp-hand-svg .fp-svg-finger:hover .fp-finger-body { fill: #dbeafe; stroke: #60a5fa; }
+.fp-hand-svg .fp-svg-finger:focus-visible .fp-finger-body { stroke: #f59e0b; stroke-width: 3; }
+.fp-hand-svg .fp-svg-finger.enrolled .fp-finger-body { fill: #dcfce7; stroke: #16a34a; }
+.fp-hand-svg .fp-svg-finger.enrolled .fp-enrolled-dot { opacity: 1; }
+.fp-hand-svg .fp-svg-finger.selected .fp-finger-body { fill: #2563eb; stroke: #1d4ed8; }
+.fp-hand-svg .fp-svg-finger.selected .fp-finger-ridges { stroke: #bfdbfe; }
+.fp-hand-svg .fp-svg-finger.selected.enrolled .fp-finger-body { stroke: #16a34a; stroke-width: 2.6; }
+.fp-hand-svg .fp-enrolled-dot { fill: #22c55e; stroke: #ffffff; stroke-width: 1.4; opacity: 0; pointer-events: none; transition: opacity .15s ease; }
+.fp-legend-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; vertical-align: -1px; margin-right: 2px; }
+.fp-legend-dot-enrolled { background: #22c55e; }
+.fp-legend-dot-selected { background: #2563eb; }
 </style>
 {% endblock %}
 

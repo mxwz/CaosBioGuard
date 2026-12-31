@@ -1006,6 +1006,14 @@ def test_web_mfa_html_and_js_contract():
     # Web 声纹 WAV 导入保留；边缘声纹无导入入口（由前面的源码检查保证）
     assert 'id="mfaVoiceFileInput"' in html and 'id="mfaVerifyVoiceFile"' in html
 
+    # 指纹手型选指：左右手切换 + 五指指尖可点击，并与精确下拉框联动
+    assert 'id="mfaFpHandStage"' in html and 'data-hand="right"' in html
+    assert 'id="mfaFpHandLeft"' in html and 'id="mfaFpHandRight"' in html
+    for _finger in ('thumb', 'index', 'middle', 'ring', 'little'):
+        assert f'data-fp-finger="{_finger}"' in html
+    assert 'function bindFpHandPicker' in js and 'function syncFpHandPicker' in js
+    assert 'function setFpHand' in js and 'function selectFpSlot' in js
+
     # 多因子卡片区域内零内联事件属性
     i0 = html.index('id="mfaAdminCard"')
     i1 = html.index('id="sampleGuideModal"')

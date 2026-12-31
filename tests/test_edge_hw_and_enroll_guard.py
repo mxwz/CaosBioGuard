@@ -548,14 +548,35 @@ def test_qt_feature_enroll_direct_fingerprint_button(qapp, env, monkeypatch):
         assert panel._mod_buttons['signature'].isChecked() is False
         assert panel.submit_btn.text() == '录入并保存指纹'
         assert panel.submit_btn.isEnabled() is True
-        # 手指槽位：左右手各五指共 10 项，默认右手拇指，可切换另一根手指
-        assert panel.fp_slot_combo.count() == 10
-        assert panel.fp_slot_combo.currentData() == 'right_thumb'
-        assert panel.fp_slot_combo.itemText(0) == '左手拇指'
-        _li = panel.fp_slot_combo.findData('left_index')
-        assert _li >= 0
-        panel.fp_slot_combo.setCurrentIndex(_li)
-        assert panel.fp_slot_combo.currentData() == 'left_index'
+        # 手指槽位：手型选指，支持左右手切换与点击指尖选择
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        assert panel.fp_picker.current_slot() == 'right_thumb'
+        assert panel.fp_picker.current_label.text() == '当前选中：右手拇指'
+        assert panel.fp_picker.left_btn.text() == '左手'
+        assert panel.fp_picker.right_btn.text() == '右手'
+        assert panel.fp_picker.right_btn.isChecked() is True
+        # 点击右手食指指尖区域
+        QTest.mouseClick(panel.fp_picker.canvas, Qt.LeftButton,
+                         pos=panel.fp_picker.canvas.finger_center('index'))
+        qapp.processEvents()
+        assert panel.fp_picker.current_slot() == 'right_index'
+        assert panel.fp_picker.current_label.text() == '当前选中：右手食指'
+        # 切换左手保持同一手指类别（右手食指 -> 左手食指）
+        panel.fp_picker.left_btn.click()
+        qapp.processEvents()
+        assert panel.fp_picker.current_slot() == 'left_index'
+        assert panel.fp_picker.left_btn.isChecked() is True
+        assert panel.fp_picker.current_label.text() == '当前选中：左手食指'
+        # 点击左手拇指
+        QTest.mouseClick(panel.fp_picker.canvas, Qt.LeftButton,
+                         pos=panel.fp_picker.canvas.finger_center('thumb'))
+        qapp.processEvents()
+        assert panel.fp_picker.current_slot() == 'left_thumb'
+        # 已录入槽位高亮与文本
+        panel.fp_picker.set_enrolled(['right_thumb', panel.fp_picker.current_slot()])
+        assert '左手拇指' in panel.fp_picker.enrolled_label.text()
+        assert '右手拇指' in panel.fp_picker.enrolled_label.text()
         assert panel.fp_slots_label.text().startswith('该人员已录入手指：')
         # 点击「声纹」快捷按钮能切过去
         panel._mod_buttons['voiceprint'].click()
