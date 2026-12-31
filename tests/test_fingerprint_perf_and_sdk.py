@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 
 import numpy as np
 from cryptography.fernet import Fernet
@@ -142,3 +143,22 @@ def test_sdk_worker_probe_is_isolated_and_graceful():
             assert sdk.verify(b'a', b'b') == -1
     finally:
         sdk.reset_backend_for_test()
+
+
+def test_sdk_mixed_legacy_pool_falls_back_whole_local(monkeypatch):
+    """1:N 候选池混有未缓存 SDK 模板的旧指纹时，整体回退本机算法，不能漏掉旧用户。"""
+    from biometrics import fingerprint_sdk as sdk
+    svc = BiometricService(store=None, config_manager=None)
+    img = fingerprint_image(3)
+    report, tpl = svc.registry.resolve('fingerprint').quality_and_extract(BioSample.image(img))
+    assert report.passed and tpl is not None
+    tpl.meta['sdk_template_b64'] = base64.b64encode(b'alice-sdk').decode()
+    legacy = replace(tpl, meta={})
+    sample = BioSample.image(img, sdk_template_b64=base64.b64encode(b'probe-sdk').decode())
+    monkeypatch.setattr(sdk, 'available', lambda: True)
+    calls = []
+    monkeypatch.setattr(sdk, 'verify', lambda a, b: calls.append((a, b)) or 900)
+    res = svc._match_fingerprint_sdk(sample, None, [('alice', tpl), ('bob', legacy)], None, None)
+    assert res is None
+    # 发现旧模板后不应再进行任何 SDK 比对（避免只覆盖部分候选池）
+    assert calls == []

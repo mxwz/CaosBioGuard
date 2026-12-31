@@ -250,26 +250,27 @@ class BiometricService:
         sdk_threshold = 0.05  # 厂商 VERIFY_THRESHOLD=50 / 1000
         th = float(threshold) if threshold is not None else sdk_threshold
         best_by_subject: Dict[str, float] = {}
-        used_any = False
+        sdk_pool = []
         for subj, tmpl in pool:
             meta = getattr(tmpl, 'meta', {}) or {}
             if for_device and not meta_allows_device(meta, for_device):
                 continue
             raw = meta.get('sdk_template_b64')
-            if not raw:
-                continue
-            tpl_sdk = fingerprint_sdk.b64decode_template(str(raw))
+            tpl_sdk = fingerprint_sdk.b64decode_template(str(raw)) if raw else None
             if not tpl_sdk:
-                continue
-            used_any = True
+                # 1:N 模板池中只要混有尚未缓存 SDK 模板的旧指纹（或该人其它旧手指），
+                # SDK 池就无法覆盖全部候选——整体回退本机算法，避免旧模板用户被漏识。
+                return None
+            sdk_pool.append((subj, tpl_sdk))
+        if not sdk_pool:
+            return None
+        for subj, tpl_sdk in sdk_pool:
             raw_score = fingerprint_sdk.verify(probe_sdk, tpl_sdk)
             if raw_score < 0:
                 continue
             score = max(0.0, min(1.0, float(raw_score) / 1000.0))
             if score > best_by_subject.get(subj, -1.0):
                 best_by_subject[subj] = score
-        if not used_any:
-            return None
         ranked = sorted(best_by_subject.items(), key=lambda kv: kv[1], reverse=True)
         if not ranked:
             return MatchResult('fingerprint', 0.0, th, False,

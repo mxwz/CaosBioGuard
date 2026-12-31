@@ -115,7 +115,7 @@ fingerprint_task_priority = true
 - 优化前后只影响耗时：同一张指纹图的细节点数组、质量分与比对分数完全一致（已用 300×400 Live 20R 真实样本在树莓派 5 回归验证：`quality_and_extract` 旧 0.492 秒 → 新 0.166 秒，质量分均为 0.93897、细节点数组完全一致；多人多指时第二阶段 NumPy 向量化收益更明显）。
 - `match_backend=sdk` 的厂商模板提取/比对由 `biometrics/fingerprint_sdk.py` 的**独立工作进程**完成：Linux 启动子进程时显式设置 `LD_LIBRARY_PATH=live20r/libs/<arch>`，加载 `libzkfinger10.so` 的 `BIOKEY_*` 算法接口；Windows 通过 `libzkfp.dll` 的 `ZKFPM_*` 接口（要求官方 SDK 已安装可用，否则返回不可用并自动回退 `local`）。
 - **崩溃隔离（重要）**：树莓派实测在 Web/终端主进程里直接初始化 `libzkfinger10.so` 的 `BIOKEY_INIT_SIMPLE` 会段错误；放进独立工作进程后完全正常（树莓派 5 实测：可用性首次探测约 1.0 秒，提取模板 0.051 秒，比对 0.004–0.011 秒/模板，自比对分数 1000；临时库完整 `match_one`（含质量门控 + SDK 比对）0.217 秒，`details.backend='vendor_sdk'`）。厂商库再怎么崩溃也只杀掉工作进程，主进程记录 `last_error()` 并自动回退本机 OpenCV 算法，不会拖垮 Web 或终端。
-- 录入指纹时 `BiometricService.enroll` 会优先保留采集子进程 `capture_one.py` 在已打开设备上下文中产出的 `sdk_template_b64`（边缘端录入/监听样本自带）；Web 上传图片样本由工作进程从图像提取 SDK 模板（树莓派实测可用）。现有旧模板若没有该字段，切换到 `sdk` 后仍使用本机算法，不会拒识；切换回 `local` 随时生效。
+- 录入指纹时 `BiometricService.enroll` 会优先保留采集子进程 `capture_one.py` 在已打开设备上下文中产出的 `sdk_template_b64`（边缘端录入/监听样本自带）；Web 上传图片样本由工作进程从图像提取 SDK 模板（树莓派实测可用）。现有旧模板若没有该字段，单独验指会回退本机算法；只要 1:N 候选池中混有任意旧模板，整次比对会整体回退本机算法（不会漏掉旧用户），重新录入一次即可享受 SDK 加速；切换回 `local` 随时生效。
 - 厂商 `BIOKEY_VERIFY` / `ZKFPM_MatchFinger` 分数范围 0–1000，推荐阈值 50；服务层统一换算为 0–1（阈值 0.05）并保留 1:N 第二名 margin 检查（0.04）。
 
 - 驱动 `ready()` 调 `fingerprint_capture.driver_status()`：Linux 需要 `libzkfpcap.so`+`libzkfinger10.so`；
