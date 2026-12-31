@@ -907,7 +907,7 @@ class AdminConsole(QWidget):
         grid.setColumnStretch(1, 1)
 
         self.standby_mode_combo = QComboBox()
-        self.standby_mode_combo.addItem('浅待机（推荐）：全屏暗色光轨屏保，人脸 / 操作自动唤醒（摄像头常开）', 'light')
+        self.standby_mode_combo.addItem('浅待机（推荐）：全屏暗色光轨屏保，人脸 / 指纹按压 / 操作自动唤醒（摄像头常开）', 'light')
         self.standby_mode_combo.addItem('深待机（毫米波驱动）：释放摄像头 + 关闭背光/纯黑低亮，需 LD2410B 在线', 'standby')
         self.standby_mode_combo.addItem('无待机（常亮）：始终显示识别画面，不进入屏保', 'off')
         cur_mode = str(self.config.get('Terminal', 'standby_mode', 'light') or 'light').strip().lower()

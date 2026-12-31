@@ -1972,8 +1972,11 @@ class TerminalWindow(QMainWindow):
             img = np.frombuffer(raw, dtype=np.uint8).reshape((h, w)).copy()
         except Exception:
             return
+        # 浅待机时用户按下指纹就立即退出屏保并显示核验反馈，无需等 1:N 比对结束
+        self._exit_standby('检测到指纹按压')
         if getattr(self, '_seamless_fp_busy', False):
             return
+        self._seamless_set_override('检测到指纹，正在核验…', 'idle', 2600)
         self._seamless_fp_busy = True
         service = self._get_bio_service()
 

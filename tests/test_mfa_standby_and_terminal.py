@@ -363,7 +363,9 @@ def _make_window(qapp, temp_root, cfg, exposure='hidden'):
     return win
 
 
-def test_terminal_standby_wake_off_and_mouse_consume(qapp, store_env):
+def test_terminal_standby_wake_off_and_mouse_consume(qapp, store_env, monkeypatch):
+    import sideUI.terminal.shell as shell_mod
+    monkeypatch.setattr(shell_mod, 'run_task', lambda *a, **k: None)
     temp_root, cfg, store, cap_repo, service = store_env
     win = _make_window(qapp, temp_root, cfg, exposure='hidden')
     try:
@@ -410,6 +412,19 @@ def test_terminal_standby_wake_off_and_mouse_consume(qapp, store_env):
         win.keyPressEvent(ke)
         assert win._standby_sm.active is False
         assert win._shutting_down is False
+
+        # 浅待机时按下指纹：采集到一帧即立即退出屏保并显示“正在核验”，不等 1:N 比对结束
+        win._get_bio_service = lambda: object()
+        win.preview = False
+        win._standby_sm.touch(time.time() - 40.0)
+        win._tick_standby()
+        assert win._standby_sm.active is True
+        win._on_passive_fp_capture({'width': 300, 'height': 400, 'raw': b'\x00' * (300 * 400)})
+        assert win._standby_sm.active is False
+        assert win._standby_overlay.isVisible() is False
+        assert '检测到指纹' in str(getattr(win, '_seamless_override_text', ''))
+        win._seamless_fp_busy = False
+        win.preview = True
 
         # 管理台打开（_suspended=True / console 为当前页）→ 抑制待机
         win.enter_admin()
