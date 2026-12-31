@@ -28,6 +28,9 @@ os.environ.setdefault('CAOS_CLOUD_DEVICES_FILE',
                       os.path.join(_TEST_RUNTIME_DIR, 'cloud_devices.json'))
 os.environ.setdefault('CAOS_NONCE_DB',
                       os.path.join(_TEST_RUNTIME_DIR, 'sync_nonces.db'))
+# 认知运行时（Mind）账本库同样隔离到进程内临时目录，避免整站导入时在仓库 data 目录留下 mind.db
+os.environ.setdefault('CAOS_MIND_DB',
+                      os.path.join(_TEST_RUNTIME_DIR, 'mind.db'))
 
 
 def pytest_sessionfinish(session, exitstatus):

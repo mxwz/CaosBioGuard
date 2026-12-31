@@ -1,0 +1,325 @@
+{% extends "layout.html" %}
+
+{% block styles %}
+<style>
+.mind-page { display: flex; flex-direction: column; gap: 16px; }
+.mind-head { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; padding: 18px 20px; }
+.mind-title { display: flex; align-items: center; gap: 10px; font-size: 1.15rem; font-weight: 700; color: var(--text); }
+.mind-title i { color: var(--accent); }
+.mind-badge { font-size: .72rem; font-weight: 600; padding: 2px 9px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); border: 1px solid var(--border-strong); }
+.mind-sub { margin: 8px 0 0; color: var(--text-dim); font-size: .86rem; line-height: 1.6; max-width: 780px; }
+.mind-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.mind-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.mind-stat { padding: 14px 16px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); }
+.mind-stat .k { font-size: .74rem; color: var(--muted); letter-spacing: .04em; }
+.mind-stat .v { font-size: 1.35rem; font-weight: 700; color: var(--text); margin-top: 4px; }
+.mind-stat .s { font-size: .74rem; color: var(--text-dim); margin-top: 4px; }
+.mind-grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(280px, 1fr); gap: 16px; align-items: start; }
+@media (max-width: 1100px) { .mind-grid { grid-template-columns: 1fr; } }
+.mind-panel { padding: 0; overflow: hidden; }
+.mind-panel > header { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--border); font-weight: 700; color: var(--text); }
+.mind-panel > header small { font-weight: 400; color: var(--muted); font-size: .76rem; }
+.mind-list { padding: 8px 18px 16px; display: flex; flex-direction: column; gap: 12px; max-height: 760px; overflow-y: auto; }
+.mind-side .mind-list { max-height: 300px; }
+.mind-empty { color: var(--muted); font-size: .84rem; padding: 14px 0; }
+.mind-item { border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; background: var(--surface-2); }
+.mind-item.is-deliberate { border-left: 3px solid var(--accent); }
+.mind-item.is-archive { border-left: 3px solid var(--muted); opacity: .86; }
+.mind-item-top { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: .76rem; color: var(--text-dim); }
+.mind-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); font-size: .72rem; }
+.mind-chip.lane-deliberate { color: var(--accent); border-color: var(--border-strong); background: var(--accent-soft); }
+.mind-chip.lane-archive { color: var(--text-dim); }
+.mind-chip.warn { color: var(--warning); border-color: rgba(255, 200, 87, .35); background: var(--warning-soft); }
+.mind-chip.ok { color: var(--success); background: var(--success-soft); border-color: rgba(47, 224, 168, .3); }
+.mind-chip.danger { color: var(--danger); background: var(--danger-soft); border-color: rgba(255, 107, 128, .3); }
+.mind-thought { margin: 8px 0 0; color: var(--text); font-size: .9rem; line-height: 1.65; word-break: break-word; }
+.mind-subline { margin-top: 8px; font-size: .78rem; color: var(--text-dim); line-height: 1.55; }
+.mind-subline b { color: var(--text); font-weight: 600; }
+.mind-hyps { margin: 6px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.mind-hyps li { font-size: .8rem; color: var(--text-dim); }
+.mind-hyps .pct { color: var(--accent); font-variant-numeric: tabular-nums; }
+.mind-actions-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.mind-act { font-size: .74rem; padding: 2px 8px; border-radius: 8px; border: 1px dashed var(--border); color: var(--text-dim); }
+.mind-act .risk { font-weight: 700; color: var(--warning); margin-right: 4px; }
+.mind-feedback { display: flex; gap: 6px; align-items: center; margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.mind-feedback button { font-size: .74rem; padding: 3px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text-dim); cursor: pointer; }
+.mind-feedback button:hover { border-color: var(--border-strong); color: var(--text); }
+.mind-feedback button.active-important { color: var(--success); border-color: rgba(47, 224, 168, .45); background: var(--success-soft); }
+.mind-feedback button.active-not { color: var(--muted); border-style: dashed; }
+.mind-feedback .fb-done { font-size: .74rem; color: var(--muted); }
+.mind-mem { font-size: .82rem; line-height: 1.6; color: var(--text); }
+.mind-mem .meta { color: var(--muted); font-size: .72rem; margin-top: 4px; }
+.mind-mem .kind { display: inline-block; font-size: .68rem; padding: 1px 6px; border-radius: 6px; background: var(--surface-3); color: var(--text-dim); margin-right: 6px; }
+.mind-components { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.mind-components span { font-size: .68rem; color: var(--muted); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 1px 5px; font-variant-numeric: tabular-nums; }
+.mind-toast { position: fixed; right: 22px; bottom: 22px; z-index: 9999; background: var(--surface-solid); color: var(--text); border: 1px solid var(--border-strong); border-radius: 10px; padding: 10px 16px; font-size: .82rem; box-shadow: 0 10px 30px rgba(0, 0, 0, .35); opacity: 0; transform: translateY(8px); transition: all .2s ease; pointer-events: none; }
+.mind-toast.show { opacity: 1; transform: translateY(0); }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="mind-page" id="mindPage">
+    <div class="card mind-head">
+        <div>
+            <div class="mind-title">
+                <i class="fas fa-wave-square"></i>
+                <span>认知运行时</span>
+                <span class="mind-badge">观察模式 · 不执行动作</span>
+            </div>
+            <p class="mind-sub">
+                常驻循环持续消费事件：按「时段偏差 × 罕见度 × 风险 × 新颖度 ÷ 重复习惯化」打分，决定审议、归档或略过；
+                值得想的事进入审议（规则模板 + 可选模型），结论只写入注意力账本与长期记忆，不触发任何执行器。
+                管理员的「重要 / 不重要」会反过来调整它以后的上心程度。
+            </p>
+        </div>
+        <div class="mind-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="mindRefresh"><i class="fas fa-rotate"></i> 刷新</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="mindReflect"><i class="fas fa-lightbulb"></i> 立即复盘</button>
+            <button type="button" class="btn btn-warning btn-sm" id="mindPauseToggle"><i class="fas fa-pause"></i> 暂停（急停）</button>
+        </div>
+    </div>
+
+    <div class="mind-stats" id="mindStats"></div>
+
+    <div class="mind-grid">
+        <section class="card mind-panel">
+            <header>
+                <span>注意力账本</span>
+                <small>注意到 → 怎么想 → 建议做什么（未执行）</small>
+            </header>
+            <div class="mind-list" id="mindJournal"></div>
+        </section>
+
+        <div class="mind-side" style="display:flex;flex-direction:column;gap:16px;">
+            <section class="card mind-panel">
+                <header><span>长期记忆</span><small>仅经复盘写入</small></header>
+                <div class="mind-list" id="mindMemories"></div>
+            </section>
+            <section class="card mind-panel">
+                <header><span>最近复盘</span><small>慢循环</small></header>
+                <div class="mind-list" id="mindReflections"></div>
+            </section>
+            <section class="card mind-panel">
+                <header><span>生成式语音后端</span><small>无预设话术</small></header>
+                <div class="mind-list" id="mindVoice"></div>
+            </section>
+        </div>
+    </div>
+    <div class="mind-toast" id="mindToast"></div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script id="mindInitial" type="application/json">{{ snapshot|tojson }}</script>
+<script>
+(function () {
+    'use strict';
+    var initial = {};
+    try { initial = JSON.parse(document.getElementById('mindInitial').textContent || '{}'); } catch (e) { initial = {}; }
+    var state = initial;
+
+    var LANE_LABELS = { deliberate: '审议', archive: '归档', drop: '略过', paused: '暂停' };
+    var EVENT_LABELS = {
+        'auth.passed': '认证通过', 'auth.denied': '认证拒绝', 'device.online': '设备上线',
+        'device.offline': '设备离线', 'device.seen': '设备心跳', 'system.unhealthy': '服务异常',
+        'system.error': '错误告警', 'signal.unclassified': '未归类信号',
+        'speech.requested': '请求发言', 'speech.spoken': '已发言', 'admin.feedback': '管理员反馈'
+    };
+    var KIND_LABELS = { semantic: '语义', procedural: '程序', social: '关系', self: '自我', episodic: '情景' };
+
+    function esc(value) {
+        return String(value === null || value === undefined ? '' : value)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+    function fmtTs(ts) {
+        if (!ts) return '—';
+        var d = new Date(Number(ts) * 1000);
+        if (isNaN(d.getTime())) return '—';
+        function p(n) { return n < 10 ? '0' + n : '' + n; }
+        return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+    }
+    function eventLabel(t) { return EVENT_LABELS[t] || t || '未知事件'; }
+    function toast(msg) {
+        var el = document.getElementById('mindToast');
+        el.textContent = msg;
+        el.classList.add('show');
+        setTimeout(function () { el.classList.remove('show'); }, 2200);
+    }
+
+    function renderStats() {
+        var r = (state && state.runtime) || {};
+        var s = (state && state.settings) || {};
+        var cards = [
+            { k: '循环状态', v: r.running ? '运行中' : '未启动', s: r.paused ? '已暂停（只入原始事件）' : (r.enabled ? '常驻观察' : '已禁用') },
+            { k: '累计事件', v: r.events_total || 0, s: '近 24h ' + (r.events_24h || 0) + ' 条' },
+            { k: '近 24h 审议', v: r.deliberate_24h || 0, s: '本小时 ' + (r.deliberate_hour || 0) + ' / 上限 ' + (s.max_deliberations_per_hour || 12) },
+            { k: '账本记录', v: r.journal_total || 0, s: '近 24h ' + (r.journal_24h || 0) + ' 条' },
+            { k: '长期记忆', v: r.memories_total || 0, s: '语义/自我等，仅复盘写入' },
+            { k: '最近复盘', v: r.last_reflection ? fmtTs(r.last_reflection.ts).slice(5, 16) : '尚未', s: r.last_reflection ? (r.last_reflection.engine === 'llm' ? '模型复盘' : '规则复盘') : '慢循环每小时一次' }
+        ];
+        document.getElementById('mindStats').innerHTML = cards.map(function (c) {
+            return '<div class="mind-stat"><div class="k">' + esc(c.k) + '</div><div class="v">' + esc(c.v) +
+                '</div><div class="s">' + esc(c.s) + '</div></div>';
+        }).join('');
+        var btn = document.getElementById('mindPauseToggle');
+        if (r.paused) {
+            btn.innerHTML = '<i class="fas fa-play"></i> 恢复运行';
+            btn.className = 'btn btn-primary btn-sm';
+        } else {
+            btn.innerHTML = '<i class="fas fa-pause"></i> 暂停（急停）';
+            btn.className = 'btn btn-warning btn-sm';
+        }
+    }
+
+    function renderJournal() {
+        var items = (state && state.journal) || [];
+        var box = document.getElementById('mindJournal');
+        if (!items.length) {
+            box.innerHTML = '<div class="mind-empty">还没有账本记录。同步一条认证事件，或在上方点击「刷新」。</div>';
+            return;
+        }
+        box.innerHTML = items.map(function (j) {
+            var lane = j.lane || 'archive';
+            var chips = '<span class="mind-chip lane-' + esc(lane) + '">' + esc(LANE_LABELS[lane] || lane) + '</span>' +
+                '<span class="mind-chip">' + esc(eventLabel(j.event_type)) + ' · ' + esc(j.node || '云端/本机') + '</span>' +
+                '<span class="mind-chip">显著度 ' + Number(j.salience || 0).toFixed(2) + '</span>' +
+                '<span class="mind-chip">' + (j.engine === 'llm' ? '模型审议' : '规则审议') + '</span>' +
+                (j.needs_human ? '<span class="mind-chip warn">建议关注</span>' : '') +
+                '<span style="margin-left:auto;color:var(--muted)">' + esc(fmtTs(j.ts)) + '</span>';
+            var comp = j.components || {};
+            var compHtml = '';
+            if (lane === 'deliberate' && comp && Object.keys(comp).length) {
+                compHtml = '<div class="mind-components">' + [
+                    ['基线', comp.baseline_total], ['时段次数', comp.hour_count], ['重复', comp.repeats],
+                    ['意外', comp.surprise], ['罕见', comp.rareness], ['风险', comp.risk],
+                    ['新颖', comp.novelty], ['习惯化', comp.habituation], ['反馈', comp.feedback]
+                ].filter(function (x) { return x[1] !== undefined; }).map(function (x) {
+                    return '<span>' + esc(x[0]) + ' ' + esc(x[1]) + '</span>';
+                }).join('') + '</div>';
+            }
+            var hyps = (j.hypotheses || []).map(function (h) {
+                return '<li><span class="pct">' + Math.round(Number(h.confidence || 0) * 100) + '%</span> ' + esc(h.text) + '</li>';
+            }).join('');
+            var acts = (j.suggested_actions || []).map(function (a) {
+                return '<span class="mind-act"><span class="risk">' + esc(a.risk || 'L0') + '</span>' + esc(a.action) +
+                    (a.executed ? '（已执行）' : '（未执行）') + '</span>';
+            }).join('');
+            var fb = '';
+            if (lane === 'deliberate') {
+                if (j.feedback) {
+                    fb = '<div class="mind-feedback"><span class="fb-done">已标记：' +
+                        (j.feedback === 'important' ? '重要' : '不重要') + '</span></div>';
+                } else {
+                    fb = '<div class="mind-feedback">' +
+                        '<button type="button" data-fb="important" data-id="' + esc(j.id) + '">重要</button>' +
+                        '<button type="button" data-fb="not_important" data-id="' + esc(j.id) + '">不重要</button>' +
+                        '<span style="font-size:.72rem;color:var(--muted)">反馈会调整此类事件以后的上心程度</span></div>';
+                }
+            }
+            return '<div class="mind-item is-' + esc(lane) + '">' +
+                '<div class="mind-item-top">' + chips + '</div>' +
+                '<p class="mind-thought">' + esc(j.thought || '') + '</p>' +
+                compHtml +
+                (hyps ? '<div class="mind-subline"><b>假设</b><ul class="mind-hyps">' + hyps + '</ul></div>' : '') +
+                (acts ? '<div class="mind-actions-row">' + acts + '</div>' : '') +
+                fb + '</div>';
+        }).join('');
+    }
+
+    function renderMemories() {
+        var items = (state && state.memories) || [];
+        var box = document.getElementById('mindMemories');
+        if (!items.length) { box.innerHTML = '<div class="mind-empty">还没有长期记忆；慢循环复盘后会沉淀当日摘要与时段规律。</div>'; return; }
+        box.innerHTML = items.map(function (m) {
+            return '<div class="mind-mem"><span class="kind">' + esc(KIND_LABELS[m.kind] || m.kind) + '</span>' +
+                esc(m.content) + '<div class="meta">置信度 ' + Number(m.confidence || 0).toFixed(2) +
+                ' · 证据 ' + ((m.evidence || []).length) + ' 条 · ' + esc(fmtTs(m.updated_at)) + '</div></div>';
+        }).join('<div style="height:1px;background:var(--border);margin:8px 0"></div>');
+    }
+
+    function renderReflections() {
+        var items = (state && state.reflections) || [];
+        var box = document.getElementById('mindReflections');
+        if (!items.length) { box.innerHTML = '<div class="mind-empty">还没有复盘记录。</div>'; return; }
+        box.innerHTML = items.map(function (r) {
+            return '<div class="mind-mem">' + esc(r.content) + '<div class="meta">' + esc(fmtTs(r.ts)) +
+                ' · ' + (r.engine === 'llm' ? '模型' : '规则') + ' · 新记忆 ' + (r.memories_created || 0) + ' 条</div></div>';
+        }).join('<div style="height:1px;background:var(--border);margin:8px 0"></div>');
+    }
+
+    function renderVoice() {
+        var v = (state && state.voice) || {};
+        var box = document.getElementById('mindVoice');
+        var rows = [
+            ['模型服务 TTS', v.provider_tts ? ('可用' + (v.provider_name ? '（' + v.provider_name + '）' : '')) : '未配置模型服务'],
+            ['espeak-ng / espeak', v.espeak ? '可用' : '未检测到'],
+            ['pyttsx3', v.pyttsx3 ? '可用' : '未安装'],
+            ['Windows SAPI', v.windows_sapi ? '可用' : '非 Windows'],
+            ['本机播放', 'sounddevice ' + ((v.playback || {}).sounddevice ? '✓' : '✗') +
+                ' · winsound ' + ((v.playback || {}).winsound ? '✓' : '✗') +
+                ' · aplay ' + ((v.playback || {}).aplay ? '✓' : '✗')]
+        ];
+        box.innerHTML = rows.map(function (r) {
+            return '<div class="mind-mem"><span class="kind">' + esc(r[0]) + '</span>' + esc(r[1]) + '</div>';
+        }).join('') + '<div class="meta" style="color:var(--muted);font-size:.74rem;line-height:1.6">' +
+            esc((state && state.voice_policy) || '') + '</div>';
+    }
+
+    function renderAll() {
+        renderStats(); renderJournal(); renderMemories(); renderReflections(); renderVoice();
+    }
+
+    function refresh() {
+        fetch('/api/mind/status', { credentials: 'same-origin' })
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+                if (!data || data.status !== 'ok') throw new Error((data && data.error) || '读取失败');
+                state = data;
+                renderAll();
+                toast('已刷新');
+            })
+            .catch(function (e) { toast('刷新失败：' + e.message); });
+    }
+
+    document.getElementById('mindRefresh').addEventListener('click', refresh);
+    document.getElementById('mindReflect').addEventListener('click', function () {
+        fetch('/api/mind/reflections', { method: 'POST', credentials: 'same-origin' })
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+                if (!data || data.status !== 'ok') throw new Error((data && data.error) || '复盘失败');
+                toast('复盘完成：写入 ' + (data.reflection.memories_created || 0) + ' 条记忆');
+                refresh();
+            })
+            .catch(function (e) { toast('复盘失败：' + e.message); });
+    });
+    document.getElementById('mindPauseToggle').addEventListener('click', function () {
+        var paused = !!(state && state.runtime && state.runtime.paused);
+        var url = paused ? '/api/mind/resume' : '/api/mind/pause';
+        fetch(url, { method: 'POST', credentials: 'same-origin' })
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+                if (!data || data.status !== 'ok') throw new Error((data && data.error) || '操作失败');
+                toast(paused ? '已恢复运行' : '已暂停：事件只入原始记录，不做审议');
+                refresh();
+            })
+            .catch(function (e) { toast('操作失败：' + e.message); });
+    });
+    document.getElementById('mindJournal').addEventListener('click', function (ev) {
+        var btn = ev.target.closest('button[data-fb]');
+        if (!btn) return;
+        fetch('/api/mind/feedback', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ journal_id: Number(btn.getAttribute('data-id')), verdict: btn.getAttribute('data-fb') })
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '反馈失败');
+            toast('已记录反馈');
+            refresh();
+        }).catch(function (e) { toast('反馈失败：' + e.message); });
+    });
+
+    renderAll();
+})();
+</script>
+{% endblock %}

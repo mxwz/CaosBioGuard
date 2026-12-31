@@ -43,7 +43,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from managers import SyncDatabaseManager, ConfigManager, DatabaseLogHandler, LocalFaceStore, CloudFaceStore, FaceStoreRegistry, auto_migrate_local_faces_to_cloud, migrate_cloud_faces_to_local, check_cloud_mode_switch
 from agent_tools.tools import agent_bp, init_agent_tools, build_tool_registry
 from agent_tools.mcp import mcp_bp
-from agent_tools import build_catalog, build_assistant, build_agency
+from agent_tools import build_catalog, build_assistant, build_agency, build_mind
 from notify import init_notify_center, get_notify_center, Event
 from registry import init_registry_center, get_registry_center
 from biometrics import BioSample, BioTemplate, CaptureRepository
@@ -166,6 +166,37 @@ def _project_sync_event(device_id: str, event_type: str, payload: dict,
         db_manager.touch_device(device_id, ip=client_ip)
     if event_type in ('attendance', 'access'):
         db_manager.add_sync_record(device_id, event_type, payload)
+        # 认知运行时（Mind）：把同步落库的认证事件投递到进程内事件总线（观察模式）。
+        # 投递失败绝不能影响同步投影；幂等键与边缘 outbox 的组成一致，重放只会计入一次。
+        try:
+            from agent_tools.mind.bus import emit_global
+            passed = bool(payload.get('passed'))
+            subject = str(payload.get('subject') or '')
+            modality = str(payload.get('modality') or '')
+            raw_ts = payload.get('ts')
+            try:
+                event_ts = float(raw_ts)
+            except (TypeError, ValueError):
+                event_ts = float(created_at or 0) or None
+            emit_global(
+                'auth.passed' if passed else 'auth.denied',
+                node=device_id, source='sync', ts=event_ts,
+                payload={
+                    'subject': subject,
+                    'modality': modality,
+                    'purpose': str(payload.get('purpose') or event_type),
+                    'passed': passed,
+                    'score': payload.get('score'),
+                    'liveness': payload.get('liveness'),
+                    'detail': str(payload.get('detail') or ''),
+                },
+                dedupe_key=(
+                    f"mind:{device_id}:{event_type}:{raw_ts}:"
+                    f"{subject}:{modality}:{int(passed)}"
+                ),
+            )
+        except Exception:
+            logging.getLogger(__name__).warning('认知运行时事件投递失败', exc_info=True)
 
 
 # 同步接收端只负责收件去重，投影到业务表由这里挂上去
@@ -417,6 +448,16 @@ app.register_blueprint(create_stats_blueprint(_telemetry, version_text=_assistan
 _agency_service.attach_providers(_assistant_store)
 _agency_service.attach_runner(_assistant_service.runner)
 atexit.register(_agency_service.shutdown)
+
+# 认知运行时（Mind）：常驻观察模式，订阅全局事件总线（认证同步事件 + 设备探针）。
+# 当前只读、只记账与复盘，不注册任何执行器；详细设计见 docs/cognitive-runtime-design.md。
+_mind_bp, _mind_store, _mind_service = build_mind(
+    db_manager, config_manager, BASE_DIR,
+    version_text=_assistant_version, assistant_store=_assistant_store,
+    telemetry=_telemetry,
+)
+app.register_blueprint(_mind_bp)
+atexit.register(_mind_service.shutdown)
 # LS showed config.ini in arcface root AND sideUI/config.ini?
 # LS showed:
 # arcface/config.ini
@@ -4644,6 +4685,10 @@ if __name__ == '__main__':
         _agency_service.start_scheduler()
     except Exception:
         app.logger.exception('Agent 定时调度启动失败')
+    try:
+        _mind_service.start()
+    except Exception:
+        app.logger.exception('认知运行时启动失败')
     try:
         db_manager.start_log_maintenance_service(run_immediately=True, initial_delay=5.0)
     except Exception:

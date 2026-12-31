@@ -1,0 +1,676 @@
+"""认知运行时存储：事件、注意力账本、记忆、基线、复盘、租约与设置。
+
+SQLite + WAL，单进程多线程安全（每次操作独立连接 + 进程内可重入锁）。
+所有 JSON 字段统一以 ``ensure_ascii=False, sort_keys=True`` 落盘，便于按子串检索。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime
+from typing import Any, Dict, Iterator, List, Optional
+
+from .events import MindEvent
+
+_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS mind_events (
+    event_id TEXT PRIMARY KEY,
+    type TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    node TEXT NOT NULL DEFAULT '',
+    ts REAL NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    causality_id TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 1.0,
+    snapshot TEXT NOT NULL DEFAULT '{}',
+    dedupe_key TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT NOT NULL DEFAULT '',
+    received_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_mind_events_ts ON mind_events(ts);
+CREATE INDEX IF NOT EXISTS idx_mind_events_type_node ON mind_events(type, node, ts);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_mind_events_dedupe
+    ON mind_events(dedupe_key) WHERE dedupe_key <> '';
+
+CREATE TABLE IF NOT EXISTS mind_journal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    event_id TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL DEFAULT '',
+    node TEXT NOT NULL DEFAULT '',
+    lane TEXT NOT NULL DEFAULT 'archive',
+    salience REAL NOT NULL DEFAULT 0,
+    components TEXT NOT NULL DEFAULT '{}',
+    thought TEXT NOT NULL DEFAULT '',
+    hypotheses TEXT NOT NULL DEFAULT '[]',
+    suggested_actions TEXT NOT NULL DEFAULT '[]',
+    needs_human INTEGER NOT NULL DEFAULT 0,
+    confidence REAL NOT NULL DEFAULT 0.5,
+    engine TEXT NOT NULL DEFAULT 'rule',
+    feedback TEXT NOT NULL DEFAULT '',
+    feedback_note TEXT NOT NULL DEFAULT '',
+    feedback_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_mind_journal_ts ON mind_journal(ts);
+CREATE INDEX IF NOT EXISTS idx_mind_journal_lane ON mind_journal(lane, ts);
+
+CREATE TABLE IF NOT EXISTS mind_memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 0.5,
+    evidence TEXT NOT NULL DEFAULT '[]',
+    meta TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0,
+    last_confirmed_at REAL NOT NULL DEFAULT 0,
+    expires_at REAL NOT NULL DEFAULT 0,
+    UNIQUE(kind, key)
+);
+CREATE INDEX IF NOT EXISTS idx_mind_memories_kind ON mind_memories(kind, updated_at);
+
+CREATE TABLE IF NOT EXISTS mind_baselines (
+    key TEXT PRIMARY KEY,
+    total INTEGER NOT NULL DEFAULT 0,
+    hours TEXT NOT NULL DEFAULT '[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]',
+    updated_at REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS mind_reflections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    stats TEXT NOT NULL DEFAULT '{}',
+    memories_created INTEGER NOT NULL DEFAULT 0,
+    engine TEXT NOT NULL DEFAULT 'rule'
+);
+
+CREATE TABLE IF NOT EXISTS mind_leases (
+    id TEXT PRIMARY KEY,
+    device TEXT NOT NULL,
+    holder TEXT NOT NULL DEFAULT 'mind',
+    purpose TEXT NOT NULL DEFAULT '',
+    ttl_seconds REAL NOT NULL DEFAULT 30,
+    snapshot TEXT NOT NULL DEFAULT '{}',
+    state TEXT NOT NULL DEFAULT 'active',
+    created_at REAL NOT NULL DEFAULT 0,
+    expires_at REAL NOT NULL DEFAULT 0,
+    released_at REAL NOT NULL DEFAULT 0,
+    release_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_mind_leases_device ON mind_leases(device, state);
+
+CREATE TABLE IF NOT EXISTS mind_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT 'null',
+    updated_at REAL NOT NULL DEFAULT 0
+);
+'''
+
+_EMPTY_HOURS = [0] * 24
+
+
+def _dumps(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        return json.dumps(str(value), ensure_ascii=False)
+
+
+def _loads(value: Any, default: Any) -> Any:
+    if value is None or value == '':
+        return default
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _like_escape(text: str) -> str:
+    return str(text).replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+
+class MindStore:
+    """SQLite 存储层；不包含业务判断，只做读写与结构校验。"""
+
+    def __init__(self, db_path: str) -> None:
+        self.db_path = str(db_path)
+        parent = os.path.dirname(os.path.abspath(self.db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._lock = threading.RLock()
+        with self._conn() as conn:
+            conn.executescript(_SCHEMA)
+
+    @contextmanager
+    def _conn(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path, timeout=15)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute('PRAGMA journal_mode=WAL')
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # 设置
+    # ------------------------------------------------------------------
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT value FROM mind_settings WHERE key=?', (key,)).fetchone()
+        if row is None:
+            return default
+        return _loads(row['value'], default)
+
+    def set_setting(self, key: str, value: Any, now: Optional[float] = None) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                'INSERT INTO mind_settings(key, value, updated_at) VALUES(?,?,?) '
+                'ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at',
+                (str(key), _dumps(value), float(now if now is not None else time.time())),
+            )
+
+    # ------------------------------------------------------------------
+    # 事件
+    # ------------------------------------------------------------------
+    def add_event(self, event: MindEvent, now: Optional[float] = None) -> bool:
+        """追加事件；event_id 或 dedupe_key 重复时返回 False（幂等）。"""
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                'INSERT OR IGNORE INTO mind_events'
+                '(event_id, type, source, node, ts, payload, causality_id, confidence, '
+                ' snapshot, dedupe_key, fingerprint, received_at)'
+                ' VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    event.event_id, event.type, event.source, event.node, float(event.ts),
+                    _dumps(event.payload), event.causality_id, float(event.confidence),
+                    _dumps(event.snapshot), event.dedupe_key, event.fingerprint,
+                    float(now if now is not None else time.time()),
+                ),
+            )
+            return bool(cur.rowcount)
+
+    @staticmethod
+    def _event_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'event_id': row['event_id'],
+            'type': row['type'],
+            'source': row['source'],
+            'node': row['node'],
+            'ts': row['ts'],
+            'payload': _loads(row['payload'], {}),
+            'causality_id': row['causality_id'],
+            'confidence': row['confidence'],
+            'snapshot': _loads(row['snapshot'], {}),
+            'dedupe_key': row['dedupe_key'],
+            'fingerprint': row['fingerprint'],
+            'received_at': row['received_at'],
+        }
+
+    def get_event(self, event_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM mind_events WHERE event_id=?', (event_id,)).fetchone()
+        return self._event_row(row) if row else None
+
+    def list_events(self, limit: int = 50, offset: int = 0, event_type: str = '') -> List[Dict[str, Any]]:
+        limit = max(1, min(500, int(limit or 50)))
+        offset = max(0, int(offset or 0))
+        sql = 'SELECT * FROM mind_events'
+        params: List[Any] = []
+        if event_type:
+            sql += ' WHERE type=?'
+            params.append(event_type)
+        sql += ' ORDER BY ts DESC, received_at DESC LIMIT ? OFFSET ?'
+        params.extend([limit, offset])
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._event_row(r) for r in rows]
+
+    def events_between(self, start: float, end: float, limit: int = 5000) -> List[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                'SELECT * FROM mind_events WHERE ts >= ? AND ts <= ? ORDER BY ts ASC LIMIT ?',
+                (float(start), float(end), max(1, int(limit))),
+            ).fetchall()
+        return [self._event_row(r) for r in rows]
+
+    def count_events(self, since: Optional[float] = None, until: Optional[float] = None) -> int:
+        sql = 'SELECT COUNT(*) AS n FROM mind_events WHERE 1=1'
+        params: List[Any] = []
+        if since is not None:
+            sql += ' AND ts >= ?'
+            params.append(float(since))
+        if until is not None:
+            sql += ' AND ts <= ?'
+            params.append(float(until))
+        with self._lock, self._conn() as conn:
+            row = conn.execute(sql, params).fetchone()
+        return int(row['n'] if row else 0)
+
+    def count_recent_fingerprint(self, fingerprint: str, since: float,
+                                 exclude_event_id: str = '') -> int:
+        if not fingerprint:
+            return 0
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                'SELECT COUNT(*) AS n FROM mind_events WHERE fingerprint=? AND ts >= ? AND event_id <> ?',
+                (fingerprint, float(since), str(exclude_event_id or '')),
+            ).fetchone()
+        return int(row['n'] if row else 0)
+
+    def recent_by_subject(self, subject: str, limit: int = 5,
+                          exclude_event_id: str = '') -> List[Dict[str, Any]]:
+        """按 subject 找最近的认证类事件（payload JSON 子串匹配，转义通配符）。"""
+        text = str(subject or '').strip()
+        if not text:
+            return []
+        chunk = f'"subject": {json.dumps(text, ensure_ascii=False)}'
+        pattern = f'%{_like_escape(chunk)}%'
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM mind_events WHERE type LIKE 'auth.%' ESCAPE '\\' "
+                "AND payload LIKE ? ESCAPE '\\' AND event_id <> ? "
+                'ORDER BY ts DESC LIMIT ?',
+                (pattern, str(exclude_event_id or ''), max(1, min(50, int(limit or 5)))),
+            ).fetchall()
+        return [self._event_row(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # 基线（24 小时直方图）
+    # ------------------------------------------------------------------
+    def get_baseline(self, key: str) -> Dict[str, Any]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT total, hours FROM mind_baselines WHERE key=?', (str(key),)).fetchone()
+        if row is None:
+            return {'total': 0, 'hours': list(_EMPTY_HOURS)}
+        hours = _loads(row['hours'], list(_EMPTY_HOURS))
+        if not isinstance(hours, list) or len(hours) != 24:
+            hours = list(_EMPTY_HOURS)
+        return {'total': int(row['total'] or 0), 'hours': [int(h or 0) for h in hours]}
+
+    def bump_baseline(self, key: str, hour: int, now: Optional[float] = None) -> Dict[str, Any]:
+        hour = int(hour) % 24
+        with self._lock:
+            data = self.get_baseline(key)
+            data['total'] += 1
+            data['hours'][hour] += 1
+            with self._conn() as conn:
+                conn.execute(
+                    'INSERT INTO mind_baselines(key, total, hours, updated_at) VALUES(?,?,?,?) '
+                    'ON CONFLICT(key) DO UPDATE SET total=excluded.total, hours=excluded.hours, '
+                    'updated_at=excluded.updated_at',
+                    (str(key), data['total'], _dumps(data['hours']),
+                     float(now if now is not None else time.time())),
+                )
+        return data
+
+    # ------------------------------------------------------------------
+    # 注意力账本
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _journal_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'id': row['id'],
+            'ts': row['ts'],
+            'event_id': row['event_id'],
+            'event_type': row['event_type'],
+            'node': row['node'],
+            'lane': row['lane'],
+            'salience': row['salience'],
+            'components': _loads(row['components'], {}),
+            'thought': row['thought'],
+            'hypotheses': _loads(row['hypotheses'], []),
+            'suggested_actions': _loads(row['suggested_actions'], []),
+            'needs_human': bool(row['needs_human']),
+            'confidence': row['confidence'],
+            'engine': row['engine'],
+            'feedback': row['feedback'],
+            'feedback_note': row['feedback_note'],
+            'feedback_at': row['feedback_at'],
+        }
+
+    def add_journal(self, entry: Dict[str, Any]) -> int:
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                'INSERT INTO mind_journal'
+                '(ts, event_id, event_type, node, lane, salience, components, thought, '
+                ' hypotheses, suggested_actions, needs_human, confidence, engine)'
+                ' VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    float(entry.get('ts') or time.time()),
+                    str(entry.get('event_id') or ''),
+                    str(entry.get('event_type') or ''),
+                    str(entry.get('node') or ''),
+                    str(entry.get('lane') or 'archive'),
+                    float(entry.get('salience') or 0),
+                    _dumps(entry.get('components') or {}),
+                    str(entry.get('thought') or ''),
+                    _dumps(entry.get('hypotheses') or []),
+                    _dumps(entry.get('suggested_actions') or []),
+                    1 if entry.get('needs_human') else 0,
+                    float(entry.get('confidence') if entry.get('confidence') is not None else 0.5),
+                    str(entry.get('engine') or 'rule'),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_journal(self, journal_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM mind_journal WHERE id=?', (int(journal_id),)).fetchone()
+        return self._journal_row(row) if row else None
+
+    def list_journal(self, limit: int = 30, offset: int = 0, lane: str = '',
+                     since: Optional[float] = None) -> List[Dict[str, Any]]:
+        limit = max(1, min(200, int(limit or 30)))
+        offset = max(0, int(offset or 0))
+        sql = 'SELECT * FROM mind_journal WHERE 1=1'
+        params: List[Any] = []
+        if lane:
+            sql += ' AND lane=?'
+            params.append(lane)
+        if since is not None:
+            sql += ' AND ts >= ?'
+            params.append(float(since))
+        sql += ' ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?'
+        params.extend([limit, offset])
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._journal_row(r) for r in rows]
+
+    def count_journal(self, lane: Optional[str] = None, since: Optional[float] = None,
+                      event_type: Optional[str] = None) -> int:
+        sql = 'SELECT COUNT(*) AS n FROM mind_journal WHERE 1=1'
+        params: List[Any] = []
+        if lane:
+            sql += ' AND lane=?'
+            params.append(lane)
+        if since is not None:
+            sql += ' AND ts >= ?'
+            params.append(float(since))
+        if event_type:
+            sql += ' AND event_type=?'
+            params.append(event_type)
+        with self._lock, self._conn() as conn:
+            row = conn.execute(sql, params).fetchone()
+        return int(row['n'] if row else 0)
+
+    def update_feedback(self, journal_id: int, verdict: str, note: str = '',
+                        now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                'UPDATE mind_journal SET feedback=?, feedback_note=?, feedback_at=? WHERE id=?',
+                (str(verdict), str(note or '')[:300],
+                 float(now if now is not None else time.time()), int(journal_id)),
+            )
+            if not cur.rowcount:
+                return None
+        return self.get_journal(journal_id)
+
+    # ------------------------------------------------------------------
+    # 长期记忆
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _memory_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'id': row['id'],
+            'kind': row['kind'],
+            'key': row['key'],
+            'content': row['content'],
+            'confidence': row['confidence'],
+            'evidence': _loads(row['evidence'], []),
+            'meta': _loads(row['meta'], {}),
+            'status': row['status'],
+            'created_at': row['created_at'],
+            'updated_at': row['updated_at'],
+            'last_confirmed_at': row['last_confirmed_at'],
+            'expires_at': row['expires_at'],
+        }
+
+    def get_memory(self, kind: str, key: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                'SELECT * FROM mind_memories WHERE kind=? AND key=?', (str(kind), str(key)),
+            ).fetchone()
+        return self._memory_row(row) if row else None
+
+    def upsert_memory(self, kind: str, key: str, content: str, confidence: float = 0.5,
+                      evidence: Optional[List[str]] = None, meta: Optional[Dict[str, Any]] = None,
+                      now: Optional[float] = None, expires_at: float = 0) -> Dict[str, Any]:
+        """同一 (kind, key) 再写入视为「再次确认」：合并证据、取较高置信度。"""
+        now = float(now if now is not None else time.time())
+        kind = str(kind or 'semantic')
+        key = str(key or '')
+        if not key:
+            raise ValueError('记忆缺少 key')
+        evidence = [str(x) for x in (evidence or []) if x]
+        try:
+            confidence = max(0.0, min(1.0, float(confidence)))
+        except (TypeError, ValueError):
+            confidence = 0.5
+        with self._lock:
+            existing = self.get_memory(kind, key)
+            if existing:
+                merged_evidence: List[str] = list(existing.get('evidence') or [])
+                for item in evidence:
+                    if item not in merged_evidence:
+                        merged_evidence.append(item)
+                merged_evidence = merged_evidence[-80:]
+                merged_meta = dict(existing.get('meta') or {})
+                if isinstance(meta, dict):
+                    merged_meta.update(meta)
+                merged_meta['confirmations'] = int(merged_meta.get('confirmations') or 1) + 1
+                new_confidence = max(float(existing.get('confidence') or 0), confidence)
+                with self._conn() as conn:
+                    conn.execute(
+                        'UPDATE mind_memories SET content=?, confidence=?, evidence=?, meta=?, '
+                        'updated_at=?, last_confirmed_at=?, expires_at=? WHERE id=?',
+                        (str(content), new_confidence, _dumps(merged_evidence), _dumps(merged_meta),
+                         now, now, float(expires_at or 0), int(existing['id'])),
+                    )
+            else:
+                merged_meta = dict(meta or {})
+                merged_meta.setdefault('confirmations', 1)
+                with self._conn() as conn:
+                    conn.execute(
+                        'INSERT INTO mind_memories(kind, key, content, confidence, evidence, meta, '
+                        ' status, created_at, updated_at, last_confirmed_at, expires_at)'
+                        ' VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                        (kind, key, str(content), confidence, _dumps(evidence), _dumps(merged_meta),
+                         'active', now, now, now, float(expires_at or 0)),
+                    )
+        return self.get_memory(kind, key) or {}
+
+    def list_memories(self, kind: str = '', limit: int = 50) -> List[Dict[str, Any]]:
+        limit = max(1, min(200, int(limit or 50)))
+        sql = "SELECT * FROM mind_memories WHERE status='active'"
+        params: List[Any] = []
+        if kind:
+            sql += ' AND kind=?'
+            params.append(kind)
+        sql += ' ORDER BY updated_at DESC, id DESC LIMIT ?'
+        params.append(limit)
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._memory_row(r) for r in rows]
+
+    def search_memories(self, text: str, limit: int = 5) -> List[Dict[str, Any]]:
+        query = str(text or '').strip()
+        if not query:
+            return []
+        pattern = f'%{_like_escape(query)}%'
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM mind_memories WHERE status='active' "
+                "AND (content LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\') "
+                'ORDER BY updated_at DESC LIMIT ?',
+                (pattern, pattern, max(1, min(50, int(limit or 5)))),
+            ).fetchall()
+        return [self._memory_row(r) for r in rows]
+
+    def count_memories(self) -> int:
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT COUNT(*) AS n FROM mind_memories WHERE status='active'").fetchone()
+        return int(row['n'] if row else 0)
+
+    # ------------------------------------------------------------------
+    # 复盘
+    # ------------------------------------------------------------------
+    def add_reflection(self, ts: float, content: str, stats: Dict[str, Any],
+                       memories_created: int, engine: str = 'rule') -> int:
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                'INSERT INTO mind_reflections(ts, content, stats, memories_created, engine) '
+                'VALUES(?,?,?,?,?)',
+                (float(ts), str(content), _dumps(stats or {}), int(memories_created),
+                 str(engine or 'rule')),
+            )
+            return int(cur.lastrowid)
+
+    def list_reflections(self, limit: int = 10) -> List[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                'SELECT * FROM mind_reflections ORDER BY ts DESC, id DESC LIMIT ?',
+                (max(1, min(100, int(limit or 10))),),
+            ).fetchall()
+        return [{
+            'id': r['id'], 'ts': r['ts'], 'content': r['content'],
+            'stats': _loads(r['stats'], {}), 'memories_created': r['memories_created'],
+            'engine': r['engine'],
+        } for r in rows]
+
+    # ------------------------------------------------------------------
+    # 动作租约（阶段 2 起使用）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _lease_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'id': row['id'], 'device': row['device'], 'holder': row['holder'],
+            'purpose': row['purpose'], 'ttl_seconds': row['ttl_seconds'],
+            'snapshot': _loads(row['snapshot'], {}), 'state': row['state'],
+            'created_at': row['created_at'], 'expires_at': row['expires_at'],
+            'released_at': row['released_at'], 'release_reason': row['release_reason'],
+        }
+
+    def expire_leases(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        now = float(now if now is not None else time.time())
+        expired: List[Dict[str, Any]] = []
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM mind_leases WHERE state='active' AND expires_at <= ?", (now,),
+            ).fetchall()
+            if rows:
+                expired = [self._lease_row(r) for r in rows]
+                conn.execute(
+                    "UPDATE mind_leases SET state='expired', released_at=?, release_reason='ttl' "
+                    "WHERE state='active' AND expires_at <= ?", (now, now),
+                )
+        return expired
+
+    def acquire_lease(self, lease_id: str, device: str, *, holder: str = 'mind',
+                      purpose: str = '', ttl_seconds: float = 30.0,
+                      snapshot: Optional[Dict[str, Any]] = None,
+                      now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """取得设备租约；同一设备已有活跃租约时返回 None（调用方应等待/抢占）。"""
+        now = float(now if now is not None else time.time())
+        ttl = max(1.0, float(ttl_seconds or 30.0))
+        self.expire_leases(now)
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT id FROM mind_leases WHERE device=? AND state='active' LIMIT 1", (str(device),),
+            ).fetchone()
+            if row is not None:
+                return None
+            conn.execute(
+                'INSERT INTO mind_leases(id, device, holder, purpose, ttl_seconds, snapshot, '
+                ' state, created_at, expires_at) VALUES(?,?,?,?,?,?,?,?,?)',
+                (str(lease_id), str(device), str(holder), str(purpose), ttl,
+                 _dumps(snapshot or {}), 'active', now, now + ttl),
+            )
+        return self.get_lease(lease_id)
+
+    def get_lease(self, lease_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM mind_leases WHERE id=?', (str(lease_id),)).fetchone()
+        return self._lease_row(row) if row else None
+
+    def release_lease(self, lease_id: str, reason: str = 'released',
+                      now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        now = float(now if now is not None else time.time())
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE mind_leases SET state='released', released_at=?, release_reason=? "
+                "WHERE id=? AND state='active'", (now, str(reason or 'released'), str(lease_id)),
+            )
+        return self.get_lease(lease_id)
+
+    def list_active_leases(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        now = float(now if now is not None else time.time())
+        self.expire_leases(now)
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM mind_leases WHERE state='active' AND expires_at > ? ORDER BY created_at",
+                (now,),
+            ).fetchall()
+        return [self._lease_row(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # 汇总
+    # ------------------------------------------------------------------
+    def stats(self, now: Optional[float] = None) -> Dict[str, Any]:
+        now = float(now if now is not None else time.time())
+        with self._lock, self._conn() as conn:
+            events_total = conn.execute('SELECT COUNT(*) AS n FROM mind_events').fetchone()['n']
+            events_24h = conn.execute(
+                'SELECT COUNT(*) AS n FROM mind_events WHERE ts >= ?', (now - 86400,),
+            ).fetchone()['n']
+            journal_total = conn.execute('SELECT COUNT(*) AS n FROM mind_journal').fetchone()['n']
+            journal_24h = conn.execute(
+                'SELECT COUNT(*) AS n FROM mind_journal WHERE ts >= ?', (now - 86400,),
+            ).fetchone()['n']
+            deliberate_24h = conn.execute(
+                "SELECT COUNT(*) AS n FROM mind_journal WHERE lane='deliberate' AND ts >= ?",
+                (now - 86400,),
+            ).fetchone()['n']
+            deliberate_hour = conn.execute(
+                "SELECT COUNT(*) AS n FROM mind_journal WHERE lane='deliberate' AND ts >= ?",
+                (now - 3600,),
+            ).fetchone()['n']
+            memories_total = conn.execute(
+                "SELECT COUNT(*) AS n FROM mind_memories WHERE status='active'",
+            ).fetchone()['n']
+            by_kind = conn.execute(
+                "SELECT kind, COUNT(*) AS n FROM mind_memories WHERE status='active' GROUP BY kind",
+            ).fetchall()
+            last_reflection = conn.execute(
+                'SELECT ts, content, engine FROM mind_reflections ORDER BY ts DESC, id DESC LIMIT 1',
+            ).fetchone()
+        return {
+            'events_total': int(events_total),
+            'events_24h': int(events_24h),
+            'journal_total': int(journal_total),
+            'journal_24h': int(journal_24h),
+            'deliberate_24h': int(deliberate_24h),
+            'deliberate_hour': int(deliberate_hour),
+            'memories_total': int(memories_total),
+            'memories_by_kind': {r['kind']: int(r['n']) for r in by_kind},
+            'last_reflection': (
+                {'ts': last_reflection['ts'], 'content': last_reflection['content'],
+                 'engine': last_reflection['engine']}
+                if last_reflection else None
+            ),
+        }
+
+
+def format_ts(ts: Any) -> str:
+    """把 unix 时间戳格式化为本地可读时间（供消息与页面使用）。"""
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime('%Y-%m-%d %H:%M:%S')
+    except (TypeError, ValueError, OSError):
+        return '—'

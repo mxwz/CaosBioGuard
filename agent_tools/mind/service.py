@@ -1,0 +1,809 @@
+"""认知运行时服务：观察 → 打分 → 审议 → 账本 / 记忆 / 复盘 / 反馈。
+
+阶段 0/1（观察模式）：只读、只记录、只建议，不注册任何执行器。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+from collections import Counter, defaultdict
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional
+
+from .bus import EventBus, get_global_bus
+from .events import MindEvent, event_label, new_event
+from .salience import (
+    DEFAULT_THRESHOLDS, DEFAULT_WEIGHTS, HABITUATION_WINDOW_SECONDS,
+    compute_salience, route_lane,
+)
+from .store import MindStore, format_ts
+from .voice import SpeechService
+
+logger = logging.getLogger('mind')
+
+DEFAULT_SETTINGS: Dict[str, Any] = {
+    'enabled': True,
+    'paused': False,
+    'weights': dict(DEFAULT_WEIGHTS),
+    'thresholds': dict(DEFAULT_THRESHOLDS),
+    'max_deliberations_per_hour': 12,
+    'reflection_interval_seconds': 3600,
+    'device_probe_interval_seconds': 60,
+    'llm_deliberation': True,
+    'llm_reflection': True,
+    'llm_max_tokens': 700,
+    'feedback_bias': {},
+    'risk_overrides': {},
+    'device_states': {},
+}
+
+_DICT_MERGE_KEYS = ('weights', 'thresholds')
+_UNKNOWN_SUBJECTS = {'', '未注册人员', '未知', 'unknown', 'Unknown', '—'}
+_VALID_RISKS = ('L0', 'L1', 'L2', 'L3')
+
+_THINK_SYSTEM_PROMPT = (
+    '你是 CaosBioGuard 的常驻认知运行时，当前处于【观察模式】：你只能看、想、建议，'
+    '没有任何执行器权限，不要声称你已经执行了任何动作。\n'
+    '你会收到一条经过注意力筛选的事件，以及相关上下文（同主题近期事件、基线统计、相关记忆）。\n'
+    '请给出：1) 一句话解释可能发生了什么；2) 2–4 个假设及置信度；3) 还需要什么证据；'
+    '4) 建议动作（每条带风险级别 L0 只读 / L1 轻可逆 / L2 可逆有影响 / L3 不可逆或高影响）；'
+    '5) 是否值得让管理员关注（needs_human）。\n'
+    '不要泄露个人隐私，不要编造上下文里没有的数据。只输出一个 JSON 对象，不要代码围栏：\n'
+    '{"thought":"...","hypotheses":[{"text":"...","confidence":0.0}],'
+    '"suggested_actions":[{"action":"...","risk":"L0","needs_human":false}],'
+    '"needs_human":false,"confidence":0.0}'
+)
+
+_REFLECT_SYSTEM_PROMPT = (
+    '你是 CaosBioGuard 的常驻认知运行时（观察模式）。下面是你最近一个观察窗口的事件统计与摘要。\n'
+    '请用第一人称写 2–4 句复盘：发生了什么、有什么值得明天继续留意的问题。'
+    '不要编造未出现的数据，不要声称执行了任何动作。只输出 JSON：'
+    '{"summary":"...","questions":["..."]}'
+)
+
+
+def _extract_json(text: str) -> Optional[Dict[str, Any]]:
+    raw = str(text or '').strip()
+    if not raw:
+        return None
+    if raw.startswith('```'):
+        raw = raw.strip('`')
+        if raw.lower().startswith('json'):
+            raw = raw[4:]
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except (TypeError, ValueError):
+        pass
+    start = raw.find('{')
+    end = raw.rfind('}')
+    if start < 0 or end <= start:
+        return None
+    try:
+        data = json.loads(raw[start:end + 1])
+        return data if isinstance(data, dict) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _clean_hypotheses(raw: Any) -> List[Dict[str, Any]]:
+    result: List[Dict[str, Any]] = []
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, str):
+            text, confidence = item, 0.5
+        elif isinstance(item, dict):
+            text = str(item.get('text') or '').strip()
+            try:
+                confidence = float(item.get('confidence', 0.5))
+            except (TypeError, ValueError):
+                confidence = 0.5
+        else:
+            continue
+        if not text:
+            continue
+        result.append({'text': text[:300], 'confidence': round(max(0.0, min(1.0, confidence)), 2)})
+        if len(result) >= 5:
+            break
+    return result
+
+
+def _clean_actions(raw: Any) -> List[Dict[str, Any]]:
+    result: List[Dict[str, Any]] = []
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, str):
+            action, risk, needs_human = item, 'L0', False
+        elif isinstance(item, dict):
+            action = str(item.get('action') or '').strip()
+            risk = str(item.get('risk') or 'L0').strip().upper()
+            needs_human = bool(item.get('needs_human'))
+        else:
+            continue
+        if not action:
+            continue
+        if risk not in _VALID_RISKS:
+            risk = 'L2'
+        result.append({
+            'action': action[:300], 'risk': risk,
+            'needs_human': needs_human, 'executed': False,
+        })
+        if len(result) >= 5:
+            break
+    return result
+
+
+class MindService:
+    """常驻认知运行时的业务服务。"""
+
+    def __init__(self, store: MindStore, bus: Optional[EventBus] = None, *,
+                 db_manager: Any = None, assistant_store: Any = None,
+                 llm_caller: Optional[Callable[[str, str], str]] = None,
+                 telemetry: Any = None, base_dir: str = '',
+                 clock: Callable[[], float] = time.time) -> None:
+        self.store = store
+        self.bus = bus or get_global_bus()
+        self.db_manager = db_manager
+        self.assistant_store = assistant_store
+        self._llm_caller = llm_caller
+        self.telemetry = telemetry
+        self.base_dir = base_dir
+        self._clock = clock
+        self.loop_running = False
+        self._loop: Any = None
+        self._lifecycle_lock = threading.Lock()
+
+    # ------------------------------------------------------------------
+    # 生命周期
+    # ------------------------------------------------------------------
+    def start(self) -> bool:
+        """启动常驻循环；环境变量 CAOS_DISABLE_MIND_RUNTIME=1 可关闭。"""
+        if os.environ.get('CAOS_DISABLE_MIND_RUNTIME', '').lower() in ('1', 'true', 'yes'):
+            logger.info('认知运行时已被 CAOS_DISABLE_MIND_RUNTIME 禁用')
+            return False
+        with self._lifecycle_lock:
+            if self._loop is not None and self.loop_running:
+                return True
+            from .loop import MindLoop
+            self._loop = MindLoop(self)
+            self._loop.start()
+            return True
+
+    def shutdown(self) -> None:
+        with self._lifecycle_lock:
+            loop, self._loop = self._loop, None
+        if loop is not None:
+            try:
+                loop.stop()
+            except Exception:  # noqa: BLE001
+                logger.warning('认知循环停止异常', exc_info=True)
+        self.loop_running = False
+
+    def attach_provider_store(self, assistant_store: Any) -> None:
+        self.assistant_store = assistant_store
+
+    # ------------------------------------------------------------------
+    # 设置
+    # ------------------------------------------------------------------
+    def _get(self, key: str) -> Any:
+        default = DEFAULT_SETTINGS.get(key)
+        value = self.store.get_setting(key, default)
+        if value is None:
+            return default
+        if isinstance(default, dict) and isinstance(value, dict):
+            if key in _DICT_MERGE_KEYS:
+                merged = dict(default)
+                merged.update(value)
+                return merged
+            return value
+        return value
+
+    def _set(self, key: str, value: Any) -> None:
+        self.store.set_setting(key, value, now=self._clock())
+
+    @property
+    def paused(self) -> bool:
+        return bool(self._get('paused'))
+
+    def pause(self) -> Dict[str, Any]:
+        self._set('paused', True)
+        return self.status()
+
+    def resume(self) -> Dict[str, Any]:
+        self._set('paused', False)
+        return self.status()
+
+    # ------------------------------------------------------------------
+    # 事件入口
+    # ------------------------------------------------------------------
+    def ingest(self, event_type: str, payload: Optional[Dict[str, Any]] = None, *,
+               node: str = '', source: str = 'api', ts: Optional[float] = None,
+               dedupe_key: str = '', causality_id: str = '',
+               confidence: float = 1.0) -> Dict[str, Any]:
+        event = new_event(
+            event_type, payload, node=node, source=source, ts=ts,
+            dedupe_key=dedupe_key, causality_id=causality_id, confidence=confidence,
+        )
+        result = self.observe(event)
+        return result or {'duplicate': True, 'event_id': event.event_id, 'lane': 'duplicate'}
+
+    def observe(self, event: MindEvent) -> Optional[Dict[str, Any]]:
+        """记录一条事件并完成注意力路由；重复事件返回 None。"""
+        if not isinstance(event, MindEvent):
+            event = MindEvent.from_dict(event)
+        now = self._clock()
+        if not bool(self._get('enabled')):
+            return None
+        if not self.store.add_event(event, now=now):
+            return None
+
+        key = event.baseline_key
+        baseline = self.store.get_baseline(key)
+        repeats = self.store.count_recent_fingerprint(
+            event.fingerprint, since=event.ts - HABITUATION_WINDOW_SECONDS,
+            exclude_event_id=event.event_id,
+        )
+        bias_all = self._get('feedback_bias') or {}
+        bias = bias_all.get(event.type) if isinstance(bias_all, dict) else None
+        result = compute_salience(
+            event, baseline=baseline, repeats=repeats,
+            weights=self._get('weights'), risk_overrides=self._get('risk_overrides'),
+            feedback_bias=bias if isinstance(bias, dict) else None,
+        )
+        self.store.bump_baseline(key, event.hour, now=now)
+
+        if self.paused:
+            return {'event_id': event.event_id, 'lane': 'paused', 'salience': result.score,
+                    'components': result.components}
+
+        lane = route_lane(result.score, self._get('thresholds'))
+        reason = ''
+        if lane == 'deliberate':
+            limit = int(self._get('max_deliberations_per_hour') or 12)
+            used = self.store.count_journal(lane='deliberate', since=now - 3600)
+            if used >= limit:
+                lane, reason = 'archive', 'budget'
+
+        base_entry: Dict[str, Any] = {
+            'ts': now,
+            'event_id': event.event_id,
+            'event_type': event.type,
+            'node': event.node,
+            'lane': lane,
+            'salience': result.score,
+            'components': result.components,
+            'needs_human': False,
+            'confidence': 0.5,
+            'engine': 'rule',
+        }
+
+        if lane == 'drop':
+            return {'event_id': event.event_id, 'lane': lane, 'salience': result.score,
+                    'components': result.components}
+
+        if lane == 'archive':
+            label = event_label(event.type)
+            why = '（注意力预算已满，降级归档）' if reason == 'budget' else ''
+            base_entry.update({
+                'thought': f'归档：{label} @ {event.node or "云端/本机"}'
+                           f'（显著度 {result.score:.2f}）{why}',
+                'hypotheses': [],
+                'suggested_actions': [],
+            })
+            journal_id = self.store.add_journal(base_entry)
+            return {'event_id': event.event_id, 'lane': lane, 'salience': result.score,
+                    'components': result.components, 'journal_id': journal_id, 'reason': reason}
+
+        thinking = self._think(event, result, baseline)
+        base_entry.update(thinking)
+        journal_id = self.store.add_journal(base_entry)
+        return {
+            'event_id': event.event_id, 'lane': 'deliberate', 'salience': result.score,
+            'components': result.components, 'journal_id': journal_id,
+            'thought': thinking.get('thought', ''), 'needs_human': thinking.get('needs_human', False),
+            'engine': thinking.get('engine', 'rule'),
+        }
+
+    # ------------------------------------------------------------------
+    # 审议
+    # ------------------------------------------------------------------
+    def _build_context(self, event: MindEvent,
+                       baseline: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        # 基线必须在 bump 之前读取：审议时说的是「此前」的基线，和显著度分量保持一致
+        if baseline is None:
+            baseline = self.store.get_baseline(event.baseline_key)
+        subject_events: List[Dict[str, Any]] = []
+        if event.subject:
+            subject_events = self.store.recent_by_subject(
+                event.subject, limit=5, exclude_event_id=event.event_id,
+            )
+        repeats = self.store.count_recent_fingerprint(
+            event.fingerprint, since=event.ts - HABITUATION_WINDOW_SECONDS,
+            exclude_event_id=event.event_id,
+        )
+        memories = self.store.search_memories(event.node or event.type, limit=3)
+        return {
+            'baseline': baseline,
+            'subject_events': subject_events,
+            'repeats': repeats,
+            'memories': memories,
+        }
+
+    def _rule_think(self, event: MindEvent, salience: Any, context: Dict[str, Any]) -> Dict[str, Any]:
+        etype = event.type
+        payload = event.payload
+        node = event.node or '云端/本机'
+        when = format_ts(event.ts)
+        subject = event.subject
+        modality = str(payload.get('modality') or '').strip()
+        mod_text = f'（{modality}）' if modality else ''
+        base = context.get('baseline') or {'total': 0, 'hours': [0] * 24}
+        total = int(base.get('total') or 0)
+        hours = base.get('hours') or [0] * 24
+        hour = event.hour
+        hour_count = int(hours[hour]) if 0 <= hour < 24 and hour < len(hours) else 0
+        rarity = ('此前该节点没有同类事件基线。' if total <= 0
+                  else f'此前该节点同类事件共 {total} 次，其中此时段 {hour_count} 次。')
+
+        hypotheses: List[Dict[str, Any]] = []
+        actions: List[Dict[str, Any]] = []
+        needs_human = False
+        confidence = 0.4
+
+        if etype == 'auth.denied':
+            unknown = subject in _UNKNOWN_SUBJECTS
+            prior = [e for e in context.get('subject_events') or [] if e.get('type') == 'auth.passed']
+            if unknown:
+                hypotheses.append({'text': '未注册人员尝试通行', 'confidence': 0.55})
+                hypotheses.append({'text': '已注册人员的特征未匹配（角度/光线/遮挡）', 'confidence': 0.30})
+            elif prior:
+                hypotheses.append({
+                    'text': f'{subject} 此前多次正常通过（近期 {len(prior)} 次），'
+                            '本次更可能是识别质量下降或权限/策略变化',
+                    'confidence': 0.55,
+                })
+                hypotheses.append({'text': '本人无误但当前策略不允许通行', 'confidence': 0.30})
+                hypotheses.append({'text': '他人冒用或试探', 'confidence': 0.15})
+            else:
+                hypotheses.append({
+                    'text': f'{subject} 近期没有通过记录：可能是新权限未生效、策略变化或非本人',
+                    'confidence': 0.50,
+                })
+                hypotheses.append({'text': '识别质量不足导致拒识', 'confidence': 0.35})
+            if int(context.get('repeats') or 0) >= 2:
+                hypotheses.append({
+                    'text': f'10 分钟内同一对象已重复触发（含本次共 {int(context["repeats"]) + 1} 次）：'
+                            '操作不熟、设备异常或试探',
+                    'confidence': 0.50,
+                })
+            top = max(hypotheses, key=lambda h: h['confidence'])
+            thought = (f'{when}，节点 {node} 发生认证拒绝：{subject or "未知对象"}{mod_text}。{rarity}'
+                       f'较可能的解释：{top["text"]}（置信度 {int(round(top["confidence"] * 100))}%）。')
+            actions = [
+                {'action': '回看该事件前后的抓拍与设备日志，确认是否本人、是否策略变化',
+                 'risk': 'L0', 'needs_human': False},
+                {'action': '若同一对象 10 分钟内重复 ≥3 次或发生在深夜，建议管理员关注',
+                 'risk': 'L1', 'needs_human': True},
+            ]
+            night = hour < 6 or hour >= 23
+            needs_human = bool(int(context.get('repeats') or 0) >= 2 or (unknown and night))
+            confidence = 0.45
+
+        elif etype == 'auth.passed':
+            unknown = subject in _UNKNOWN_SUBJECTS
+            if unknown:
+                thought = (f'{when}，节点 {node} 记录到一次“认证通过”但对象未署名/未注册，'
+                           f'需要核对记录来源。{rarity}')
+                hypotheses = [
+                    {'text': '记录字段缺失或同步载荷不完整', 'confidence': 0.45},
+                    {'text': '未注册人员被放行（策略异常）', 'confidence': 0.35},
+                ]
+                actions = [{'action': '核对本次通行的原始记录与策略', 'risk': 'L0', 'needs_human': True}]
+                needs_human = True
+            else:
+                thought = f'{when}，节点 {node} 正常放行：{subject}{mod_text}。{rarity}'
+                hypotheses = [{'text': f'{subject} 正常通行', 'confidence': 0.90}]
+            confidence = 0.7
+
+        elif etype == 'device.offline':
+            last_seen = str(payload.get('last_seen') or '—')
+            thought = f'{when}，节点 {node} 离线（最后在线：{last_seen}）。{rarity}'
+            hypotheses = [
+                {'text': '网络中断', 'confidence': 0.35},
+                {'text': '断电或设备关机', 'confidence': 0.30},
+                {'text': '设备/服务故障', 'confidence': 0.20},
+                {'text': '计划内维护', 'confidence': 0.15},
+            ]
+            actions = [
+                {'action': '确认设备电源与网络，查看该节点最近日志', 'risk': 'L0', 'needs_human': False},
+                {'action': '若离线持续，通知设备负责人', 'risk': 'L1', 'needs_human': True},
+            ]
+            needs_human = True
+            confidence = 0.5
+
+        elif etype == 'device.online':
+            last_seen = str(payload.get('last_seen') or '—')
+            thought = f'{when}，节点 {node} 恢复在线（最后记录：{last_seen}）。{rarity}'
+            hypotheses = [{'text': '设备已恢复上报', 'confidence': 0.85}]
+            confidence = 0.7
+
+        else:
+            compact = json.dumps(payload, ensure_ascii=False)[:220]
+            thought = (f'{when}，节点 {node} 出现「{event_label(etype)}」（{etype}）：{compact}。'
+                       f'{rarity}暂无对应规则，先记录待归因。')
+            hypotheses = [{'text': '未归类信号，原因待确认', 'confidence': 0.30}]
+            actions = [{'action': '查看原始载荷与来源，补充事件类型规则',
+                        'risk': 'L0', 'needs_human': False}]
+            confidence = 0.3
+
+        return {
+            'thought': thought,
+            'hypotheses': _clean_hypotheses(hypotheses),
+            'suggested_actions': _clean_actions(actions),
+            'needs_human': bool(needs_human),
+            'confidence': confidence,
+            'engine': 'rule',
+        }
+
+    def _llm_think(self, event: MindEvent, salience: Any, context: Dict[str, Any],
+                   rule: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        digest = {
+            'event': {
+                'type': event.type, 'label': event_label(event.type),
+                'node': event.node, 'ts': format_ts(event.ts), 'payload': event.payload,
+                'source': event.source, 'confidence': event.confidence,
+            },
+            'salience': {'score': salience.score, 'components': salience.components},
+            'baseline': context.get('baseline'),
+            'repeats_in_10min': context.get('repeats'),
+            'recent_subject_events': [
+                {'type': e.get('type'), 'ts': format_ts(e.get('ts')),
+                 'payload': e.get('payload')}
+                for e in (context.get('subject_events') or [])[:5]
+            ],
+            'related_memories': [
+                {'kind': m.get('kind'), 'content': m.get('content'),
+                 'confidence': m.get('confidence')}
+                for m in (context.get('memories') or [])[:3]
+            ],
+            'rule_draft': {
+                'thought': rule.get('thought'),
+                'hypotheses': rule.get('hypotheses'),
+            },
+            'mode': 'observe_only',
+        }
+        raw = self._call_llm(
+            _THINK_SYSTEM_PROMPT, json.dumps(digest, ensure_ascii=False, default=str),
+            max_tokens=int(self._get('llm_max_tokens') or 700),
+        )
+        data = _extract_json(raw)
+        if not data:
+            return None
+        thought = str(data.get('thought') or '').strip()
+        if len(thought) < 4:
+            return None
+        hypotheses = _clean_hypotheses(data.get('hypotheses'))
+        actions = _clean_actions(data.get('suggested_actions'))
+        try:
+            confidence = max(0.0, min(1.0, float(data.get('confidence', 0.5))))
+        except (TypeError, ValueError):
+            confidence = 0.5
+        return {
+            'thought': thought[:1200],
+            'hypotheses': hypotheses or rule.get('hypotheses') or [],
+            'suggested_actions': actions,
+            'needs_human': bool(data.get('needs_human')),
+            'confidence': round(confidence, 2),
+            'engine': 'llm',
+        }
+
+    def _think(self, event: MindEvent, salience: Any,
+               baseline: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        context = self._build_context(event, baseline)
+        rule = self._rule_think(event, salience, context)
+        if bool(self._get('llm_deliberation')):
+            try:
+                llm = self._llm_think(event, salience, context, rule)
+            except Exception:  # noqa: BLE001 - 模型失败不能影响入账
+                logger.warning('LLM 审议异常，回退规则审议', exc_info=True)
+                llm = None
+            if llm:
+                return llm
+        return rule
+
+    def _call_llm(self, system_prompt: str, user_prompt: str, *, max_tokens: int = 700) -> str:
+        if self._llm_caller is not None:
+            try:
+                return str(self._llm_caller(system_prompt, user_prompt) or '')
+            except Exception:  # noqa: BLE001
+                logger.warning('注入的 LLM 调用器失败', exc_info=True)
+                return ''
+        if self.assistant_store is None:
+            return ''
+        try:
+            config = None
+            if getattr(self, 'provider_id', ''):
+                config = self.assistant_store.get_provider(self.provider_id)
+            if not config:
+                config = self.assistant_store.get_default_provider()
+            if not config or not config.get('model'):
+                return ''
+            from agent_tools.assistant.providers import ProviderClient
+            client = ProviderClient(config)
+            answer = client.complete(
+                system_prompt, [{'role': 'user', 'content': user_prompt}],
+                max_tokens=max_tokens,
+            )
+            if self.telemetry is not None and isinstance(answer, dict):
+                try:
+                    self.telemetry.record_usage(
+                        source='mind', provider_id=config.get('id') or '',
+                        provider_name=config.get('name') or '',
+                        model=config.get('model') or '', usage=answer.get('usage'),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            return str((answer or {}).get('text') or '')
+        except Exception:  # noqa: BLE001
+            logger.warning('模型服务调用失败，回退规则审议', exc_info=True)
+            return ''
+
+    # ------------------------------------------------------------------
+    # 反馈（让「上心程度」从管理员反馈里学）
+    # ------------------------------------------------------------------
+    def feedback(self, journal_id: int, verdict: str, note: str = '') -> Optional[Dict[str, Any]]:
+        verdict = str(verdict or '').strip()
+        if verdict not in ('important', 'not_important'):
+            raise ValueError('feedback 只能是 important 或 not_important')
+        entry = self.store.get_journal(int(journal_id))
+        if not entry:
+            return None
+        updated = self.store.update_feedback(int(journal_id), verdict, note, now=self._clock())
+        if updated and entry.get('lane') == 'deliberate' and entry.get('event_type'):
+            bias = dict(self._get('feedback_bias') or {})
+            item = dict(bias.get(entry['event_type']) or {})
+            item[verdict] = int(item.get(verdict) or 0) + 1
+            bias[entry['event_type']] = item
+            self._set('feedback_bias', bias)
+        return updated
+
+    # ------------------------------------------------------------------
+    # 设备探针（世界模型）
+    # ------------------------------------------------------------------
+    def probe_devices(self, now: Optional[float] = None) -> Dict[str, Any]:
+        now = float(now if now is not None else self._clock())
+        if self.db_manager is None:
+            return {'ok': False, 'reason': 'no db_manager'}
+        try:
+            devices = self.db_manager.get_all_devices() or []
+        except Exception:  # noqa: BLE001
+            logger.warning('设备状态探测失败', exc_info=True)
+            return {'ok': False, 'reason': 'probe_failed'}
+        prev = self._get('device_states') or {}
+        if not isinstance(prev, dict):
+            prev = {}
+        states = dict(prev)
+        changes: List[Dict[str, Any]] = []
+        for item in devices:
+            if not isinstance(item, dict):
+                continue
+            device_id = str(item.get('device_id') or '').strip()
+            if not device_id:
+                continue
+            online = bool(item.get('is_online'))
+            old = prev.get(device_id)
+            states[device_id] = online
+            if old is not None and bool(old) != online:
+                event_type = 'device.online' if online else 'device.offline'
+                event = new_event(
+                    event_type,
+                    {'last_seen': str(item.get('last_seen') or ''),
+                     'machine_code': str(item.get('machine_code') or '')},
+                    node=device_id, source='probe', ts=now,
+                    dedupe_key=f'probe:{event_type}:{device_id}:{int(now)}',
+                )
+                result = self.observe(event)
+                if result:
+                    changes.append(result)
+        self._set('device_states', states)
+        return {'ok': True, 'devices': len(states), 'events': changes}
+
+    # ------------------------------------------------------------------
+    # 慢循环：复盘与记忆沉淀
+    # ------------------------------------------------------------------
+    def _summarize_events(self, events: List[Dict[str, Any]]) -> Dict[str, Any]:
+        by_type: Counter = Counter()
+        by_node: Dict[str, Counter] = defaultdict(Counter)
+        denied_hours: Dict[str, Counter] = defaultdict(Counter)
+        for item in events:
+            etype = str(item.get('type') or '')
+            node = str(item.get('node') or '云端/本机')
+            by_type[etype] += 1
+            by_node[node][etype] += 1
+            if etype == 'auth.denied':
+                try:
+                    hour = time.localtime(float(item.get('ts') or 0)).tm_hour
+                except (TypeError, ValueError, OSError):
+                    hour = 0
+                denied_hours[node][hour] += 1
+        return {
+            'total': len(events),
+            'by_type': dict(by_type),
+            'by_node': {node: dict(counter) for node, counter in by_node.items()},
+            'denied_hours': {node: dict(counter) for node, counter in denied_hours.items()},
+        }
+
+    def reflect(self, now: Optional[float] = None) -> Dict[str, Any]:
+        now = float(now if now is not None else self._clock())
+        last = float(self.store.get_setting('last_reflection_at', 0) or 0)
+        start = last if (0 < last <= now and now - last <= 7 * 86400) else now - 86400
+        events = self.store.events_between(start, now, limit=5000)
+        stats = self._summarize_events(events)
+        date_text = datetime.fromtimestamp(now).strftime('%Y-%m-%d')
+        memories_created = 0
+        memories_before = self.store.count_memories()
+
+        if events:
+            # 1) 每节点当日摘要
+            for node, counts in stats['by_node'].items():
+                node_events = [e for e in events if (e.get('node') or '云端/本机') == node]
+                passed = int(counts.get('auth.passed') or 0)
+                denied = int(counts.get('auth.denied') or 0)
+                offline = int(counts.get('device.offline') or 0)
+                content = (f'{date_text} 节点 {node}：事件 {len(node_events)} 条，'
+                           f'认证通过 {passed} 次、拒绝 {denied} 次、离线 {offline} 次。')
+                top_hours = Counter(stats['denied_hours'].get(node) or {}).most_common(3)
+                if top_hours:
+                    content += '拒绝集中在 ' + '、'.join(f'{int(h):02d} 点' for h, _ in top_hours) + '。'
+                self.store.upsert_memory(
+                    'semantic', f'daily:{date_text}:{node}', content,
+                    confidence=0.6, evidence=[e['event_id'] for e in node_events[:30]],
+                    now=now,
+                )
+            # 2) 近 7 天时段规律
+            week_events = self.store.events_between(now - 7 * 86400, now, limit=5000)
+            bucket: Dict[tuple, List[Dict[str, Any]]] = defaultdict(list)
+            for item in week_events:
+                etype = str(item.get('type') or '')
+                if etype not in ('auth.passed', 'auth.denied', 'device.offline'):
+                    continue
+                try:
+                    hour = time.localtime(float(item.get('ts') or 0)).tm_hour
+                except (TypeError, ValueError, OSError):
+                    continue
+                bucket[(etype, str(item.get('node') or ''), hour)].append(item)
+            for (etype, node, hour), items in bucket.items():
+                count = len(items)
+                if count < 3:
+                    continue
+                self.store.upsert_memory(
+                    'semantic', f'pattern:hour:{etype}:{node}:{hour}',
+                    f'近 7 天，节点 {node or "云端/本机"} 的「{event_label(etype)}」多发生在 '
+                    f'{hour:02d}:00–{(hour + 1) % 24:02d}:00（{count} 次）。',
+                    confidence=min(0.9, 0.3 + 0.1 * count),
+                    evidence=[e['event_id'] for e in items[:20]],
+                    meta={'hour': hour, 'window_days': 7}, now=now,
+                )
+            # 3) 自我状态
+            first_row = self.store.events_between(0, now, limit=1)
+            first_ts = float(first_row[0]['ts']) if first_row else now
+            days = max(1, int((now - first_ts) // 86400) + 1)
+            self.store.upsert_memory(
+                'self', 'self.state',
+                f'我已在云端持续观察 {days} 天：累计记录事件 {self.store.count_events()} 条，'
+                f'长期记忆 {self.store.count_memories()} 条；最近一次复盘：{date_text}。',
+                confidence=0.9, now=now,
+            )
+
+        memories_created = max(0, self.store.count_memories() - memories_before)
+
+        passed_total = int(stats['by_type'].get('auth.passed') or 0)
+        denied_total = int(stats['by_type'].get('auth.denied') or 0)
+        offline_total = int(stats['by_type'].get('device.offline') or 0)
+        if events:
+            content = (f'{date_text} 复盘：窗口内 {len(events)} 条事件，认证通过 {passed_total} 次、'
+                       f'拒绝 {denied_total} 次、设备离线 {offline_total} 次；写入 {memories_created} 条记忆。')
+        else:
+            content = f'{date_text} 复盘：窗口内没有新事件，保持待机观察。'
+        engine = 'rule'
+        questions: List[str] = []
+        if events and bool(self._get('llm_reflection')):
+            digest = {
+                'date': date_text, 'stats': stats,
+                'samples': [
+                    {'type': e.get('type'), 'node': e.get('node'), 'ts': format_ts(e.get('ts')),
+                     'payload': e.get('payload')}
+                    for e in events[-20:]
+                ],
+            }
+            raw = self._call_llm(
+                _REFLECT_SYSTEM_PROMPT, json.dumps(digest, ensure_ascii=False, default=str),
+                max_tokens=int(self._get('llm_max_tokens') or 700),
+            )
+            data = _extract_json(raw)
+            summary = str((data or {}).get('summary') or '').strip()
+            if len(summary) >= 4:
+                content = summary[:1200]
+                engine = 'llm'
+                raw_questions = (data or {}).get('questions')
+                if isinstance(raw_questions, list):
+                    questions = [str(q).strip()[:200] for q in raw_questions if str(q).strip()][:3]
+                if questions:
+                    content += '\n待查：' + '；'.join(questions)
+
+        self.store.add_reflection(now, content, dict(stats, questions=questions),
+                                  memories_created, engine)
+        self._set('last_reflection_at', now)
+        logger.info('认知复盘完成：%d 条事件，%d 条新记忆（%s）', len(events), memories_created, engine)
+        return {'ts': now, 'events': len(events), 'memories_created': memories_created,
+                'content': content, 'engine': engine, 'stats': stats, 'questions': questions}
+
+    # ------------------------------------------------------------------
+    # 慢循环调度（由 MindLoop 调用，也可单测直接调用）
+    # ------------------------------------------------------------------
+    def tick_idle(self, now: Optional[float] = None) -> Dict[str, Any]:
+        now = float(now if now is not None else self._clock())
+        if not bool(self._get('enabled')) or self.paused:
+            return {'ok': False, 'paused': True}
+        result: Dict[str, Any] = {'ok': True, 'probe': None, 'reflection': None}
+        probe_interval = float(self._get('device_probe_interval_seconds') or 60)
+        last_probe = float(self.store.get_setting('last_probe_at', 0) or 0)
+        if now - last_probe >= probe_interval:
+            try:
+                result['probe'] = self.probe_devices(now)
+            finally:
+                self._set('last_probe_at', now)
+        reflect_interval = float(self._get('reflection_interval_seconds') or 3600)
+        last_reflect = float(self.store.get_setting('last_reflection_at', 0) or 0)
+        if now - last_reflect >= reflect_interval:
+            try:
+                result['reflection'] = self.reflect(now)
+            except Exception:  # noqa: BLE001
+                logger.warning('慢循环复盘失败', exc_info=True)
+        return result
+
+    # ------------------------------------------------------------------
+    # 查询
+    # ------------------------------------------------------------------
+    def status(self) -> Dict[str, Any]:
+        stats = self.store.stats(now=self._clock())
+        return {
+            'running': bool(self.loop_running),
+            'paused': self.paused,
+            'enabled': bool(self._get('enabled')),
+            'bus_size': self.bus.qsize(),
+            'bus_dropped': self.bus.dropped,
+            **stats,
+        }
+
+    def public_settings(self) -> Dict[str, Any]:
+        return {
+            'thresholds': self._get('thresholds'),
+            'weights': self._get('weights'),
+            'max_deliberations_per_hour': self._get('max_deliberations_per_hour'),
+            'reflection_interval_seconds': self._get('reflection_interval_seconds'),
+            'device_probe_interval_seconds': self._get('device_probe_interval_seconds'),
+            'llm_deliberation': self._get('llm_deliberation'),
+            'llm_reflection': self._get('llm_reflection'),
+            'feedback_bias': self._get('feedback_bias'),
+            'risk_overrides': self._get('risk_overrides'),
+        }
+
+    def voice_status(self) -> Dict[str, Any]:
+        try:
+            return SpeechService(self.assistant_store).describe_backends()
+        except Exception:  # noqa: BLE001
+            return {'error': 'unavailable'}
+
+    def snapshot(self) -> Dict[str, Any]:
+        return {
+            'runtime': self.status(),
+            'settings': self.public_settings(),
+            'journal': self.store.list_journal(limit=30),
+            'memories': self.store.list_memories(limit=20),
+            'reflections': self.store.list_reflections(limit=5),
+            'events': self.store.list_events(limit=20),
+            'voice': self.voice_status(),
+            'voice_policy': '无预设话术：发言文本与语音均按需实时生成；阶段 2 才接入执行器。',
+        }

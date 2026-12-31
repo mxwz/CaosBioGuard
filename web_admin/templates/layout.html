@@ -30,6 +30,7 @@
     'run_logs': '运行日志',
     'ai_assistant': 'AI 助手',
     'agency.agents_page': 'Agent 中心',
+    'mind.mind_page': '认知运行时',
     'agent_reports': '巡检日报',
     'biometrics': '多模态识别',
     'settings_general': '常规设置',
@@ -174,6 +175,11 @@
                 <span class="nav-ico"><i class="fas fa-clipboard-check"></i></span>
                 <i class="deck-idx" aria-hidden="true">0A</i>
                 <span>巡检日报</span>
+            </a>
+            <a href="{{ url_for('mind.mind_page') }}" class="nav-item {{ 'active' if request.endpoint == 'mind.mind_page' else '' }}" aria-label="认知运行时" data-deck-label="认知运行时">
+                <span class="nav-ico"><i class="fas fa-wave-square"></i></span>
+                <i class="deck-idx" aria-hidden="true">0D</i>
+                <span>认知运行时</span>
             </a>
             {% set stats_active = request.endpoint and request.endpoint.startswith('stats.') %}
             <a href="#statsSubmenu" class="nav-item {{ 'active' if stats_active else '' }}"
