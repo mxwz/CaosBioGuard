@@ -20,6 +20,7 @@ import uuid
 import json
 import time
 import logging
+from pathlib import Path
 import requests
 import base64
 from abc import ABC, abstractmethod
@@ -584,7 +585,7 @@ def local_edge_device_headers(ecm=None, force: bool = False) -> dict:
             local_edge_device_headers._clients = cache
         return entry[1].device_auth_headers()
     except Exception as exc:
-        logger.debug('生成边缘设备身份头失败: %s', exc)
+        logger.warning('生成边缘设备身份头失败: %s', exc)
         return {}
 
 
@@ -612,7 +613,10 @@ def edge_sync_config_manager(cm):
     try:
         services = {s.strip().lower() for s in
                     str(os.environ.get('CAOS_NODE_SERVICES') or '').split(',') if s.strip()}
-        if 'edge' not in services:
+        in_split_runtime = str(os.environ.get('CAOS_RUNTIME_SPLIT_INI') or '').strip() == '1'
+        explicit_edge = str(os.environ.get('CAOS_EDGE_CONFIG') or '').strip()
+        # 未经过 launch.py 注入运行环境（如单元测试）时不替换为真实 edge.ini，避免污染测试/脚本 cm
+        if 'edge' not in services or (not in_split_runtime and not explicit_edge):
             return cm
         from config_paths import edge_config_path
         p = edge_config_path()

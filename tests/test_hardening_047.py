@@ -456,3 +456,19 @@ def test_sync_client_403_or_network_never_marks_dead(monkeypatch, tmp_path):
         with outbox._conn() as conn:
             conn.execute("UPDATE sync_outbox SET next_at=0 WHERE idempotency_key='k-acc-403'")
     assert outbox.stats().get('dead', 0) == 0
+
+
+def test_local_edge_device_headers_real_no_mock(monkeypatch, tmp_path):
+    """真实调用（不打桩）local_edge_device_headers 必须返回非空签名头，防 Path 未导入被吞成 {}。"""
+    import managers
+    tmp_ini = tmp_path / 'edge.ini'
+    tmp_ini.write_text('[Sync]\ndevice_id = test-dev-1\n[Identity]\nuid = uid-test-047\n', encoding='utf-8')
+    monkeypatch.setenv('CAOS_RUNTIME_SPLIT_INI', '1')
+    monkeypatch.setenv('CAOS_EDGE_CONFIG', str(tmp_ini))
+    if hasattr(managers.local_edge_device_headers, '_clients'):
+        delattr(managers.local_edge_device_headers, '_clients')
+    h = managers.local_edge_device_headers()
+    assert isinstance(h, dict) and h.get('X-Device-UID') == 'uid-test-047'
+    assert h.get('X-Device-Signature') and h.get('X-Device-PubKey') and h.get('X-Device-SigVer') == '2'
+    # 密钥生成在 tmp_path 下，不碰仓库真实密钥
+    assert (tmp_path / 'sideUI' / 'dd' / 'identity' / 'edge_key.pem').exists()
