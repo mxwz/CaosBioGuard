@@ -54,6 +54,16 @@
 .mind-components span { font-size: .68rem; color: var(--muted); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 1px 5px; font-variant-numeric: tabular-nums; }
 .mind-toast { position: fixed; right: 22px; bottom: 22px; z-index: 9999; background: var(--surface-solid); color: var(--text); border: 1px solid var(--border-strong); border-radius: 10px; padding: 10px 16px; font-size: .82rem; box-shadow: 0 10px 30px rgba(0, 0, 0, .35); opacity: 0; transform: translateY(8px); transition: all .2s ease; pointer-events: none; }
 .mind-toast.show { opacity: 1; transform: translateY(0); }
+.mind-speak { padding: 14px 18px 16px; display: flex; flex-direction: column; gap: 10px; }
+.mind-form-row { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; font-size: .82rem; color: var(--text-dim); }
+.mind-form-row select { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px; font-size: .8rem; margin-left: 6px; }
+.mind-inline { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.mind-speak textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 44px; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; font-size: .84rem; line-height: 1.55; }
+.mind-speak textarea:focus { outline: none; border-color: var(--border-strong); }
+.mind-form-foot { display: flex; justify-content: space-between; gap: 12px; align-items: center; flex-wrap: wrap; }
+.mind-hint { font-size: .74rem; color: var(--muted); line-height: 1.5; max-width: 620px; }
+.mind-speak-result { font-size: .82rem; color: var(--text-dim); line-height: 1.6; min-height: 1em; word-break: break-word; }
+.mind-speak-result b { color: var(--text); }
 </style>
 {% endblock %}
 
@@ -64,11 +74,12 @@
             <div class="mind-title">
                 <i class="fas fa-wave-square"></i>
                 <span>认知运行时</span>
-                <span class="mind-badge">观察模式 · 不执行动作</span>
+                <span class="mind-badge">常驻观察 · 语音动作由管理员触发（租约 / 快照 / 恢复）</span>
             </div>
             <p class="mind-sub">
                 常驻循环持续消费事件：按「时段偏差 × 罕见度 × 风险 × 新颖度 ÷ 重复习惯化」打分，决定审议、归档或略过；
-                值得想的事进入审议（规则模板 + 可选模型），结论只写入注意力账本与长期记忆，不触发任何执行器。
+                值得想的事进入审议（规则模板 + 可选模型），结论写入注意力账本与长期记忆。
+                管理员可手动发起 L2 生成式语音播报：模型按情境现场生成发言 → TTS 现场合成 → 取扬声器租约并快照音量 → 播完恢复 → 记入动作账本。
                 管理员的「重要 / 不重要」会反过来调整它以后的上心程度。
             </p>
         </div>
@@ -80,6 +91,33 @@
     </div>
 
     <div class="mind-stats" id="mindStats"></div>
+
+    <section class="card mind-panel" id="mindSpeakPanel">
+        <header>
+            <span>生成式语音表达</span>
+            <small>L2 · 无预设话术：模型现场生成文本 → TTS 现场合成 → 租约 + 音量快照 → 播放 → 恢复</small>
+        </header>
+        <div class="mind-speak">
+            <div class="mind-form-row">
+                <label>目的
+                    <select id="speakPurpose">
+                        <option value="announce">现场通知 / 提醒</option>
+                        <option value="warn">警示 / 劝离</option>
+                        <option value="guide">引导 / 说明</option>
+                        <option value="reply">回应现场人员</option>
+                    </select>
+                </label>
+                <label class="mind-inline"><input type="checkbox" id="speakLoud"> 提高音量播报（播完恢复原音量与静音状态）</label>
+            </div>
+            <textarea id="speakSituation" rows="2" placeholder="情境：对谁说、为什么、要达到什么效果。模型据此现场生成发言，不使用任何预设话术"></textarea>
+            <textarea id="speakText" rows="2" placeholder="可选：直接填写要播报的文本（留空则由模型按情境现场生成）"></textarea>
+            <div class="mind-form-foot">
+                <span class="mind-hint">请在「通知设置」为事件类型 mind_alert 配置并启用渠道，通知管理员（L1）才会真正送达。</span>
+                <button type="button" class="btn btn-primary btn-sm" id="speakRun"><i class="fas fa-volume-high"></i> 生成并播报</button>
+            </div>
+            <div class="mind-speak-result" id="speakResult"></div>
+        </div>
+    </section>
 
     <div class="mind-grid">
         <section class="card mind-panel">
@@ -102,6 +140,10 @@
             <section class="card mind-panel">
                 <header><span>生成式语音后端</span><small>无预设话术</small></header>
                 <div class="mind-list" id="mindVoice"></div>
+            </section>
+            <section class="card mind-panel">
+                <header><span>动作账本</span><small>L1 通知 · L2 语音（租约 / 快照 / 恢复）</small></header>
+                <div class="mind-list" id="mindActions"></div>
             </section>
         </div>
     </div>
@@ -126,6 +168,8 @@
         'speech.requested': '请求发言', 'speech.spoken': '已发言', 'admin.feedback': '管理员反馈'
     };
     var KIND_LABELS = { semantic: '语义', procedural: '程序', social: '关系', self: '自我', episodic: '情景' };
+    var ACTION_LABELS = { speak: '语音播报', 'notify.admin': '通知管理员', 'speak.live': '现场对话' };
+    var STATUS_LABELS = { done: '完成', failed: '失败', executing: '执行中', blocked: '租约占用', denied: '已拒绝', recovered: '已恢复', pending: '待批准' };
 
     function esc(value) {
         return String(value === null || value === undefined ? '' : value)
@@ -156,6 +200,7 @@
             { k: '近 24h 审议', v: r.deliberate_24h || 0, s: '本小时 ' + (r.deliberate_hour || 0) + ' / 上限 ' + (s.max_deliberations_per_hour || 12) },
             { k: '账本记录', v: r.journal_total || 0, s: '近 24h ' + (r.journal_24h || 0) + ' 条' },
             { k: '长期记忆', v: r.memories_total || 0, s: '语义/自我等，仅复盘写入' },
+            { k: '动作账本', v: r.actions_total || 0, s: '近 24h ' + (r.actions_24h || 0) + ' 次 · L1 通知 / L2 播报' },
             { k: '最近复盘', v: r.last_reflection ? fmtTs(r.last_reflection.ts).slice(5, 16) : '尚未', s: r.last_reflection ? (r.last_reflection.engine === 'llm' ? '模型复盘' : '规则复盘') : '慢循环每小时一次' }
         ];
         document.getElementById('mindStats').innerHTML = cards.map(function (c) {
@@ -251,6 +296,7 @@
     function renderVoice() {
         var v = (state && state.voice) || {};
         var box = document.getElementById('mindVoice');
+        var leases = (state && state.leases) || [];
         var rows = [
             ['模型服务 TTS', v.provider_tts ? ('可用' + (v.provider_name ? '（' + v.provider_name + '）' : '')) : '未配置模型服务'],
             ['espeak-ng / espeak', v.espeak ? '可用' : '未检测到'],
@@ -258,7 +304,8 @@
             ['Windows SAPI', v.windows_sapi ? '可用' : '非 Windows'],
             ['本机播放', 'sounddevice ' + ((v.playback || {}).sounddevice ? '✓' : '✗') +
                 ' · winsound ' + ((v.playback || {}).winsound ? '✓' : '✗') +
-                ' · aplay ' + ((v.playback || {}).aplay ? '✓' : '✗')]
+                ' · aplay ' + ((v.playback || {}).aplay ? '✓' : '✗')],
+            ['当前占用租约', leases.length ? leases.map(function (l) { return (l.device || '—') + '（' + (l.purpose || '') + '）'; }).join('；') : '无']
         ];
         box.innerHTML = rows.map(function (r) {
             return '<div class="mind-mem"><span class="kind">' + esc(r[0]) + '</span>' + esc(r[1]) + '</div>';
@@ -266,8 +313,46 @@
             esc((state && state.voice_policy) || '') + '</div>';
     }
 
+    function renderActions() {
+        var items = (state && state.actions) || [];
+        var box = document.getElementById('mindActions');
+        if (!items.length) {
+            box.innerHTML = '<div class="mind-empty">还没有动作记录。在上方「生成式语音表达」发起一次现场播报，会留下租约、音量快照与恢复结果。</div>';
+            return;
+        }
+        box.innerHTML = items.map(function (a) {
+            var st = a.status || 'pending';
+            var cls = st === 'done' ? 'ok' : (st === 'failed' || st === 'denied') ? 'danger' : (st === 'blocked' || st === 'recovered') ? 'warn' : '';
+            var res = a.result || {};
+            var restore = a.restore || {};
+            var restoreText;
+            if (restore.skipped) {
+                restoreText = '未调整音量 / 无需恢复';
+            } else if (restore.ok === true) {
+                restoreText = '已恢复（音量 ' + restore.level + '%，' + (restore.muted ? '静音' : '非静音') + '）';
+            } else if (restore.ok === false) {
+                restoreText = '恢复失败：' + (restore.error || '未知原因');
+            } else {
+                restoreText = '—';
+            }
+            var chips = '<span class="mind-chip warn">' + esc(a.risk || 'L1') + '</span>' +
+                '<span class="mind-chip">' + esc(ACTION_LABELS[a.action] || a.action) + '</span>' +
+                '<span class="mind-chip ' + cls + '">' + esc(STATUS_LABELS[st] || st) + '</span>' +
+                (res.engine ? '<span class="mind-chip">' + esc(res.engine) + '</span>' : '') +
+                '<span style="margin-left:auto;color:var(--muted)">' + esc(fmtTs(a.ts)) + '</span>';
+            return '<div class="mind-item is-archive">' +
+                '<div class="mind-item-top">' + chips + '</div>' +
+                '<p class="mind-thought">' + (a.text ? '“' + esc(a.text) + '”' : '（未生成文本）') + '</p>' +
+                (a.error ? '<div class="mind-subline"><b>结果</b>：' + esc(a.error) + '</div>' : '') +
+                '<div class="mind-subline"><b>现场恢复</b>：' + esc(restoreText) +
+                (a.lease_id ? ' · 租约 ' + esc(a.lease_id) : '') +
+                (res.duration_ms !== undefined && res.duration_ms !== null ? ' · 耗时 ' + esc(res.duration_ms) + ' ms' : '') +
+                '</div></div>';
+        }).join('');
+    }
+
     function renderAll() {
-        renderStats(); renderJournal(); renderMemories(); renderReflections(); renderVoice();
+        renderStats(); renderJournal(); renderMemories(); renderReflections(); renderVoice(); renderActions();
     }
 
     function refresh() {
@@ -317,6 +402,49 @@
             toast('已记录反馈');
             refresh();
         }).catch(function (e) { toast('反馈失败：' + e.message); });
+    });
+
+    document.getElementById('speakRun').addEventListener('click', function () {
+        var btn = this;
+        var payload = {
+            purpose: document.getElementById('speakPurpose').value,
+            situation: document.getElementById('speakSituation').value.trim(),
+            text: document.getElementById('speakText').value.trim(),
+            loud: document.getElementById('speakLoud').checked
+        };
+        var box = document.getElementById('speakResult');
+        if (!payload.text && !payload.situation) {
+            toast('请填写情境描述，或直接填写要播报的文本');
+            return;
+        }
+        var tip = payload.loud
+            ? '将通过本机扬声器现场合成并播报；播报期间临时提高音量并取消静音，结束后恢复原状态。继续？'
+            : '将通过本机扬声器现场合成并播报。继续？';
+        if (!window.confirm(tip)) return;
+        btn.disabled = true;
+        box.textContent = '正在现场生成并发音…';
+        fetch('/api/mind/speak', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            btn.disabled = false;
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '播报失败');
+            var res = data.result || {};
+            var text = '已播报：' + (res.text || '') + '（引擎 ' + (res.engine || '—') + '，耗时 ' + (res.duration_ms || 0) + ' ms）';
+            var snap = res.volume_snapshot || {};
+            var silentHint = '';
+            if (!res.loud && snap.supported && (snap.muted || snap.level === 0)) {
+                silentHint = ' 注意：系统当前' + (snap.muted ? '处于静音' : '音量为 0') + '，未勾选「提高音量播报」时现场可能听不到。';
+            }
+            box.textContent = text + ' 现场状态：' + ((res.restore && res.restore.skipped) ? '未调整音量' : ((res.restore && res.restore.ok) ? '音量已恢复' : '恢复异常，请检查')) + silentHint;
+            toast(silentHint ? '已播报（当前系统静音/音量为 0）' : '已播报');
+            refresh();
+        }).catch(function (e) {
+            btn.disabled = false;
+            box.textContent = '失败：' + e.message;
+            toast('播报失败：' + e.message);
+        });
     });
 
     renderAll();

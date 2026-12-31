@@ -1,7 +1,8 @@
 """常驻认知运行时（Mind）。
 
 由 ``web_admin/app.py`` 在能力目录与模型服务装配完成后调用 :func:`build_mind` 一次。
-阶段 0/1 为**观察模式**：只读事件、打分、审议、记账与复盘，不注册任何执行器。
+常驻循环为观察模式（只读事件、打分、审议、记账与复盘）；管理员显式触发的 L1/L2 动作
+（现场生成语音播报、通知管理员）由 ``actions.ActionService`` 执行，带租约、快照恢复与动作账本。
 设计文档见 ``docs/cognitive-runtime-design.md``。
 """
 from __future__ import annotations
@@ -9,6 +10,10 @@ from __future__ import annotations
 import os
 from typing import Any, Tuple
 
+from .actions import (
+    ACTION_CATALOG, RISK_LEVELS, SPEECH_PURPOSES, ActionService, SystemVolume,
+    check_speech_text,
+)
 from .api import create_mind_blueprint
 from .bus import EventBus, emit_global, get_global_bus
 from .events import EVENT_LABELS, LANE_LABELS, MindEvent, event_label, new_event
@@ -21,6 +26,8 @@ __all__ = [
     'build_mind', 'MindStore', 'MindService', 'MindEvent', 'new_event', 'emit_global',
     'get_global_bus', 'EventBus', 'compute_salience', 'route_lane', 'event_label',
     'EVENT_LABELS', 'LANE_LABELS', 'SpeechService',
+    'ActionService', 'SystemVolume', 'ACTION_CATALOG', 'RISK_LEVELS', 'SPEECH_PURPOSES',
+    'check_speech_text',
 ]
 
 

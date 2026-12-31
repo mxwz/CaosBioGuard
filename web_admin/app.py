@@ -3869,7 +3869,7 @@ def settings_notify():
             r['channels_list'] = _json.loads(r.get('channels') or '[]')
         except Exception:
             r['channels_list'] = []
-    event_types = ['agent_report']
+    event_types = ['agent_report', 'mind_alert']
     return render_template('settings/notify.html', channels=channels, rules=rules, event_types=event_types)
 
 @app.route('/settings/registry')

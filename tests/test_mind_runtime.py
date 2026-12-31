@@ -7,7 +7,9 @@ import time
 import pytest
 from flask import Flask
 
+from agent_tools.mind import actions as actions_mod
 from agent_tools.mind import voice as voice_mod
+from agent_tools.mind.actions import ActionService, SystemVolume, check_speech_text
 from agent_tools.mind.api import create_mind_blueprint
 from agent_tools.mind.bus import EventBus
 from agent_tools.mind.events import new_event
@@ -417,3 +419,314 @@ def test_voice_provider_tts_preferred(monkeypatch):
     assert desc['provider_tts'] is True and desc['provider_name'] == 'Mock'
     res = svc.synthesize('现场播报测试')
     assert res['ok'] is True and res['engine'] == 'provider:tts-1'
+
+
+# ---------------------------------------------------------------------------
+# 行动层（阶段 2）：风险分级、租约与音量快照恢复、现场生成文本、通知管理员
+# ---------------------------------------------------------------------------
+
+class _FakeVolume:
+    def __init__(self, level=40, muted=True):
+        self.level = level
+        self.muted = muted
+        self.history = []
+
+    def snapshot(self):
+        return {'supported': True, 'backend': 'fake', 'level': self.level, 'muted': self.muted}
+
+    def set_level(self, level):
+        self.history.append(('set_level', level))
+        self.level = int(level)
+        return {'ok': True, 'level': self.level}
+
+    def set_muted(self, muted):
+        self.history.append(('set_muted', bool(muted)))
+        self.muted = bool(muted)
+        return {'ok': True, 'muted': self.muted}
+
+    def restore(self, snap):
+        self.history.append(('restore', snap.get('level'), snap.get('muted')))
+        self.level = snap.get('level')
+        self.muted = snap.get('muted')
+        return {'ok': True, 'backend': 'fake', 'level': self.level, 'muted': self.muted}
+
+
+class _FakeSpeech:
+    def __init__(self, result=None):
+        self.calls = []
+        self.result = result or {'ok': True, 'engine': 'fake-tts', 'device': 'fake-speaker'}
+
+    def speak(self, text, **kwargs):
+        self.calls.append((text, kwargs))
+        res = dict(self.result)
+        res.setdefault('text_chars', len(text))
+        return res
+
+
+class _FakeNotifyCenter:
+    def __init__(self, results=None):
+        self.results = results if results is not None else {'wecom': True}
+        self.events = []
+
+    def dispatch(self, event):
+        self.events.append(event)
+        return dict(self.results)
+
+
+class _Proc:
+    def __init__(self, returncode=0, stdout=b'', stderr=b''):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def _wire_actions(service, *, speech=None, volume=None, notify_center=None):
+    service.actions = ActionService(
+        service, speech=speech or _FakeSpeech(), volume=volume or _FakeVolume(),
+        notify_center=notify_center,
+    )
+    return service.actions
+
+
+def test_speech_text_self_check_rejects_privacy_and_empty():
+    assert check_speech_text('')[0] is False
+    ok, detail = check_speech_text('请尽快离开此区域，如需帮助请联系管理员。')
+    assert ok is True and detail.startswith('请尽快离开')
+    assert check_speech_text('请张三（身份证 110101199003071234）到前台')[0] is False
+    assert check_speech_text('请联系 13800138000 核实')[0] is False
+    assert check_speech_text('工号 123456 的同事请到门口')[0] is False
+    assert check_speech_text('字' * 1600)[0] is False
+
+
+def test_generate_text_uses_llm_and_has_no_preset(store):
+    captured = {}
+
+    def llm(system, user):
+        captured['system'] = system
+        captured['user'] = user
+        return '“请尽快离开此区域，如需帮助请联系管理员。”'
+
+    svc = MindService(store=store, bus=EventBus(), clock=lambda: _fixed_ts(12), llm_caller=llm)
+    gen = svc.actions.generate_text('warn', '夜间禁区检测到未授权人员停留')
+    assert gen['ok'] is True
+    assert gen['text'] == '请尽快离开此区域，如需帮助请联系管理员。'
+    assert gen['purpose'] == 'warn' and gen['truncated'] is False
+    assert '夜间禁区检测到未授权人员停留' in captured['user']
+    assert '不冒充' in captured['system']
+
+    # 没有情境描述 → 不生成
+    assert svc.actions.generate_text('warn', '')['code'] == 'invalid'
+
+    # 模型不可用/空返回 → 明确失败，绝不回退到任何固定台词
+    empty = MindService(store=store, bus=EventBus(), clock=lambda: _fixed_ts(12), llm_caller=lambda s, u: '')
+    res = empty.actions.generate_text('warn', '有人翻越围栏')
+    assert res['ok'] is False and res['code'] == 'llm_failed'
+    assert 'text' not in res
+
+
+def test_speak_takes_lease_snapshots_restores_and_audits(service):
+    volume = _FakeVolume(level=40, muted=True)
+    speech = _FakeSpeech()
+    actions = _wire_actions(service, speech=speech, volume=volume)
+
+    result = actions.speak(text='请离开此区域', loud=True, node='pi-01', requested_by='admin')
+    assert result['ok'] is True and result['status'] == 'done'
+    assert result['engine'] == 'fake-tts' and result['lease_id']
+    assert speech.calls and speech.calls[0][0] == '请离开此区域'
+    # 先提音量并取消静音，播完恢复原状态（含静音）
+    assert volume.history == [('set_level', 100), ('set_muted', False), ('restore', 40, True)]
+    assert volume.level == 40 and volume.muted is True
+    assert result['restore']['ok'] is True and result['restore']['level'] == 40
+    # 租约释放并记录恢复结果，无残留活跃租约
+    lease = service.store.get_lease(result['lease_id'])
+    assert lease['state'] == 'released' and lease['restore_result']['ok'] is True
+    assert service.store.list_active_leases(now=_fixed_ts(12) + 1) == []
+    # 动作账本完整
+    action = service.store.get_action(result['action_id'])
+    assert action['status'] == 'done' and action['risk'] == 'L2' and action['lease_id'] == result['lease_id']
+    assert action['text'] == '请离开此区域' and action['restore']['ok'] is True
+    assert action['snapshot']['volume']['level'] == 40 and action['result']['engine'] == 'fake-tts'
+    assert action['params']['loud'] is True and action['created_at'] == _fixed_ts(12)
+    # 播报成功回写一条低风险事件（供慢循环复盘）
+    spoken = service.store.list_events(event_type='speech.spoken')
+    assert len(spoken) == 1 and spoken[0]['payload']['action_id'] == result['action_id']
+
+
+def test_speak_without_text_generates_on_the_spot(store):
+    def llm(system, user):
+        return '您好，这里是系统语音提示：请勿在此区域停留，如需协助请联系值班管理员。'
+
+    svc = MindService(store=store, bus=EventBus(), clock=lambda: _fixed_ts(12), llm_caller=llm)
+    volume = _FakeVolume(level=55, muted=False)
+    speech = _FakeSpeech()
+    _wire_actions(svc, speech=speech, volume=volume)
+
+    result = svc.actions.speak(situation='夜间有人在禁区门口徘徊', purpose='guide')
+    assert result['ok'] is True and result['source'] == 'llm'
+    assert result['text'].startswith('您好，这里是系统语音提示')
+    assert speech.calls[0][0] == result['text']
+    # 未要求提高音量：不触碰音量，也不做无意义的恢复
+    assert volume.history == []
+    assert result['restore']['skipped'] is True
+    # 无情境且无文本 → 400 语义，并记失败动作
+    bad = svc.actions.speak(text='', situation='')
+    assert bad['ok'] is False and bad['code'] == 'invalid'
+    assert svc.store.get_action(bad['action_id'])['status'] == 'failed'
+
+
+def test_speak_refuses_when_paused_and_rejects_privacy(service):
+    actions = _wire_actions(service)
+    bad = actions.speak(text='请联系 13800138000', loud=False)
+    assert bad['ok'] is False and bad['code'] == 'invalid'
+    assert '隐私' in bad['error'] or '手机号' in bad['error']
+    assert service.store.get_action(bad['action_id'])['status'] == 'failed'
+
+    service.pause()
+    paused = actions.speak(text='请离开此区域')
+    assert paused['ok'] is False and paused['code'] == 'paused'
+    assert service.store.get_action(paused['action_id'])['status'] == 'denied'
+    # 急停时也没有调用合成与租约
+    assert service.store.list_active_leases(now=_fixed_ts(12) + 1) == []
+
+
+def test_speak_blocks_when_lease_busy(service):
+    speech = _FakeSpeech()
+    volume = _FakeVolume()
+    actions = _wire_actions(service, speech=speech, volume=volume)
+    held = service.store.acquire_lease('lease-other', 'local', purpose='其他任务',
+                                       ttl_seconds=60, snapshot={'x': 1}, now=_fixed_ts(12))
+    assert held is not None
+    res = actions.speak(text='请离开此区域')
+    assert res['ok'] is False and res['code'] == 'lease_busy'
+    assert speech.calls == [] and volume.history == []
+    assert service.store.get_action(res['action_id'])['status'] == 'blocked'
+    assert service.store.get_lease('lease-other')['state'] == 'active'
+
+
+def test_speak_restores_volume_when_synthesis_fails(service):
+    volume = _FakeVolume(level=30, muted=False)
+    speech = _FakeSpeech({'ok': False, 'stage': 'synthesize', 'error': '没有可用的语音合成后端'})
+    actions = _wire_actions(service, speech=speech, volume=volume)
+    res = actions.speak(text='请离开此区域', loud=True)
+    assert res['ok'] is False and res['code'] == 'synthesize'
+    assert volume.history == [('set_level', 100), ('restore', 30, False)]
+    assert volume.level == 30 and volume.muted is False
+    assert res['restore']['ok'] is True
+    action = service.store.get_action(res['action_id'])
+    assert action['status'] == 'failed' and '没有可用的语音合成后端' in action['error']
+    assert service.store.get_lease(res['lease_id'])['state'] == 'released'
+
+
+def test_expired_lease_is_recovered_by_idle_tick(service):
+    volume = _FakeVolume(level=20, muted=False)
+    actions = _wire_actions(service, volume=volume)
+    now = _fixed_ts(12)
+    # 模拟播报过程中进程退出：租约到期但仍处于 active，且曾把音量提高
+    snap = volume.snapshot()
+    service.store.acquire_lease(
+        'lease-crash', 'local', purpose='speak:act-crash', ttl_seconds=5, now=now,
+        snapshot={'action_id': 'act-crash', 'volume': snap, 'loud': True},
+    )
+    service.store.create_action('act-crash', 'speak', 'L2', 'local', status='executing',
+                                text='请离开此区域', lease_id='lease-crash', ts=now)
+    recovery = service.tick_idle(now=now + 600)
+    assert recovery['lease_recovery'] and recovery['lease_recovery'][0]['lease_id'] == 'lease-crash'
+    assert volume.history[-1] == ('restore', 20, False)
+    lease = service.store.get_lease('lease-crash')
+    assert lease['state'] == 'expired' and lease['restore_result']['ok'] is True
+    action = service.store.get_action('act-crash')
+    assert action['status'] == 'recovered' and action['restore']['ok'] is True
+    # 再次 tick 不会重复恢复
+    before = len(volume.history)
+    service.tick_idle(now=now + 1200)
+    assert len(volume.history) == before
+
+
+def test_notify_admin_dispatch_and_failures(service):
+    center = _FakeNotifyCenter({'wecom': True})
+    actions = _wire_actions(service, notify_center=center)
+    res = actions.notify_admin(title='夜间未授权进入', content='节点 pi-01 检测到未注册人员', level='critical')
+    assert res['ok'] is True and res['channels'] == {'wecom': True}
+    assert len(center.events) == 1
+    event = center.events[0]
+    assert event.type == 'mind_alert' and event.level == 'critical' and '未授权' in event.title
+    action = service.store.get_action(res['action_id'])
+    assert action['status'] == 'done' and action['risk'] == 'L1'
+
+    empty = _wire_actions(service, notify_center=_FakeNotifyCenter({}))
+    res2 = empty.notify_admin(title='测试', content='正文')
+    assert res2['ok'] is False and '没有匹配到启用的通知渠道' in res2['error']
+    assert service.store.get_action(res2['action_id'])['status'] == 'failed'
+
+    none_actions = ActionService(service, speech=_FakeSpeech(), volume=_FakeVolume(), notify_center=None)
+    none_actions._notify = lambda: None
+    res3 = none_actions.notify_admin(title='测试', content='正文')
+    assert res3['ok'] is False and '通知中心未初始化' in res3['error']
+    assert none_actions.notify_admin(title='', content='')['code'] == 'invalid'
+
+
+def test_api_speak_actions_and_notify(client, service):
+    volume = _FakeVolume()
+    speech = _FakeSpeech()
+    center = _FakeNotifyCenter({'feishu': True})
+    actions = _wire_actions(service, speech=speech, volume=volume, notify_center=center)
+
+    resp = client.post('/api/mind/speak', json={'text': '请离开此区域', 'loud': True, 'node': 'local'})
+    body = resp.get_json()
+    assert resp.status_code == 200 and body['status'] == 'ok'
+    assert body['result']['ok'] is True and body['result']['engine'] == 'fake-tts'
+    assert volume.history[-1] == ('restore', 40, True)
+
+    resp = client.post('/api/mind/speak', json={})
+    assert resp.status_code == 400 and resp.get_json()['status'] == 'error'
+    resp = client.post('/api/mind/speak', json={'text': '请联系 13800138000'})
+    assert resp.status_code == 400
+
+    service.pause()
+    resp = client.post('/api/mind/speak', json={'text': '请离开'})
+    assert resp.status_code == 409 and resp.get_json()['code'] == 'paused'
+    service.resume()
+
+    resp = client.get('/api/mind/actions?limit=10')
+    items = resp.get_json()['actions']
+    assert resp.status_code == 200 and len(items) >= 3
+    by_id = {item['id']: item for item in items}
+    assert by_id[body['result']['action_id']]['status'] == 'done'
+    assert items[0]['status'] == 'denied'  # 最新的动作排在最前（急停时被拒绝的那次）
+
+    resp = client.post('/api/mind/notify', json={'title': '测试通知', 'content': '带证据的正文', 'level': 'warning'})
+    assert resp.status_code == 200 and resp.get_json()['result']['channels'] == {'feishu': True}
+    assert actions is service.actions
+
+    status = client.get('/api/mind/status').get_json()
+    assert status['status'] == 'ok'
+    assert 'actions' in status and 'catalog' in status and status['catalog']['speak']['risk'] == 'L2'
+    assert 'speak.live' in status['catalog'] and status['catalog']['speak.live']['implemented'] is False
+
+
+def test_system_volume_without_backend_and_amixer_backend(monkeypatch):
+    monkeypatch.setattr(actions_mod.shutil, 'which', lambda name: '')
+    vol = SystemVolume(platform_name='linux')
+    snap = vol.snapshot()
+    assert snap['supported'] is False and snap['backend'] == ''
+    assert vol.set_level(50)['ok'] is False
+    assert vol.restore(snap) == {'ok': None, 'skipped': True, 'detail': '快照没有可恢复的音量状态'}
+
+    calls = []
+
+    def fake_runner(cmd, timeout=10.0):
+        calls.append(list(cmd))
+        if cmd[:2] == ['amixer', 'get']:
+            return _Proc(0, b'Simple mixer control \'Master\',0\n  Mono: Playback 40 [40%] [-30.00dB] [off]\n')
+        return _Proc(0, b'')
+
+    monkeypatch.setattr(actions_mod.shutil, 'which', lambda name: '/usr/bin/amixer' if name == 'amixer' else '')
+    vol2 = SystemVolume(runner=fake_runner, platform_name='linux')
+    snap2 = vol2.snapshot()
+    assert snap2 == {'supported': True, 'backend': 'amixer', 'level': 40, 'muted': True}
+    assert vol2.set_level(80)['ok'] is True
+    assert calls[-1] == ['amixer', '-q', 'sset', 'Master', '80%']
+    restored = vol2.restore(snap2)
+    assert restored['ok'] is True and restored['level'] == 40 and restored['muted'] is True
+    assert ['amixer', '-q', 'sset', 'Master', '40%'] in calls
+    assert ['amixer', '-q', 'sset', 'Master', 'mute'] in calls

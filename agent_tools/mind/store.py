@@ -102,9 +102,33 @@ CREATE TABLE IF NOT EXISTS mind_leases (
     created_at REAL NOT NULL DEFAULT 0,
     expires_at REAL NOT NULL DEFAULT 0,
     released_at REAL NOT NULL DEFAULT 0,
-    release_reason TEXT NOT NULL DEFAULT ''
+    release_reason TEXT NOT NULL DEFAULT '',
+    restore_result TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_mind_leases_device ON mind_leases(device, state);
+
+CREATE TABLE IF NOT EXISTS mind_actions (
+    id TEXT PRIMARY KEY,
+    ts REAL NOT NULL,
+    action TEXT NOT NULL,
+    risk TEXT NOT NULL DEFAULT 'L1',
+    node TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    text TEXT NOT NULL DEFAULT '',
+    params TEXT NOT NULL DEFAULT '{}',
+    result TEXT NOT NULL DEFAULT '{}',
+    error TEXT NOT NULL DEFAULT '',
+    lease_id TEXT NOT NULL DEFAULT '',
+    snapshot TEXT NOT NULL DEFAULT '{}',
+    restore TEXT NOT NULL DEFAULT '{}',
+    requested_by TEXT NOT NULL DEFAULT '',
+    approved_by TEXT NOT NULL DEFAULT '',
+    approved_at REAL NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL DEFAULT 0,
+    finished_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_mind_actions_ts ON mind_actions(ts);
+CREATE INDEX IF NOT EXISTS idx_mind_actions_action ON mind_actions(action, ts);
 
 CREATE TABLE IF NOT EXISTS mind_settings (
     key TEXT PRIMARY KEY,
@@ -147,6 +171,14 @@ class MindStore:
         self._lock = threading.RLock()
         with self._conn() as conn:
             conn.executescript(_SCHEMA)
+            self._migrate(conn)
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """旧库补列（仅在列缺失时 ALTER，幂等）。"""
+        lease_cols = {r['name'] for r in conn.execute('PRAGMA table_info(mind_leases)').fetchall()}
+        if 'restore_result' not in lease_cols:
+            conn.execute("ALTER TABLE mind_leases ADD COLUMN restore_result TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -550,12 +582,15 @@ class MindStore:
     # ------------------------------------------------------------------
     @staticmethod
     def _lease_row(row: sqlite3.Row) -> Dict[str, Any]:
+        keys = set(row.keys())
         return {
             'id': row['id'], 'device': row['device'], 'holder': row['holder'],
             'purpose': row['purpose'], 'ttl_seconds': row['ttl_seconds'],
             'snapshot': _loads(row['snapshot'], {}), 'state': row['state'],
             'created_at': row['created_at'], 'expires_at': row['expires_at'],
             'released_at': row['released_at'], 'release_reason': row['release_reason'],
+            'restore_result': (_loads(row['restore_result'], {})
+                               if 'restore_result' in keys else {}),
         }
 
     def expire_leases(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
@@ -610,6 +645,14 @@ class MindStore:
             )
         return self.get_lease(lease_id)
 
+    def set_lease_restore(self, lease_id: str, result: Dict[str, Any]) -> None:
+        """记录租约释放后的现场恢复结果（音量快照是否还原成功）。"""
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                'UPDATE mind_leases SET restore_result=? WHERE id=?',
+                (_dumps(result or {}), str(lease_id)),
+            )
+
     def list_active_leases(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
         now = float(now if now is not None else time.time())
         self.expire_leases(now)
@@ -619,6 +662,88 @@ class MindStore:
                 (now,),
             ).fetchall()
         return [self._lease_row(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # 动作账本（阶段 2：可逆动作与表达）
+    # ------------------------------------------------------------------
+    _ACTION_JSON_FIELDS = ('params', 'result', 'snapshot', 'restore')
+    _ACTION_PLAIN_FIELDS = ('status', 'text', 'error', 'lease_id', 'requested_by',
+                            'approved_by', 'approved_at', 'finished_at')
+
+    @staticmethod
+    def _action_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'id': row['id'], 'ts': row['ts'], 'action': row['action'], 'risk': row['risk'],
+            'node': row['node'], 'status': row['status'], 'text': row['text'],
+            'params': _loads(row['params'], {}), 'result': _loads(row['result'], {}),
+            'error': row['error'], 'lease_id': row['lease_id'],
+            'snapshot': _loads(row['snapshot'], {}), 'restore': _loads(row['restore'], {}),
+            'requested_by': row['requested_by'], 'approved_by': row['approved_by'],
+            'approved_at': row['approved_at'], 'created_at': row['created_at'],
+            'finished_at': row['finished_at'],
+        }
+
+    def create_action(self, action_id: str, action: str, risk: str = 'L1', node: str = '', *,
+                      status: str = 'pending', text: str = '',
+                      params: Optional[Dict[str, Any]] = None,
+                      result: Optional[Dict[str, Any]] = None,
+                      snapshot: Optional[Dict[str, Any]] = None,
+                      restore: Optional[Dict[str, Any]] = None, lease_id: str = '',
+                      requested_by: str = '', error: str = '',
+                      ts: Optional[float] = None) -> Dict[str, Any]:
+        now = float(ts if ts is not None else time.time())
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                'INSERT OR REPLACE INTO mind_actions'
+                '(id, ts, action, risk, node, status, text, params, result, error, lease_id, '
+                ' snapshot, restore, requested_by, created_at) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    str(action_id), now, str(action), str(risk), str(node or ''),
+                    str(status or 'pending'), str(text or '')[:2000], _dumps(params or {}),
+                    _dumps(result or {}), str(error or '')[:500], str(lease_id or ''),
+                    _dumps(snapshot or {}), _dumps(restore or {}), str(requested_by or ''), now,
+                ),
+            )
+        return self.get_action(action_id) or {}
+
+    def update_action(self, action_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
+        sets: List[str] = []
+        params: List[Any] = []
+        for key, value in fields.items():
+            if key in self._ACTION_JSON_FIELDS:
+                sets.append(f'{key}=?')
+                params.append(_dumps(value or {}))
+            elif key in self._ACTION_PLAIN_FIELDS:
+                sets.append(f'{key}=?')
+                params.append(value)
+        if not sets:
+            return self.get_action(action_id)
+        params.append(str(action_id))
+        with self._lock, self._conn() as conn:
+            conn.execute(f"UPDATE mind_actions SET {', '.join(sets)} WHERE id=?", params)
+        return self.get_action(action_id)
+
+    def get_action(self, action_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM mind_actions WHERE id=?', (str(action_id),)).fetchone()
+        return self._action_row(row) if row else None
+
+    def list_actions(self, limit: int = 30, status: str = '', action: str = '') -> List[Dict[str, Any]]:
+        limit = max(1, min(200, int(limit or 30)))
+        sql = 'SELECT * FROM mind_actions WHERE 1=1'
+        params: List[Any] = []
+        if status:
+            sql += ' AND status=?'
+            params.append(str(status))
+        if action:
+            sql += ' AND action=?'
+            params.append(str(action))
+        sql += ' ORDER BY ts DESC, rowid DESC LIMIT ?'
+        params.append(limit)
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._action_row(r) for r in rows]
 
     # ------------------------------------------------------------------
     # 汇总
@@ -651,6 +776,10 @@ class MindStore:
             last_reflection = conn.execute(
                 'SELECT ts, content, engine FROM mind_reflections ORDER BY ts DESC, id DESC LIMIT 1',
             ).fetchone()
+            actions_total = conn.execute('SELECT COUNT(*) AS n FROM mind_actions').fetchone()['n']
+            actions_24h = conn.execute(
+                'SELECT COUNT(*) AS n FROM mind_actions WHERE ts >= ?', (now - 86400,),
+            ).fetchone()['n']
         return {
             'events_total': int(events_total),
             'events_24h': int(events_24h),
@@ -660,6 +789,8 @@ class MindStore:
             'deliberate_hour': int(deliberate_hour),
             'memories_total': int(memories_total),
             'memories_by_kind': {r['kind']: int(r['n']) for r in by_kind},
+            'actions_total': int(actions_total),
+            'actions_24h': int(actions_24h),
             'last_reflection': (
                 {'ts': last_reflection['ts'], 'content': last_reflection['content'],
                  'engine': last_reflection['engine']}

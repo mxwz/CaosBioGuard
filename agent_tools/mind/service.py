@@ -1,6 +1,7 @@
 """认知运行时服务：观察 → 打分 → 审议 → 账本 / 记忆 / 复盘 / 反馈。
 
-阶段 0/1（观察模式）：只读、只记录、只建议，不注册任何执行器。
+常驻循环本身仍是观察模式（不自动执行任何动作）；管理员显式触发的 L1/L2 动作
+（生成式语音播报、通知管理员）由 :class:`~agent_tools.mind.actions.ActionService` 执行并记入动作账本。
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
+from .actions import ACTION_CATALOG, RISK_LEVELS, ActionService
 from .bus import EventBus, get_global_bus
 from .events import MindEvent, event_label, new_event
 from .salience import (
@@ -38,6 +40,11 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     'feedback_bias': {},
     'risk_overrides': {},
     'device_states': {},
+    # 生成式表达层（发言文本由模型现场生成，不存任何固定话术）
+    'tts_voice': '',
+    'speech_max_chars': 160,
+    'speech_timeout_seconds': 30,
+    'speech_loud_level': 100,
 }
 
 _DICT_MERGE_KEYS = ('weights', 'thresholds')
@@ -153,6 +160,7 @@ class MindService:
         self.loop_running = False
         self._loop: Any = None
         self._lifecycle_lock = threading.Lock()
+        self.actions = ActionService(self)
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -744,9 +752,16 @@ class MindService:
     # ------------------------------------------------------------------
     def tick_idle(self, now: Optional[float] = None) -> Dict[str, Any]:
         now = float(now if now is not None else self._clock())
+        # 先收口过期租约：进程若在播报中途退出，按快照把现场音量/静音恢复回来
+        try:
+            recovered = self.actions.recover_expired_leases(now)
+        except Exception:  # noqa: BLE001
+            logger.warning('过期租约恢复检查失败', exc_info=True)
+            recovered = []
         if not bool(self._get('enabled')) or self.paused:
-            return {'ok': False, 'paused': True}
-        result: Dict[str, Any] = {'ok': True, 'probe': None, 'reflection': None}
+            return {'ok': False, 'paused': True, 'lease_recovery': recovered}
+        result: Dict[str, Any] = {'ok': True, 'probe': None, 'reflection': None,
+                                  'lease_recovery': recovered}
         probe_interval = float(self._get('device_probe_interval_seconds') or 60)
         last_probe = float(self.store.get_setting('last_probe_at', 0) or 0)
         if now - last_probe >= probe_interval:
@@ -788,6 +803,10 @@ class MindService:
             'llm_reflection': self._get('llm_reflection'),
             'feedback_bias': self._get('feedback_bias'),
             'risk_overrides': self._get('risk_overrides'),
+            'tts_voice': self._get('tts_voice'),
+            'speech_max_chars': self._get('speech_max_chars'),
+            'speech_timeout_seconds': self._get('speech_timeout_seconds'),
+            'speech_loud_level': self._get('speech_loud_level'),
         }
 
     def voice_status(self) -> Dict[str, Any]:
@@ -805,5 +824,12 @@ class MindService:
             'reflections': self.store.list_reflections(limit=5),
             'events': self.store.list_events(limit=20),
             'voice': self.voice_status(),
-            'voice_policy': '无预设话术：发言文本与语音均按需实时生成；阶段 2 才接入执行器。',
+            'voice_policy': (
+                '无预设话术：发言文本由模型按当下情境现场生成（或管理员直接给出），'
+                'TTS 现场合成；L2 播报须取设备租约、快照音量/静音，播完自动恢复并记入动作账本。'
+            ),
+            'actions': self.store.list_actions(limit=20),
+            'leases': self.store.list_active_leases(now=self._clock()),
+            'catalog': ACTION_CATALOG,
+            'risk_levels': RISK_LEVELS,
         }
