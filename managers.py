@@ -4691,6 +4691,11 @@ def _face_row_belongs_to_device(device_id_col, metadata, target_device) -> bool:
             if isinstance(bound, str):
                 bound = [x.strip() for x in bound.replace('|', ',').split(',') if x.strip()]
             return target in bound
+    # 未声明 device_scope / bound_devices 的历史行按统一口径视为全局可用
+    # （与 biometrics.device_scope.meta_allows_device / meta_allows_web_login 保持一致），
+    # 不能因 device_id 列登记的是某台设备号（如边缘回填的 caos-terminal-01）就排斥 Web 后台登录。
+    if 'device_scope' not in meta and 'bound_devices' not in meta:
+        return True
     dev_ids = [d.strip() for d in str(device_id_col or 'admin').split(',') if d.strip()]
     return 'admin' in dev_ids or target in dev_ids or target.upper() in [d.upper() for d in dev_ids]
 

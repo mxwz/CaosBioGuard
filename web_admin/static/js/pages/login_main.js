@@ -594,7 +594,7 @@
                 bioTab.classList.toggle('is-locked', !readyCount);
                 if (!readyCount) {
                     bioTab.setAttribute('disabled', 'disabled');
-                    bioTab.title = '本机暂无可用的生物识别方式（未注册或硬件不支持）';
+                    bioTab.title = '本机暂无可用的生物识别方式（未注册、未启用或本机硬件不支持）';
                 } else {
                     bioTab.removeAttribute('disabled');
                     bioTab.removeAttribute('title');
@@ -603,15 +603,40 @@
             if (bioHint) {
                 bioHint.hidden = readyCount > 0;
                 if (!readyCount) {
-                    var anyEnrolled = modeButtons.some(function (b) {
+                    var enrolledBtns = modeButtons.filter(function (b) {
                         return b.dataset.enrolled === '1';
                     });
-                    if (!window.isSecureContext && anyEnrolled) {
-                        setStatus(bioHint, '当前以 HTTP 访问，浏览器不允许调用摄像头；改用 HTTPS 或本机 localhost 后即可用。');
-                    } else if (!anyEnrolled) {
-                        setStatus(bioHint, '尚未录入可登录的生物特征（人脸/声纹口令/签名），可先在「特征管理」录入后启用。');
-                    } else if (anyEnrolled) {
-                        setStatus(bioHint, '本机未检测到所需摄像头或麦克风，可改用密码、声纹口令或签名登录。');
+                    var allowedEnrolled = enrolledBtns.filter(function (b) {
+                        return b.dataset.allowed === '1';
+                    });
+                    var missingHardware = allowedEnrolled.filter(function (b) {
+                        var key = b.getAttribute('data-mode');
+                        return key !== 'signature' && hardware[key] === false;
+                    });
+                    var checking = allowedEnrolled.filter(function (b) {
+                        var key = b.getAttribute('data-mode');
+                        return key !== 'signature' && hardware[key] === null;
+                    });
+                    if (allowedEnrolled.length && !window.isSecureContext) {
+                        setStatus(bioHint, '当前以 HTTP 访问，浏览器不允许调用摄像头或麦克风；请改用 HTTPS 或本机 localhost 访问。');
+                    } else if (checking.length) {
+                        setStatus(bioHint, '正在检测本机摄像头或麦克风…');
+                    } else if (allowedEnrolled.length && missingHardware.length === allowedEnrolled.length) {
+                        var needCam = missingHardware.some(function (b) {
+                            return b.getAttribute('data-mode') === 'face';
+                        });
+                        var needMic = missingHardware.some(function (b) {
+                            return b.getAttribute('data-mode') === 'voice_challenge';
+                        });
+                        var what = [];
+                        if (needCam) what.push('摄像头');
+                        if (needMic) what.push('麦克风');
+                        setStatus(bioHint, '未检测到可用的' + what.join('和') +
+                            '（如已连接请检查浏览器的摄像头/麦克风权限），可改用密码或签名登录。');
+                    } else if (enrolledBtns.length) {
+                        setStatus(bioHint, '已录入的生物特征尚未启用后台登录，请用密码登录后在「特征管理 → 详情 → 管理员角色与后台登录钥匙」勾选并保存。');
+                    } else {
+                        setStatus(bioHint, '尚未录入可登录的生物特征（人脸/声纹口令/签名），请先用密码登录并在「特征管理」录入。');
                     }
                 }
             }
