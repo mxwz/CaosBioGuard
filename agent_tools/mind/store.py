@@ -124,11 +124,28 @@ CREATE TABLE IF NOT EXISTS mind_actions (
     requested_by TEXT NOT NULL DEFAULT '',
     approved_by TEXT NOT NULL DEFAULT '',
     approved_at REAL NOT NULL DEFAULT 0,
+    rule_id TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL DEFAULT 0,
     finished_at REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_mind_actions_ts ON mind_actions(ts);
 CREATE INDEX IF NOT EXISTS idx_mind_actions_action ON mind_actions(action, ts);
+
+CREATE TABLE IF NOT EXISTS mind_rules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    event_type TEXT NOT NULL,
+    action TEXT NOT NULL,
+    conditions TEXT NOT NULL DEFAULT '{}',
+    action_params TEXT NOT NULL DEFAULT '{}',
+    cooldown_seconds REAL NOT NULL DEFAULT 300,
+    max_per_hour INTEGER NOT NULL DEFAULT 3,
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_mind_rules_enabled ON mind_rules(enabled, event_type);
 
 CREATE TABLE IF NOT EXISTS mind_settings (
     key TEXT PRIMARY KEY,
@@ -179,6 +196,9 @@ class MindStore:
         lease_cols = {r['name'] for r in conn.execute('PRAGMA table_info(mind_leases)').fetchall()}
         if 'restore_result' not in lease_cols:
             conn.execute("ALTER TABLE mind_leases ADD COLUMN restore_result TEXT NOT NULL DEFAULT ''")
+        action_cols = {r['name'] for r in conn.execute('PRAGMA table_info(mind_actions)').fetchall()}
+        if 'rule_id' not in action_cols:
+            conn.execute("ALTER TABLE mind_actions ADD COLUMN rule_id TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -667,11 +687,12 @@ class MindStore:
     # 动作账本（阶段 2：可逆动作与表达）
     # ------------------------------------------------------------------
     _ACTION_JSON_FIELDS = ('params', 'result', 'snapshot', 'restore')
-    _ACTION_PLAIN_FIELDS = ('status', 'text', 'error', 'lease_id', 'requested_by',
+    _ACTION_PLAIN_FIELDS = ('status', 'text', 'error', 'lease_id', 'requested_by', 'rule_id',
                             'approved_by', 'approved_at', 'finished_at')
 
     @staticmethod
     def _action_row(row: sqlite3.Row) -> Dict[str, Any]:
+        keys = set(row.keys())
         return {
             'id': row['id'], 'ts': row['ts'], 'action': row['action'], 'risk': row['risk'],
             'node': row['node'], 'status': row['status'], 'text': row['text'],
@@ -679,8 +700,9 @@ class MindStore:
             'error': row['error'], 'lease_id': row['lease_id'],
             'snapshot': _loads(row['snapshot'], {}), 'restore': _loads(row['restore'], {}),
             'requested_by': row['requested_by'], 'approved_by': row['approved_by'],
-            'approved_at': row['approved_at'], 'created_at': row['created_at'],
-            'finished_at': row['finished_at'],
+            'approved_at': row['approved_at'],
+            'rule_id': (row['rule_id'] if 'rule_id' in keys else ''),
+            'created_at': row['created_at'], 'finished_at': row['finished_at'],
         }
 
     def create_action(self, action_id: str, action: str, risk: str = 'L1', node: str = '', *,
@@ -689,20 +711,21 @@ class MindStore:
                       result: Optional[Dict[str, Any]] = None,
                       snapshot: Optional[Dict[str, Any]] = None,
                       restore: Optional[Dict[str, Any]] = None, lease_id: str = '',
-                      requested_by: str = '', error: str = '',
+                      requested_by: str = '', rule_id: str = '', error: str = '',
                       ts: Optional[float] = None) -> Dict[str, Any]:
         now = float(ts if ts is not None else time.time())
         with self._lock, self._conn() as conn:
             conn.execute(
                 'INSERT OR REPLACE INTO mind_actions'
                 '(id, ts, action, risk, node, status, text, params, result, error, lease_id, '
-                ' snapshot, restore, requested_by, created_at) '
-                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                ' snapshot, restore, requested_by, rule_id, created_at) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (
                     str(action_id), now, str(action), str(risk), str(node or ''),
                     str(status or 'pending'), str(text or '')[:2000], _dumps(params or {}),
                     _dumps(result or {}), str(error or '')[:500], str(lease_id or ''),
-                    _dumps(snapshot or {}), _dumps(restore or {}), str(requested_by or ''), now,
+                    _dumps(snapshot or {}), _dumps(restore or {}), str(requested_by or ''),
+                    str(rule_id or ''), now,
                 ),
             )
         return self.get_action(action_id) or {}
@@ -744,6 +767,86 @@ class MindStore:
         with self._lock, self._conn() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [self._action_row(r) for r in rows]
+
+    def count_rule_actions(self, rule_id: str, since: Optional[float] = None) -> int:
+        """统计某条常设规则已触发的动作次数（用于冷却时间与每小时上限）。"""
+        sql = 'SELECT COUNT(*) AS n FROM mind_actions WHERE rule_id=?'
+        params: List[Any] = [str(rule_id)]
+        if since is not None:
+            sql += ' AND ts >= ?'
+            params.append(float(since))
+        with self._lock, self._conn() as conn:
+            row = conn.execute(sql, params).fetchone()
+        return int(row['n'] if row else 0)
+
+    # ------------------------------------------------------------------
+    # 常设规则（阶段 3：用户事先建立的授权策略，可审计、可停用）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _rule_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'id': row['id'], 'name': row['name'], 'enabled': bool(row['enabled']),
+            'event_type': row['event_type'], 'action': row['action'],
+            'conditions': _loads(row['conditions'], {}),
+            'action_params': _loads(row['action_params'], {}),
+            'cooldown_seconds': row['cooldown_seconds'],
+            'max_per_hour': int(row['max_per_hour']),
+            'created_by': row['created_by'],
+            'created_at': row['created_at'], 'updated_at': row['updated_at'],
+        }
+
+    def create_rule(self, rule_id: str, name: str, event_type: str, action: str, *,
+                    conditions: Optional[Dict[str, Any]] = None,
+                    action_params: Optional[Dict[str, Any]] = None,
+                    cooldown_seconds: float = 300, max_per_hour: int = 3,
+                    enabled: bool = True, created_by: str = '',
+                    now: Optional[float] = None) -> Dict[str, Any]:
+        now = float(now if now is not None else time.time())
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                'INSERT OR REPLACE INTO mind_rules'
+                '(id, name, enabled, event_type, action, conditions, action_params, '
+                ' cooldown_seconds, max_per_hour, created_by, created_at, updated_at) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    str(rule_id), str(name or ''), 1 if enabled else 0, str(event_type),
+                    str(action), _dumps(conditions or {}), _dumps(action_params or {}),
+                    float(cooldown_seconds), int(max_per_hour), str(created_by or ''),
+                    now, now,
+                ),
+            )
+        return self.get_rule(rule_id) or {}
+
+    def get_rule(self, rule_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM mind_rules WHERE id=?', (str(rule_id),)).fetchone()
+        return self._rule_row(row) if row else None
+
+    def list_rules(self, limit: int = 100, enabled_only: bool = False) -> List[Dict[str, Any]]:
+        sql = 'SELECT * FROM mind_rules'
+        if enabled_only:
+            sql += ' WHERE enabled=1'
+        sql += ' ORDER BY created_at DESC, rowid DESC LIMIT ?'
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, (max(1, min(500, int(limit or 100))),)).fetchall()
+        return [self._rule_row(r) for r in rows]
+
+    def set_rule_enabled(self, rule_id: str, enabled: bool,
+                         now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        now = float(now if now is not None else time.time())
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                'UPDATE mind_rules SET enabled=?, updated_at=? WHERE id=?',
+                (1 if enabled else 0, now, str(rule_id)),
+            )
+            if not cur.rowcount:
+                return None
+        return self.get_rule(rule_id)
+
+    def delete_rule(self, rule_id: str) -> bool:
+        with self._lock, self._conn() as conn:
+            cur = conn.execute('DELETE FROM mind_rules WHERE id=?', (str(rule_id),))
+            return bool(cur.rowcount)
 
     # ------------------------------------------------------------------
     # 汇总

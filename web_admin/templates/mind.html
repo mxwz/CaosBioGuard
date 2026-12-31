@@ -64,6 +64,16 @@
 .mind-hint { font-size: .74rem; color: var(--muted); line-height: 1.5; max-width: 620px; }
 .mind-speak-result { font-size: .82rem; color: var(--text-dim); line-height: 1.6; min-height: 1em; word-break: break-word; }
 .mind-speak-result b { color: var(--text); }
+.mind-mini-btn { font-size: .74rem; padding: 3px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text-dim); cursor: pointer; }
+.mind-mini-btn:hover { border-color: var(--border-strong); color: var(--text); }
+.mind-mini-btn.ok { color: var(--success); border-color: rgba(47, 224, 168, .45); background: var(--success-soft); }
+.mind-mini-btn.danger { color: var(--danger); border-color: rgba(255, 107, 128, .45); background: var(--danger-soft); }
+.mind-mini-btn.warn { color: var(--warning); border-color: rgba(255, 200, 87, .4); background: var(--warning-soft); }
+.mind-rule-form { padding: 10px 18px 16px; display: flex; flex-direction: column; gap: 10px; border-top: 1px dashed var(--border); }
+.mind-rule-form input[type=text], .mind-rule-form input[type=number], .mind-rule-form select { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px; font-size: .8rem; margin-left: 6px; }
+.mind-rule-form input[type=number] { width: 76px; }
+.mind-rule-form textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 42px; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; font-size: .84rem; line-height: 1.55; }
+.mind-priv-os { font-size: .74rem; color: var(--muted); line-height: 1.6; }
 </style>
 {% endblock %}
 
@@ -74,13 +84,14 @@
             <div class="mind-title">
                 <i class="fas fa-wave-square"></i>
                 <span>认知运行时</span>
-                <span class="mind-badge">常驻观察 · 语音动作由管理员触发（租约 / 快照 / 恢复）</span>
+                <span class="mind-badge">常驻认知 · 默认普通用户 · 管理员授权后可执行 L3 常设规则与现场喊话</span>
             </div>
             <p class="mind-sub">
                 常驻循环持续消费事件：按「时段偏差 × 罕见度 × 风险 × 新颖度 ÷ 重复习惯化」打分，决定审议、归档或略过；
-                值得想的事进入审议（规则模板 + 可选模型），结论写入注意力账本与长期记忆。
-                管理员可手动发起 L2 生成式语音播报：模型按情境现场生成发言 → TTS 现场合成 → 取扬声器租约并快照音量 → 播完恢复 → 记入动作账本。
-                管理员的「重要 / 不重要」会反过来调整它以后的上心程度。
+                值得想的事进入审议（规则模板 + 可选模型），结论写入注意力账本与长期记忆，并评估管理员事先建立的常设规则。
+                默认以普通用户权限运行：可执行 L1 通知与 L2 生成式语音播报（模型现场生成文本 → TTS 合成 → 租约 + 音量快照 → 播完恢复）。
+                管理员可授权并持久启用管理员权限（可随时收回），之后 L3 现场警示喊话才能被常设规则自动触发或逐条人工批准执行；
+                规则只保存情境描述，不保存任何固定台词。
             </p>
         </div>
         <div class="mind-actions">
@@ -92,10 +103,18 @@
 
     <div class="mind-stats" id="mindStats"></div>
 
+    <section class="card mind-panel" id="mindPrivilegePanel">
+        <header>
+            <span>权限与授权</span>
+            <small>默认普通用户（L0–L2）· 管理员授权后持久启用管理员权限（L3），跨重启保留、可收回、入账</small>
+        </header>
+        <div class="mind-speak" id="privilegeBox"></div>
+    </section>
+
     <section class="card mind-panel" id="mindSpeakPanel">
         <header>
             <span>生成式语音表达</span>
-            <small>L2 · 无预设话术：模型现场生成文本 → TTS 现场合成 → 租约 + 音量快照 → 播放 → 恢复</small>
+            <small>L2 直接播报 · L3 现场警示喊话（需管理员授权 + 审批/规则）· 无预设话术：模型现场生成文本 → TTS 合成 → 租约 + 快照 → 恢复</small>
         </header>
         <div class="mind-speak">
             <div class="mind-form-row">
@@ -108,14 +127,59 @@
                     </select>
                 </label>
                 <label class="mind-inline"><input type="checkbox" id="speakLoud"> 提高音量播报（播完恢复原音量与静音状态）</label>
+                <label class="mind-inline"><input type="checkbox" id="speakPropose"> 先请求批准（L3 现场警示喊话，进入待批准账本）</label>
             </div>
             <textarea id="speakSituation" rows="2" placeholder="情境：对谁说、为什么、要达到什么效果。模型据此现场生成发言，不使用任何预设话术"></textarea>
             <textarea id="speakText" rows="2" placeholder="可选：直接填写要播报的文本（留空则由模型按情境现场生成）"></textarea>
             <div class="mind-form-foot">
-                <span class="mind-hint">请在「通知设置」为事件类型 mind_alert 配置并启用渠道，通知管理员（L1）才会真正送达。</span>
+                <span class="mind-hint">L2 直接播报普通用户即可执行；勾选「先请求批准」后提交的是 L3 请求，需管理员授权后由管理员在「动作账本」中批准 / 拒绝才会执行。</span>
                 <button type="button" class="btn btn-primary btn-sm" id="speakRun"><i class="fas fa-volume-high"></i> 生成并播报</button>
             </div>
             <div class="mind-speak-result" id="speakResult"></div>
+        </div>
+    </section>
+
+    <section class="card mind-panel" id="mindRulesPanel">
+        <header>
+            <span>常设规则（事先授权策略）</span>
+            <small>只在事件经审议（deliberate）后评估 · 带冷却与每小时上限 · 规则中不存固定台词</small>
+        </header>
+        <div class="mind-list" id="mindRulesList" style="max-height:260px"></div>
+        <div class="mind-rule-form">
+            <div class="mind-form-row">
+                <label>规则名称 <input type="text" id="ruleName" placeholder="可选，留空自动命名" style="width:180px"></label>
+                <label>触发事件
+                    <select id="ruleEventType">
+                        <option value="auth.denied">认证拒绝</option>
+                        <option value="auth.passed">认证通过</option>
+                        <option value="device.offline">设备离线</option>
+                        <option value="device.online">设备上线</option>
+                        <option value="system.unhealthy">服务异常</option>
+                        <option value="system.error">错误告警</option>
+                        <option value="signal.unclassified">未归类信号</option>
+                        <option value="speech.requested">请求发言</option>
+                    </select>
+                </label>
+                <label>动作
+                    <select id="ruleAction">
+                        <option value="speak.warn">现场警示喊话（L3 需管理员权限）</option>
+                        <option value="notify.admin">通知管理员（L1）</option>
+                    </select>
+                </label>
+                <label>最少显著度 <input type="number" id="ruleMinSalience" min="0" max="1" step="0.05" value="0.55"></label>
+            </div>
+            <div class="mind-form-row">
+                <label>限制时段 <input type="text" id="ruleHours" placeholder="如 22-6 或 22,23,0,1；留空为全天" style="width:200px"></label>
+                <label>每小时上限 <input type="number" id="ruleMaxPerHour" min="1" max="100" value="3"></label>
+                <label>冷却秒数 <input type="number" id="ruleCooldown" min="0" max="86400" step="30" value="300"></label>
+                <label>通知标题（notify.admin 可选）<input type="text" id="ruleTitle" placeholder="留空自动生成" style="width:180px"></label>
+            </div>
+            <textarea id="ruleBody" rows="2" placeholder="现场喊话填「情境描述」：模型据此现场生成发言（不存固定台词）；通知管理员填「通知正文模板」，可用 {event_label} {node} {subject} {hour} {salience} {thought}"></textarea>
+            <div class="mind-form-foot">
+                <span class="mind-hint">命中规则才自动执行；speak.warn 需管理员授权（默认普通用户会被拒并记入账本）；notify.admin 普通用户权限即可。时段支持 "22-6" 跨午夜或 "22,23,0,1"。</span>
+                <button type="button" class="btn btn-ghost btn-sm" id="ruleCreate"><i class="fas fa-plus"></i> 新建常设规则</button>
+            </div>
+            <div class="mind-speak-result" id="ruleResult"></div>
         </div>
     </section>
 
@@ -168,7 +232,7 @@
         'speech.requested': '请求发言', 'speech.spoken': '已发言', 'admin.feedback': '管理员反馈'
     };
     var KIND_LABELS = { semantic: '语义', procedural: '程序', social: '关系', self: '自我', episodic: '情景' };
-    var ACTION_LABELS = { speak: '语音播报', 'notify.admin': '通知管理员', 'speak.live': '现场对话' };
+    var ACTION_LABELS = { speak: '语音播报', 'notify.admin': '通知管理员', 'speak.warn': '现场警示喊话', 'speak.live': '现场对话', 'privilege.grant': '授权管理员权限', 'privilege.revoke': '收回管理员权限' };
     var STATUS_LABELS = { done: '完成', failed: '失败', executing: '执行中', blocked: '租约占用', denied: '已拒绝', recovered: '已恢复', pending: '待批准' };
 
     function esc(value) {
@@ -194,13 +258,16 @@
     function renderStats() {
         var r = (state && state.runtime) || {};
         var s = (state && state.settings) || {};
+        var p = (state && state.privileges) || {};
         var cards = [
             { k: '循环状态', v: r.running ? '运行中' : '未启动', s: r.paused ? '已暂停（只入原始事件）' : (r.enabled ? '常驻观察' : '已禁用') },
+            { k: '权限级别', v: p.label || (p.level === 'admin' ? '管理员' : '普通用户'), s: p.granted ? ('已授权 · ' + (p.granted_by || 'admin') + ' · ' + fmtTs(p.granted_at).slice(5, 16)) : '默认普通用户（L0–L2）' },
             { k: '累计事件', v: r.events_total || 0, s: '近 24h ' + (r.events_24h || 0) + ' 条' },
             { k: '近 24h 审议', v: r.deliberate_24h || 0, s: '本小时 ' + (r.deliberate_hour || 0) + ' / 上限 ' + (s.max_deliberations_per_hour || 12) },
             { k: '账本记录', v: r.journal_total || 0, s: '近 24h ' + (r.journal_24h || 0) + ' 条' },
             { k: '长期记忆', v: r.memories_total || 0, s: '语义/自我等，仅复盘写入' },
-            { k: '动作账本', v: r.actions_total || 0, s: '近 24h ' + (r.actions_24h || 0) + ' 次 · L1 通知 / L2 播报' },
+            { k: '动作账本', v: r.actions_total || 0, s: '近 24h ' + (r.actions_24h || 0) + ' 次 · L1/L2/L3' },
+            { k: '常设规则', v: ((state && state.rules) || []).length, s: '启用 ' + ((state && state.rules) || []).filter(function (x) { return x.enabled; }).length + ' 条' },
             { k: '最近复盘', v: r.last_reflection ? fmtTs(r.last_reflection.ts).slice(5, 16) : '尚未', s: r.last_reflection ? (r.last_reflection.engine === 'llm' ? '模型复盘' : '规则复盘') : '慢循环每小时一次' }
         ];
         document.getElementById('mindStats').innerHTML = cards.map(function (c) {
@@ -339,20 +406,121 @@
                 '<span class="mind-chip">' + esc(ACTION_LABELS[a.action] || a.action) + '</span>' +
                 '<span class="mind-chip ' + cls + '">' + esc(STATUS_LABELS[st] || st) + '</span>' +
                 (res.engine ? '<span class="mind-chip">' + esc(res.engine) + '</span>' : '') +
+                (a.rule_id ? '<span class="mind-chip">规则 ' + esc(a.rule_id) + '</span>' : '') +
                 '<span style="margin-left:auto;color:var(--muted)">' + esc(fmtTs(a.ts)) + '</span>';
+            var pendingBtns = st === 'pending'
+                ? '<div class="mind-feedback">' +
+                  '<button type="button" class="ok" data-action-approve="' + esc(a.id) + '">批准并执行</button>' +
+                  '<button type="button" class="danger" data-action-deny="' + esc(a.id) + '">拒绝</button>' +
+                  '<span style="font-size:.72rem;color:var(--muted)">L3 需管理员授权后批准；拒绝则记入账本不执行</span></div>'
+                : '';
+            var who = '';
+            if (a.requested_by) who += ' · 提出者 ' + esc(a.requested_by);
+            if (a.approved_by) who += ' · 审批人 ' + esc(a.approved_by);
+            var params = a.params || {};
+            var extra = '';
+            if (st === 'pending' && params.situation) {
+                extra = '<div class="mind-subline"><b>情境</b>：' + esc(params.situation) + '</div>';
+            }
             return '<div class="mind-item is-archive">' +
                 '<div class="mind-item-top">' + chips + '</div>' +
                 '<p class="mind-thought">' + (a.text ? '“' + esc(a.text) + '”' : '（未生成文本）') + '</p>' +
+                extra +
                 (a.error ? '<div class="mind-subline"><b>结果</b>：' + esc(a.error) + '</div>' : '') +
                 '<div class="mind-subline"><b>现场恢复</b>：' + esc(restoreText) +
                 (a.lease_id ? ' · 租约 ' + esc(a.lease_id) : '') +
                 (res.duration_ms !== undefined && res.duration_ms !== null ? ' · 耗时 ' + esc(res.duration_ms) + ' ms' : '') +
-                '</div></div>';
+                who + '</div>' + pendingBtns + '</div>';
+        }).join('');
+    }
+
+    function renderPrivileges() {
+        var p = (state && state.privileges) || {};
+        var box = document.getElementById('privilegeBox');
+        var isAdmin = !!p.granted || p.level === 'admin';
+        var os = p.os || {};
+        var osText = os.supported === false ? '未知' : (os.elevated ? '已提权（管理员）' : '普通用户进程');
+        var lines = [
+            ['认知运行时权限级别', (p.label || (isAdmin ? '管理员' : '普通用户')) + (isAdmin ? '（已持久授权）' : '（默认）')],
+            ['授权信息', isAdmin ? ('授权人 ' + (p.granted_by || '—') + ' · 授权时间 ' + fmtTs(p.granted_at) + (p.note ? ' · 备注 ' + p.note : '')) : '尚未授权'],
+            ['最近收回', p.revoked_at ? ((p.revoked_by || 'admin') + ' · ' + fmtTs(p.revoked_at)) : '—'],
+            ['操作系统进程身份', osText + (os.detail ? ' · ' + os.detail : '')]
+        ];
+        var html = lines.map(function (r) {
+            return '<div class="mind-mem"><span class="kind">' + esc(r[0]) + '</span>' + esc(r[1]) + '</div>';
+        }).join('');
+        html += '<div class="mind-form-foot">' +
+            '<span class="mind-priv-os">' + esc(p.policy || '') + '</span>' +
+            '<span>' + (isAdmin
+                ? '<button type="button" class="mind-mini-btn danger" id="privilegeRevoke">收回管理员权限</button>'
+                : '<button type="button" class="mind-mini-btn ok" id="privilegeGrant">授权并持久启用管理员权限</button>') +
+            '</span></div>';
+        box.innerHTML = html;
+        var grantBtn = document.getElementById('privilegeGrant');
+        if (grantBtn) grantBtn.addEventListener('click', function () {
+            if (!window.confirm('将授权认知运行时持久使用管理员权限：可执行 L3 现场警示喊话（仍受常设规则与逐条审批约束），授权跨重启保留，可随时收回。继续？')) return;
+            fetch('/api/mind/privileges/grant', {
+                method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ confirm: true, requested_by: 'admin' })
+            }).then(function (r) { return r.json(); }).then(function (data) {
+                if (!data || data.status !== 'ok') throw new Error((data && data.error) || '授权失败');
+                toast('已授权管理员权限');
+                refresh();
+            }).catch(function (e) { toast('授权失败：' + e.message); });
+        });
+        var revokeBtn = document.getElementById('privilegeRevoke');
+        if (revokeBtn) revokeBtn.addEventListener('click', function () {
+            if (!window.confirm('收回管理员权限后，常设规则中的 L3 现场喊话与待批准动作将被拒绝并记入账本。继续？')) return;
+            fetch('/api/mind/privileges/revoke', {
+                method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ requested_by: 'admin' })
+            }).then(function (r) { return r.json(); }).then(function (data) {
+                if (!data || data.status !== 'ok') throw new Error((data && data.error) || '收回失败');
+                toast('已收回管理员权限');
+                refresh();
+            }).catch(function (e) { toast('收回失败：' + e.message); });
+        });
+    }
+
+    function ruleHoursSummary(cond) {
+        if (!cond || !cond.hours || !cond.hours.length) return '全天';
+        return '时段 ' + cond.hours.join(',') + ' 时';
+    }
+
+    function renderRules() {
+        var rules = (state && state.rules) || [];
+        var box = document.getElementById('mindRulesList');
+        if (!rules.length) {
+            box.innerHTML = '<div class="mind-empty">还没有常设规则。管理员可在下方建立事先授权策略，例如：夜间「认证拒绝」显著度 ≥ 0.7 时自动现场警示喊话（需管理员授权）。</div>';
+            return;
+        }
+        box.innerHTML = rules.map(function (r) {
+            var cond = r.conditions || {};
+            var params = r.action_params || {};
+            var chips = '<span class="mind-chip ' + (r.enabled ? 'ok' : '') + '">' + (r.enabled ? '启用中' : '已停用') + '</span>' +
+                '<span class="mind-chip">' + esc(eventLabel(r.event_type)) + '</span>' +
+                '<span class="mind-chip">' + esc(ACTION_LABELS[r.action] || r.action) + '</span>' +
+                '<span class="mind-chip">显著度 ≥ ' + esc(cond.min_salience !== undefined ? cond.min_salience : 0) + '</span>' +
+                '<span class="mind-chip">' + esc(ruleHoursSummary(cond)) + '</span>' +
+                '<span class="mind-chip">冷却 ' + esc(r.cooldown_seconds) + 's · 上限 ' + esc(r.max_per_hour) + '/h</span>' +
+                (params.loud ? '<span class="mind-chip warn">提高音量</span>' : '') +
+                '<span style="margin-left:auto;color:var(--muted)">' + esc(fmtTs(r.created_at)) + '</span>';
+            var body = params.situation || params.content || '';
+            return '<div class="mind-item is-archive">' +
+                '<div class="mind-item-top">' + chips + '</div>' +
+                '<p class="mind-thought"><b>' + esc(r.name || r.id) + '</b>' +
+                (r.action === 'speak.warn' ? ' · 情境：' : ' · 通知内容：') + esc(body) + '</p>' +
+                '<div class="mind-actions-row">' +
+                '<button type="button" class="mind-mini-btn" data-rule-toggle="' + esc(r.id) + '" data-enabled="' + (r.enabled ? '0' : '1') + '">' + (r.enabled ? '停用' : '启用') + '</button>' +
+                '<button type="button" class="mind-mini-btn danger" data-rule-delete="' + esc(r.id) + '">删除</button>' +
+                '<span class="mind-chip">' + esc(r.id) + '</span></div></div>';
         }).join('');
     }
 
     function renderAll() {
-        renderStats(); renderJournal(); renderMemories(); renderReflections(); renderVoice(); renderActions();
+        renderStats(); renderPrivileges(); renderJournal(); renderMemories(); renderReflections(); renderVoice(); renderRules(); renderActions();
     }
 
     function refresh() {
@@ -404,6 +572,128 @@
         }).catch(function (e) { toast('反馈失败：' + e.message); });
     });
 
+    document.getElementById('mindActions').addEventListener('click', function (ev) {
+        var approveBtn = ev.target.closest('button[data-action-approve]');
+        var denyBtn = ev.target.closest('button[data-action-deny]');
+        if (!approveBtn && !denyBtn) return;
+        var isApprove = !!approveBtn;
+        var id = (approveBtn || denyBtn).getAttribute(isApprove ? 'data-action-approve' : 'data-action-deny');
+        var tip = isApprove
+            ? '批准后将立即通过本机扬声器现场生成并播报警示喊话，播报期间可能提高音量，播完恢复。继续？'
+            : '确认拒绝这条待批准的 L3 动作？';
+        if (!window.confirm(tip)) return;
+        var note = window.prompt('备注（可选）', '') || '';
+        fetch('/api/mind/actions/' + encodeURIComponent(id) + (isApprove ? '/approve' : '/deny'), {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ approver: 'admin', note: note })
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '操作失败');
+            toast(isApprove ? '已批准并执行' : '已拒绝');
+            refresh();
+        }).catch(function (e) { toast('操作失败：' + e.message); });
+    });
+
+    document.getElementById('mindRulesList').addEventListener('click', function (ev) {
+        var toggleBtn = ev.target.closest('button[data-rule-toggle]');
+        var deleteBtn = ev.target.closest('button[data-rule-delete]');
+        if (toggleBtn) {
+            var rid = toggleBtn.getAttribute('data-rule-toggle');
+            var enabled = toggleBtn.getAttribute('data-enabled') === '1';
+            fetch('/api/mind/rules/' + encodeURIComponent(rid) + '/toggle', {
+                method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: enabled })
+            }).then(function (r) { return r.json(); }).then(function (data) {
+                if (!data || data.status !== 'ok') throw new Error((data && data.error) || '操作失败');
+                toast(enabled ? '规则已启用' : '规则已停用');
+                refresh();
+            }).catch(function (e) { toast('操作失败：' + e.message); });
+        } else if (deleteBtn) {
+            var delId = deleteBtn.getAttribute('data-rule-delete');
+            if (!window.confirm('删除这条常设规则？已发生的动作记录仍保留在账本中。')) return;
+            fetch('/api/mind/rules/' + encodeURIComponent(delId) + '/delete', {
+                method: 'POST', credentials: 'same-origin'
+            }).then(function (r) { return r.json(); }).then(function (data) {
+                if (!data || data.status !== 'ok') throw new Error((data && data.error) || '删除失败');
+                toast('规则已删除');
+                refresh();
+            }).catch(function (e) { toast('删除失败：' + e.message); });
+        }
+    });
+
+    function parseHoursInput(raw) {
+        var text = String(raw || '').trim();
+        if (!text) return [];
+        var hours = [];
+        text.split(/[,，\s]+/).forEach(function (part) {
+            if (!part) return;
+            var m = part.match(/^(\d{1,2})\s*[-~—到]\s*(\d{1,2})$/);
+            if (m) {
+                var a = Number(m[1]), b = Number(m[2]);
+                if (a >= 0 && a <= 23 && b >= 0 && b <= 23) {
+                    var h = a;
+                    for (var i = 0; i < 24; i++) {
+                        hours.push(h);
+                        if (h === b) break;
+                        h = (h + 1) % 24;
+                    }
+                }
+                return;
+            }
+            var n = Number(part);
+            if (!isNaN(n) && n >= 0 && n <= 23) hours.push(Math.floor(n));
+        });
+        return hours.filter(function (v, i, arr) { return arr.indexOf(v) === i; });
+    }
+
+    document.getElementById('ruleCreate').addEventListener('click', function () {
+        var btn = this;
+        var action = document.getElementById('ruleAction').value;
+        var body = document.getElementById('ruleBody').value.trim();
+        var name = document.getElementById('ruleName').value.trim();
+        var eventType = document.getElementById('ruleEventType').value;
+        var box = document.getElementById('ruleResult');
+        if (!body) {
+            toast(action === 'speak.warn' ? '请填写情境描述（不存固定台词，由模型现场生成）' : '请填写通知正文模板');
+            return;
+        }
+        var hours = parseHoursInput(document.getElementById('ruleHours').value);
+        var payload = {
+            name: name,
+            event_type: eventType,
+            action: action,
+            conditions: {
+                min_salience: Number(document.getElementById('ruleMinSalience').value || 0),
+                hours: hours
+            },
+            action_params: action === 'speak.warn'
+                ? { situation: body, loud: true }
+                : { title: document.getElementById('ruleTitle').value.trim(), content: body },
+            max_per_hour: Number(document.getElementById('ruleMaxPerHour').value || 3),
+            cooldown_seconds: Number(document.getElementById('ruleCooldown').value || 300),
+            enabled: true
+        };
+        btn.disabled = true;
+        box.textContent = '正在保存常设规则…';
+        fetch('/api/mind/rules', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            btn.disabled = false;
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '创建失败');
+            box.textContent = '已创建规则：' + ((data.rule && data.rule.name) || '');
+            document.getElementById('ruleBody').value = '';
+            toast('常设规则已创建');
+            refresh();
+        }).catch(function (e) {
+            btn.disabled = false;
+            box.textContent = '失败：' + e.message;
+            toast('创建规则失败：' + e.message);
+        });
+    });
+
     document.getElementById('speakRun').addEventListener('click', function () {
         var btn = this;
         var payload = {
@@ -412,9 +702,34 @@
             text: document.getElementById('speakText').value.trim(),
             loud: document.getElementById('speakLoud').checked
         };
+        var proposeMode = document.getElementById('speakPropose').checked;
         var box = document.getElementById('speakResult');
         if (!payload.text && !payload.situation) {
             toast('请填写情境描述，或直接填写要播报的文本');
+            return;
+        }
+        if (proposeMode) {
+            if (!window.confirm('提交为 L3 现场警示喊话请求（待批准）；需管理员已授权，且由管理员在动作账本中批准后才会执行。继续？')) return;
+            btn.disabled = true;
+            box.textContent = '正在提交待批准请求…';
+            fetch('/api/mind/actions/propose', {
+                method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'speak.warn', situation: payload.situation, text: payload.text,
+                    purpose: payload.purpose || 'warn', loud: payload.loud, reason: '页面手动提出'
+                })
+            }).then(function (r) { return r.json(); }).then(function (data) {
+                btn.disabled = false;
+                if (!data || data.status !== 'ok') throw new Error((data && data.error) || '提交失败');
+                box.textContent = '已提交待批准：' + ((data.result && data.result.action_id) || '') + '，请在右侧「动作账本」中批准或拒绝。';
+                toast('已提交待批准请求');
+                refresh();
+            }).catch(function (e) {
+                btn.disabled = false;
+                box.textContent = '失败：' + e.message;
+                toast('提交失败：' + e.message);
+            });
             return;
         }
         var tip = payload.loud

@@ -480,10 +480,11 @@ class _Proc:
         self.stderr = stderr
 
 
-def _wire_actions(service, *, speech=None, volume=None, notify_center=None):
+def _wire_actions(service, *, speech=None, volume=None, notify_center=None, os_privilege=None):
     service.actions = ActionService(
         service, speech=speech or _FakeSpeech(), volume=volume or _FakeVolume(),
         notify_center=notify_center,
+        os_privilege=os_privilege if os_privilege is not None else {'supported': True, 'elevated': False, 'detail': 'fake'},
     )
     return service.actions
 
@@ -730,3 +731,290 @@ def test_system_volume_without_backend_and_amixer_backend(monkeypatch):
     assert restored['ok'] is True and restored['level'] == 40 and restored['muted'] is True
     assert ['amixer', '-q', 'sset', 'Master', '40%'] in calls
     assert ['amixer', '-q', 'sset', 'Master', 'mute'] in calls
+
+
+# ---------------------------------------------------------------------------
+# 阶段 3：权限模型（默认普通用户 / 持久管理员授权）、常设规则、L3 审批流
+# ---------------------------------------------------------------------------
+
+def test_privilege_default_user_grant_persists_and_revoke(service, store):
+    volume = _FakeVolume(level=35, muted=True)
+    speech = _FakeSpeech()
+    api = _wire_actions(service, speech=speech, volume=volume,
+                        os_privilege={'supported': True, 'elevated': False, 'detail': 'fake-os'})
+
+    status = api.privilege_status()
+    assert status['level'] == 'user' and status['granted'] is False
+    assert status['label'] == '普通用户'
+    assert status['os'] == {'supported': True, 'elevated': False, 'detail': 'fake-os'}
+
+    # L2 播报普通用户可以直接做
+    ok = api.speak(text='请到前台办理登记。', node='node-a', loud=False)
+    assert ok['ok'] is True and ok['code'] == 'ok'
+
+    # L3 现场警示喊话默认被拒绝并记入账本
+    denied = api.speak_warn(text='请立即离开此区域。', node='node-a')
+    assert denied['ok'] is False and denied['code'] == 'privilege_required'
+    assert denied['action']['status'] == 'denied' and '管理员权限' in denied['error']
+    assert len(speech.calls) == 1 and speech.calls[0][0] == '请到前台办理登记。'
+
+    # 授权并持久启用管理员权限
+    granted = api.configure_privilege(grant=True, requested_by='boss', note='夜间值守')
+    assert granted['ok'] is True and granted['privilege']['level'] == 'admin'
+    ledger = {a['id']: a for a in store.list_actions(limit=50)}
+    assert ledger[granted['action_id']]['action'] == 'privilege.grant'
+    assert ledger[granted['action_id']]['risk'] == 'L3'
+
+    # 跨重启持久：重新构造服务与 ActionService 仍是管理员
+    svc2 = MindService(store=store, bus=EventBus(), clock=lambda: _fixed_ts(12))
+    api2 = _wire_actions(svc2, speech=speech, volume=_FakeVolume(level=35, muted=True))
+    assert api2.privilege_level() == 'admin'
+    assert api2.privilege_status()['granted_by'] == 'boss'
+    res = api2.speak_warn(text='请立即离开此区域。', node='node-a', loud=True)
+    assert res['ok'] is True and res['status'] == 'done'
+    assert res['loud'] is True and res['loud_result'] is not None
+    assert res['restore']['ok'] is True and res['restore']['level'] == 35 and res['restore']['muted'] is True
+
+    # 收回后立即降回普通用户，再执行 L3 被拒
+    revoked = api2.configure_privilege(grant=False, requested_by='boss')
+    assert revoked['ok'] is True and revoked['privilege']['level'] == 'user'
+    assert revoked['privilege']['revoked_by'] == 'boss'
+    again = api2.speak_warn(text='请立即离开此区域。', node='node-a')
+    assert again['ok'] is False and again['code'] == 'privilege_required'
+    actions = store.list_actions(limit=20)
+    assert any(a['action'] == 'privilege.revoke' for a in actions)
+    done_warns = [a for a in actions if a['action'] == 'speak.warn' and a['status'] == 'done']
+    assert len(done_warns) == 1 and done_warns[0]['id'] == res['action_id']
+
+
+def test_propose_approve_deny_l3_flow(service, store):
+    speech = _FakeSpeech()
+    volume = _FakeVolume(level=50, muted=False)
+    api = _wire_actions(service, speech=speech, volume=volume)
+
+    # L2 或未接入的动作不能走审批流
+    assert api.propose('speak', situation='普通通知')['code'] == 'invalid'
+    assert api.propose('speak.live', situation='现场对话')['code'] == 'invalid'
+    assert api.propose('speak.warn')['code'] == 'invalid'  # 缺情境与文本
+    assert api.approve('act-missing')['code'] == 'not_found'
+
+    # 普通用户提出并自行批准 → 权限不足，强制拒绝并入账
+    p1 = api.propose('speak.warn', situation='夜间检测到有人在禁区徘徊', reason='疑似闯入')
+    assert p1['ok'] is True and p1['status'] == 'pending'
+    assert p1['action']['status'] == 'pending' and p1['action']['risk'] == 'L3'
+    ap1 = api.approve(p1['action_id'], approver='boss')
+    assert ap1['ok'] is False and ap1['code'] == 'privilege_required'
+    rec1 = store.get_action(p1['action_id'])
+    assert rec1['status'] == 'denied' and rec1['approved_by'] == 'boss'
+    assert speech.calls == []
+
+    # 授权后：提出 → 批准 → 用同一记录执行并保留审批痕迹
+    api.configure_privilege(grant=True, requested_by='boss')
+    p2 = api.propose('speak.warn', text='请立即离开此区域，此处禁止停留。', node='node-a', reason='核实可疑人员')
+    ap2 = api.approve(p2['action_id'], approver='boss', note='同意')
+    assert ap2['ok'] is True and ap2['status'] == 'done'
+    rec2 = store.get_action(p2['action_id'])
+    assert rec2['action'] == 'speak.warn' and rec2['status'] == 'done'
+    assert rec2['approved_by'] == 'boss' and rec2['approved_at'] > 0
+    assert rec2['params'].get('approve_note') == '同意'
+    assert len(speech.calls) == 1 and speech.calls[0][0] == '请立即离开此区域，此处禁止停留。'
+    assert rec2['restore']['ok'] is True and rec2['restore']['level'] == 50
+    # 已完成的动作不能再批准
+    assert api.approve(p2['action_id'])['code'] == 'invalid'
+
+    # 提出 → 拒绝 → 不执行
+    p3 = api.propose('speak.warn', situation='门口有人逗留')
+    dn = api.deny(p3['action_id'], approver='boss', note='不严重')
+    assert dn['ok'] is True and dn['status'] == 'denied'
+    rec3 = store.get_action(p3['action_id'])
+    assert rec3['status'] == 'denied' and rec3['approved_by'] == 'boss'
+    assert '不严重' in rec3['error']
+    assert len(speech.calls) == 1
+
+
+def test_rules_validation_and_crud_and_no_preset_text(service):
+    api = _wire_actions(service)
+
+    # 常设规则严禁预设台词
+    bad = api.create_rule(event_type='auth.denied', action='speak.warn',
+                          action_params={'text': '请立即离开', 'situation': '夜间闯入'})
+    assert bad['ok'] is False and bad['code'] == 'invalid'
+    assert '预设' in bad['error'] or '固定' in bad['error']
+    # speak.warn 必须给情境描述（由模型现场生成）
+    assert api.create_rule(event_type='auth.denied', action='speak.warn',
+                           action_params={'loud': True})['code'] == 'invalid'
+    # speak 不能由规则自动触发
+    assert api.create_rule(event_type='auth.denied', action='speak',
+                           action_params={'situation': 'x'})['code'] == 'invalid'
+    assert api.create_rule(event_type='', action='notify.admin',
+                           action_params={'content': 'x'})['code'] == 'invalid'
+    assert api.create_rule(event_type='auth.denied', action='notify.admin',
+                           action_params={'content': 'x'}, conditions={'min_salience': 'abc'})['code'] == 'invalid'
+
+    created = api.create_rule(
+        name='夜间禁区警示', event_type='auth.denied', action='speak.warn',
+        conditions={'min_salience': 0.6, 'node': 'node-a', 'hours': [23, 22, 0, 1], 'payload': {'modality': 'face'}},
+        action_params={'situation': '夜间 {node} 检测到{subject}，在场人员请保持距离', 'loud': True},
+        cooldown_seconds=600, max_per_hour=2,
+    )
+    assert created['ok'] is True
+    rule = created['rule']
+    assert rule['enabled'] is True and rule['conditions']['hours'] == [0, 1, 22, 23]
+    assert rule['conditions']['min_salience'] == 0.6 and rule['conditions']['node'] == 'node-a'
+    assert 'text' not in rule['action_params'] and rule['action_params']['loud'] is True
+    assert len(service.store.list_rules()) == 1
+
+    toggled = api.toggle_rule(rule['id'], False)
+    assert toggled['ok'] is True and toggled['rule']['enabled'] is False
+    assert service.store.list_rules(enabled_only=True) == []
+    assert api.toggle_rule('rule-missing', True)['code'] == 'not_found'
+
+    note_rule = api.create_rule(event_type='system.unhealthy', action='notify.admin',
+                                action_params={'content': '节点 {node} 出现{event_label}'})
+    assert note_rule['ok'] is True
+    assert note_rule['rule']['action_params']['title'].startswith('认知运行时告警')
+
+    deleted = api.delete_rule(rule['id'])
+    assert deleted['ok'] is True and deleted['rule_id'] == rule['id']
+    assert service.store.get_rule(rule['id']) is None
+    assert api.delete_rule(rule['id'])['code'] == 'not_found'
+
+
+def test_rule_auto_trigger_speak_warn_respects_privilege_and_cooldown(service, store):
+    speech = _FakeSpeech()
+    volume = _FakeVolume(level=60, muted=False)
+    api = _wire_actions(service, speech=speech, volume=volume)
+    prompts = []
+
+    def fake_llm(system, user, max_tokens=700):
+        prompts.append((system, user))
+        return '请立即离开此区域，勿在禁区停留。'
+
+    service._call_llm = fake_llm
+    condition = {'min_salience': 0.3, 'node': 'node-a', 'hours': [12]}
+
+    # 普通用户：规则命中但 L3 被权限闸门拒绝，并记入账本
+    r1 = api.create_rule(event_type='auth.denied', action='speak.warn', conditions=condition,
+                         action_params={'situation': '夜间 {node} 出现{subject}，请勿靠近'})
+    assert r1['ok'] is True
+    res1 = service.ingest('auth.denied', {'subject': '未注册人员', 'modality': 'face'},
+                          node='node-a', source='sync', ts=_fixed_ts(12), dedupe_key='ev-1')
+    assert res1['lane'] == 'deliberate' and len(res1['rule_results']) == 1
+    outcome1 = res1['rule_results'][0]['outcome']
+    assert outcome1['ok'] is False and outcome1['code'] == 'privilege_required'
+    led = store.get_action(outcome1['action_id'])
+    assert led['action'] == 'speak.warn' and led['status'] == 'denied'
+    assert led['rule_id'] == r1['rule']['id'] and led['requested_by'].startswith('rule:')
+    assert speech.calls == []
+
+    # 管理员授权后新建规则：命中 → 模型现场生成文本 → 播报并恢复音量
+    api.configure_privilege(grant=True, requested_by='boss')
+    r2 = api.create_rule(event_type='auth.denied', action='speak.warn',
+                         conditions={'min_salience': 0.05, 'node': 'node-a', 'hours': [12]},
+                         action_params={'situation': '{event_label}：{node} 发现{subject}，显著度 {salience}',
+                                        'loud': True})
+    res2 = service.ingest('auth.denied', {'subject': '陌生访客', 'modality': 'face'},
+                          node='node-a', source='sync', ts=_fixed_ts(12), dedupe_key='ev-2')
+    assert len(res2['rule_results']) == 1
+    outcome2 = res2['rule_results'][0]['outcome']
+    assert outcome2['ok'] is True and outcome2['code'] == 'ok' and outcome2['status'] == 'done'
+    assert outcome2['text'] == '请立即离开此区域，勿在禁区停留。'
+    assert len(speech.calls) == 1 and speech.calls[0][0] == '请立即离开此区域，勿在禁区停留。'
+    led2 = store.get_action(outcome2['action_id'])
+    assert led2['action'] == 'speak.warn' and led2['rule_id'] == r2['rule']['id']
+    assert led2['restore']['ok'] is True and led2['restore']['level'] == 60
+    assert any(c[0] == 'set_level' for c in volume.history)
+    # 模型现场生成时拿到的是填入事实后的情境（不含任何固定台词）
+    assert any('陌生访客' in user and '情境' in user for _, user in prompts)
+    assert all('固定台词' not in user for _, user in prompts)
+
+    # 冷却期内同一规则不再触发（放宽通道阈值，确保事件仍经审议）
+    service._set('thresholds', {'deliberate': 0.0, 'archive': 0.0})
+    res3 = service.ingest('auth.denied', {'subject': '尾随人员', 'modality': 'face'},
+                          node='node-a', source='sync', ts=_fixed_ts(12), dedupe_key='ev-3')
+    assert res3['lane'] == 'deliberate' and res3['rule_results'] == []
+    # 动作自身回写的事件不会触发规则（防递归）
+    spoken = new_event('speech.spoken', {'text': 'x'}, node='node-a', source='action', ts=_fixed_ts(12))
+    assert api.evaluate_rules(spoken, type('S', (), {'score': 0.99})()) == []
+    # 节点 / 时段 / 事件类型不匹配也不触发
+    assert api.evaluate_rules(new_event('auth.denied', {'subject': '未注册人员'}, node='node-b',
+                                        source='sync', ts=_fixed_ts(12)),
+                              type('S', (), {'score': 0.99})()) == []
+
+
+def test_rule_auto_trigger_notify_admin(service, store):
+    center = _FakeNotifyCenter()
+    api = _wire_actions(service, notify_center=center)
+    created = api.create_rule(event_type='system.unhealthy', action='notify.admin',
+                              conditions={'min_salience': 0.2},
+                              action_params={'content': '节点 {node} 出现{event_label}，显著度 {salience}'},
+                              cooldown_seconds=0)
+    assert created['ok'] is True
+    res = service.ingest('system.unhealthy', {'detail': 'camera down'}, node='node-c',
+                         source='sync', ts=_fixed_ts(12), dedupe_key='ev-n1')
+    assert res['lane'] == 'deliberate' and len(res['rule_results']) == 1
+    outcome = res['rule_results'][0]['outcome']
+    assert outcome['ok'] is True and outcome['code'] == 'ok'
+    assert len(center.events) == 1
+    ev = center.events[0]
+    assert 'node-c' in ev.content and '服务异常' in ev.content
+    led = store.get_action(outcome['action_id'])
+    assert led['action'] == 'notify.admin' and led['rule_id'] == created['rule']['id']
+    assert led['status'] == 'done'
+
+
+def test_api_privileges_rules_propose_approve_and_revoke(client, service):
+    api = _wire_actions(service)
+    resp = client.get('/api/mind/privileges')
+    assert resp.status_code == 200 and resp.get_json()['privileges']['level'] == 'user'
+
+    # 未带 confirm: true 不授权
+    assert client.post('/api/mind/privileges/grant', json={}).status_code == 400
+    assert client.get('/api/mind/privileges').get_json()['privileges']['level'] == 'user'
+
+    resp = client.post('/api/mind/privileges/grant', json={'confirm': True, 'requested_by': 'boss'})
+    assert resp.status_code == 200 and resp.get_json()['privileges']['level'] == 'admin'
+    status = client.get('/api/mind/status').get_json()
+    assert status['privileges']['level'] == 'admin' and 'rules' in status
+
+    # 常设规则 API：预设文本被拒、合法规则可建可停可删
+    bad = client.post('/api/mind/rules', json={'event_type': 'auth.denied', 'action': 'speak.warn',
+                                               'action_params': {'text': '固定台词'}})
+    assert bad.status_code == 400
+    resp = client.post('/api/mind/rules', json={
+        'name': '夜间警示', 'event_type': 'auth.denied', 'action': 'speak.warn',
+        'conditions': {'min_salience': 0.5, 'hours': [22, 23, 0, 1]},
+        'situation': '夜间 {node} 出现{subject}',
+    })
+    assert resp.status_code == 201
+    rule = resp.get_json()['rule']
+    assert rule['action_params']['situation'].startswith('夜间')
+    assert len(client.get('/api/mind/rules').get_json()['rules']) == 1
+    resp = client.post(f"/api/mind/rules/{rule['id']}/toggle", json={'enabled': False})
+    assert resp.status_code == 200 and resp.get_json()['rule']['enabled'] is False
+
+    # 提出 → 批准执行 → 拒绝
+    resp = client.post('/api/mind/actions/propose', json={
+        'action': 'speak.warn', 'text': '请立即离开此区域。', 'node': 'node-a'})
+    assert resp.status_code == 201
+    pending = resp.get_json()['result']['action_id']
+    resp = client.post(f'/api/mind/actions/{pending}/approve', json={'approver': 'boss', 'note': '同意'})
+    assert resp.status_code == 200 and resp.get_json()['result']['status'] == 'done'
+    resp = client.post('/api/mind/actions/propose', json={'action': 'speak.warn', 'situation': '门口有人逗留'})
+    p2 = resp.get_json()['result']['action_id']
+    resp = client.post(f'/api/mind/actions/{p2}/deny', json={'approver': 'boss'})
+    assert resp.status_code == 200 and resp.get_json()['result']['status'] == 'denied'
+    assert client.post('/api/mind/actions/act-missing/approve', json={}).status_code == 404
+
+    resp = client.post(f"/api/mind/rules/{rule['id']}/delete")
+    assert resp.status_code == 200 and client.get('/api/mind/rules').get_json()['rules'] == []
+
+    # 收回管理员权限后，待批准动作批准会被拒（409 privilege_required）
+    resp = client.post('/api/mind/privileges/revoke', json={'requested_by': 'boss'})
+    assert resp.status_code == 200 and resp.get_json()['privileges']['level'] == 'user'
+    resp = client.post('/api/mind/actions/propose', json={'action': 'speak.warn', 'text': '请立即离开。'})
+    p3 = resp.get_json()['result']['action_id']
+    resp = client.post(f'/api/mind/actions/{p3}/approve', json={})
+    assert resp.status_code == 409 and resp.get_json()['code'] == 'privilege_required'
+    assert service.store.get_action(p3)['status'] == 'denied'
+

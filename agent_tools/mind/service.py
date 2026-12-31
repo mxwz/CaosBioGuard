@@ -45,6 +45,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     'speech_max_chars': 160,
     'speech_timeout_seconds': 30,
     'speech_loud_level': 100,
+    # 管理员授权（默认普通用户；授权后持久启用管理员权限，可收回）
+    'admin_grant': {},
 }
 
 _DICT_MERGE_KEYS = ('weights', 'thresholds')
@@ -306,11 +308,22 @@ class MindService:
         thinking = self._think(event, result, baseline)
         base_entry.update(thinking)
         journal_id = self.store.add_journal(base_entry)
+        # 常设规则：只有经过审议（deliberate）的事件才评估，命中按管理员预先建立的规则自动处置
+        rule_results: List[Dict[str, Any]] = []
+        try:
+            rule_results = self.actions.evaluate_rules(
+                event, result,
+                {'thought': thinking.get('thought', ''),
+                 'journal_id': journal_id,
+                 'needs_human': thinking.get('needs_human', False)},
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning('评估常设规则失败', exc_info=True)
         return {
             'event_id': event.event_id, 'lane': 'deliberate', 'salience': result.score,
             'components': result.components, 'journal_id': journal_id,
             'thought': thinking.get('thought', ''), 'needs_human': thinking.get('needs_human', False),
-            'engine': thinking.get('engine', 'rule'),
+            'engine': thinking.get('engine', 'rule'), 'rule_results': rule_results,
         }
 
     # ------------------------------------------------------------------
@@ -827,9 +840,13 @@ class MindService:
             'voice_policy': (
                 '无预设话术：发言文本由模型按当下情境现场生成（或管理员直接给出），'
                 'TTS 现场合成；L2 播报须取设备租约、快照音量/静音，播完自动恢复并记入动作账本。'
+                'L3（现场警示喊话）默认普通用户不可执行：需管理员授权持久启用管理员权限，'
+                '且仅限命中的常设规则自动触发或逐条人工批准。'
             ),
             'actions': self.store.list_actions(limit=20),
             'leases': self.store.list_active_leases(now=self._clock()),
+            'rules': self.store.list_rules(limit=50),
+            'privileges': self.actions.privilege_status(),
             'catalog': ACTION_CATALOG,
             'risk_levels': RISK_LEVELS,
         }

@@ -28,7 +28,8 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
             logger.exception('加载认知运行时页面失败')
             snapshot = {'runtime': {}, 'settings': {}, 'journal': [], 'memories': [],
                         'reflections': [], 'events': [], 'voice': {},
-                        'actions': [], 'leases': [], 'catalog': {}, 'risk_levels': {}}
+                        'actions': [], 'leases': [], 'rules': [], 'privileges': {},
+                        'catalog': {}, 'risk_levels': {}}
         return render_template('mind.html', snapshot=snapshot, version_text=version_text)
 
     @bp.route('/api/mind/status', methods=['GET'])
@@ -188,5 +189,192 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
         http_status = 400 if code == 'invalid' else 409 if code == 'paused' else 502
         return jsonify({'status': 'error', 'error': result.get('error') or '通知发送失败',
                         'code': code, 'result': result}), http_status
+
+    # -- 权限模型（阶段 3：默认普通用户；管理员可授权持久启用、可收回） ----
+    def _action_http_status(result: dict) -> int:
+        if result.get('ok'):
+            return 200
+        code = str(result.get('code') or 'failed')
+        return {
+            'invalid': 400, 'llm_failed': 400, 'not_found': 404,
+            'paused': 409, 'privilege_required': 409, 'lease_busy': 409,
+            'synthesize': 502, 'play': 502, 'failed': 502,
+        }.get(code, 500)
+
+    @bp.route('/api/mind/privileges', methods=['GET'])
+    def api_privileges():
+        try:
+            return jsonify({'status': 'ok', 'privileges': service.actions.privilege_status()})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('读取认知运行时权限失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
+    @bp.route('/api/mind/privileges/grant', methods=['POST'])
+    def api_privileges_grant():
+        data = request.get_json(silent=True) or {}
+        if data.get('confirm') is not True:
+            return jsonify({'status': 'error',
+                            'error': '授权管理员权限需要在请求中明确 confirm: true'}), 400
+        try:
+            result = service.actions.configure_privilege(
+                grant=True, requested_by=str(data.get('requested_by') or 'admin'),
+                note=str(data.get('note') or ''),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('授权管理员权限失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if not result.get('ok'):
+            return jsonify({'status': 'error', 'error': result.get('error') or '授权失败',
+                            'result': result}), 400
+        return jsonify({'status': 'ok', 'result': result, 'privileges': result.get('privilege')})
+
+    @bp.route('/api/mind/privileges/revoke', methods=['POST'])
+    def api_privileges_revoke():
+        data = request.get_json(silent=True) or {}
+        try:
+            result = service.actions.configure_privilege(
+                grant=False, requested_by=str(data.get('requested_by') or 'admin'),
+                note=str(data.get('note') or ''),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('收回管理员权限失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if not result.get('ok'):
+            return jsonify({'status': 'error', 'error': result.get('error') or '收回失败',
+                            'result': result}), 400
+        return jsonify({'status': 'ok', 'result': result, 'privileges': result.get('privilege')})
+
+    # -- 常设规则（管理员事先建立的授权策略） -----------------------------
+    @bp.route('/api/mind/rules', methods=['GET'])
+    def api_rules():
+        try:
+            return jsonify({'status': 'ok', 'rules': service.store.list_rules(limit=100)})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('读取常设规则失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
+    @bp.route('/api/mind/rules', methods=['POST'])
+    def api_create_rule():
+        data = request.get_json(silent=True) or {}
+        conditions = data.get('conditions') if isinstance(data.get('conditions'), dict) else {}
+        # 也允许扁平字段直接描述条件，便于页面表单提交
+        for key in ('min_salience', 'node', 'hours', 'payload'):
+            if key in data and key not in conditions:
+                conditions[key] = data.get(key)
+        action_params = data.get('action_params') if isinstance(data.get('action_params'), dict) else {}
+        if isinstance(data.get('situation'), str) and 'situation' not in action_params:
+            action_params['situation'] = data.get('situation')
+        if isinstance(data.get('content'), str) and 'content' not in action_params:
+            action_params['content'] = data.get('content')
+        if isinstance(data.get('title'), str) and 'title' not in action_params:
+            action_params['title'] = data.get('title')
+        if 'loud' in data and 'loud' not in action_params:
+            action_params['loud'] = bool(data.get('loud'))
+        try:
+            result = service.actions.create_rule(
+                name=str(data.get('name') or ''),
+                event_type=str(data.get('event_type') or data.get('event') or ''),
+                action=str(data.get('action') or ''),
+                conditions=conditions,
+                action_params=action_params,
+                cooldown_seconds=data.get('cooldown_seconds', 300),
+                max_per_hour=data.get('max_per_hour', 3),
+                enabled=bool(data.get('enabled', True)),
+                requested_by=str(data.get('requested_by') or 'admin'),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('创建常设规则失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if not result.get('ok'):
+            return jsonify({'status': 'error', 'error': result.get('error') or '创建规则失败',
+                            'code': result.get('code') or 'invalid'}), 400
+        return jsonify({'status': 'ok', 'rule': result.get('rule')}), 201
+
+    @bp.route('/api/mind/rules/<rid>/toggle', methods=['POST'])
+    def api_toggle_rule(rid: str):
+        data = request.get_json(silent=True) or {}
+        enabled = data.get('enabled')
+        if enabled is None:
+            existing = service.store.get_rule(rid)
+            if existing is None:
+                return jsonify({'status': 'error', 'error': '常设规则不存在'}), 404
+            enabled = not bool(existing.get('enabled'))
+        try:
+            result = service.actions.toggle_rule(rid, bool(enabled))
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('更新常设规则失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if not result.get('ok'):
+            return jsonify({'status': 'error', 'error': result.get('error') or '更新失败'}), 404
+        return jsonify({'status': 'ok', 'rule': result.get('rule')})
+
+    @bp.route('/api/mind/rules/<rid>/delete', methods=['POST'])
+    def api_delete_rule(rid: str):
+        try:
+            result = service.actions.delete_rule(rid)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('删除常设规则失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if not result.get('ok'):
+            return jsonify({'status': 'error', 'error': result.get('error') or '删除失败'}), 404
+        return jsonify({'status': 'ok', 'rule_id': result.get('rule_id')})
+
+    # -- L3 审批流：提出 → 批准 / 拒绝 ------------------------------------
+    @bp.route('/api/mind/actions/propose', methods=['POST'])
+    def api_action_propose():
+        data = request.get_json(silent=True) or {}
+        try:
+            loud = data.get('loud')
+            result = service.actions.propose(
+                str(data.get('action') or 'speak.warn'),
+                situation=str(data.get('situation') or ''),
+                text=str(data.get('text') or ''),
+                purpose=str(data.get('purpose') or ''),
+                loud=bool(loud) if loud is not None else None,
+                node=str(data.get('node') or ''),
+                reason=str(data.get('reason') or ''),
+                requested_by=str(data.get('requested_by') or 'mind'),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('提出待批准动作失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if not result.get('ok'):
+            return jsonify({'status': 'error', 'error': result.get('error') or '提出失败',
+                            'code': result.get('code') or 'invalid'}), 400
+        return jsonify({'status': 'ok', 'result': result, 'action': result.get('action')}), 201
+
+    @bp.route('/api/mind/actions/<aid>/approve', methods=['POST'])
+    def api_action_approve(aid: str):
+        data = request.get_json(silent=True) or {}
+        try:
+            result = service.actions.approve(
+                aid, approver=str(data.get('approver') or data.get('requested_by') or 'admin'),
+                note=str(data.get('note') or ''),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('批准动作失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        http_status = _action_http_status(result)
+        if result.get('ok'):
+            return jsonify({'status': 'ok', 'result': result, 'action': result.get('action')})
+        return jsonify({'status': 'error', 'error': result.get('error') or '批准执行失败',
+                        'code': result.get('code') or 'failed', 'result': result}), http_status
+
+    @bp.route('/api/mind/actions/<aid>/deny', methods=['POST'])
+    def api_action_deny(aid: str):
+        data = request.get_json(silent=True) or {}
+        try:
+            result = service.actions.deny(
+                aid, approver=str(data.get('approver') or data.get('requested_by') or 'admin'),
+                note=str(data.get('note') or ''),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('拒绝动作失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        http_status = _action_http_status(result)
+        if result.get('ok'):
+            return jsonify({'status': 'ok', 'result': result, 'action': result.get('action')})
+        return jsonify({'status': 'error', 'error': result.get('error') or '拒绝失败',
+                        'code': result.get('code') or 'failed'}), http_status
 
     return bp
