@@ -338,11 +338,13 @@ def test_admin_password_lifecycle_revoke_and_regrant(env):
     stored_hash = admin_security.get_stored_password_hash(str(env.tmp), subj, env.cm)
     assert stored_hash and stored_hash.startswith('pbkdf2_sha256$') and pwd1 not in stored_hash
 
-    # 密码登录成功
+    # 密码登录成功：默认全局模式为注册编号登录
+    from web_admin import identity as _identity_mod
+    _person = _identity_mod.migrate_identity(env.ctx.store, extra_subjects=[subj]) or _identity_mod.get_person(env.ctx.store, subj)
     c_user = env.web_app.app.test_client()
     ip = '10.0.2.10'
     r_login = c_user.post('/login', data={
-        'login_type': 'password', 'username': subj, 'password': pwd1,
+        'login_type': 'password', 'username': _person['reg_no'], 'password': pwd1,
     }, environ_base={'REMOTE_ADDR': ip})
     assert r_login.status_code in (302, 303)
     with c_user.session_transaction() as s:
@@ -364,7 +366,13 @@ def test_admin_password_lifecycle_revoke_and_regrant(env):
 
     env.web_app._LOGIN_ATTEMPTS.clear()
     r_old = c_user.post('/login', data={
-        'login_type': 'password', 'username': subj, 'password': pwd1,
+        'login_type': 'password', 'username': _person['reg_no'], 'password': pwd1,
+    }, environ_base={'REMOTE_ADDR': ip})
+    with c_user.session_transaction() as s:
+        assert not s.get('logged_in')
+    # 旧姓名不再作为登录标识
+    r_name = c_user.post('/login', data={
+        'login_type': 'password', 'username': _person['reg_no'], 'password': pwd1,
     }, environ_base={'REMOTE_ADDR': ip})
     with c_user.session_transaction() as s:
         assert not s.get('logged_in')
@@ -380,7 +388,7 @@ def test_admin_password_lifecycle_revoke_and_regrant(env):
 
     env.web_app._LOGIN_ATTEMPTS.clear()
     c_user.post('/login', data={
-        'login_type': 'password', 'username': subj, 'password': pwd1,
+        'login_type': 'password', 'username': _person['reg_no'], 'password': pwd1,
     }, environ_base={'REMOTE_ADDR': ip})
     with c_user.session_transaction() as s:
         assert not s.get('logged_in'), '旧密码在重新授权后仍能登录'
@@ -390,7 +398,7 @@ def test_admin_password_lifecycle_revoke_and_regrant(env):
     assert r_p2.status_code == 200 and r_p2.get_json()['ok']
     env.web_app._LOGIN_ATTEMPTS.clear()
     c_user.post('/login', data={
-        'login_type': 'password', 'username': subj, 'password': pwd2,
+        'login_type': 'password', 'username': _person['reg_no'], 'password': pwd2,
     }, environ_base={'REMOTE_ADDR': ip})
     with c_user.session_transaction() as s:
         assert s.get('logged_in') and s.get('user') == subj
@@ -932,8 +940,12 @@ def test_password_login_independent_of_biometric_store_encryption(tmp_path, monk
     # 普通角色管理员：凭据库验证 + 同步 outbox 容错不崩
     admin_roles.set_role(base, '角色管理员甲', ['face'])
     fops.set_admin_password(ctx, 'admin', '角色管理员甲', 'RoleAdminPwd2026')
+    from web_admin import identity as _identity_mod2
+    _shim = _identity_mod2.SqliteIdentityStore(os.path.join(base, 'dd', 'biometrics.db'))
+    _identity_mod2.migrate_identity(_shim, extra_subjects=['角色管理员甲'])
+    _reg = _identity_mod2.get_person(_shim, '角色管理员甲')['reg_no']
     ctx_light2 = fops.FeatureContext(base, cm, defer_store=True)
-    assert fops.authenticate_password(ctx_light2, '角色管理员甲', 'RoleAdminPwd2026')[0] == '角色管理员甲'
+    assert fops.authenticate_password(ctx_light2, _reg, 'RoleAdminPwd2026')[0] == '角色管理员甲'
     assert fops.authenticate_password(ctx_light2, '路人乙', 'RoleAdminPwd2026')[0] is None
 
 
@@ -1043,3 +1055,4 @@ def test_nfc_cross_machine_apply_never_collides_unique_indexes(env):
             "SELECT subject FROM bio_templates WHERE modality='nfc' AND device_id=?", (slot_y,)).fetchall()
     assert len(rows_owner) == 1 and str(rows_owner[0][0]) == s_ww
     assert nfc_mod.list_nfc_cards(store_edge, s_zs) == []
+

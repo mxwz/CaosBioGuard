@@ -75,6 +75,15 @@
     </div>
     <div class="card-body">
         <div id="importStatus" class="d-none mb-3"></div>
+        <div id="identityBar" class="border rounded p-2 mb-3 bg-light d-flex flex-wrap align-items-center gap-2">
+            <span class="fw-semibold small"><i class="fas fa-id-card me-1"></i>全局登录标识模式</span>
+            <select class="form-select form-select-sm w-auto" id="loginModeSelect" {% if not is_super_admin %}disabled{% endif %}>
+                <option value="reg_no" {% if identity_mode == 'reg_no' %}selected{% endif %}>注册编号登录（默认）</option>
+                <option value="account" {% if identity_mode == 'account' %}selected{% endif %}>随机登录账号登录</option>
+            </select>
+            <span class="text-muted small">全局统一开关，二选一且仅当前选中的标识可用于密码登录；仅内置超管 admin 可修改。</span>
+            <span id="loginModeMsg" class="small ms-auto"></span>
+        </div>
         <div id="batchBar" class="border rounded p-2 mb-3 bg-light">
             <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
                 <span class="fw-semibold small"><i class="fas fa-check-double me-1"></i>批量勾选操作</span>
@@ -635,7 +644,11 @@
             <div class="modal-body">
                 <div class="mb-3">
                     <label class="form-label">姓名 <span class="text-danger">*</span></label>
-                    <input class="form-control" id="enrollName" placeholder="与设备上显示的名字一致">
+                    <input class="form-control" id="enrollName" placeholder="可重名；系统自动分配唯一注册编号与随机登录账号">
+                    <div class="form-check mt-2">
+                        <input class="form-check-input" type="checkbox" id="enrollCreateNew">
+                        <label class="form-check-label small" for="enrollCreateNew">创建新的同名人员（即使姓名已存在，也新建独立档案，不覆盖他人特征）</label>
+                    </div>
                 </div>
 
                 <div class="mb-3">

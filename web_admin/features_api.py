@@ -29,9 +29,9 @@ from biometrics.signature_workflow import (
     signature_calibration_settings,
     validate_and_build_signature_bundle,
 )
-from web_admin.admin_roles import (DEFAULT_ADMIN_MODALITIES, get_role,
+from web_admin.admin_roles import (DEFAULT_ADMIN_MODALITIES, get_role, load_roles,
                                    normalize_login_modalities, remove_role, set_role)
-from web_admin import admin_security
+from web_admin import admin_security, identity
 
 try:
     from pypinyin import Style, lazy_pinyin
@@ -793,6 +793,11 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
 
     def _subjects_payload() -> List[dict]:
         db = _db()
+        try:
+            extra = set((db.database or {}).keys()) | set((load_roles(str(base)) or {}).keys())
+            identity.migrate_identity(store, extra_subjects=extra)
+        except Exception as _ide:
+            logger.warning('身份注册表检查失败: %s', _ide)
         template_defs = _business_templates()
         template_metas = business_template_meta()
         merged: Dict[str, dict] = {}
@@ -914,9 +919,21 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 pass
             group_text = ','.join(sorted(groups)) if groups else 'all'
             info_raw = metadata.get('info_template') or {}
-            pinyin_full, pinyin_initials = _pinyin_hints(str(name))
+            try:
+                if name == 'admin':
+                    person = {'subject': 'admin', 'display_name': 'admin', 'reg_no': '', 'login_account': ''}
+                else:
+                    person = identity.get_person(store, name)
+            except Exception:
+                person = {'subject': name, 'display_name': name, 'reg_no': '', 'login_account': ''}
+            display_name = str(person.get('display_name') or name)
+            pinyin_full, pinyin_initials = _pinyin_hints(display_name)
             out.append({
                 'subject': name,
+                'name': display_name,
+                'display_name': display_name,
+                'reg_no': str(person.get('reg_no') or ''),
+                'login_account': str(person.get('login_account') or ''),
                 'modalities': sorted(item['modalities'], key=lambda x: x['modality']),
                 'modality_keys': modalities,
                 'devices': sorted(d for d in item['devices'] if d),
@@ -939,7 +956,7 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 'face_image_device': face_image_device,
                 'has_image': bool(face_image_device),
             })
-        return sorted(out, key=lambda x: x['subject'])
+        return sorted(out, key=lambda x: (x.get('display_name') or x['subject'], x.get('reg_no') or x['subject']))
 
     def _live_snapshot() -> Optional[bytes]:
         """端侧界面会持续把当前画面写到 dd/live/active.jpg，优先用它判断摄像头。"""
@@ -975,6 +992,7 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                                all_devices=all_devices,
                                business_templates=_template_payload(),
                                current_user=current_user,
+                               identity_mode=identity.get_login_mode(store),
                                is_super_admin=(current_user == 'admin'))
 
     @bp.get('/feature_compare')
@@ -1086,21 +1104,134 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                 return True
         return False
 
+    @bp.get('/api/features/identity')
+    def api_identity_get():
+        guard = _login_required()
+        if guard:
+            return guard
+        try:
+            identity.migrate_identity(
+                store,
+                extra_subjects=set((_db().database or {}).keys()) | set((load_roles(str(base)) or {}).keys()))
+            mode = identity.get_login_mode(store)
+        except Exception as exc:
+            return jsonify({'ok': False, 'message': f'身份配置读取失败：{exc}'}), 500
+        return jsonify({'ok': True, 'login_mode': mode, 'people': identity.list_people(store)})
+
+    @bp.post('/api/features/identity/mode')
+    def api_identity_set_mode():
+        guard = _login_required()
+        if guard:
+            return guard
+        if str(session.get('user') or '') != 'admin':
+            return jsonify({'ok': False, 'message': '只有内置超级管理员 admin 可以切换全局登录模式'}), 403
+        body = request.get_json(silent=True) or request.form or {}
+        try:
+            mode = identity.set_login_mode(store, str(body.get('login_mode') or body.get('mode') or ''))
+            from web_admin import feature_sync
+            item = feature_sync.make_item(
+                f'subj_meta:{identity.MODE_SUBJECT}', 'subject_meta', 'set', identity.MODE_SUBJECT,
+                identity.mode_meta_fields(store))
+            feature_sync.record_items(store, [item])
+            try:
+                feature_sync.push_bio_outbox_once(store, str(base), config_manager)
+            except Exception:
+                pass
+        except identity.IdentityError as exc:
+            return jsonify({'ok': False, 'message': str(exc)}), 400
+        except Exception as exc:
+            return jsonify({'ok': False, 'message': f'切换失败：{exc}'}), 500
+        return jsonify({'ok': True, 'login_mode': mode,
+                        'message': '已切换为注册编号登录' if mode == identity.MODE_REG_NO else '已切换为随机登录账号登录'})
+
+    @bp.post('/api/features/identity/account')
+    def api_identity_set_account():
+        guard = _login_required()
+        if guard:
+            return guard
+        if str(session.get('user') or '') != 'admin':
+            return jsonify({'ok': False, 'message': '只有内置超级管理员 admin 可以修改登录账号'}), 403
+        body = request.get_json(silent=True) or request.form or {}
+        subject = str(body.get('subject') or '').strip()
+        account = str(body.get('login_account') or '').strip()
+        if not subject:
+            return jsonify({'ok': False, 'message': '缺少人员标识'}), 400
+        try:
+            identity.migrate_identity(
+                store,
+                extra_subjects=set((_db().database or {}).keys()) | set((load_roles(str(base)) or {}).keys()))
+            ref = identity.resolve_ref(store, subject, allow_name=True)
+            if not ref or ref == 'admin':
+                return jsonify({'ok': False, 'message': '人员不存在或不可修改'}), 404
+            person = identity.update_login_account(store, ref, account)
+            from web_admin import feature_sync
+            with store._lock, store._conn() as conn:
+                r = conn.execute('SELECT groups, list_type FROM bio_subject_meta WHERE subject=?', (ref,)).fetchone()
+                groups_v = str((r['groups'] if r else None) or 'all')
+                lt_v = str((r['list_type'] if r else None) or 'white')
+            payload = {'subject': ref, 'groups': groups_v, 'list_type': lt_v,
+                       **identity.subject_meta_fields(store, ref)}
+            item = feature_sync.make_item(f'subj_meta:{ref}', 'subject_meta', 'set', ref, payload)
+            feature_sync.record_items(store, [item])
+            try:
+                feature_sync.push_bio_outbox_once(store, str(base), config_manager)
+            except Exception:
+                pass
+            _db().add_admin_log(str(session.get('user') or ''), 'identity_account_set', 'features',
+                                 f'{ref} 登录账号已由超管改为 {person["login_account"]}', 'high')
+        except identity.IdentityError as exc:
+            return jsonify({'ok': False, 'message': str(exc)}), 400
+        except Exception as exc:
+            return jsonify({'ok': False, 'message': f'修改失败：{exc}'}), 500
+        return jsonify({'ok': True, 'person': person, 'message': '登录账号已修改并加入云边同步'})
+
     @bp.post('/api/features/enroll')
     def api_enroll():
         guard = _login_required()
         if guard:
             return guard
-        name = str(request.form.get('name') or '').strip()
+        raw_name = str(request.form.get('name') or '').strip()
         raw_modalities = request.form.get('modalities') or '[]'
         try:
             modalities = [str(m).strip() for m in json.loads(raw_modalities) if str(m).strip()]
         except Exception:
             return jsonify({'ok': False, 'message': '模态列表格式错误'}), 400
-        if not name:
+        if not raw_name:
             return jsonify({'ok': False, 'message': '姓名不能为空'}), 400
         if not modalities:
             return jsonify({'ok': False, 'message': '至少选择一个模态'}), 400
+        # 唯一身份：姓名可重名，内部键一律解析/创建为注册编号（历史人员保持原键）
+        name = raw_name
+        created_subject = ''
+        if raw_name != 'admin':
+            try:
+                identity.migrate_identity(
+                    store,
+                    extra_subjects=set((_db().database or {}).keys()) | set((load_roles(str(base)) or {}).keys()))
+                subject_in = str(request.form.get('subject') or request.form.get('subject_id') or '').strip()
+                create_new = str(request.form.get('create_new') or '').lower() in ('1', 'true', 'on', 'yes')
+                if subject_in:
+                    resolved = identity.resolve_ref(store, subject_in, allow_name=True)
+                    if not resolved:
+                        return jsonify({'ok': False, 'message': '未找到指定的人员标识'}), 404
+                    name = resolved
+                elif create_new:
+                    name = identity.create_person(store, raw_name)['subject']
+                    created_subject = name
+                else:
+                    resolved = identity.resolve_ref(store, raw_name, allow_name=True)
+                    if resolved:
+                        name = resolved
+                    else:
+                        name = identity.create_person(store, raw_name)['subject']
+                        created_subject = name
+            except identity.AmbiguousIdentityError as exc:
+                return jsonify({
+                    'ok': False, 'code': 'ambiguous_name', 'message': str(exc),
+                    'candidates': exc.candidates,
+                }), 409
+            except identity.IdentityError as exc:
+                return jsonify({'ok': False, 'message': str(exc)}), 400
 
         raw_devices = request.form.get('device_ids') or request.form.get('device_id') or ''
         try:
@@ -1226,6 +1357,12 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         # 边缘代理模式：离线禁止录入/覆盖修改（本地零写入），在线录入完成后立刻同步到云端
         reach_guard = _ensure_cloud_reachable_for_local_write()
         if reach_guard is not None:
+            if created_subject:
+                try:
+                    with store._lock, store._conn() as conn:
+                        conn.execute('DELETE FROM bio_subject_meta WHERE subject=?', (created_subject,))
+                except Exception:
+                    pass
             return reach_guard
 
         # 覆盖只替换本次选中的同名冲突模态，不会把此人的其他模态一起删掉。
@@ -1402,9 +1539,14 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             except Exception:
                 pass
         if list_type == 'black' and not (is_self_edit and not is_super):
+            id_payload = {}
+            try:
+                id_payload = identity.subject_meta_fields(store, name)
+            except Exception:
+                id_payload = {}
             role_sync_extra.append({
                 'entity_key': f'subj_meta:{name}', 'entity': 'subject_meta', 'op': 'set', 'subject': name,
-                'payload': {'subject': name, 'groups': groups_str, 'list_type': 'black'}})
+                'payload': {'subject': name, 'groups': groups_str, 'list_type': 'black', **id_payload}})
 
         # 录入/角色/分组变更统一写入同步队列并（边缘模式）立即尝试推云，保证边缘与云端不错乱
         if saved or role_sync_extra:
@@ -1428,7 +1570,24 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                                     f'自助维护本人特征: {",".join(modalities)}（角色与登录钥匙未变）', 'medium')
             except Exception:
                 pass
+        if (not saved) and created_subject and not role_sync_extra:
+            try:
+                with store._lock, store._conn() as conn:
+                    conn.execute('DELETE FROM bio_subject_meta WHERE subject=?', (created_subject,))
+            except Exception:
+                pass
+        id_out = {}
+        if name != 'admin' and (saved or role_sync_extra):
+            try:
+                id_out = identity.get_person(store, name)
+            except Exception:
+                id_out = {}
         return jsonify({'ok': bool(saved), 'saved': saved, 'failed': failed,
+                        'subject': name,
+                        'name': id_out.get('display_name') or raw_name,
+                        'display_name': id_out.get('display_name') or raw_name,
+                        'reg_no': id_out.get('reg_no') or '',
+                        'login_account': id_out.get('login_account') or '',
                         'self_service': bool(is_self_edit and not is_super),
                         'message': message}), (200 if saved else 422)
 

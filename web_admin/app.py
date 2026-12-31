@@ -1443,6 +1443,14 @@ def _complete_feature_login(name: str, modality: str):
     session.permanent = True
     session['logged_in'] = True
     session['user'] = name
+    try:
+        from web_admin import identity as _identity_mod
+        from biometrics import BioTemplateStore as _BTS
+        _id_store = BioTemplateStore(os.path.join(BASE_DIR, 'dd', 'biometrics.db'), config_manager=config_manager)
+        session['display_name'] = ('admin' if name == 'admin' else
+                                   _identity_mod.get_person(_id_store, name)['display_name'])
+    except Exception:
+        session['display_name'] = name
     session['login_type'] = login_key
     session['auth_epoch'] = admin_security.get_auth_epoch(BASE_DIR, name)
     session['user_avatar_device'] = 'admin'
@@ -1614,6 +1622,13 @@ def login():
                 session.permanent = True
                 session['logged_in'] = True
                 session['user'] = auth_user
+                try:
+                    from web_admin import identity as _identity_mod, feature_ops as _fops_id
+                    _id_ctx = _fops_id.FeatureContext(BASE_DIR, config_manager, defer_store=True)
+                    session['display_name'] = ('admin' if auth_user == 'admin' else
+                                               _identity_mod.get_person(_id_ctx.store, auth_user)['display_name'])
+                except Exception:
+                    session['display_name'] = auth_user
                 session['login_type'] = 'password'
                 session['auth_epoch'] = admin_security.get_auth_epoch(BASE_DIR, auth_user)
                 session['last_active'] = time.time()

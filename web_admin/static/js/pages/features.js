@@ -1067,6 +1067,7 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
     if (missingInfo) return show('alert-warning', `请填写必填项：${missingInfo}`);
     const form = new FormData();
     form.append('name', name);
+    if (document.getElementById('enrollCreateNew')?.checked) form.append('create_new', '1');
     form.append('device_ids', JSON.stringify(devices.length ? devices : ['admin']));
     form.append('groups', JSON.stringify(groups));
     form.append('list_type', document.getElementById('enrollListType').value);
@@ -1126,7 +1127,8 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
             const failText = (data.failed || []).map(f =>
                 `${SPEC_MAP[f.modality]?.label || f.modality}${f.device_id ? '(' + f.device_id + ')' : ''}：${f.reason}`).join('；');
             show(data.failed && data.failed.length ? 'alert-warning' : 'alert-success',
-                 `已保存：${okNames}` + (failText ? `。未通过：${failText}` : '。'));
+                 `已保存：${okNames}` + (failText ? `。未通过：${failText}` : '。') +
+                 (data.reg_no ? ` 注册编号 ${data.reg_no}，登录账号 ${data.login_account || '—'}（${data.display_name || ''}）` : ''));
             if (typeof window.refreshSubjectsPartial === 'function') window.refreshSubjectsPartial();
             setTimeout(() => {
                 const em = document.getElementById('enrollModal');
@@ -1589,6 +1591,9 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
     // -----------------------------------------------------------------------
     function buildSubjectRowHtml(s) {
         const name = String(s.subject || '');
+        const disp = String(s.name || s.display_name || name);
+        const regNo = String(s.reg_no || '');
+        const loginAcc = String(s.login_account || '');
         const selChecked = SELECTED_SUBJECTS.has(name) && s.can_select;
         const groupsRaw = String(s.groups || 'all');
         const groupsAttr = groupsRaw || 'all';
@@ -1596,11 +1601,11 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
         const devsAttr = devs.join('|');
         const mKeys = Array.isArray(s.modality_keys) ? s.modality_keys.join('|') : '';
         const roleAttr = s.is_super ? 'super' : (s.is_admin ? 'admin' : 'user');
-        const searchAttr = [name, s.pinyin || '', s.pinyin_initials || ''].join(' ').toLowerCase();
+        const searchAttr = [disp, regNo, loginAcc, name, s.pinyin || '', s.pinyin_initials || ''].join(' ').toLowerCase();
         let avatar = `<div class="rounded-circle bg-secondary d-flex justify-content-center align-items-center" style="width:50px;height:50px;color:#fff;"><i class="fas fa-user"></i></div>`;
         if (s.has_image && s.face_image_device) {
             const src = '/face_image/' + encodeURIComponent(name) + '?device_id=' + encodeURIComponent(s.face_image_device);
-            avatar = `<img src="${escHtml(src)}" alt="${escHtml(name)}" width="50" height="50" class="rounded-circle">`;
+            avatar = `<img src="${escHtml(src)}" alt="${escHtml(disp)}" width="50" height="50" class="rounded-circle">`;
         }
         const chips = (Array.isArray(s.modalities) ? s.modalities : []).map(m => {
             const mk = m.modality;
@@ -1629,7 +1634,7 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
         return `<tr class="subject-row" data-subject="${escHtml(name)}" data-groups="${escHtml(groupsAttr)}" data-devices="${escHtml(devsAttr)}" data-modalities="${escHtml(mKeys)}" data-list="${escHtml(s.list_type || 'white')}" data-role="${roleAttr}" data-search="${escHtml(searchAttr)}">
             <td><input class="form-check-input subject-select-cb" type="checkbox" data-subject="${escHtml(name)}" ${selChecked ? 'checked' : ''} ${cbAttr}></td>
             <td>${avatar}</td>
-            <td>${escHtml(name)}${pwdBadge}</td>
+            <td>${escHtml(disp)}${pwdBadge}${name === 'admin' ? '' : `<div class="small text-muted font-monospace">${escHtml(regNo || '—')}${loginAcc ? ' · ' + escHtml(loginAcc) : ''}</div>`}</td>
             <td>${chips}${nfcChip}</td>
             <td class="small">${devBadges}</td>
             <td>${grpHtml}</td>
@@ -1856,6 +1861,9 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
             list_type: detail.list_type || 'white', modalities: []
         };
         const canRowManage = row.can_manage !== undefined ? row.can_manage : (subject !== 'admin');
+        const dispName = String(detail.display_name || detail.name || row.name || row.display_name || subject);
+        const regNo = String(detail.reg_no || row.reg_no || '');
+        const loginAcc = String(detail.login_account || row.login_account || '');
         const perms = detail.permissions || {};
         const roleText = detail.is_builtin_admin ? '内置管理员（唯一）' : (detail.is_admin ? '云端管理员' : '普通人员');
         const keys = detail.is_admin
@@ -1913,6 +1921,27 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
             </div>`;
         }
 
+        // 唯一身份：注册编号不可改，登录账号仅超管可改
+        let identityBlockHtml = '';
+        if (subject !== 'admin') {
+            identityBlockHtml = `<div class="card border-info-subtle mb-3">
+                <div class="card-body py-2">
+                    <div class="fw-semibold small mb-2"><i class="fas fa-id-card me-1"></i>唯一身份（云边同步）</div>
+                    <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+                        <span class="small text-muted">注册编号</span>
+                        <code class="px-2 py-1 bg-light border rounded">${escHtml(regNo || '—')}</code>
+                        <span class="small text-muted">不可修改，用于注册编号模式登录</span>
+                    </div>
+                    <div class="d-flex flex-wrap align-items-center gap-2">
+                        <span class="small text-muted">登录账号</span>
+                        <input class="form-control form-control-sm font-monospace" id="detailLoginAccountInput" style="max-width:200px" value="${escHtml(loginAcc)}" ${CURRENT_USER === 'admin' ? '' : 'disabled'}>
+                        ${CURRENT_USER === 'admin' ? '<button type="button" class="btn btn-outline-primary btn-sm" data-fact="save_login_account">保存登录账号</button>' : ''}
+                    </div>
+                    <div class="form-text">登录账号为随机字母+数字，仅内置超管 admin 可修改；密码登录时系统按顶部全局开关二选一（注册编号 / 登录账号），另一种立即失效。</div>
+                </div>
+            </div>`;
+        }
+
         // 密码面板（仅本人或超管且目标为管理员）
         let pwdBlockHtml = '';
         if (perms.can_set_password) {
@@ -1927,7 +1956,7 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
                         <button type="button" class="btn btn-primary btn-sm" data-fact="set_password">设置 / 重置密码</button>
                         ${detail.has_password ? `<button type="button" class="btn btn-outline-danger btn-sm" data-fact="clear_password">清空密码</button>` : ''}
                     </div>
-                    <div class="form-text">登录页「密码」页输入账号「${escHtml(subject === 'admin' ? 'admin' : subject)}」+ 密码登录；内置超管固定用 admin。改密或清密后其他已登录会话立即失效。</div>
+                    <div class="form-text">登录页「密码」页输入当前启用的登录标识（注册编号或登录账号，同一时间仅一种有效）+ 密码登录；内置超管固定用 admin。改密或清密后其他已登录会话立即失效。</div>
                 </div>
             </div>`;
         } else if (detail.is_admin) {
@@ -2101,7 +2130,8 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
         <div id="detailActionMsg" class="mb-2"></div>
         <div class="d-flex flex-wrap justify-content-between align-items-center mb-2">
             <div>
-                <h5 class="mb-1 d-inline-block">${escHtml(subject)}</h5>
+                <h5 class="mb-1 d-inline-block">${escHtml(dispName)}</h5>
+                ${subject === 'admin' ? '' : `<div class="small text-muted font-monospace mt-1">${escHtml(regNo || '')}${loginAcc ? ' · ' + escHtml(loginAcc) : ''}</div>`}
                 <span class="badge ${detail.is_builtin_admin ? 'bg-dark' : (detail.is_admin ? 'bg-success' : 'bg-secondary')} ms-2">${escHtml(roleText)}</span>
                 ${detail.is_revoked ? '<span class="badge bg-danger ms-1" title="存在撤权标记，旧密码与旧会话已作废">已撤权标记</span>' : ''}
                 ${detail.is_blacklisted ? '<span class="badge bg-dark ms-1">黑名单</span>' : ''}
@@ -2114,6 +2144,7 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
             <tr><th>列表设备汇总</th><td colspan="3">${escHtml((row.devices || []).join('、') || '—')}</td></tr>
         </table>
         ${adminBlockHtml}
+        ${identityBlockHtml}
         ${pwdBlockHtml}
         ${ownershipHtml}
         ${nfcSummaryHtml}
@@ -2265,6 +2296,12 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
                 url = '/api/features/captures/delete_version';
                 payload = {subject: subj, modality: btn.getAttribute('data-mod'), device_id: btn.getAttribute('data-dev'), version: Number(btn.getAttribute('data-version'))};
                 confirmMsg = `确认删除样本版本 v${payload.version}？（后端会拒绝删除仅剩的最后一份样本版本）`;
+            } else if (fact === 'save_login_account') {
+                const acc = (document.getElementById('detailLoginAccountInput')?.value || '').trim();
+                if (!acc) { setDetailMsg('登录账号不能为空', 'warning'); return; }
+                url = '/api/features/identity/account';
+                payload = {subject: subj, login_account: acc};
+                confirmMsg = `确认把 ${subj} 的随机登录账号改为「${acc}」？修改后旧登录账号立即失效。`;
             } else if (fact === 'set_password') {
                 const pwd = document.getElementById('detailPwdInput')?.value || '';
                 if (pwd.length < 8) { setDetailMsg('密码长度至少 8 位，且需包含字母和数字', 'warning'); return; }
@@ -2485,6 +2522,27 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
         if (modalEl) modalEl.addEventListener('hidden.bs.modal', () => { detailReqSeq += 1; });
         bindDetailBodyDelegation();
         syncBatchSelectionUI();
+    }
+
+    // 全局登录标识模式切换（仅内置超管可操作）
+    const _loginModeSel = document.getElementById('loginModeSelect');
+    if (_loginModeSel) {
+        _loginModeSel.addEventListener('change', async () => {
+            const msg = document.getElementById('loginModeMsg');
+            const mode = _loginModeSel.value;
+            if (msg) msg.textContent = '正在切换…';
+            try {
+                const resp = await fetch('/api/features/identity/mode', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({login_mode: mode}),
+                });
+                const data = await resp.json();
+                if (msg) msg.textContent = data.message || (data.ok ? '已切换' : '切换失败');
+                if (!data.ok) alert('切换失败：' + (data.message || '权限不足'));
+            } catch (e) {
+                if (msg) msg.textContent = '切换异常：' + ((e && e.message) || String(e));
+            }
+        });
     }
 
     bindGlobalDelegation();

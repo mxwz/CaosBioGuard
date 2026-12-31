@@ -302,7 +302,7 @@
                         <img src="{{ url_for('static', filename='img/avatar-default.svg') }}" alt="">
                     {% endif %}
                     <span class="user-meta">
-                        <strong>{{ session.get('user', '管理员') }}</strong>
+                        <strong>{{ session.get('display_name') or session.get('user', '管理员') }}</strong>
                         <small>管理员</small>
                     </span>
                 </a>

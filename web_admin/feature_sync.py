@@ -75,7 +75,11 @@ _DDL = (
         subject TEXT PRIMARY KEY,
         groups TEXT NOT NULL DEFAULT 'all',
         list_type TEXT NOT NULL DEFAULT 'white',
-        updated_at REAL NOT NULL
+        updated_at REAL NOT NULL,
+        reg_no TEXT NOT NULL DEFAULT '',
+        display_name TEXT NOT NULL DEFAULT '',
+        login_account TEXT NOT NULL DEFAULT '',
+        login_mode TEXT NOT NULL DEFAULT ''
     )
     ''',
     '''
@@ -120,6 +124,12 @@ def ensure_sync_schema(store: Any) -> None:
         with store._lock, store._conn() as conn:
             for ddl in _DDL:
                 conn.execute(ddl)
+            # 老库补列：身份注册表扩展字段（reg_no/display_name/login_account/login_mode）
+            try:
+                from web_admin.identity import _ensure_schema_conn
+                _ensure_schema_conn(conn)
+            except Exception as exc:
+                logger.warning('身份注册表字段补齐失败: %s', exc)
             conn.commit()
         _SCHEMA_READY.add(key)
 
@@ -472,15 +482,40 @@ def _apply_subject_meta_in_conn(conn: sqlite3.Connection, it: Dict[str, Any]) ->
     p = it['payload']
     subj = str(p.get('subject') or it.get('subject') or '').strip()
     if it.get('op') == 'delete':
-        conn.execute('DELETE FROM bio_subject_meta WHERE subject=?', (subj,))
+        if subj and subj != '__identity_login_mode__':
+            conn.execute('DELETE FROM bio_subject_meta WHERE subject=?', (subj,))
         return
+    try:
+        from web_admin.identity import _ensure_schema_conn
+        _ensure_schema_conn(conn)
+    except Exception:
+        pass
     groups = str(p.get('groups') or 'all')
     list_type = 'black' if str(p.get('list_type') or 'white').lower() == 'black' else 'white'
+    if subj == '__identity_login_mode__':
+        mode = str(p.get('login_mode') or 'reg_no').strip().lower()
+        if mode not in ('reg_no', 'account'):
+            mode = 'reg_no'
+        conn.execute(
+            'INSERT INTO bio_subject_meta '
+            '(subject, groups, list_type, updated_at, reg_no, display_name, login_account, login_mode) '
+            "VALUES (?, 'all', 'white', ?, '', '', '', ?) "
+            'ON CONFLICT(subject) DO UPDATE SET login_mode=excluded.login_mode, updated_at=excluded.updated_at',
+            (subj, time.time(), mode))
+        return
+    reg_no = str(p.get('reg_no') or '').strip()
+    display_name = str(p.get('display_name') or '').strip()
+    login_account = str(p.get('login_account') or '').strip()
     conn.execute(
-        'INSERT INTO bio_subject_meta (subject, groups, list_type, updated_at) VALUES (?,?,?,?) '
+        'INSERT INTO bio_subject_meta '
+        '(subject, groups, list_type, updated_at, reg_no, display_name, login_account, login_mode) '
+        "VALUES (?,?,?,?,?,?,?,'') "
         'ON CONFLICT(subject) DO UPDATE SET groups=excluded.groups, list_type=excluded.list_type, '
-        'updated_at=excluded.updated_at',
-        (subj, groups, list_type, time.time()),
+        'updated_at=excluded.updated_at, '
+        "reg_no=CASE WHEN excluded.reg_no<>'' THEN excluded.reg_no ELSE bio_subject_meta.reg_no END, "
+        "display_name=CASE WHEN excluded.display_name<>'' THEN excluded.display_name ELSE bio_subject_meta.display_name END, "
+        "login_account=CASE WHEN excluded.login_account<>'' THEN excluded.login_account ELSE bio_subject_meta.login_account END",
+        (subj, groups, list_type, time.time(), reg_no, display_name, login_account),
     )
 
 

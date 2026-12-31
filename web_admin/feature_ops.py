@@ -41,7 +41,7 @@ from biometrics.engines.signature import INPUT_CHANNELS
 from biometrics.engines.voiceprint import is_v2_voice_template
 from biometrics.store import BioTemplateStore
 from biometrics.types import BioTemplate
-from web_admin import admin_roles, admin_security
+from web_admin import admin_roles, admin_security, identity
 from web_admin.admin_roles import DEFAULT_ADMIN_MODALITIES, normalize_login_modalities
 from web_admin.feature_sync import ensure_sync_schema, make_item, write_items_in_conn
 
@@ -1192,8 +1192,13 @@ def update_scope(ctx: FeatureContext, actor: str, subject: str, *,
                 'ON CONFLICT(subject) DO UPDATE SET groups=excluded.groups, list_type=excluded.list_type, updated_at=excluded.updated_at',
                 (subj, cur_groups, cur_lt, time.time()),
             )
+            id_fields = {}
+            try:
+                id_fields = identity.subject_meta_fields_conn(conn, subj)
+            except Exception:
+                id_fields = {}
             outbox_items.append(make_item(f'subj_meta:{subj}', 'subject_meta', 'set', subj, {
-                'subject': subj, 'groups': cur_groups, 'list_type': cur_lt}))
+                'subject': subj, 'groups': cur_groups, 'list_type': cur_lt, **id_fields}))
             # faces 表 groups/list_type 立即对齐
             for f in _face_rows_for(ctx, subj):
                 d = str(f.get('device_id') or 'admin')
@@ -1807,6 +1812,10 @@ def subject_detail(ctx: FeatureContext, actor: str, subject: str) -> Dict[str, A
         actor == 'admin' or (is_admin_subject(ctx, actor) and not is_admin_subject(ctx, subj))))
     return {
         'ok': True, 'subject': subj,
+        'name': identity.get_person(ctx.store, subj)['display_name'] if subj != 'admin' else 'admin',
+        'display_name': identity.get_person(ctx.store, subj)['display_name'] if subj != 'admin' else 'admin',
+        'reg_no': identity.get_person(ctx.store, subj)['reg_no'] if subj != 'admin' else '',
+        'login_account': identity.get_person(ctx.store, subj)['login_account'] if subj != 'admin' else '',
         'is_admin': is_admin_subject(ctx, subj),
         'is_builtin_admin': subj == 'admin',
         'is_blacklisted': lt == 'black' or is_blacklisted(ctx, subj),
@@ -1933,6 +1942,40 @@ def authenticate_password(ctx: FeatureContext, username: str, password: str) -> 
     pwd = str(password or '')
     if not pwd:
         return None, None
+    try:
+        extra = set()
+        try:
+            extra |= set((ctx.db().database or {}).keys())
+        except Exception:
+            pass
+        try:
+            extra |= set((admin_roles.load_roles(ctx.base_dir) or {}).keys())
+        except Exception:
+            pass
+        try:
+            id_store = ctx.store
+        except Exception:
+            id_store = None
+        if id_store is None:
+            id_store = identity.SqliteIdentityStore(os.path.join(ctx.base_dir, 'dd', 'biometrics.db'))
+        identity.migrate_identity(id_store, extra_subjects=extra)
+    except Exception as exc:
+        logger.warning('身份注册表迁移检查失败: %s', exc)
+    if name != 'admin':
+        resolved = ''
+        try:
+            id_store2 = ctx.store
+        except Exception:
+            id_store2 = None
+        if id_store2 is None:
+            id_store2 = identity.SqliteIdentityStore(os.path.join(ctx.base_dir, 'dd', 'biometrics.db'))
+        try:
+            resolved = identity.resolve_login_identifier(id_store2, name)
+        except Exception:
+            resolved = ''
+        if not resolved:
+            return None, None
+        name = resolved
     if not is_admin_subject(ctx, name) or is_blacklisted(ctx, name):
         return None, None
     if name != 'admin' and admin_security.is_revoked(ctx.base_dir, name):
@@ -2036,8 +2079,13 @@ def sync_after_enroll(ctx: FeatureContext, subject: str,
                                                      bool((e.template.meta or {}).get('is_admin'))):
                     items.append(it)
 
+    id_fields = {}
+    try:
+        id_fields = identity.subject_meta_fields(ctx.store, subj)
+    except Exception:
+        id_fields = {}
     items.append(make_item(f'subj_meta:{subj}', 'subject_meta', 'set', subj, {
-        'subject': subj, 'groups': cur_groups, 'list_type': cur_lt}))
+        'subject': subj, 'groups': cur_groups, 'list_type': cur_lt, **id_fields}))
     role = admin_roles.get_role(ctx.base_dir, subj)
     if role is not None and subj != 'admin':
         items.append(make_item(f'role:{subj}', 'role', 'set', subj, {
@@ -2165,8 +2213,13 @@ def add_face_template(ctx: FeatureContext, actor: str, *,
                 'ON CONFLICT(subject) DO UPDATE SET groups=excluded.groups, list_type=excluded.list_type, updated_at=excluded.updated_at',
                 (subj, cur_groups, cur_lt, time.time()),
             )
+            id_fields = {}
+            try:
+                id_fields = identity.subject_meta_fields_conn(conn, subj)
+            except Exception:
+                id_fields = {}
             outbox_items.append(make_item(f'subj_meta:{subj}', 'subject_meta', 'set', subj, {
-                'subject': subj, 'groups': cur_groups, 'list_type': cur_lt}))
+                'subject': subj, 'groups': cur_groups, 'list_type': cur_lt, **id_fields}))
 
         outbox_items.extend(_face_sync_items_for_scope(
             ctx, subj, sc, bd, cur_groups, cur_lt, t_new, is_adm_flag))
