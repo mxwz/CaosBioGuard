@@ -90,8 +90,9 @@
                 常驻循环持续消费事件：按「时段偏差 × 罕见度 × 风险 × 新颖度 ÷ 重复习惯化」打分，决定审议、归档或略过；
                 值得想的事进入审议（规则模板 + 可选模型），结论写入注意力账本与长期记忆，并评估管理员事先建立的常设规则。
                 默认以普通用户权限运行：可执行 L1 通知与 L2 生成式语音播报（模型现场生成文本 → TTS 合成 → 租约 + 音量快照 → 播完恢复）。
-                管理员可授权并持久启用管理员权限（可随时收回），之后 L3 现场警示喊话才能被常设规则自动触发或逐条人工批准执行；
-                规则只保存情境描述，不保存任何固定台词。
+                管理员可授权并持久启用管理员权限（可随时收回），之后 L3 现场警示喊话与现场多轮对话才能被常设规则自动触发或逐条人工批准执行；
+                规则只保存情境描述，不保存任何固定台词。阶段 5 新增：自动处置前先做反证检查（命中则阻止并降级通知管理员）、
+                需要回执的通知超时未确认会逐级升级、L3 现场多轮对话（模型现场生成每轮回应、租约与音量快照跨会话保持，遇授权声明/求助/超时/达上限立即结束并交回管理员）。
             </p>
         </div>
         <div class="mind-actions">
@@ -139,6 +140,64 @@
         </div>
     </section>
 
+    <section class="card mind-panel" id="mindLivePanel">
+        <header>
+            <span>现场多轮对话（speak.live · L3）</span>
+            <small>模型现场生成开场与每轮回应 · 租约 + 音量快照跨会话保持 · 轮次/时长上限 · 遇授权声明/求助/超时立即交回管理员</small>
+        </header>
+        <div class="mind-speak">
+            <div class="mind-form-row">
+                <label>目的
+                    <select id="livePurpose">
+                        <option value="warn">警示 / 劝离</option>
+                        <option value="announce">现场通知 / 提醒</option>
+                        <option value="guide">引导 / 说明</option>
+                        <option value="reply">回应现场人员</option>
+                    </select>
+                </label>
+                <label class="mind-inline"><input type="checkbox" id="liveLoud" checked> 提高音量（会话结束恢复原音量与静音状态）</label>
+                <label>最多轮次 <input type="number" id="liveMaxTurns" min="1" max="10" value="4" style="width:64px"></label>
+                <label>最长秒数 <input type="number" id="liveMaxSeconds" min="10" max="600" step="10" value="120" style="width:80px"></label>
+            </div>
+            <textarea id="liveSituation" rows="2" placeholder="现场情境：对谁、发生了什么、希望达到什么效果。模型据此现场生成开场白与每轮回应，不存任何固定台词"></textarea>
+            <div class="mind-form-foot">
+                <span class="mind-hint">需管理员授权（默认普通用户会被拒并记入账本）。会话结束、超时、达轮次上限、现场人员自称授权人员或求助/紧急时会立即停止、恢复现场并通知管理员；每轮文本全程记入账本。</span>
+                <button type="button" class="btn btn-warning btn-sm" id="liveStartBtn"><i class="fas fa-comments"></i> 开始现场对话</button>
+            </div>
+            <div class="mind-speak-result" id="liveResult"></div>
+            <div id="liveActiveBox" style="display:none;flex-direction:column;gap:8px">
+                <div class="mind-mem" id="liveTranscript" style="max-height:260px;overflow-y:auto;display:flex;flex-direction:column;gap:6px"></div>
+                <div class="mind-form-row">
+                    <input type="text" id="liveUtterance" placeholder="输入现场人员说的话（外部语音可经 audio_b64 或 listen_seconds 调用 turn 接口转写）" style="flex:1;min-width:220px;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:.84rem">
+                    <button type="button" class="btn btn-primary btn-sm" id="liveTurnBtn"><i class="fas fa-paper-plane"></i> 生成回应并播报</button>
+                    <button type="button" class="btn btn-ghost btn-sm" id="liveEndBtn"><i class="fas fa-stop"></i> 结束并交回</button>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <section class="card mind-panel" id="mindNotificationsPanel">
+        <header>
+            <span>通知回执与逐级升级</span>
+            <small>require_receipt 的通知超时未确认自动升级重发（最高 critical），管理员确认回执后停止升级</small>
+        </header>
+        <div class="mind-speak">
+            <div class="mind-form-row">
+                <label>标题 <input type="text" id="notifTitle" placeholder="通知标题" style="width:180px;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:4px 8px;font-size:.8rem"></label>
+                <label class="mind-inline"><input type="checkbox" id="notifRequireReceipt" checked> 需要回执（超时逐级升级）</label>
+                <label>超时秒数 <input type="number" id="notifTimeout" min="5" max="86400" value="300" style="width:88px;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:4px 8px;font-size:.8rem"></label>
+                <label>最大升级 <input type="number" id="notifMaxEsc" min="0" max="5" value="2" style="width:64px;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:4px 8px;font-size:.8rem"></label>
+            </div>
+            <div class="mind-form-row">
+                <input type="text" id="notifContent" placeholder="通知正文（带证据；会送入通知中心，回执记录进入动作账本）" style="flex:1;min-width:240px;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:.84rem">
+                <button type="button" class="btn btn-primary btn-sm" id="notifSend"><i class="fas fa-bell"></i> 发送通知</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="notifEscalate"><i class="fas fa-arrow-up"></i> 立即检查升级</button>
+            </div>
+            <div class="mind-speak-result" id="notifResult"></div>
+            <div class="mind-list" id="mindNotifications" style="max-height:320px"></div>
+        </div>
+    </section>
+
     <section class="card mind-panel" id="mindRulesPanel">
         <header>
             <span>常设规则（事先授权策略）</span>
@@ -163,6 +222,7 @@
                 <label>动作
                     <select id="ruleAction">
                         <option value="speak.warn">现场警示喊话（L3 需管理员权限）</option>
+                        <option value="speak.live">现场多轮对话（L3 需管理员权限）</option>
                         <option value="notify.admin">通知管理员（L1）</option>
                     </select>
                 </label>
@@ -174,9 +234,14 @@
                 <label>冷却秒数 <input type="number" id="ruleCooldown" min="0" max="86400" step="30" value="300"></label>
                 <label>通知标题（notify.admin 可选）<input type="text" id="ruleTitle" placeholder="留空自动生成" style="width:180px"></label>
             </div>
-            <textarea id="ruleBody" rows="2" placeholder="现场喊话填「情境描述」：模型据此现场生成发言（不存固定台词）；通知管理员填「通知正文模板」，可用 {event_label} {node} {subject} {hour} {salience} {thought}"></textarea>
+            <div class="mind-form-row">
+                <label>现场对话最多轮次 <input type="number" id="ruleLiveTurns" min="1" max="10" value="4"></label>
+                <label>现场对话最长秒数 <input type="number" id="ruleLiveSeconds" min="10" max="600" step="10" value="120"></label>
+                <label class="mind-inline"><input type="checkbox" id="ruleRequireReceipt"> 通知需要回执（超时逐级升级）</label>
+            </div>
+            <textarea id="ruleBody" rows="2" placeholder="现场喊话 / 现场对话填「情境描述」：模型据此现场生成发言（不存固定台词）；通知管理员填「通知正文模板」，可用 {event_label} {node} {subject} {hour} {salience} {thought}"></textarea>
             <div class="mind-form-foot">
-                <span class="mind-hint">命中规则才自动执行；speak.warn 需管理员授权（默认普通用户会被拒并记入账本）；notify.admin 普通用户权限即可。时段支持 "22-6" 跨午夜或 "22,23,0,1"。</span>
+                <span class="mind-hint">命中规则才自动执行；speak.warn / speak.live 需管理员授权（默认普通用户会被拒并记入账本），且执行前会做反证检查（命中则阻止并降级通知管理员）；notify.admin 普通用户权限即可。时段支持 "22-6" 跨午夜或 "22,23,0,1"。</span>
                 <button type="button" class="btn btn-ghost btn-sm" id="ruleCreate"><i class="fas fa-plus"></i> 新建常设规则</button>
             </div>
             <div class="mind-speak-result" id="ruleResult"></div>
@@ -251,8 +316,15 @@
         'auth.passed': '认证通过', 'auth.denied': '认证拒绝', 'device.online': '设备上线',
         'device.offline': '设备离线', 'device.seen': '设备心跳', 'system.unhealthy': '服务异常',
         'system.error': '错误告警', 'signal.unclassified': '未归类信号',
-        'speech.requested': '请求发言', 'speech.spoken': '已发言', 'admin.feedback': '管理员反馈'
+        'speech.requested': '请求发言', 'speech.spoken': '已发言', 'speech.live': '现场对话',
+        'admin.feedback': '管理员反馈'
     };
+    var NOTIF_STATUS_LABELS = { pending: '待确认', acked: '已确认', exhausted: '升级耗尽' };
+    var LIVE_STATUS_LABELS = { active: '对话中', ended: '已结束', handed_off: '已交回管理员', expired: '超时结束', failed: '失败' };
+    var LIVE_END_LABELS = { timeout: '超时', max_turns: '达到轮次上限', admin_stopped: '管理员结束',
+        person_claimed_authorized: '现场人员自称授权人员', emergency_or_help_request: '现场求助/紧急情况',
+        speak_failed: '播报失败', opening_failed: '开场失败' };
+    var liveSessionId = null;
     var KIND_LABELS = { semantic: '语义', procedural: '程序', social: '关系', self: '自我', episodic: '情景' };
     var ACTION_LABELS = { speak: '语音播报', 'notify.admin': '通知管理员', 'speak.warn': '现场警示喊话', 'speak.live': '现场对话', 'privilege.grant': '授权管理员权限', 'privilege.revoke': '收回管理员权限' };
     var PROPOSAL_KIND_LABELS = { threshold: '阈值自适应', rule: '技能提炼规则' };
@@ -293,6 +365,8 @@
             { k: '动作账本', v: r.actions_total || 0, s: '近 24h ' + (r.actions_24h || 0) + ' 次 · L1/L2/L3' },
             { k: '常设规则', v: ((state && state.rules) || []).length, s: '启用 ' + ((state && state.rules) || []).filter(function (x) { return x.enabled; }).length + ' 条' },
             { k: '影子提案', v: (((state && state.learning) || {}).proposals || []).filter(function (x) { return x.status === 'shadow'; }).length, s: '记忆冲突 ' + (((state && state.learning) || {}).conflicts || []).length + ' 条待裁决' },
+            { k: '待确认通知', v: ((state && state.notifications) || []).filter(function (x) { return x.status === 'pending'; }).length, s: '最近通知 ' + (((state && state.notifications) || []).length) + ' 条 · 超时自动升级' },
+            { k: '现场对话', v: ((state && state.live_sessions) || []).filter(function (x) { return x.status === 'active'; }).length, s: '最近会话 ' + (((state && state.live_sessions) || []).length) + ' 条 · 租约 + 音量快照' },
             { k: '最近复盘', v: r.last_reflection ? fmtTs(r.last_reflection.ts).slice(5, 16) : '尚未', s: r.last_reflection ? (r.last_reflection.engine === 'llm' ? '模型复盘' : '规则复盘') : '慢循环每小时一次' }
         ];
         document.getElementById('mindStats').innerHTML = cards.map(function (c) {
@@ -391,6 +465,7 @@
         var leases = (state && state.leases) || [];
         var rows = [
             ['模型服务 TTS', v.provider_tts ? ('可用' + (v.provider_name ? '（' + v.provider_name + '）' : '')) : '未配置模型服务'],
+            ['模型服务 STT', v.provider_stt ? ('可用（OpenAI 兼容 /audio/transcriptions' + (v.provider_name ? ' · ' + v.provider_name : '') + '）') : '未配置模型服务（可由调用方传文本或注入转写器）'],
             ['espeak-ng / espeak', v.espeak ? '可用' : '未检测到'],
             ['pyttsx3', v.pyttsx3 ? '可用' : '未安装'],
             ['Windows SAPI', v.windows_sapi ? '可用' : '非 Windows'],
@@ -431,6 +506,8 @@
                 '<span class="mind-chip">' + esc(ACTION_LABELS[a.action] || a.action) + '</span>' +
                 '<span class="mind-chip ' + cls + '">' + esc(STATUS_LABELS[st] || st) + '</span>' +
                 (res.engine ? '<span class="mind-chip">' + esc(res.engine) + '</span>' : '') +
+                (res.handback ? '<span class="mind-chip warn">已交回管理员</span>' : '') +
+                (res.level === 'critical' ? '<span class="mind-chip danger">critical</span>' : '') +
                 (a.rule_id ? '<span class="mind-chip">规则 ' + esc(a.rule_id) + '</span>' : '') +
                 '<span style="margin-left:auto;color:var(--muted)">' + esc(fmtTs(a.ts)) + '</span>';
             var pendingBtns = st === 'pending'
@@ -446,6 +523,21 @@
             var extra = '';
             if (st === 'pending' && params.situation) {
                 extra = '<div class="mind-subline"><b>情境</b>：' + esc(params.situation) + '</div>';
+            }
+            if (a.action === 'speak.live' && (res.session_id || params.situation)) {
+                extra += '<div class="mind-subline"><b>现场对话</b>：' + (res.session_id ? '会话 ' + esc(res.session_id) + ' · ' : '') +
+                    '轮次 ' + esc(res.turns || 0) +
+                    (res.end_reason ? ' · 结束原因 ' + esc(LIVE_END_LABELS[res.end_reason] || res.end_reason) : '') +
+                    (res.handback_reason ? ' · 交回原因 ' + esc(LIVE_END_LABELS[res.handback_reason] || res.handback_reason) : '') +
+                    (params.situation && st !== 'pending' ? ' · 情境：' + esc(String(params.situation).slice(0, 160)) : '') + '</div>';
+            }
+            if (a.action === 'notify.admin' && (res.require_receipt || res.notification_id || res.receipt)) {
+                var rcpt = res.receipt
+                    ? ('已确认 · ' + esc(res.receipt.by || 'admin') + (res.receipt.note ? '（' + esc(res.receipt.note) + '）' : ''))
+                    : (res.require_receipt ? '待确认 · 超时未确认将逐级升级' : '无需回执');
+                extra += '<div class="mind-subline"><b>通知回执</b>：' + rcpt +
+                    (res.notification_id ? ' · 记录 ' + esc(res.notification_id) : '') +
+                    (res.receipt_deadline ? ' · 截止 ' + esc(fmtTs(res.receipt_deadline)) : '') + '</div>';
             }
             return '<div class="mind-item is-archive">' +
                 '<div class="mind-item-top">' + chips + '</div>' +
@@ -536,7 +628,7 @@
             return '<div class="mind-item is-archive">' +
                 '<div class="mind-item-top">' + chips + '</div>' +
                 '<p class="mind-thought"><b>' + esc(r.name || r.id) + '</b>' +
-                (r.action === 'speak.warn' ? ' · 情境：' : ' · 通知内容：') + esc(body) + '</p>' +
+                (r.action === 'notify.admin' ? ' · 通知内容：' : ' · 情境：') + esc(body) + '</p>' +
                 '<div class="mind-actions-row">' +
                 '<button type="button" class="mind-mini-btn" data-rule-toggle="' + esc(r.id) + '" data-enabled="' + (r.enabled ? '0' : '1') + '">' + (r.enabled ? '停用' : '启用') + '</button>' +
                 '<button type="button" class="mind-mini-btn danger" data-rule-delete="' + esc(r.id) + '">删除</button>' +
@@ -631,8 +723,90 @@
         }
     }
 
+    function renderNotifications() {
+        var items = (state && state.notifications) || [];
+        var box = document.getElementById('mindNotifications');
+        if (!items.length) {
+            box.innerHTML = '<div class="mind-empty">还没有需要回执的通知。带 require_receipt 的通知（页面、常设规则或接口发起）会出现在这里，超时未确认会自动逐级升级。</div>';
+            return;
+        }
+        box.innerHTML = items.map(function (n) {
+            var st = n.status || 'pending';
+            var cls = st === 'acked' ? 'ok' : (st === 'exhausted' ? 'danger' : 'warn');
+            var chips = '<span class="mind-chip ' + cls + '">' + esc(NOTIF_STATUS_LABELS[st] || st) + '</span>' +
+                '<span class="mind-chip">' + esc(eventLabel(n.event_type)) + '</span>' +
+                '<span class="mind-chip ' + (n.level === 'critical' ? 'danger' : 'warn') + '">' + esc(n.level || 'warning') + '</span>' +
+                (n.escalated ? '<span class="mind-chip danger">已升级 ' + esc(n.escalated) + '/' + esc(n.max_escalations) + '</span>' : '') +
+                '<span style="margin-left:auto;color:var(--muted)">' + esc(fmtTs(n.ts)) + '</span>';
+            var meta = '';
+            if (st === 'pending') {
+                meta = '<div class="mind-subline"><b>回执截止</b>：' + esc(fmtTs(n.deadline)) +
+                    (n.next_escalation_at ? ' · 下次升级 ' + esc(fmtTs(n.next_escalation_at)) : '') + '</div>';
+            } else if (st === 'acked') {
+                meta = '<div class="mind-subline"><b>已确认</b>：' + esc(n.acked_by || 'admin') + ' · ' + esc(fmtTs(n.acked_at)) +
+                    (n.ack_note ? ' · ' + esc(n.ack_note) : '') + '</div>';
+            } else {
+                meta = '<div class="mind-subline"><b>升级耗尽</b>：已达到最大升级次数仍未确认，请人工核实。</div>';
+            }
+            var btns = st === 'pending'
+                ? '<div class="mind-actions-row"><button type="button" class="mind-mini-btn ok" data-notif-ack="' + esc(n.id) + '">确认收到（停止升级）</button>' +
+                  '<span class="mind-chip">' + esc(n.id) + '</span></div>'
+                : '<div class="mind-actions-row"><span class="mind-chip">' + esc(n.id) + '</span></div>';
+            var hist = (n.history || []).map(function (h) {
+                var stage = h.stage === 'ack' ? '确认' : (h.stage === 'exhausted' ? '耗尽' : ('第 ' + h.stage + ' 级'));
+                return stage + ' ' + fmtTs(h.ts).slice(5, 16) + (h.level ? ' · ' + h.level : '') + (h.by ? ' · ' + h.by : '');
+            }).join('；');
+            return '<div class="mind-item is-archive">' +
+                '<div class="mind-item-top">' + chips + '</div>' +
+                '<p class="mind-thought"><b>' + esc(n.title || n.id) + '</b></p>' +
+                '<div class="mind-subline">' + esc(String(n.content || '').slice(0, 400)) + '</div>' +
+                meta +
+                (hist ? '<div class="mind-subline" style="color:var(--muted)"><b>回执历史</b>：' + esc(hist) + '</div>' : '') +
+                btns + '</div>';
+        }).join('');
+    }
+
+    function renderLive() {
+        var sessions = (state && state.live_sessions) || [];
+        var box = document.getElementById('liveActiveBox');
+        var trBox = document.getElementById('liveTranscript');
+        var current = null;
+        if (liveSessionId) {
+            current = sessions.filter(function (s) { return s.id === liveSessionId; })[0] || null;
+        }
+        if (!current) {
+            current = sessions.filter(function (s) { return s.status === 'active'; })[0] || sessions[0] || null;
+            liveSessionId = current ? current.id : null;
+        }
+        if (!current) {
+            box.style.display = 'none';
+            trBox.innerHTML = '';
+            return;
+        }
+        box.style.display = 'flex';
+        var active = current.status === 'active';
+        var html = '<div class="mind-item-top" style="margin-bottom:4px">' +
+            '<span class="mind-chip ' + (active ? 'warn' : (current.status === 'failed' ? 'danger' : 'ok')) + '">' +
+            esc(LIVE_STATUS_LABELS[current.status] || current.status) + '</span>' +
+            '<span class="mind-chip">' + esc(current.node || 'local') + '</span>' +
+            '<span class="mind-chip">轮次 ' + esc(current.turns_used || 0) + ' / ' + esc(current.max_turns || 0) + '</span>' +
+            (current.end_reason ? '<span class="mind-chip">' + esc(LIVE_END_LABELS[current.end_reason] || current.end_reason) + '</span>' : '') +
+            '<span style="margin-left:auto;color:var(--muted)">' + esc(current.id) + '</span></div>';
+        html += (current.transcript || []).map(function (t) {
+            var role = t.role === 'mind' ? '认知运行时' : '现场人员';
+            var color = t.role === 'mind' ? 'var(--accent)' : 'var(--text)';
+            return '<div style="font-size:.82rem;line-height:1.55"><b style="color:' + color + '">' + role +
+                (t.kind === 'opening' ? '（开场）' : '') + (t.kind === 'handback_trigger' ? '（触发交回）' : '') + '：</b>' +
+                esc(t.text || '') + '</div>';
+        }).join('');
+        trBox.innerHTML = html;
+        document.getElementById('liveTurnBtn').disabled = !active;
+        document.getElementById('liveEndBtn').disabled = !active;
+        document.getElementById('liveUtterance').disabled = !active;
+    }
+
     function renderAll() {
-        renderStats(); renderPrivileges(); renderJournal(); renderMemories(); renderReflections(); renderVoice(); renderRules(); renderLearning(); renderActions();
+        renderStats(); renderPrivileges(); renderJournal(); renderMemories(); renderReflections(); renderVoice(); renderRules(); renderLearning(); renderActions(); renderNotifications(); renderLive();
     }
 
     function refresh() {
@@ -767,10 +941,25 @@
         var eventType = document.getElementById('ruleEventType').value;
         var box = document.getElementById('ruleResult');
         if (!body) {
-            toast(action === 'speak.warn' ? '请填写情境描述（不存固定台词，由模型现场生成）' : '请填写通知正文模板');
+            toast(action === 'notify.admin' ? '请填写通知正文模板' : '请填写情境描述（不存固定台词，由模型现场生成）');
             return;
         }
         var hours = parseHoursInput(document.getElementById('ruleHours').value);
+        var actionParams;
+        if (action === 'speak.warn' || action === 'speak.live') {
+            actionParams = { situation: body, loud: true };
+            if (action === 'speak.live') {
+                actionParams.max_turns = Number(document.getElementById('ruleLiveTurns').value || 4);
+                actionParams.max_seconds = Number(document.getElementById('ruleLiveSeconds').value || 120);
+            }
+        } else {
+            actionParams = { title: document.getElementById('ruleTitle').value.trim(), content: body };
+            if (document.getElementById('ruleRequireReceipt').checked) {
+                actionParams.require_receipt = true;
+                actionParams.receipt_timeout_seconds = 300;
+                actionParams.max_escalations = 2;
+            }
+        }
         var payload = {
             name: name,
             event_type: eventType,
@@ -779,9 +968,7 @@
                 min_salience: Number(document.getElementById('ruleMinSalience').value || 0),
                 hours: hours
             },
-            action_params: action === 'speak.warn'
-                ? { situation: body, loud: true }
-                : { title: document.getElementById('ruleTitle').value.trim(), content: body },
+            action_params: actionParams,
             max_per_hour: Number(document.getElementById('ruleMaxPerHour').value || 3),
             cooldown_seconds: Number(document.getElementById('ruleCooldown').value || 300),
             enabled: true
@@ -894,6 +1081,153 @@
             toast(accept ? '已采纳新说法' : '已保留旧知识');
             refresh();
         }).catch(function (e) { toast('裁决失败：' + e.message); });
+    });
+
+    document.getElementById('mindNotifications').addEventListener('click', function (ev) {
+        var ackBtn = ev.target.closest('button[data-notif-ack]');
+        if (!ackBtn) return;
+        var nid = ackBtn.getAttribute('data-notif-ack');
+        if (!window.confirm('确认已收到这条通知？确认后将停止后续升级。')) return;
+        fetch('/api/mind/notifications/' + encodeURIComponent(nid) + '/ack', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ by: 'admin', note: '' })
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '确认失败');
+            toast('已确认回执，停止升级');
+            refresh();
+        }).catch(function (e) { toast('确认失败：' + e.message); });
+    });
+
+    document.getElementById('notifSend').addEventListener('click', function () {
+        var btn = this;
+        var title = document.getElementById('notifTitle').value.trim();
+        var content = document.getElementById('notifContent').value.trim();
+        var box = document.getElementById('notifResult');
+        if (!title || !content) { toast('请填写通知标题和正文'); return; }
+        var requireReceipt = document.getElementById('notifRequireReceipt').checked;
+        var payload = {
+            title: title, content: content, level: 'warning', require_receipt: requireReceipt,
+            receipt_timeout_seconds: Number(document.getElementById('notifTimeout').value || 300),
+            max_escalations: Number(document.getElementById('notifMaxEsc').value || 2)
+        };
+        btn.disabled = true;
+        box.textContent = '正在发送通知…';
+        fetch('/api/mind/notify', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            btn.disabled = false;
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '发送失败');
+            var res = data.result || {};
+            box.textContent = '通知已发送' + (res.notification_id ? ('，已登记回执 ' + res.notification_id + '，超时未确认将逐级升级') : '（无需回执）') + '。';
+            document.getElementById('notifContent').value = '';
+            toast('通知已发送');
+            refresh();
+        }).catch(function (e) {
+            btn.disabled = false;
+            box.textContent = '失败：' + e.message;
+            toast('发送失败：' + e.message);
+        });
+    });
+
+    document.getElementById('notifEscalate').addEventListener('click', function () {
+        var box = document.getElementById('notifResult');
+        fetch('/api/mind/notifications/escalate', { method: 'POST', credentials: 'same-origin' })
+            .then(function (r) { return r.json(); }).then(function (data) {
+                if (!data || data.status !== 'ok') throw new Error((data && data.error) || '检查失败');
+                var outs = data.outcomes || [];
+                var esc = outs.filter(function (o) { return o.stage !== 'exhausted'; }).length;
+                var ex = outs.filter(function (o) { return o.stage === 'exhausted'; }).length;
+                box.textContent = '升级检查完成：新升级 ' + esc + ' 条，标记耗尽 ' + ex + ' 条。';
+                toast('已检查到期回执');
+                refresh();
+            }).catch(function (e) { box.textContent = '失败：' + e.message; toast('检查失败：' + e.message); });
+    });
+
+    document.getElementById('liveStartBtn').addEventListener('click', function () {
+        var btn = this;
+        var situation = document.getElementById('liveSituation').value.trim();
+        var box = document.getElementById('liveResult');
+        if (!situation) { toast('请填写现场情境（模型据此现场生成开场与每轮回应）'); return; }
+        if (!window.confirm('将开始 L3 现场多轮对话：通过本机扬声器现场生成开场并临时提高音量，会话期间保持租约，结束/超时/交回时恢复现场并通知管理员。继续？')) return;
+        btn.disabled = true;
+        box.textContent = '正在生成开场并启动现场对话…';
+        fetch('/api/mind/live/start', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                situation: situation,
+                purpose: document.getElementById('livePurpose').value,
+                loud: document.getElementById('liveLoud').checked,
+                max_turns: Number(document.getElementById('liveMaxTurns').value || 4),
+                max_seconds: Number(document.getElementById('liveMaxSeconds').value || 120)
+            })
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            btn.disabled = false;
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '启动失败');
+            var res = data.result || {};
+            liveSessionId = res.session_id || null;
+            box.textContent = '已开始现场对话：' + (res.opening_text || '') + '（会话 ' + (res.session_id || '') + '，最多 ' + (res.max_turns || 0) + ' 轮）';
+            toast('现场对话已开始');
+            refresh();
+        }).catch(function (e) {
+            btn.disabled = false;
+            box.textContent = '失败：' + e.message;
+            toast('启动现场对话失败：' + e.message);
+        });
+    });
+
+    document.getElementById('liveTurnBtn').addEventListener('click', function () {
+        var sid = liveSessionId;
+        var input = document.getElementById('liveUtterance');
+        var utterance = input.value.trim();
+        var box = document.getElementById('liveResult');
+        if (!sid) { toast('当前没有进行中的现场对话'); return; }
+        if (!utterance) { toast('请输入现场人员说的话'); return; }
+        var btn = this;
+        btn.disabled = true;
+        box.textContent = '正在生成现场回应并播报…';
+        fetch('/api/mind/live/' + encodeURIComponent(sid) + '/turn', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ utterance: utterance })
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            btn.disabled = false;
+            input.value = '';
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '回应失败');
+            var res = data.result || {};
+            if (res.handback) {
+                box.textContent = (res.reply ? ('已回应：' + res.reply + '。') : '') +
+                    (res.message || '现场对话已结束并交回管理员') +
+                    (res.handback_reason ? '（原因：' + (LIVE_END_LABELS[res.handback_reason] || res.handback_reason) + '）' : '');
+                toast('现场对话已结束并交回管理员');
+            } else {
+                box.textContent = '已回应：' + (res.reply || '') + '（剩余轮次 ' + (res.turns_left || 0) + '）';
+            }
+            refresh();
+        }).catch(function (e) {
+            btn.disabled = false;
+            box.textContent = '失败：' + e.message;
+            toast('现场回应失败：' + e.message);
+        });
+    });
+
+    document.getElementById('liveEndBtn').addEventListener('click', function () {
+        var sid = liveSessionId;
+        if (!sid) return;
+        if (!window.confirm('立即结束现场对话、恢复现场并交回管理员？')) return;
+        fetch('/api/mind/live/' + encodeURIComponent(sid) + '/end', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reason: 'admin_stopped' })
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '结束失败');
+            document.getElementById('liveResult').textContent = '现场对话已结束，现场已恢复并交回管理员。';
+            toast('已结束现场对话');
+            refresh();
+        }).catch(function (e) { toast('结束失败：' + e.message); });
     });
 
     document.getElementById('speakRun').addEventListener('click', function () {

@@ -22,6 +22,7 @@ RISK_TABLE: Dict[str, float] = {
     'signal.unclassified': 0.55,
     'speech.requested': 0.30,
     'speech.spoken': 0.20,
+    'speech.live': 0.35,
     'admin.feedback': 0.20,
 }
 DEFAULT_RISK = 0.40
@@ -38,6 +39,7 @@ EVENT_LABELS: Dict[str, str] = {
     'signal.unclassified': '未归类信号',
     'speech.requested': '请求发言',
     'speech.spoken': '已发言',
+    'speech.live': '现场对话',
     'admin.feedback': '管理员反馈',
 }
 

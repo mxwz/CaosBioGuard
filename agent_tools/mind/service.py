@@ -50,6 +50,10 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     'admin_grant': {},
     # 自学习（回放评测 / 阈值自适应 / 技能提炼影子提案）
     'learning_interval_seconds': 21600,
+    # 反证检查与现场多轮对话（阶段 5）
+    'counter_evidence_window_seconds': 120,
+    'live_max_turns': 4,
+    'live_max_seconds': 120,
 }
 
 _DICT_MERGE_KEYS = ('weights', 'thresholds')
@@ -769,16 +773,29 @@ class MindService:
     # ------------------------------------------------------------------
     def tick_idle(self, now: Optional[float] = None) -> Dict[str, Any]:
         now = float(now if now is not None else self._clock())
-        # 先收口过期租约：进程若在播报中途退出，按快照把现场音量/静音恢复回来
+        # 先收口超时的现场对话（恢复音量、释放租约、交回管理员），再处理过期租约兜底
+        try:
+            live_expired = self.actions.expire_live_sessions(now)
+        except Exception:  # noqa: BLE001
+            logger.warning('超时现场对话收口失败', exc_info=True)
+            live_expired = []
+        # 收口过期租约：进程若在播报/对话中途退出，按快照把现场音量/静音恢复回来
         try:
             recovered = self.actions.recover_expired_leases(now)
         except Exception:  # noqa: BLE001
             logger.warning('过期租约恢复检查失败', exc_info=True)
             recovered = []
         if not bool(self._get('enabled')) or self.paused:
-            return {'ok': False, 'paused': True, 'lease_recovery': recovered}
+            return {'ok': False, 'paused': True, 'lease_recovery': recovered,
+                    'live_expired': live_expired}
         result: Dict[str, Any] = {'ok': True, 'probe': None, 'reflection': None,
-                                  'lease_recovery': recovered, 'learning': None}
+                                  'lease_recovery': recovered, 'live_expired': live_expired,
+                                  'notification_escalations': [], 'learning': None}
+        # 通知回执：超时未确认的逐级升级重发
+        try:
+            result['notification_escalations'] = self.actions.escalate_notifications(now)
+        except Exception:  # noqa: BLE001
+            logger.warning('通知回执升级检查失败', exc_info=True)
         probe_interval = float(self._get('device_probe_interval_seconds') or 60)
         last_probe = float(self.store.get_setting('last_probe_at', 0) or 0)
         if now - last_probe >= probe_interval:
@@ -830,6 +847,9 @@ class MindService:
             'speech_timeout_seconds': self._get('speech_timeout_seconds'),
             'speech_loud_level': self._get('speech_loud_level'),
             'learning_interval_seconds': self._get('learning_interval_seconds'),
+            'counter_evidence_window_seconds': self._get('counter_evidence_window_seconds'),
+            'live_max_turns': self._get('live_max_turns'),
+            'live_max_seconds': self._get('live_max_seconds'),
         }
 
     def voice_status(self) -> Dict[str, Any]:
@@ -850,14 +870,17 @@ class MindService:
             'voice_policy': (
                 '无预设话术：发言文本由模型按当下情境现场生成（或管理员直接给出），'
                 'TTS 现场合成；L2 播报须取设备租约、快照音量/静音，播完自动恢复并记入动作账本。'
-                'L3（现场警示喊话）默认普通用户不可执行：需管理员授权持久启用管理员权限，'
-                '且仅限命中的常设规则自动触发或逐条人工批准。'
+                'L3（现场警示喊话、现场多轮对话）默认普通用户不可执行：需管理员授权持久启用管理员权限，'
+                '且仅限命中的常设规则自动触发或逐条人工批准；自动处置前先做反证检查，命中则阻止动作并降级通知管理员。'
+                '需要回执的通知超时未确认会逐级升级；现场对话遇授权人员声明、求助/紧急情况、超时或达轮次上限立即结束并交回管理员。'
             ),
             'actions': self.store.list_actions(limit=20),
             'leases': self.store.list_active_leases(now=self._clock()),
             'rules': self.store.list_rules(limit=50),
             'privileges': self.actions.privilege_status(),
             'learning': self.learning.snapshot(),
+            'notifications': self.store.list_notifications(limit=20),
+            'live_sessions': self.store.list_live_sessions(limit=10),
             'catalog': ACTION_CATALOG,
             'risk_levels': RISK_LEVELS,
         }

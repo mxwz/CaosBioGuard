@@ -189,6 +189,55 @@ CREATE TABLE IF NOT EXISTS mind_memory_conflicts (
 );
 CREATE INDEX IF NOT EXISTS idx_mind_conflicts_status ON mind_memory_conflicts(status, kind, key);
 
+CREATE TABLE IF NOT EXISTS mind_notifications (
+    id TEXT PRIMARY KEY,
+    action_id TEXT NOT NULL DEFAULT '',
+    ts REAL NOT NULL,
+    updated_at REAL NOT NULL DEFAULT 0,
+    title TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    level TEXT NOT NULL DEFAULT 'warning',
+    event_type TEXT NOT NULL DEFAULT 'mind_alert',
+    require_receipt INTEGER NOT NULL DEFAULT 1,
+    receipt_timeout_seconds REAL NOT NULL DEFAULT 300,
+    max_escalations INTEGER NOT NULL DEFAULT 2,
+    status TEXT NOT NULL DEFAULT 'pending',
+    deadline REAL NOT NULL DEFAULT 0,
+    next_escalation_at REAL NOT NULL DEFAULT 0,
+    escalated INTEGER NOT NULL DEFAULT 0,
+    acked_by TEXT NOT NULL DEFAULT '',
+    acked_at REAL NOT NULL DEFAULT 0,
+    ack_note TEXT NOT NULL DEFAULT '',
+    history TEXT NOT NULL DEFAULT '[]',
+    meta TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_mind_notifications_due ON mind_notifications(status, next_escalation_at);
+
+CREATE TABLE IF NOT EXISTS mind_live_sessions (
+    id TEXT PRIMARY KEY,
+    ts REAL NOT NULL,
+    updated_at REAL NOT NULL DEFAULT 0,
+    ended_at REAL NOT NULL DEFAULT 0,
+    node TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    action_id TEXT NOT NULL DEFAULT '',
+    lease_id TEXT NOT NULL DEFAULT '',
+    purpose TEXT NOT NULL DEFAULT 'warn',
+    situation TEXT NOT NULL DEFAULT '',
+    loud INTEGER NOT NULL DEFAULT 1,
+    max_turns INTEGER NOT NULL DEFAULT 4,
+    max_seconds REAL NOT NULL DEFAULT 120,
+    turns_used INTEGER NOT NULL DEFAULT 0,
+    expires_at REAL NOT NULL DEFAULT 0,
+    end_reason TEXT NOT NULL DEFAULT '',
+    handback INTEGER NOT NULL DEFAULT 0,
+    handback_reason TEXT NOT NULL DEFAULT '',
+    transcript TEXT NOT NULL DEFAULT '[]',
+    restore TEXT NOT NULL DEFAULT '{}',
+    error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_mind_live_status ON mind_live_sessions(status, expires_at);
+
 CREATE TABLE IF NOT EXISTS mind_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT 'null',
@@ -1187,6 +1236,217 @@ class MindStore:
                 'memory': self.get_memory(kind, key)}
 
     # ------------------------------------------------------------------
+    # 通知回执与逐级升级（阶段 5）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _notification_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'id': row['id'],
+            'action_id': row['action_id'],
+            'ts': row['ts'],
+            'updated_at': row['updated_at'],
+            'title': row['title'],
+            'content': row['content'],
+            'level': row['level'],
+            'event_type': row['event_type'],
+            'require_receipt': bool(row['require_receipt']),
+            'receipt_timeout_seconds': row['receipt_timeout_seconds'],
+            'max_escalations': int(row['max_escalations']),
+            'status': row['status'],
+            'deadline': row['deadline'],
+            'next_escalation_at': row['next_escalation_at'],
+            'escalated': int(row['escalated']),
+            'acked_by': row['acked_by'],
+            'acked_at': row['acked_at'],
+            'ack_note': row['ack_note'],
+            'history': _loads(row['history'], []),
+            'meta': _loads(row['meta'], {}),
+        }
+
+    def create_notification(self, notification_id: str, action_id: str, title: str,
+                            content: str, *, level: str = 'warning',
+                            event_type: str = 'mind_alert',
+                            require_receipt: bool = True,
+                            receipt_timeout_seconds: float = 300.0,
+                            max_escalations: int = 2,
+                            status: str = 'pending', deadline: float = 0,
+                            next_escalation_at: float = 0,
+                            history: Optional[List[Dict[str, Any]]] = None,
+                            meta: Optional[Dict[str, Any]] = None,
+                            ts: Optional[float] = None) -> Dict[str, Any]:
+        now = float(ts if ts is not None else time.time())
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                'INSERT OR REPLACE INTO mind_notifications'
+                '(id, action_id, ts, updated_at, title, content, level, event_type, '
+                ' require_receipt, receipt_timeout_seconds, max_escalations, status, deadline, '
+                ' next_escalation_at, escalated, history, meta) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    str(notification_id), str(action_id or ''), now, now,
+                    str(title or '')[:200], str(content or '')[:2000], str(level or 'warning'),
+                    str(event_type or 'mind_alert'), 1 if require_receipt else 0,
+                    float(receipt_timeout_seconds), int(max_escalations), str(status or 'pending'),
+                    float(deadline or 0), float(next_escalation_at or 0), 0,
+                    _dumps(list(history or [])), _dumps(meta or {}),
+                ),
+            )
+        return self.get_notification(notification_id) or {}
+
+    def get_notification(self, notification_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM mind_notifications WHERE id=?',
+                               (str(notification_id),)).fetchone()
+        return self._notification_row(row) if row else None
+
+    def list_notifications(self, limit: int = 50, status: str = '') -> List[Dict[str, Any]]:
+        sql = 'SELECT * FROM mind_notifications WHERE 1=1'
+        params: List[Any] = []
+        if status:
+            sql += ' AND status=?'
+            params.append(str(status))
+        sql += ' ORDER BY ts DESC, rowid DESC LIMIT ?'
+        params.append(max(1, min(200, int(limit or 50))))
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._notification_row(r) for r in rows]
+
+    def list_due_notifications(self, now: float, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM mind_notifications WHERE status='pending' "
+                'AND next_escalation_at > 0 AND next_escalation_at <= ? '
+                'ORDER BY next_escalation_at ASC LIMIT ?',
+                (float(now), max(1, min(200, int(limit or 50)))),
+            ).fetchall()
+        return [self._notification_row(r) for r in rows]
+
+    _NOTIFICATION_PLAIN_FIELDS = ('status', 'deadline', 'next_escalation_at', 'escalated',
+                                   'acked_by', 'acked_at', 'ack_note', 'updated_at')
+    _NOTIFICATION_JSON_FIELDS = ('history', 'meta')
+
+    def update_notification(self, notification_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
+        sets: List[str] = []
+        params: List[Any] = []
+        for key, value in fields.items():
+            if key in self._NOTIFICATION_JSON_FIELDS:
+                sets.append(f'{key}=?')
+                params.append(_dumps(value or [] if key == 'history' else value or {}))
+            elif key in self._NOTIFICATION_PLAIN_FIELDS:
+                sets.append(f'{key}=?')
+                params.append(value)
+        if not sets:
+            return self.get_notification(notification_id)
+        params.append(str(notification_id))
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(f'UPDATE mind_notifications SET {", ".join(sets)} WHERE id=?', params)
+            if not cur.rowcount:
+                return None
+        return self.get_notification(notification_id)
+
+    # ------------------------------------------------------------------
+    # 现场对话会话 speak.live（阶段 5）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _live_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'id': row['id'],
+            'ts': row['ts'],
+            'updated_at': row['updated_at'],
+            'ended_at': row['ended_at'],
+            'node': row['node'],
+            'status': row['status'],
+            'action_id': row['action_id'],
+            'lease_id': row['lease_id'],
+            'purpose': row['purpose'],
+            'situation': row['situation'],
+            'loud': bool(row['loud']),
+            'max_turns': int(row['max_turns']),
+            'max_seconds': float(row['max_seconds']),
+            'turns_used': int(row['turns_used']),
+            'expires_at': row['expires_at'],
+            'end_reason': row['end_reason'],
+            'handback': bool(row['handback']),
+            'handback_reason': row['handback_reason'],
+            'transcript': _loads(row['transcript'], []),
+            'restore': _loads(row['restore'], {}),
+            'error': row['error'],
+        }
+
+    def create_live_session(self, session_id: str, *, node: str = '', action_id: str = '',
+                            lease_id: str = '', purpose: str = 'warn', situation: str = '',
+                            loud: bool = True, max_turns: int = 4, max_seconds: float = 120.0,
+                            expires_at: float = 0, transcript: Optional[List[Dict[str, Any]]] = None,
+                            status: str = 'active', ts: Optional[float] = None) -> Dict[str, Any]:
+        now = float(ts if ts is not None else time.time())
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                'INSERT OR REPLACE INTO mind_live_sessions'
+                '(id, ts, updated_at, node, status, action_id, lease_id, purpose, situation, loud, '
+                ' max_turns, max_seconds, turns_used, expires_at, transcript) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    str(session_id), now, now, str(node or ''), str(status or 'active'),
+                    str(action_id or ''), str(lease_id or ''), str(purpose or 'warn'),
+                    str(situation or '')[:600], 1 if loud else 0, int(max_turns),
+                    float(max_seconds), 0, float(expires_at or 0), _dumps(list(transcript or [])),
+                ),
+            )
+        return self.get_live_session(session_id) or {}
+
+    def get_live_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM mind_live_sessions WHERE id=?',
+                               (str(session_id),)).fetchone()
+        return self._live_row(row) if row else None
+
+    def list_live_sessions(self, limit: int = 20, status: str = '') -> List[Dict[str, Any]]:
+        sql = 'SELECT * FROM mind_live_sessions WHERE 1=1'
+        params: List[Any] = []
+        if status:
+            sql += ' AND status=?'
+            params.append(str(status))
+        sql += ' ORDER BY ts DESC, rowid DESC LIMIT ?'
+        params.append(max(1, min(100, int(limit or 20))))
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._live_row(r) for r in rows]
+
+    def list_expired_live_sessions(self, now: float) -> List[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM mind_live_sessions WHERE status='active' AND expires_at <= ? "
+                'ORDER BY expires_at ASC', (float(now),),
+            ).fetchall()
+        return [self._live_row(r) for r in rows]
+
+    _LIVE_PLAIN_FIELDS = ('status', 'updated_at', 'ended_at', 'turns_used', 'end_reason',
+                          'handback', 'handback_reason', 'error')
+    _LIVE_JSON_FIELDS = ('transcript', 'restore')
+
+    def update_live_session(self, session_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
+        sets: List[str] = []
+        params: List[Any] = []
+        for key, value in fields.items():
+            if key in self._LIVE_JSON_FIELDS:
+                sets.append(f'{key}=?')
+                params.append(_dumps(value if value is not None else ([] if key == 'transcript' else {})))
+            elif key in self._LIVE_PLAIN_FIELDS:
+                sets.append(f'{key}=?')
+                if key == 'handback':
+                    params.append(1 if value else 0)
+                else:
+                    params.append(value)
+        if not sets:
+            return self.get_live_session(session_id)
+        params.append(str(session_id))
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(f'UPDATE mind_live_sessions SET {", ".join(sets)} WHERE id=?', params)
+            if not cur.rowcount:
+                return None
+        return self.get_live_session(session_id)
+
+    # ------------------------------------------------------------------
     # 汇总
     # ------------------------------------------------------------------
     def stats(self, now: Optional[float] = None) -> Dict[str, Any]:
@@ -1221,7 +1481,15 @@ class MindStore:
             actions_24h = conn.execute(
                 'SELECT COUNT(*) AS n FROM mind_actions WHERE ts >= ?', (now - 86400,),
             ).fetchone()['n']
+            notif_pending = conn.execute(
+                "SELECT COUNT(*) AS n FROM mind_notifications WHERE status='pending'",
+            ).fetchone()['n']
+            live_active = conn.execute(
+                "SELECT COUNT(*) AS n FROM mind_live_sessions WHERE status='active'",
+            ).fetchone()['n']
         return {
+            'notifications_pending': int(notif_pending),
+            'live_sessions_active': int(live_active),
             'events_total': int(events_total),
             'events_24h': int(events_24h),
             'journal_total': int(journal_total),

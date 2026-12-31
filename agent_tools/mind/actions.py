@@ -1,4 +1,5 @@
-"""行动层：风险分级、权限模型、动作账本、租约与快照恢复、生成式语音播报、常设规则与审批、通知管理员。
+"""行动层：风险分级、权限模型、动作账本、租约与快照恢复、生成式语音播报、
+常设规则与审批、通知管理员（回执与逐级升级）、反证检查与现场多轮对话 speak.live。
 
 对应设计文档 ``docs/cognitive-runtime-design.md`` 第 9–11 节。硬约束：
 
@@ -9,7 +10,11 @@
 - **L0/L1** 只读或轻可逆：权限内直接做，写账本；
 - **L2** 有影响但可逆：必须「先快照 + 租约 + 自动恢复 + 审计」；
 - **L3** 不可逆 / 高影响：默认需人工批准，或仅命中管理员事先建立的**常设规则**才自动放行；
-  无预设话术：规则只保存「情境描述」，发言文本仍由模型按当下情境现场生成；
+  无预设话术：规则只保存「情境描述」，发言文本仍由模型按当下情境现场生成（包括现场多轮对话）；
+  自动处置前先做**反证检查**（近期认证通过、管理员反馈、维护窗口、载荷标记），命中则降级通知管理员；
+- **通知回执与逐级升级**：需要回执的通知超时未确认会按级重发（升级为 critical），确认后停止；
+- **现场对话 speak.live**：全程持有扬声器租约，现场语音可选经模型服务转写，按轮次/时长封顶，
+  遇授权人员声明、求助/紧急情况或超时/达上限立即结束并交回管理员、恢复现场原状态；
 - 任何动作都不向调用方抛异常；急停（``paused``）时拒绝执行并记 ``denied``。
 """
 from __future__ import annotations
@@ -50,11 +55,11 @@ ACTION_CATALOG: Dict[str, Dict[str, Any]] = {
         'audit_fields': ['text', 'engine', 'lease_id', 'snapshot', 'restore', 'duration_ms'],
     },
     'notify.admin': {
-        'risk': 'L1', 'label': '经通知中心向管理员订阅渠道发送通知（附证据）',
+        'risk': 'L1', 'label': '经通知中心向管理员订阅渠道发送通知（附证据；可要求回执并逐级升级）',
         'reversible': True, 'requires_lease': False, 'implemented': True,
         'required_privilege': 'user', 'auto_allowed': True,
-        'side_effects': ['向通知中心为 mind_alert 配置的启用渠道推送消息'],
-        'audit_fields': ['title', 'level', 'channels'],
+        'side_effects': ['向通知中心为 mind_alert 配置的启用渠道推送消息', '要求回执时超时未确认会逐级重发（升级为 critical）'],
+        'audit_fields': ['title', 'level', 'channels', 'notification_id', 'receipt'],
     },
     'speak.warn': {
         'risk': 'L3', 'label': '常设规则 / 人工批准下的现场警示或驱离喊话（现场生成文本 + TTS）',
@@ -64,11 +69,16 @@ ACTION_CATALOG: Dict[str, Dict[str, Any]] = {
         'audit_fields': ['text', 'engine', 'lease_id', 'snapshot', 'restore', 'rule_id', 'approved_by'],
     },
     'speak.live': {
-        'risk': 'L3', 'label': '与现场人员实时对话 / 驱离喊话',
-        'reversible': False, 'requires_lease': True, 'implemented': False,
-        'required_privilege': 'admin', 'auto_allowed': False,
-        'side_effects': ['现场扩音对话', '需要现场语音采集、常设规则授权与人工交回机制（阶段 3）'],
-        'audit_fields': ['turns', 'recording', 'lease_id'],
+        'risk': 'L3', 'label': '与现场人员实时多轮对话 / 劝离喊话（现场生成回应 + TTS + 可选语音转写）',
+        'reversible': True, 'requires_lease': True, 'implemented': True,
+        'required_privilege': 'admin', 'auto_allowed': True,
+        'side_effects': [
+            '现场扩音多轮对话（现场可听见）',
+            '整个会话期间临时持有扬声器租约并提高音量/取消静音，结束或超时后恢复原状态',
+            '可选采集现场语音经模型服务转写为文字（需配置 OpenAI 兼容 /audio/transcriptions 或由调用方提供文本）',
+        ],
+        'audit_fields': ['turns', 'transcript', 'lease_id', 'restore', 'rule_id', 'approved_by',
+                         'end_reason', 'handback_reason'],
     },
 }
 
@@ -124,6 +134,31 @@ DEFAULT_SPEECH_TIMEOUT_SECONDS = 30.0
 DEFAULT_SPEECH_LEASE_TTL = 60.0
 MAX_SPEECH_LEASE_TTL = 1800.0
 MAX_SPEECH_TEXT_CHARS = min(MAX_TEXT_CHARS, 1500)
+
+DEFAULT_LIVE_MAX_TURNS = 4
+MAX_LIVE_TURNS = 10
+DEFAULT_LIVE_MAX_SECONDS = 120.0
+MIN_LIVE_SECONDS = 10.0
+MAX_LIVE_SECONDS = 600.0
+DEFAULT_COUNTER_EVIDENCE_WINDOW = 120.0
+
+# 现场对话的安全交回触发词：出现即立刻停止自动对话、交回管理员（不是话术模板）
+LIVE_HANDOFF_KEYWORDS: Tuple[str, ...] = (
+    '我是授权', '我是管理员', '我是工作人员', '我是值班', '我是内部', '授权人员', '内部人员',
+    '求助', '救命', '报警', '受伤', '不舒服', '急救', '心脏病', '突发', '紧急',
+)
+
+_LIVE_SYSTEM_PROMPT = (
+    '你是 CaosBioGuard 的现场语音对话层，正在通过扬声器与现场人员实时交谈。\n'
+    '请根据【情境】与【对话记录】，现场生成下一句可以直接念给现场人员听的中文回应。\n'
+    '硬性要求：\n'
+    '1. 只输出回应正文本身：不要引号、标题、解释、括号舞台说明，也不要输出多种方案。\n'
+    '2. 控制在 {max_chars} 字以内：短句、口语化、清楚可听懂，一次只问一个关键问题。\n'
+    '3. 不冒充任何真实个人或机构，不声称“我已报警 / 我已通知某人”等未提供的事实。\n'
+    '4. 不透露任何人的姓名、人脸、身份证号、手机号、账号、门禁记录等隐私信息。\n'
+    '5. 不威胁、不辱骂、不歧视，不涉及政治内容；只做询问、说明、引导或劝离，不要求对方提供密码或转账。\n'
+    '6. 如果对方表示自己是授权人员、工作人员或需要帮助，简短请对方留在原地等待管理员处理。'
+)
 
 _PRIVACY_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
     (re.compile(r'(?<![0-9A-Za-z])\d{17}[\dXx](?![0-9A-Za-z])'), '身份证号'),
@@ -471,12 +506,16 @@ class ActionService:
 
     def __init__(self, service: Any, *, speech: Any = None, volume: Any = None,
                  notify_center: Any = None, clock: Optional[Callable[[], float]] = None,
-                 os_privilege: Optional[Dict[str, Any]] = None) -> None:
+                 os_privilege: Optional[Dict[str, Any]] = None,
+                 transcriber: Optional[Callable[..., Any]] = None,
+                 recorder: Optional[Callable[..., Any]] = None) -> None:
         self.service = service
         self.store = service.store
         self._speech = speech
         self._volume = volume
         self._notify_center = notify_center
+        self._transcriber = transcriber
+        self._recorder = recorder
         self._clock = clock or getattr(service, '_clock', time.time)
         self._volume_lock = threading.Lock()
         self._os_privilege = dict(os_privilege) if isinstance(os_privilege, dict) else None
@@ -886,37 +925,9 @@ class ActionService:
             recovered.append({'lease_id': lease.get('id'), 'action_id': action_id, 'restore': restore})
         return recovered
 
-    # -- 动作：通知管理员（L1） -----------------------------------------
-    def notify_admin(self, *, title: str = '', content: str = '', level: str = 'warning',
-                     meta: Optional[Dict[str, Any]] = None, requested_by: str = 'admin',
-                     event_type: str = 'mind_alert', rule_id: str = '') -> Dict[str, Any]:
-        """把一条带证据的通知交给通知中心（订阅规则为 ``mind_alert`` 的启用渠道）。"""
-        spec = ACTION_CATALOG['notify.admin']
-        title = str(title or '').strip()[:120]
-        content = str(content or '').strip()[:1500]
-        level = str(level or 'warning').strip().lower()
-        if level not in ('info', 'warning', 'critical'):
-            level = 'warning'
-        event_type = str(event_type or 'mind_alert').strip() or 'mind_alert'
-        action_id = self._new_id('act')
-        now = float(self._clock())
-        params = {'title': title, 'level': level, 'event_type': event_type,
-                  'content_chars': len(content)}
-        if not title or not content:
-            error = '通知缺少标题或正文'
-            rec = self.store.create_action(
-                action_id, 'notify.admin', spec['risk'], '', status='failed', text=title,
-                params=params, requested_by=requested_by, rule_id=rule_id, ts=now, error=error,
-            )
-            return {'ok': False, 'code': 'invalid', 'action_id': action_id, 'error': error, 'action': rec}
-        if self.service.paused:
-            error = '认知运行时已暂停（急停），不执行动作'
-            rec = self.store.create_action(
-                action_id, 'notify.admin', spec['risk'], '', status='denied', text=title,
-                params=params, requested_by=requested_by, rule_id=rule_id, ts=now, error=error,
-            )
-            return {'ok': False, 'code': 'paused', 'action_id': action_id, 'error': error, 'action': rec}
-
+    # -- 动作：通知管理员（L1）与回执 / 逐级升级 --------------------------
+    def _dispatch_notify(self, *, event_type: str, level: str, title: str, content: str,
+                         meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         center = self._notify()
         channels: Dict[str, bool] = {}
         error = ''
@@ -940,9 +951,79 @@ class ActionService:
             elif not error and not any(channels.values()):
                 error = '通知渠道均发送失败'
         ok = bool(channels) and any(channels.values()) and not error
+        return {'ok': ok, 'channels': channels, 'error': error}
+
+    def notify_admin(self, *, title: str = '', content: str = '', level: str = 'warning',
+                     meta: Optional[Dict[str, Any]] = None, requested_by: str = 'admin',
+                     event_type: str = 'mind_alert', rule_id: str = '',
+                     require_receipt: bool = False,
+                     receipt_timeout_seconds: float = 300.0,
+                     max_escalations: int = 2) -> Dict[str, Any]:
+        """把一条带证据的通知交给通知中心（订阅规则为 ``mind_alert`` 的启用渠道）。
+
+        ``require_receipt=True`` 时登记待确认回执；超时未确认由慢循环逐级升级重发，确认后停止。
+        """
+        spec = ACTION_CATALOG['notify.admin']
+        title = str(title or '').strip()[:120]
+        content = str(content or '').strip()[:1500]
+        level = str(level or 'warning').strip().lower()
+        if level not in ('info', 'warning', 'critical'):
+            level = 'warning'
+        event_type = str(event_type or 'mind_alert').strip() or 'mind_alert'
+        require_receipt = bool(require_receipt)
+        try:
+            receipt_timeout = max(5.0, min(86400.0, float(receipt_timeout_seconds)))
+        except (TypeError, ValueError):
+            receipt_timeout = 300.0
+        try:
+            max_esc = max(0, min(5, int(max_escalations)))
+        except (TypeError, ValueError):
+            max_esc = 2
+        action_id = self._new_id('act')
+        now = float(self._clock())
+        params = {'title': title, 'level': level, 'event_type': event_type,
+                  'content_chars': len(content), 'require_receipt': require_receipt}
+        if require_receipt:
+            params.update({'receipt_timeout_seconds': receipt_timeout, 'max_escalations': max_esc})
+        if not title or not content:
+            error = '通知缺少标题或正文'
+            rec = self.store.create_action(
+                action_id, 'notify.admin', spec['risk'], '', status='failed', text=title,
+                params=params, requested_by=requested_by, rule_id=rule_id, ts=now, error=error,
+            )
+            return {'ok': False, 'code': 'invalid', 'action_id': action_id, 'error': error, 'action': rec}
+        if self.service.paused:
+            error = '认知运行时已暂停（急停），不执行动作'
+            rec = self.store.create_action(
+                action_id, 'notify.admin', spec['risk'], '', status='denied', text=title,
+                params=params, requested_by=requested_by, rule_id=rule_id, ts=now, error=error,
+            )
+            return {'ok': False, 'code': 'paused', 'action_id': action_id, 'error': error, 'action': rec}
+
+        dispatched = self._dispatch_notify(event_type=event_type, level=level,
+                                           title=title, content=content, meta=meta)
+        channels = dispatched['channels']
+        error = dispatched['error']
+        ok = bool(dispatched['ok'])
         finished = float(self._clock())
-        result = {'channels': channels, 'level': level, 'event_type': event_type,
-                  'duration_ms': int(max(0.0, finished - now) * 1000)}
+        result: Dict[str, Any] = {'channels': channels, 'level': level, 'event_type': event_type,
+                                  'require_receipt': require_receipt,
+                                  'duration_ms': int(max(0.0, finished - now) * 1000)}
+        notification: Optional[Dict[str, Any]] = None
+        if ok and require_receipt:
+            notification_id = self._new_id('ntf')
+            deadline = now + receipt_timeout
+            notification = self.store.create_notification(
+                notification_id, action_id, title, content, level=level, event_type=event_type,
+                require_receipt=True, receipt_timeout_seconds=receipt_timeout,
+                max_escalations=max_esc, status='pending', deadline=deadline,
+                next_escalation_at=deadline, ts=now,
+                history=[{'stage': 0, 'ts': now, 'level': level, 'ok': True,
+                          'channels': channels, 'error': ''}],
+                meta=dict(meta or {}),
+            )
+            result.update({'notification_id': notification_id,
+                           'receipt_deadline': deadline, 'max_escalations': max_esc})
         rec = self.store.create_action(
             action_id, 'notify.admin', spec['risk'], '', status='done' if ok else 'failed',
             text=title, params=params, result=result, requested_by=requested_by,
@@ -951,7 +1032,716 @@ class ActionService:
         rec = self.store.update_action(action_id, finished_at=finished)
         return {'ok': ok, 'code': 'ok' if ok else 'failed', 'action_id': action_id,
                 'status': 'done' if ok else 'failed', 'channels': channels,
+                'require_receipt': require_receipt,
+                'notification_id': (notification or {}).get('id'),
+                'notification': notification,
                 'error': error or None, 'action': rec}
+
+    def acknowledge_notification(self, notification_id: str, by: str = 'admin', *,
+                                 note: str = '', now: Optional[float] = None) -> Dict[str, Any]:
+        """管理员确认收到通知（回执）：停止后续升级，并把回执写入通知与动作账本。"""
+        now = float(now if now is not None else self._clock())
+        rec = self.store.get_notification(str(notification_id or ''))
+        if rec is None:
+            return {'ok': False, 'code': 'not_found', 'error': '通知回执记录不存在'}
+        if rec.get('status') == 'acked':
+            return {'ok': True, 'code': 'ok', 'already': True, 'notification': rec,
+                    'action': self.store.get_action(str(rec.get('action_id') or ''))}
+        by_text = str(by or 'admin').strip()[:60] or 'admin'
+        note_text = str(note or '').strip()[:200]
+        history = list(rec.get('history') or [])
+        history.append({'stage': 'ack', 'ts': now, 'by': by_text, 'note': note_text})
+        updated = self.store.update_notification(
+            rec['id'], status='acked', acked_by=by_text, acked_at=now, ack_note=note_text,
+            next_escalation_at=0, updated_at=now, history=history,
+        )
+        action = self.store.get_action(str(rec.get('action_id') or '')) if rec.get('action_id') else None
+        if action is not None:
+            result = dict(action.get('result') or {})
+            result['receipt'] = {'acknowledged': True, 'by': by_text, 'at': now, 'note': note_text}
+            action = self.store.update_action(action['id'], result=result)
+        return {'ok': True, 'code': 'ok', 'notification': updated, 'action': action}
+
+    def escalate_notifications(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        """慢循环调用：超时未确认的回执逐级升级重发（最高到 critical），达到上限后标记 exhausted。"""
+        now = float(now if now is not None else self._clock())
+        if self.service.paused:
+            return []
+        try:
+            due = self.store.list_due_notifications(now)
+        except Exception:  # noqa: BLE001
+            logger.warning('检查待升级通知失败', exc_info=True)
+            return []
+        outcomes: List[Dict[str, Any]] = []
+        for rec in due:
+            nid = str(rec.get('id') or '')
+            try:
+                history = list(rec.get('history') or [])
+                max_esc = int(rec.get('max_escalations') or 0)
+                escalated = int(rec.get('escalated') or 0)
+                if escalated >= max_esc:
+                    history.append({'stage': 'exhausted', 'ts': now,
+                                    'reason': 'max_escalations_reached'})
+                    self.store.update_notification(nid, status='exhausted', next_escalation_at=0,
+                                                   updated_at=now, history=history)
+                    outcomes.append({'notification_id': nid, 'stage': 'exhausted',
+                                     'action_id': rec.get('action_id')})
+                    continue
+                stage = escalated + 1
+                timeout = float(rec.get('receipt_timeout_seconds') or 300)
+                title = (f'【未确认升级 {stage}/{max_esc}】{rec.get("title") or ""}')[:120]
+                content = (f'{rec.get("content") or ""}\n\n'
+                           f'（首次通知后超过 {int(timeout)} 秒未确认，已自动升级第 {stage} 级；'
+                           '请在通知中心或认知运行时页面确认回执。）')[:1500]
+                meta = dict(rec.get('meta') or {})
+                meta.update({'notification_id': nid, 'escalation_stage': stage,
+                             'escalation_of_action': rec.get('action_id') or ''})
+                dispatched = self._dispatch_notify(
+                    event_type=str(rec.get('event_type') or 'mind_alert'), level='critical',
+                    title=title, content=content, meta=meta,
+                )
+                esc_action_id = self._new_id('act')
+                esc_result = {'channels': dispatched['channels'], 'level': 'critical',
+                              'event_type': rec.get('event_type') or 'mind_alert',
+                              'escalation_of': nid, 'stage': stage,
+                              'duration_ms': int(max(0.0, now - float(rec.get('ts') or now)) * 1000)}
+                self.store.create_action(
+                    esc_action_id, 'notify.admin', 'L1', '', status='done' if dispatched['ok'] else 'failed',
+                    text=title, params={'escalation_of': nid, 'stage': stage, 'level': 'critical'},
+                    result=esc_result, requested_by='escalation', ts=now,
+                    error=dispatched['error'], rule_id='',
+                )
+                self.store.update_action(esc_action_id, finished_at=now)
+                history.append({'stage': stage, 'ts': now, 'level': 'critical',
+                                'ok': bool(dispatched['ok']), 'channels': dispatched['channels'],
+                                'error': dispatched['error'], 'action_id': esc_action_id,
+                                'title': title})
+                self.store.update_notification(
+                    nid, escalated=stage, next_escalation_at=now + max(5.0, timeout),
+                    updated_at=now, history=history,
+                )
+                outcomes.append({'notification_id': nid, 'stage': stage,
+                                 'ok': bool(dispatched['ok']), 'action_id': esc_action_id,
+                                 'channels': dispatched['channels'], 'error': dispatched['error'] or None})
+            except Exception as exc:  # noqa: BLE001
+                logger.warning('通知升级失败：%s', nid, exc_info=True)
+                outcomes.append({'notification_id': nid, 'stage': 'error', 'error': str(exc)[:160]})
+        return outcomes
+
+    # -- 反证检查：自动处置前的准入门槛 -----------------------------------
+    def counter_evidence(self, event: Any, salience: Any = None, *,
+                         now: Optional[float] = None) -> Dict[str, Any]:
+        """在执行自动规则处置前寻找「与前提相反」的证据；命中则不应直接动作，应降级通知管理员。"""
+        now = float(now if now is not None else self._clock())
+        try:
+            score = float(getattr(salience, 'score', salience if salience is not None else 0.0) or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        try:
+            window = float(self._setting('counter_evidence_window_seconds', DEFAULT_COUNTER_EVIDENCE_WINDOW))
+        except (TypeError, ValueError):
+            window = DEFAULT_COUNTER_EVIDENCE_WINDOW
+        window = max(10.0, min(3600.0, window or DEFAULT_COUNTER_EVIDENCE_WINDOW))
+        payload = dict(getattr(event, 'payload', {}) or {})
+        node = str(getattr(event, 'node', '') or '')
+        event_id = str(getattr(event, 'event_id', '') or '')
+        etype = str(getattr(event, 'type', '') or '')
+        subject = str(payload.get('subject') or '').strip()
+        try:
+            ev_ts = float(getattr(event, 'ts', now) or now)
+        except (TypeError, ValueError):
+            ev_ts = now
+        reasons: List[Dict[str, Any]] = []
+
+        # 1) 事件载荷明确标记为已授权 / 维护 / 预期行为
+        for key, code in (('authorized', 'payload_authorized'), ('is_authorized', 'payload_authorized'),
+                          ('maintenance', 'payload_maintenance'), ('expected', 'payload_expected')):
+            value = payload.get(key)
+            if value is True or value == 1 or (isinstance(value, str) and value.strip().lower() in ('1', 'true', 'yes', '是')):
+                reasons.append({'code': code, 'detail': f'事件载荷标记 {key}=true'})
+                break
+
+        # 2) 同节点同主体在时间窗内刚有认证通过（可能只是延迟上报或重复触发）
+        unknown = {'', '未注册人员', '未知', 'unknown', 'Unknown', '—'}
+        if subject and subject not in unknown:
+            try:
+                nearby = self.store.events_between(ev_ts - window, ev_ts + window, limit=200)
+            except Exception:  # noqa: BLE001
+                nearby = []
+            for item in nearby:
+                if item.get('event_id') == event_id or item.get('type') != 'auth.passed':
+                    continue
+                if str(item.get('node') or '') != node:
+                    continue
+                item_subject = str(((item.get('payload') or {}).get('subject')) or '').strip()
+                if item_subject and item_subject == subject:
+                    reasons.append({'code': 'recent_auth_passed',
+                                    'detail': f'同主体在 {int(window)} 秒内有认证通过记录',
+                                    'event_id': item.get('event_id'), 'ts': item.get('ts')})
+                    break
+
+        # 3) 管理员配置的维护窗口（epoch 秒；node 留空表示所有节点）
+        try:
+            windows = self.service._get('maintenance_windows') if hasattr(self.service, '_get') else self._setting('maintenance_windows', [])
+        except Exception:  # noqa: BLE001
+            windows = []
+        for item in windows if isinstance(windows, list) else []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                start = float(item.get('start'))
+                end = float(item.get('end'))
+            except (TypeError, ValueError):
+                continue
+            wnode = str(item.get('node') or '').strip()
+            if wnode and wnode != node:
+                continue
+            if start <= ev_ts <= end:
+                reasons.append({'code': 'maintenance_window',
+                                'detail': f'命中维护窗口：{str(item.get("note") or "").strip()[:80] or "未注明"}',
+                                'start': start, 'end': end})
+                break
+
+        # 4) 近 24 小时同类型同节点的管理员反馈整体偏「不重要」
+        try:
+            journal = self.store.list_journal(limit=200, lane='deliberate', since=now - 86400)
+        except Exception:  # noqa: BLE001
+            journal = []
+        relevant = [j for j in journal
+                    if j.get('event_type') == etype and str(j.get('node') or '') == node
+                    and j.get('event_id') != event_id
+                    and j.get('feedback') in ('important', 'not_important')][:20]
+        if len(relevant) >= 3:
+            not_imp = sum(1 for j in relevant if j.get('feedback') == 'not_important')
+            if not_imp / len(relevant) >= 0.7:
+                reasons.append({'code': 'admin_feedback_low_importance',
+                                'detail': f'近 24 小时同类同节点 {len(relevant)} 条管理员标注中 {not_imp} 条为不重要',
+                                'samples': len(relevant), 'not_important': not_imp})
+
+        return {'checked': True, 'contradicted': bool(reasons), 'reasons': reasons,
+                'window_seconds': window, 'checked_at': now, 'salience': round(score, 3)}
+
+    # -- 现场多轮对话 speak.live（L3：租约 + 转写 + 现场生成 + 交回管理员） -------
+    def _live_defaults(self, max_turns: Any, max_seconds: Any) -> Tuple[int, float]:
+        try:
+            default_turns = int(self._setting('live_max_turns', DEFAULT_LIVE_MAX_TURNS) or DEFAULT_LIVE_MAX_TURNS)
+        except (TypeError, ValueError):
+            default_turns = DEFAULT_LIVE_MAX_TURNS
+        try:
+            default_secs = float(self._setting('live_max_seconds', DEFAULT_LIVE_MAX_SECONDS) or DEFAULT_LIVE_MAX_SECONDS)
+        except (TypeError, ValueError):
+            default_secs = DEFAULT_LIVE_MAX_SECONDS
+        try:
+            turns = int(max_turns) if max_turns not in (None, '') else default_turns
+        except (TypeError, ValueError):
+            turns = default_turns
+        turns = max(1, min(MAX_LIVE_TURNS, turns))
+        try:
+            secs = float(max_seconds) if max_seconds not in (None, '') else default_secs
+        except (TypeError, ValueError):
+            secs = default_secs
+        secs = max(MIN_LIVE_SECONDS, min(MAX_LIVE_SECONDS, secs))
+        return turns, secs
+
+    def _transcribe_audio(self, audio: bytes, *, filename: str = 'audio.wav',
+                          transcriber: Optional[Callable[..., Any]] = None,
+                          allow_provider: bool = True) -> Dict[str, Any]:
+        if not audio or len(audio) < 12:
+            return {'ok': False, 'engine': 'transcribe', 'error': '音频数据为空或过短'}
+        func = transcriber or self._transcriber
+        if callable(func):
+            try:
+                try:
+                    res = func(bytes(audio))
+                except TypeError:
+                    res = func(bytes(audio), filename=filename)
+            except Exception as exc:  # noqa: BLE001
+                return {'ok': False, 'engine': 'injected_stt', 'error': f'语音转写失败：{str(exc)[:160]}'}
+            if isinstance(res, str):
+                res = {'ok': bool(res.strip()), 'text': res.strip(), 'engine': 'injected_stt'}
+            if isinstance(res, dict):
+                text = str(res.get('text') or '').strip()[:1000]
+                ok = bool(res.get('ok', bool(text))) and bool(text)
+                error = str(res.get('error') or '').strip() or ('' if ok else '语音转写结果为空（未识别到有效语音）')
+                return {'ok': ok, 'text': text, 'engine': str(res.get('engine') or 'injected_stt'),
+                        'error': error or None}
+            return {'ok': False, 'engine': 'injected_stt', 'error': '转写器返回了无法识别结果'}
+        try:
+            speech = self._speech_service()
+        except Exception as exc:  # noqa: BLE001
+            return {'ok': False, 'engine': 'provider_stt', 'error': f'语音转写服务不可用：{str(exc)[:120]}'}
+        transcribe = getattr(speech, 'transcribe', None)
+        if not callable(transcribe):
+            return {'ok': False, 'engine': 'provider_stt',
+                    'error': '没有可用的语音转写后端：请配置 OpenAI 兼容 /audio/transcriptions 模型服务，或由调用方提供 utterance 文本'}
+        try:
+            timeout = float(self._setting('speech_timeout_seconds', DEFAULT_SPEECH_TIMEOUT_SECONDS) or DEFAULT_SPEECH_TIMEOUT_SECONDS)
+            res = transcribe(bytes(audio), allow_provider=allow_provider, timeout=timeout)
+            return dict(res) if isinstance(res, dict) else {'ok': False, 'engine': 'provider_stt', 'error': '语音转写返回异常'}
+        except Exception as exc:  # noqa: BLE001
+            return {'ok': False, 'engine': 'provider_stt', 'error': f'语音转写失败：{str(exc)[:160]}'}
+
+    def _capture_audio(self, seconds: float) -> Dict[str, Any]:
+        if callable(self._recorder):
+            try:
+                res = self._recorder(seconds)
+            except Exception as exc:  # noqa: BLE001
+                return {'ok': False, 'error': f'现场录音失败：{str(exc)[:160]}'}
+            if isinstance(res, (bytes, bytearray)):
+                return {'ok': True, 'audio': bytes(res), 'engine': 'injected_recorder'} if res else {'ok': False, 'error': '录音结果为空'}
+            if isinstance(res, dict):
+                audio = res.get('audio')
+                if res.get('ok', bool(audio)) and audio:
+                    return {'ok': True, 'audio': bytes(audio), 'engine': str(res.get('engine') or 'injected_recorder')}
+                return {'ok': False, 'error': str(res.get('error') or '现场录音失败')}
+            return {'ok': False, 'error': '录音器返回了无法识别结果'}
+        try:
+            from biometrics.hardware import record_microphone  # noqa: PLC0415
+            audio = record_microphone(seconds=max(1.0, float(seconds)), samplerate=16000)
+        except Exception as exc:  # noqa: BLE001
+            return {'ok': False, 'error': f'本机麦克风采集失败：{str(exc)[:160]}'}
+        if not audio:
+            return {'ok': False, 'error': '本机没有可用的麦克风，或未采集到现场语音'}
+        return {'ok': True, 'audio': bytes(audio), 'engine': 'local_microphone'}
+
+    def _generate_live_reply(self, session: Dict[str, Any], utterance: str) -> Dict[str, Any]:
+        situation_text = str(session.get('situation') or '').strip()[:400]
+        try:
+            limit = int(self._setting('speech_max_chars', DEFAULT_SPEECH_MAX_CHARS) or DEFAULT_SPEECH_MAX_CHARS)
+        except (TypeError, ValueError):
+            limit = DEFAULT_SPEECH_MAX_CHARS
+        limit = max(20, min(300, limit))
+        lines: List[str] = []
+        for item in (session.get('transcript') or [])[-8:]:
+            if not isinstance(item, dict):
+                continue
+            role = '系统语音' if item.get('role') == 'mind' else '现场人员'
+            lines.append(f'{role}：{str(item.get("text") or "")[:200]}')
+        lines.append(f'现场人员：{utterance[:200]}')
+        user = (f'情境：{situation_text or "现场人员触发门禁/安全事件"}\n'
+                f'对话记录：\n' + '\n'.join(lines) + '\n'
+                '请生成下一句回应。')
+        try:
+            raw = str(self.service._call_llm(_LIVE_SYSTEM_PROMPT.format(max_chars=limit), user, max_tokens=260) or '').strip()
+        except Exception as exc:  # noqa: BLE001
+            return {'ok': False, 'code': 'llm_failed', 'error': f'模型生成现场回应失败：{str(exc)[:120]}'}
+        text = _clean_generated(raw)
+        if len(text) < 2:
+            return {'ok': False, 'code': 'llm_failed', 'error': '模型未返回可用的现场回应'}
+        text, truncated = _fit_length(text, limit)
+        ok, detail = check_speech_text(text)
+        if not ok:
+            return {'ok': False, 'code': 'llm_failed', 'error': f'模型生成的回应未通过自检：{detail}'}
+        return {'ok': True, 'text': text, 'truncated': truncated, 'chars': len(text)}
+
+    @staticmethod
+    def _live_handback_reason(utterance: str) -> str:
+        text = str(utterance or '')
+        for keyword in LIVE_HANDOFF_KEYWORDS:
+            if keyword in text:
+                if any(k in keyword for k in ('授权', '管理员', '工作人员', '值班', '内部', '授权人员')):
+                    return 'person_claimed_authorized'
+                return 'emergency_or_help_request'
+        return ''
+
+    def _restore_live_volume(self, lease: Optional[Dict[str, Any]], session: Dict[str, Any]) -> Dict[str, Any]:
+        snapshot = lease.get('snapshot') if isinstance(lease, dict) and isinstance(lease.get('snapshot'), dict) else {}
+        volume_snap = snapshot.get('volume')
+        if not session.get('loud') or not isinstance(volume_snap, dict) or not volume_snap.get('supported'):
+            return {'ok': None, 'skipped': True, 'detail': '未调整音量，无需恢复'}
+        if isinstance(lease, dict) and lease.get('restore_result'):
+            return dict(lease['restore_result'])
+        with self._volume_lock:
+            try:
+                restore = self._volume_controller().restore(volume_snap)
+            except Exception as exc:  # noqa: BLE001
+                restore = {'ok': False, 'error': f'恢复音量失败：{str(exc)[:120]}'}
+        if not isinstance(restore, dict):
+            restore = {'ok': False, 'error': '恢复音量返回了异常结果'}
+        restore.setdefault('backend', volume_snap.get('backend'))
+        restore.setdefault('level', volume_snap.get('level'))
+        restore.setdefault('muted', volume_snap.get('muted'))
+        return restore
+
+    def live_start(self, *, situation: str = '', text: str = '', purpose: str = 'warn',
+                   node: str = '', loud: bool = True, max_turns: Any = None,
+                   max_seconds: Any = None, requested_by: str = 'admin', rule_id: str = '',
+                   allow_provider: bool = True,
+                   player: Optional[Callable[[bytes], Dict[str, Any]]] = None) -> Dict[str, Any]:
+        """L3 现场多轮对话开场：生成/给定开场白并播报，持有租约与音量快照直到会话结束。"""
+        spec = ACTION_CATALOG['speak.live']
+        risk = spec['risk']
+        now = float(self._clock())
+        node_key = str(node or 'local').strip() or 'local'
+        action_id = self._new_id('act')
+        session_id = self._new_id('live')
+        lease_id = self._new_id('lease')
+        turns_limit, seconds_limit = self._live_defaults(max_turns, max_seconds)
+        purpose_key = str(purpose or 'warn').strip().lower()
+        if purpose_key not in SPEECH_PURPOSES:
+            purpose_key = 'warn'
+        situation_text = str(situation or '').strip()[:500]
+        text_in = str(text or '').strip()
+        source = 'provided' if text_in else 'llm'
+        params = {'purpose': purpose_key, 'loud': bool(loud), 'node': node_key,
+                  'situation': situation_text, 'max_turns': turns_limit,
+                  'max_seconds': seconds_limit, 'source': source}
+        if rule_id:
+            params['rule_id'] = str(rule_id)
+
+        denied = self._privilege_denied('speak.live')
+        if denied is not None:
+            rec = self.store.create_action(action_id, 'speak.live', risk, node_key, status='denied',
+                                           text=text_in, params=params, requested_by=requested_by,
+                                           rule_id=rule_id, ts=now, error=denied['error'])
+            return {'ok': False, 'code': 'privilege_required', 'action_id': action_id,
+                    'error': denied['error'], 'action': rec}
+        if self.service.paused:
+            rec = self.store.create_action(action_id, 'speak.live', risk, node_key, status='denied',
+                                           text=text_in, params=params, requested_by=requested_by,
+                                           rule_id=rule_id, ts=now, error='认知运行时已暂停（急停），不执行动作')
+            return {'ok': False, 'code': 'paused', 'action_id': action_id,
+                    'error': '认知运行时已暂停（急停），不执行动作', 'action': rec}
+
+        if not text_in:
+            gen = self.generate_text(purpose=purpose_key, situation=situation_text)
+            if not gen.get('ok'):
+                rec = self.store.create_action(action_id, 'speak.live', risk, node_key, status='failed',
+                                               text='', params=params, requested_by=requested_by,
+                                               rule_id=rule_id, ts=now, error=str(gen.get('error') or '生成开场发言失败'))
+                return {'ok': False, 'code': str(gen.get('code') or 'llm_failed'),
+                        'action_id': action_id, 'error': gen.get('error'), 'action': rec}
+            text_in = gen['text']
+        ok_text, detail = check_speech_text(text_in, max_chars=MAX_SPEECH_TEXT_CHARS)
+        if not ok_text:
+            rec = self.store.create_action(action_id, 'speak.live', risk, node_key, status='failed',
+                                           text=text_in[:200], params=params, requested_by=requested_by,
+                                           rule_id=rule_id, ts=now, error=detail)
+            return {'ok': False, 'code': 'invalid', 'action_id': action_id, 'error': detail, 'action': rec}
+
+        volume = self._volume_controller()
+        try:
+            snapshot = volume.snapshot()
+        except Exception as exc:  # noqa: BLE001
+            snapshot = {'supported': False, 'backend': '', 'level': None, 'muted': None,
+                        'error': str(exc)[:120]}
+        ttl = min(MAX_SPEECH_LEASE_TTL, max(DEFAULT_SPEECH_LEASE_TTL, seconds_limit + 30.0))
+        lease = self.store.acquire_lease(
+            lease_id, node_key, holder='mind', purpose=f'live:{session_id}', ttl_seconds=ttl,
+            snapshot={'action_id': action_id, 'live_session_id': session_id, 'volume': snapshot,
+                      'loud': bool(loud), 'opening_chars': len(text_in)},
+            now=now,
+        )
+        if lease is None:
+            error = f'设备 {node_key} 的扬声器租约正被占用，请稍后再试'
+            rec = self.store.create_action(action_id, 'speak.live', risk, node_key, status='blocked',
+                                           text=text_in, params=params, snapshot={'volume': snapshot},
+                                           requested_by=requested_by, rule_id=rule_id, ts=now, error=error)
+            return {'ok': False, 'code': 'lease_busy', 'action_id': action_id, 'error': error, 'action': rec}
+
+        self.store.create_action(
+            action_id, 'speak.live', risk, node_key, status='executing', text=text_in,
+            params=params, snapshot={'volume': snapshot}, lease_id=lease_id,
+            requested_by=requested_by, rule_id=rule_id, ts=now,
+        )
+        changed_volume = bool(loud and snapshot.get('supported'))
+        loud_result: Optional[Dict[str, Any]] = None
+        speak_res: Dict[str, Any] = {'ok': False, 'stage': 'init', 'error': '未执行'}
+        try:
+            if changed_volume:
+                loud_level = int(self._setting('speech_loud_level', DEFAULT_SPEECH_LOUD_LEVEL) or DEFAULT_SPEECH_LOUD_LEVEL)
+                loud_level = max(1, min(100, loud_level))
+                loud_result = self._apply_loud(volume, snapshot, loud_level)
+            timeout = float(self._setting('speech_timeout_seconds', DEFAULT_SPEECH_TIMEOUT_SECONDS) or DEFAULT_SPEECH_TIMEOUT_SECONDS)
+            try:
+                speak_res = self._speech_service().speak(text_in, allow_provider=allow_provider,
+                                                          timeout=timeout, player=player)
+            except Exception as exc:  # noqa: BLE001
+                speak_res = {'ok': False, 'stage': 'exception', 'error': str(exc)[:160]}
+        except Exception as exc:  # noqa: BLE001
+            speak_res = {'ok': False, 'stage': 'exception', 'error': str(exc)[:160]}
+
+        if not speak_res.get('ok'):
+            restore = self._restore_live_volume(lease, {'loud': bool(loud)})
+            try:
+                self.store.set_lease_restore(lease_id, restore)
+                self.store.release_lease(lease_id, 'failed')
+            except Exception:  # noqa: BLE001
+                logger.warning('释放现场对话租约失败', exc_info=True)
+            error = str(speak_res.get('error') or '开场播报失败')
+            ended = float(self._clock())
+            result = {'engine': speak_res.get('engine'), 'stage': str(speak_res.get('stage') or ''),
+                      'loud': bool(loud), 'loud_applied': changed_volume, 'loud_result': loud_result,
+                      'turns': 0, 'end_reason': 'opening_failed',
+                      'duration_ms': int(max(0.0, ended - now) * 1000)}
+            rec = self.store.update_action(action_id, status='failed', result=result, restore=restore,
+                                           error=error, finished_at=ended)
+            code = 'synthesize' if result['stage'] == 'synthesize' else 'play' if result['stage'] == 'play' else 'failed'
+            return {'ok': False, 'code': code, 'action_id': action_id, 'error': error, 'action': rec}
+
+        transcript = [{'role': 'mind', 'kind': 'opening', 'text': text_in, 'ts': now,
+                       'engine': speak_res.get('engine')}]
+        expires_at = now + seconds_limit
+        session = self.store.create_live_session(
+            session_id, node=node_key, action_id=action_id, lease_id=lease_id,
+            purpose=purpose_key, situation=situation_text, loud=bool(loud),
+            max_turns=turns_limit, max_seconds=seconds_limit, expires_at=expires_at,
+            transcript=transcript, ts=now,
+        )
+        result = {'engine': speak_res.get('engine'), 'device': speak_res.get('device'),
+                  'loud': bool(loud), 'loud_applied': changed_volume, 'loud_result': loud_result,
+                  'session_id': session_id, 'source': source, 'expires_at': expires_at}
+        self.store.update_action(action_id, result=result)
+        return {'ok': True, 'code': 'ok', 'status': 'active', 'session_id': session_id,
+                'action_id': action_id, 'lease_id': lease_id, 'opening_text': text_in,
+                'source': source, 'engine': speak_res.get('engine'), 'expires_at': expires_at,
+                'max_turns': turns_limit, 'max_seconds': seconds_limit, 'loud': bool(loud),
+                'loud_result': loud_result, 'session': session, 'volume_snapshot': snapshot}
+
+    def live_turn(self, session_id: str, *, utterance: str = '', audio_b64: str = '',
+                  audio_format: str = 'wav', listen_seconds: Any = None,
+                  requested_by: str = 'admin', allow_provider: bool = True,
+                  player: Optional[Callable[[bytes], Dict[str, Any]]] = None,
+                  transcriber: Optional[Callable[..., Any]] = None) -> Dict[str, Any]:
+        """现场对话一轮：接收/采集并转写现场话语 → 安全交回判定 → 现场生成回应 → TTS 播放。"""
+        now = float(self._clock())
+        sess = self.store.get_live_session(str(session_id or ''))
+        if sess is None:
+            return {'ok': False, 'code': 'not_found', 'error': '现场对话会话不存在'}
+        if sess.get('status') != 'active':
+            return {'ok': False, 'code': 'invalid', 'error': f'现场对话状态为 {sess.get("status")}，不可继续',
+                    'session': sess}
+        if now >= float(sess.get('expires_at') or 0):
+            ended = self._finish_live(sess, 'expired', 'timeout', now=now, handback=True,
+                                      handback_reason='timeout')
+            return {'ok': False, 'code': 'expired', 'error': '现场对话已超时自动结束并交回管理员',
+                    'handback': True, 'session': ended}
+        if int(sess.get('turns_used') or 0) >= int(sess.get('max_turns') or 1):
+            ended = self._finish_live(sess, 'handed_off', 'max_turns', now=now, handback=True,
+                                      handback_reason='max_turns')
+            return {'ok': False, 'code': 'max_turns', 'error': '现场对话已达最大轮次并交回管理员',
+                    'handback': True, 'session': ended}
+
+        utterance_text = str(utterance or '').strip()[:500]
+        transcribe_info: Optional[Dict[str, Any]] = None
+        if not utterance_text and not audio_b64 and listen_seconds not in (None, '', 0):
+            try:
+                seconds = max(1.0, min(15.0, float(listen_seconds)))
+            except (TypeError, ValueError):
+                seconds = 3.0
+            cap = self._capture_audio(seconds)
+            if not cap.get('ok'):
+                return {'ok': False, 'code': 'capture_failed', 'error': cap.get('error') or '现场录音失败',
+                        'session': sess}
+            transcribe_info = self._transcribe_audio(cap['audio'], transcriber=transcriber,
+                                                     allow_provider=allow_provider)
+            if not transcribe_info.get('ok'):
+                return {'ok': False, 'code': 'transcribe_failed',
+                        'error': transcribe_info.get('error') or '现场语音转写失败', 'session': sess}
+            utterance_text = str(transcribe_info.get('text') or '').strip()[:500]
+            transcribe_info = {'engine': transcribe_info.get('engine'), 'capture': cap.get('engine'),
+                               'chars': len(utterance_text)}
+        elif not utterance_text and audio_b64:
+            try:
+                audio = base64.b64decode(str(audio_b64), validate=True)
+            except Exception:  # noqa: BLE001
+                return {'ok': False, 'code': 'invalid', 'error': 'audio_b64 不是有效的 base64 音频',
+                        'session': sess}
+            filename = f'audio.{re.sub(r"[^a-z0-9]", "", str(audio_format or "wav").lower())[:8] or "wav"}'
+            transcribe_info = self._transcribe_audio(audio, filename=filename, transcriber=transcriber,
+                                                     allow_provider=allow_provider)
+            if not transcribe_info.get('ok'):
+                return {'ok': False, 'code': 'transcribe_failed',
+                        'error': transcribe_info.get('error') or '现场语音转写失败', 'session': sess}
+            utterance_text = str(transcribe_info.get('text') or '').strip()[:500]
+            transcribe_info = {'engine': transcribe_info.get('engine'), 'audio_format': audio_format,
+                               'chars': len(utterance_text)}
+        if not utterance_text:
+            return {'ok': False, 'code': 'invalid',
+                    'error': '缺少现场人员话语 utterance、音频 audio_b64，或可用的现场录音 listen_seconds',
+                    'session': sess}
+
+        transcript = list(sess.get('transcript') or [])
+        # 安全交回：自称授权人员 / 求助 / 紧急情况 → 立即停止并交回管理员
+        handback_reason = self._live_handback_reason(utterance_text)
+        if handback_reason:
+            person_entry = {'role': 'person', 'text': utterance_text, 'ts': now,
+                            'kind': 'handback_trigger', 'handback_reason': handback_reason}
+            if transcribe_info:
+                person_entry['transcribe'] = transcribe_info
+            transcript.append(person_entry)
+            ended = self._finish_live(sess, 'handed_off', handback_reason, now=now,
+                                      handback=True, handback_reason=handback_reason,
+                                      transcript=transcript)
+            return {'ok': True, 'code': 'handback', 'status': 'handed_off', 'handback': True,
+                    'handback_reason': handback_reason, 'reply': '', 'turns_used': int(sess.get('turns_used') or 0),
+                    'session': ended,
+                    'message': '现场人员自称授权人员或出现求助/紧急情况，已立即停止对话并交回管理员'}
+
+        reply = self._generate_live_reply(sess, utterance_text)
+        if not reply.get('ok'):
+            try:
+                self.store.update_live_session(sess['id'], error=str(reply.get('error') or '')[:300],
+                                               updated_at=now)
+            except Exception:  # noqa: BLE001
+                pass
+            return {'ok': False, 'code': str(reply.get('code') or 'llm_failed'),
+                    'error': reply.get('error') or '生成现场回应失败', 'session': sess}
+
+        reply_text = str(reply.get('text') or '')
+        speak_res: Dict[str, Any] = {'ok': False, 'stage': 'init', 'error': '未执行'}
+        timeout = float(self._setting('speech_timeout_seconds', DEFAULT_SPEECH_TIMEOUT_SECONDS) or DEFAULT_SPEECH_TIMEOUT_SECONDS)
+        try:
+            speak_res = self._speech_service().speak(reply_text, allow_provider=allow_provider,
+                                                      timeout=timeout, player=player)
+        except Exception as exc:  # noqa: BLE001
+            speak_res = {'ok': False, 'stage': 'exception', 'error': str(exc)[:160]}
+        if not speak_res.get('ok'):
+            error = str(speak_res.get('error') or '现场回应播报失败')
+            ended = self._finish_live(sess, 'failed', 'speak_failed', now=now, transcript=transcript,
+                                      error=error)
+            code = 'synthesize' if speak_res.get('stage') == 'synthesize' else 'play' if speak_res.get('stage') == 'play' else 'failed'
+            return {'ok': False, 'code': code, 'error': error, 'session': ended}
+
+        person_entry = {'role': 'person', 'text': utterance_text, 'ts': now}
+        if transcribe_info:
+            person_entry['transcribe'] = transcribe_info
+        transcript.append(person_entry)
+        transcript.append({'role': 'mind', 'kind': 'reply', 'text': reply_text, 'ts': now,
+                           'engine': speak_res.get('engine')})
+        turns_used = int(sess.get('turns_used') or 0) + 1
+        max_turns = int(sess.get('max_turns') or 1)
+        updated = self.store.update_live_session(sess['id'], turns_used=turns_used,
+                                                 transcript=transcript, updated_at=now, error='')
+        if turns_used >= max_turns:
+            ended = self._finish_live(updated or sess, 'handed_off', 'max_turns', now=now,
+                                      handback=True, handback_reason='max_turns', transcript=transcript)
+            return {'ok': True, 'code': 'ok', 'status': 'handed_off', 'reply': reply_text,
+                    'engine': speak_res.get('engine'), 'turns_used': turns_used,
+                    'turns_left': 0, 'handback': True, 'handback_reason': 'max_turns',
+                    'session': ended,
+                    'message': '已达最大对话轮次，已结束并恢复现场后交回管理员'}
+        return {'ok': True, 'code': 'ok', 'status': 'active', 'reply': reply_text,
+                'engine': speak_res.get('engine'), 'turns_used': turns_used,
+                'turns_left': max(0, max_turns - turns_used),
+                'expires_at': sess.get('expires_at'), 'handback': False, 'session': updated}
+
+    def live_end(self, session_id: str, *, reason: str = 'admin_stopped',
+                 requested_by: str = 'admin') -> Dict[str, Any]:
+        sess = self.store.get_live_session(str(session_id or ''))
+        if sess is None:
+            return {'ok': False, 'code': 'not_found', 'error': '现场对话会话不存在'}
+        if sess.get('status') != 'active':
+            return {'ok': True, 'code': 'ok', 'already': True, 'session': sess}
+        ended = self._finish_live(sess, 'ended', str(reason or 'admin_stopped')[:80],
+                                  handback=True, handback_reason=str(reason or 'admin_stopped')[:80])
+        return {'ok': True, 'code': 'ok', 'session': ended}
+
+    def expire_live_sessions(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        """慢循环调用：超时的现场对话自动结束、恢复现场原状态并交回管理员。"""
+        now = float(now if now is not None else self._clock())
+        try:
+            expired = self.store.list_expired_live_sessions(now)
+        except Exception:  # noqa: BLE001
+            logger.warning('检查超时现场对话失败', exc_info=True)
+            return []
+        ended: List[Dict[str, Any]] = []
+        for sess in expired:
+            try:
+                rec = self._finish_live(sess, 'expired', 'timeout', now=now, handback=True,
+                                        handback_reason='timeout')
+                ended.append({'session_id': sess.get('id'), 'action_id': sess.get('action_id'),
+                              'status': rec.get('status'), 'restore': rec.get('restore')})
+            except Exception:  # noqa: BLE001
+                logger.warning('结束超时现场对话失败：%s', sess.get('id'), exc_info=True)
+        return ended
+
+    def _finish_live(self, sess: Dict[str, Any], status: str, end_reason: str, *,
+                     now: Optional[float] = None, handback: bool = False,
+                     handback_reason: str = '', transcript: Optional[List[Dict[str, Any]]] = None,
+                     error: str = '') -> Dict[str, Any]:
+        """结束现场对话（幂等）：恢复音量、释放租约、更新动作/会话账本、写事件并通知管理员。"""
+        now = float(now if now is not None else self._clock())
+        sid = str(sess.get('id') or '')
+        current = self.store.get_live_session(sid) if sid else None
+        if current and current.get('status') != 'active':
+            return current
+        base = current or sess
+        transcript = list(transcript if transcript is not None else (base.get('transcript') or []))
+        lease_id = str(base.get('lease_id') or '')
+        lease = self.store.get_lease(lease_id) if lease_id else None
+        restore: Dict[str, Any] = {'ok': None, 'skipped': True, 'detail': '未调整音量，无需恢复'}
+        try:
+            restore = self._restore_live_volume(lease, base)
+        except Exception as exc:  # noqa: BLE001
+            restore = {'ok': False, 'error': f'恢复音量失败：{str(exc)[:120]}'}
+        if lease_id:
+            try:
+                self.store.set_lease_restore(lease_id, restore)
+                self.store.release_lease(lease_id, 'finished')
+            except Exception:  # noqa: BLE001
+                logger.warning('释放现场对话租约失败', exc_info=True)
+
+        action_id = str(base.get('action_id') or '')
+        turns_used = int(base.get('turns_used') or 0)
+        started = float(base.get('ts') or now)
+        action = self.store.get_action(action_id) if action_id else None
+        action_result = dict((action or {}).get('result') or {})
+        action_result.update({
+            'turns': turns_used, 'end_reason': end_reason, 'handback': bool(handback),
+            'handback_reason': handback_reason, 'duration_ms': int(max(0.0, now - started) * 1000),
+            'transcript': transcript[-40:], 'session_id': sid,
+        })
+        action_status = {'ended': 'done', 'handed_off': 'done', 'expired': 'recovered',
+                         'failed': 'failed'}.get(status, 'done')
+        action_error = error or ('现场对话超时结束，已恢复现场并交回管理员' if status == 'expired' else '')
+        if action_id and action is not None:
+            try:
+                self.store.update_action(action_id, status=action_status, result=action_result,
+                                         restore=restore, error=action_error, finished_at=now)
+            except Exception:  # noqa: BLE001
+                logger.warning('更新现场对话动作账本失败', exc_info=True)
+
+        updated = self.store.update_live_session(
+            sid, status=status, ended_at=now, updated_at=now, end_reason=end_reason,
+            handback=bool(handback), handback_reason=handback_reason, transcript=transcript,
+            restore=restore, error=error,
+        )
+
+        # 写入事件脊（source=action 不会触发规则）
+        try:
+            self.service.ingest(
+                'speech.live',
+                {'session_id': sid, 'action_id': action_id, 'turns': turns_used,
+                 'end_reason': end_reason, 'handback': bool(handback),
+                 'handback_reason': handback_reason},
+                node=str(base.get('node') or 'local'), source='action',
+                dedupe_key=f'live:{sid}',
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug('现场对话事件入总线失败', exc_info=True)
+
+        # 需要交回的情况通知管理员（不包含现场人员原话，避免个人隐私外泄）
+        if handback and handback_reason:
+            try:
+                reason_label = {
+                    'person_claimed_authorized': '现场人员自称授权人员',
+                    'emergency_or_help_request': '现场出现求助或紧急情况',
+                    'max_turns': '已达到最大对话轮次',
+                    'timeout': '对话超时自动结束',
+                }.get(handback_reason, handback_reason)
+                self.notify_admin(
+                    title=f'现场对话已交回管理员：{reason_label}'[:120],
+                    content=(f'节点 {base.get("node") or "local"} 的现场对话（会话 {sid}）已结束：'
+                             f'{reason_label}。共 {turns_used} 轮，现场音量已恢复并释放租约，请管理员跟进。')[:1500],
+                    level='critical',
+                    meta={'session_id': sid, 'action_id': action_id, 'node': base.get('node') or '',
+                          'reason': handback_reason},
+                    requested_by='live',
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning('现场对话交回通知发送失败', exc_info=True)
+        return updated or base
 
     # -- L3 审批流：提出 → 待批准 → 批准执行 / 拒绝 ------------------------
     def propose(self, action_key: str, *, situation: str = '', text: str = '',
@@ -1038,7 +1828,9 @@ class ActionService:
     # -- 常设规则：管理员事先建立的授权策略（可审计、可停用、可删除） -------
     _RULE_ALLOWED_PARAMS = {
         'speak.warn': ('situation', 'purpose', 'loud', 'node'),
-        'notify.admin': ('title', 'content', 'level'),
+        'speak.live': ('situation', 'purpose', 'loud', 'node', 'max_turns', 'max_seconds'),
+        'notify.admin': ('title', 'content', 'level', 'require_receipt',
+                         'receipt_timeout_seconds', 'max_escalations'),
     }
     _RULE_FORBIDDEN_PARAMS = ('text',)
 
@@ -1054,7 +1846,7 @@ class ActionService:
         spec = ACTION_CATALOG.get(action_key)
         if not spec or not spec.get('auto_allowed') or not spec.get('implemented'):
             return {'ok': False, 'code': 'invalid',
-                    'error': '该动作不支持由常设规则自动触发（支持：speak.warn、notify.admin）'}
+                    'error': '该动作不支持由常设规则自动触发（支持：speak.warn、speak.live、notify.admin）'}
         if action_key not in self._RULE_ALLOWED_PARAMS:
             return {'ok': False, 'code': 'invalid', 'error': f'动作 {action_key} 暂不支持常设规则'}
         raw_params = action_params if isinstance(action_params, dict) else {}
@@ -1074,6 +1866,23 @@ class ActionService:
             clean_params['situation'] = situation
             clean_params['purpose'] = str(clean_params.get('purpose') or 'warn')
             clean_params['loud'] = bool(clean_params.get('loud', True))
+        elif action_key == 'speak.live':
+            situation = str(clean_params.get('situation') or '').strip()[:500]
+            if not situation:
+                return {'ok': False, 'code': 'invalid',
+                        'error': '现场对话规则需要情境描述 situation（模型据此现场生成每轮回应，不存固定话术）'}
+            clean_params['situation'] = situation
+            purpose_key = str(clean_params.get('purpose') or 'warn').strip().lower()
+            clean_params['purpose'] = purpose_key if purpose_key in SPEECH_PURPOSES else 'warn'
+            clean_params['loud'] = bool(clean_params.get('loud', True))
+            node = str(clean_params.get('node') or '').strip()[:80]
+            if node:
+                clean_params['node'] = node
+            else:
+                clean_params.pop('node', None)
+            turns, secs = self._live_defaults(clean_params.get('max_turns'), clean_params.get('max_seconds'))
+            clean_params['max_turns'] = turns
+            clean_params['max_seconds'] = secs
         else:  # notify.admin
             title = str(clean_params.get('title') or '').strip()[:120]
             content = str(clean_params.get('content') or '').strip()[:1000]
@@ -1083,6 +1892,19 @@ class ActionService:
             clean_params['content'] = content
             level = str(clean_params.get('level') or 'warning').strip().lower()
             clean_params['level'] = level if level in ('info', 'warning', 'critical') else 'warning'
+            require_receipt = bool(clean_params.get('require_receipt', False))
+            clean_params['require_receipt'] = require_receipt
+            if require_receipt:
+                try:
+                    timeout = max(5.0, min(86400.0, float(clean_params.get('receipt_timeout_seconds', 300))))
+                except (TypeError, ValueError):
+                    timeout = 300.0
+                try:
+                    max_esc = max(0, min(5, int(clean_params.get('max_escalations', 2))))
+                except (TypeError, ValueError):
+                    max_esc = 2
+                clean_params['receipt_timeout_seconds'] = timeout
+                clean_params['max_escalations'] = max_esc
         cond_in = conditions if isinstance(conditions, dict) else {}
         cond: Dict[str, Any] = {}
         if cond_in.get('min_salience') not in (None, ''):
@@ -1193,7 +2015,8 @@ class ActionService:
             entry = {'rule_id': rule_id, 'rule_name': rule.get('name') or '',
                      'action': rule.get('action') or '',
                      'outcome': {k: outcome.get(k) for k in
-                                 ('ok', 'code', 'action_id', 'status', 'text', 'error')
+                                 ('ok', 'code', 'action_id', 'status', 'text', 'error',
+                                  'notice_action_id', 'counter_evidence')
                                  if outcome.get(k) is not None}}
             if outcome.get('action_id'):
                 entry['action_id'] = outcome.get('action_id')
@@ -1221,11 +2044,30 @@ class ActionService:
             if not template:
                 template = '{event_label}：节点 {node}（显著度 {salience}）'
             situation = _format_rule_text(template, fields)[:600]
+            check = self.counter_evidence(event, salience)
+            if check.get('contradicted'):
+                return self._counter_evidence_block(rule, event, fields, situation, check, 'speak.warn')
             return self.speak_warn(
                 text='', situation=situation,
                 purpose=str(params.get('purpose') or 'warn'),
                 node=str(params.get('node') or event.node or ''),
                 loud=bool(params.get('loud', True)),
+                requested_by=f'rule:{rule_id}', rule_id=rule_id,
+            )
+        if action_key == 'speak.live':
+            template = str(params.get('situation') or '').strip()
+            if not template:
+                template = '{event_label}：节点 {node}（显著度 {salience}）'
+            situation = _format_rule_text(template, fields)[:600]
+            check = self.counter_evidence(event, salience)
+            if check.get('contradicted'):
+                return self._counter_evidence_block(rule, event, fields, situation, check, 'speak.live')
+            return self.live_start(
+                situation=situation,
+                purpose=str(params.get('purpose') or 'warn'),
+                node=str(params.get('node') or event.node or ''),
+                loud=bool(params.get('loud', True)),
+                max_turns=params.get('max_turns'), max_seconds=params.get('max_seconds'),
                 requested_by=f'rule:{rule_id}', rule_id=rule_id,
             )
         if action_key == 'notify.admin':
@@ -1238,5 +2080,39 @@ class ActionService:
                 level=str(params.get('level') or 'warning'),
                 meta={'rule_id': rule_id, 'event_id': event.event_id},
                 requested_by=f'rule:{rule_id}', rule_id=rule_id,
+                require_receipt=bool(params.get('require_receipt', False)),
+                receipt_timeout_seconds=params.get('receipt_timeout_seconds', 300),
+                max_escalations=params.get('max_escalations', 2),
             )
         return {'ok': False, 'code': 'invalid', 'error': f'动作 {action_key} 不支持由常设规则触发'}
+
+    def _counter_evidence_block(self, rule: Dict[str, Any], event: Any, fields: Dict[str, Any],
+                                situation: str, check: Dict[str, Any],
+                                requested_action: str) -> Dict[str, Any]:
+        """反证检查命中：阻止原自动动作（入账 blocked），降级为通知管理员并附反证。"""
+        rule_id = str(rule.get('id') or '')
+        now = float(self._clock())
+        blocked_id = self._new_id('act')
+        spec = ACTION_CATALOG.get(requested_action) or {}
+        reasons = '；'.join(f"{r.get('code')}：{r.get('detail')}" for r in (check.get('reasons') or []))[:300]
+        error = f'反证检查命中，已阻止自动执行 {requested_action}：{reasons}'
+        self.store.create_action(
+            blocked_id, requested_action, str(spec.get('risk') or 'L3'), str(getattr(event, 'node', '') or 'local'),
+            status='blocked', text='',
+            params={'rule_id': rule_id, 'situation': situation, 'counter_evidence': check},
+            result={'counter_evidence': check, 'downgraded_to': 'notify.admin'},
+            requested_by=f'rule:{rule_id}', rule_id=rule_id, ts=now, error=error[:500],
+        )
+        self.store.update_action(blocked_id, finished_at=now)
+        notice = self.notify_admin(
+            title=f'反证检查拦截：{event_label(getattr(event, "type", ""))} @ {fields.get("node") or "节点"}'[:120],
+            content=(f'常设规则「{rule.get("name") or rule_id}」原计划自动执行 {requested_action}，'
+                     f'但反证检查命中，已降级为通知管理员：{reasons}。请人工核实现场情况。')[:1500],
+            level='warning',
+            meta={'rule_id': rule_id, 'event_id': getattr(event, 'event_id', ''),
+                  'blocked_action_id': blocked_id, 'counter_evidence': check},
+            requested_by=f'rule:{rule_id}', rule_id=rule_id,
+        )
+        return {'ok': False, 'code': 'counter_evidence', 'action_id': blocked_id, 'status': 'blocked',
+                'error': error, 'counter_evidence': check,
+                'notice_action_id': notice.get('action_id') if notice.get('ok') else None}

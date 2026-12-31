@@ -20,12 +20,14 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+import uuid
 from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger('mind.voice')
 
 DEFAULT_TTS_MODEL = 'tts-1'
 DEFAULT_TTS_VOICE = 'alloy'
+DEFAULT_STT_MODEL = 'whisper-1'
 MAX_TEXT_CHARS = 1500
 _CREATE_NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
 
@@ -114,6 +116,57 @@ def synthesize_with_provider(text: str, provider: Dict[str, Any], *,
                 'mime': content_type or 'unknown'}
     return {'ok': True, 'engine': f'provider:{tts_model}', 'audio': body, 'mime': 'audio/wav',
             'detail': f'模型服务 TTS 合成成功（{len(body)} 字节）'}
+
+
+def transcribe_with_provider(audio: bytes, provider: Dict[str, Any], *,
+                             model: str = '', language: str = 'zh',
+                             filename: str = 'audio.wav', timeout: float = 30.0) -> Dict[str, Any]:
+    """通过 OpenAI 兼容的 ``/audio/transcriptions`` 把现场语音转写为文字（供 speak.live 使用）。"""
+    cfg = provider if isinstance(provider, dict) else {}
+    if not audio or len(audio) < 12:
+        return {'ok': False, 'engine': 'provider_stt', 'error': '音频数据为空或过短'}
+    base_url = str(cfg.get('base_url') or '').strip().rstrip('/')
+    if not base_url:
+        return {'ok': False, 'engine': 'provider_stt', 'error': '未配置模型服务 base_url'}
+    kind = str(cfg.get('kind') or 'openai').lower()
+    if kind == 'anthropic':
+        return {'ok': False, 'engine': 'provider_stt', 'error': '当前提供商类型不支持语音转写'}
+    stt_model = str(model or cfg.get('stt_model') or DEFAULT_STT_MODEL).strip()
+    safe_name = str(filename or 'audio.wav').replace('"', '').replace('\r', '').replace('\n', '') or 'audio.wav'
+    boundary = '----caosmind' + uuid.uuid4().hex
+    chunks: List[bytes] = []
+
+    def add_field(name: str, value: str) -> None:
+        chunks.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode('utf-8'))
+
+    add_field('model', stt_model)
+    if language:
+        add_field('language', str(language))
+    chunks.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+        'Content-Type: application/octet-stream\r\n\r\n'.encode('utf-8') + bytes(audio) + b'\r\n'
+    )
+    chunks.append(f'--{boundary}--\r\n'.encode('utf-8'))
+    body = b''.join(chunks)
+    headers = {'Content-Type': f'multipart/form-data; boundary={boundary}'}
+    api_key = str(cfg.get('api_key') or '').strip()
+    if api_key:
+        headers['Authorization'] = f'Bearer {api_key}'
+    url = f'{base_url}/audio/transcriptions'
+    req = urllib.request.Request(url, data=body, headers=headers, method='POST')
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+            raw = resp.read()
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
+        return {'ok': False, 'engine': 'provider_stt', 'error': f'语音转写失败：{str(exc)[:160]}'}
+    try:
+        data = json.loads(raw.decode('utf-8', 'replace'))
+    except (TypeError, ValueError):
+        return {'ok': False, 'engine': 'provider_stt', 'error': '语音转写返回了无法解析的内容'}
+    text = str((data or {}).get('text') if isinstance(data, dict) else '').strip()
+    if not text:
+        return {'ok': False, 'engine': 'provider_stt', 'error': '语音转写结果为空（未识别到有效语音）'}
+    return {'ok': True, 'engine': f'provider:{stt_model}', 'text': text[:1000], 'chars': len(text)}
 
 
 def find_espeak() -> str:
@@ -320,6 +373,7 @@ class SpeechService:
         provider = self._provider()
         return {
             'provider_tts': bool(provider),
+            'provider_stt': bool(provider),
             'provider_name': str(provider.get('name') or '') if provider else '',
             'espeak': find_espeak(),
             'pyttsx3': _module_available('pyttsx3'),
@@ -374,6 +428,21 @@ class SpeechService:
                 return res
             attempts.append({'engine': res.get('engine'), 'error': res.get('error')})
         return {'ok': False, 'error': '没有可用的语音合成后端', 'attempts': attempts}
+
+    def transcribe(self, audio: bytes, *, allow_provider: bool = True,
+                   language: str = '', timeout: float = 30.0) -> Dict[str, Any]:
+        """现场语音 → 文字：目前通过模型服务的 OpenAI 兼容转写接口；未配置时明确返回失败。"""
+        if not audio or len(audio) < 12:
+            return {'ok': False, 'engine': 'provider_stt', 'error': '音频数据为空或过短'}
+        if not allow_provider:
+            return {'ok': False, 'engine': 'provider_stt', 'error': '未允许使用模型服务转写'}
+        provider = self._provider()
+        if not provider:
+            return {'ok': False, 'engine': 'provider_stt',
+                    'error': '没有可用的语音转写后端：请在模型服务中配置支持 /audio/transcriptions 的 OpenAI 兼容提供商'}
+        return transcribe_with_provider(
+            bytes(audio), provider, language=language or self.language or 'zh', timeout=timeout,
+        )
 
     def speak(self, text: str, *, allow_provider: bool = True,
               timeout: float = 30.0, player: Optional[Callable[[bytes], Dict[str, Any]]] = None) -> Dict[str, Any]:

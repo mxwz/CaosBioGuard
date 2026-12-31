@@ -29,7 +29,8 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
             snapshot = {'runtime': {}, 'settings': {}, 'journal': [], 'memories': [],
                         'reflections': [], 'events': [], 'voice': {},
                         'actions': [], 'leases': [], 'rules': [], 'privileges': {},
-                        'learning': {}, 'catalog': {}, 'risk_levels': {}}
+                        'learning': {}, 'notifications': [], 'live_sessions': [],
+                        'catalog': {}, 'risk_levels': {}}
         return render_template('mind.html', snapshot=snapshot, version_text=version_text)
 
     @bp.route('/api/mind/status', methods=['GET'])
@@ -179,6 +180,9 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
                 level=str(data.get('level') or 'warning'),
                 meta=data.get('meta') if isinstance(data.get('meta'), dict) else None,
                 requested_by=str(data.get('requested_by') or 'admin'),
+                require_receipt=bool(data.get('require_receipt')),
+                receipt_timeout_seconds=data.get('receipt_timeout_seconds', 300),
+                max_escalations=data.get('max_escalations', 2),
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception('认知运行时通知发送失败')
@@ -190,6 +194,45 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
         return jsonify({'status': 'error', 'error': result.get('error') or '通知发送失败',
                         'code': code, 'result': result}), http_status
 
+    # -- 通知回执与逐级升级（阶段 5） --------------------------------------
+    @bp.route('/api/mind/notifications', methods=['GET'])
+    def api_notifications():
+        limit = _as_int(request.args.get('limit'), 30, 1, 200)
+        status = str(request.args.get('status') or '').strip()
+        try:
+            items = service.store.list_notifications(limit=limit, status=status)
+            return jsonify({'status': 'ok', 'notifications': items})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('读取通知回执失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
+    @bp.route('/api/mind/notifications/<nid>/ack', methods=['POST'])
+    def api_notification_ack(nid: str):
+        data = request.get_json(silent=True) or {}
+        try:
+            result = service.actions.acknowledge_notification(
+                nid, by=str(data.get('by') or data.get('approver') or data.get('requested_by') or 'admin'),
+                note=str(data.get('note') or ''),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('确认通知回执失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if not result.get('ok'):
+            http_status = 404 if result.get('code') == 'not_found' else 400
+            return jsonify({'status': 'error', 'error': result.get('error') or '确认失败',
+                            'code': result.get('code') or 'invalid'}), http_status
+        return jsonify({'status': 'ok', 'result': result,
+                        'notification': result.get('notification'), 'action': result.get('action')})
+
+    @bp.route('/api/mind/notifications/escalate', methods=['POST'])
+    def api_notifications_escalate():
+        try:
+            outcomes = service.actions.escalate_notifications()
+            return jsonify({'status': 'ok', 'outcomes': outcomes})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('通知升级检查失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
     # -- 权限模型（阶段 3：默认普通用户；管理员可授权持久启用、可收回） ----
     def _action_http_status(result: dict) -> int:
         if result.get('ok'):
@@ -197,9 +240,84 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
         code = str(result.get('code') or 'failed')
         return {
             'invalid': 400, 'llm_failed': 400, 'not_found': 404,
+            'transcribe_failed': 400, 'capture_failed': 400,
             'paused': 409, 'privilege_required': 409, 'lease_busy': 409,
+            'expired': 409, 'max_turns': 409,
             'synthesize': 502, 'play': 502, 'failed': 502,
         }.get(code, 500)
+
+    # -- 现场多轮对话 speak.live（阶段 5） ---------------------------------
+    @bp.route('/api/mind/live', methods=['GET'])
+    def api_live_sessions():
+        limit = _as_int(request.args.get('limit'), 20, 1, 100)
+        status = str(request.args.get('status') or '').strip()
+        try:
+            return jsonify({'status': 'ok', 'sessions': service.store.list_live_sessions(limit=limit, status=status)})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('读取现场对话失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
+    @bp.route('/api/mind/live/start', methods=['POST'])
+    def api_live_start():
+        data = request.get_json(silent=True) or {}
+        try:
+            result = service.actions.live_start(
+                situation=str(data.get('situation') or ''),
+                text=str(data.get('text') or ''),
+                purpose=str(data.get('purpose') or 'warn'),
+                node=str(data.get('node') or ''),
+                loud=bool(data.get('loud', True)),
+                max_turns=data.get('max_turns'),
+                max_seconds=data.get('max_seconds'),
+                requested_by=str(data.get('requested_by') or 'admin'),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('启动现场对话失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if result.get('ok'):
+            return jsonify({'status': 'ok', 'result': result, 'session': result.get('session')}), 201
+        code = str(result.get('code') or 'failed')
+        http_status = _action_http_status(result)
+        return jsonify({'status': 'error', 'error': result.get('error') or '启动现场对话失败',
+                        'code': code, 'result': result}), http_status
+
+    @bp.route('/api/mind/live/<sid>/turn', methods=['POST'])
+    def api_live_turn(sid: str):
+        data = request.get_json(silent=True) or {}
+        try:
+            result = service.actions.live_turn(
+                sid,
+                utterance=str(data.get('utterance') or ''),
+                audio_b64=str(data.get('audio_b64') or data.get('audio_base64') or ''),
+                audio_format=str(data.get('audio_format') or 'wav'),
+                listen_seconds=data.get('listen_seconds'),
+                requested_by=str(data.get('requested_by') or 'admin'),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('现场对话轮次失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if result.get('ok'):
+            return jsonify({'status': 'ok', 'result': result, 'session': result.get('session')})
+        return jsonify({'status': 'error', 'error': result.get('error') or '现场对话失败',
+                        'code': result.get('code') or 'failed', 'result': result,
+                        'session': result.get('session')}), _action_http_status(result)
+
+    @bp.route('/api/mind/live/<sid>/end', methods=['POST'])
+    def api_live_end(sid: str):
+        data = request.get_json(silent=True) or {}
+        try:
+            result = service.actions.live_end(
+                sid, reason=str(data.get('reason') or 'admin_stopped'),
+                requested_by=str(data.get('requested_by') or 'admin'),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('结束现场对话失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if result.get('ok'):
+            return jsonify({'status': 'ok', 'result': result, 'session': result.get('session')})
+        http_status = 404 if result.get('code') == 'not_found' else 400
+        return jsonify({'status': 'error', 'error': result.get('error') or '结束失败',
+                        'code': result.get('code') or 'invalid'}), http_status
 
     @bp.route('/api/mind/privileges', methods=['GET'])
     def api_privileges():
@@ -270,6 +388,10 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
             action_params['title'] = data.get('title')
         if 'loud' in data and 'loud' not in action_params:
             action_params['loud'] = bool(data.get('loud'))
+        for key in ('purpose', 'level', 'max_turns', 'max_seconds', 'require_receipt',
+                    'receipt_timeout_seconds', 'max_escalations'):
+            if key in data and key not in action_params:
+                action_params[key] = data.get(key)
         try:
             result = service.actions.create_rule(
                 name=str(data.get('name') or ''),
