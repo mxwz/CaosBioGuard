@@ -398,3 +398,61 @@ def test_device_id_partial_delete_keeps_modality_key_and_other_sources(tmp_path,
     assert 'face' not in lm and 'voice_challenge' in lm
     assert admin_security.session_matches_subject(ctx.base_dir, face_s) == (False, 'login_modality_revoked')
     assert admin_security.session_matches_subject(ctx.base_dir, pw_s) == (True, '')
+
+def test_sync_client_sends_device_identity_headers(monkeypatch, tmp_path):
+    """SyncClient.flush 必须附带设备私钥头（存在时），并兼容无身份头环境。"""
+    import json
+    from biometrics import sync as bsync
+    outbox = bsync.SyncOutbox(str(tmp_path / 'outbox.db'))
+    outbox.enqueue('access', {'subject': '张三'}, key='k-dev-1')
+    monkeypatch.setattr('managers.local_edge_device_headers',
+                        lambda *a, **k: {'X-Device-UID': 'uid-abc', 'X-Device-SigVer': '2', 'X-Device-Signature': 'sig'})
+    seen = {}
+
+    def transport(url, body, headers, timeout):
+        seen.update(headers)
+        env = json.loads(body)
+        return {'accepted': [e['idempotency_key'] for e in env['events']], 'duplicates': []}
+
+    cfg = bsync.SyncConfig(endpoint='http://127.0.0.1:6100/api/sync/events', secret='s', device_id='dev-1', max_attempts=3)
+    res = bsync.SyncClient(cfg, outbox, transport).flush()
+    assert res['acked'] == 1 and res['failed'] == 0
+    assert seen.get('X-Device-UID') == 'uid-abc' and seen.get('X-Device-SigVer') == '2'
+    assert outbox.stats().get('acked') == 1
+
+
+def test_sync_client_403_or_network_never_marks_dead(monkeypatch, tmp_path):
+    """反复 403 策略拒绝或断网重试超过 max_attempts 也不转 dead 丢数据。"""
+    import urllib.error
+    from biometrics import sync as bsync
+    outbox = bsync.SyncOutbox(str(tmp_path / 'outbox.db'))
+    outbox.enqueue('access', {'subject': '李四'}, key='k-acc-403')
+    monkeypatch.setattr('managers.local_edge_device_headers', lambda *a, **k: {})
+
+    def reject_403(url, body, headers, timeout):
+        raise urllib.error.HTTPError(url, 403, 'FORBIDDEN', {}, None)
+
+    cfg = bsync.SyncConfig(endpoint='http://127.0.0.1:6100/api/sync/events', secret='s', device_id='dev-1',
+                           base_delay=1.0, max_attempts=2)
+    client = bsync.SyncClient(cfg, outbox, reject_403)
+    for _ in range(6):
+        out = client.flush()
+        assert out['failed'] == 1
+        # 手动把 next_at 拉回当前以便立即重试
+        with outbox._conn() as conn:
+            conn.execute("UPDATE sync_outbox SET next_at=0 WHERE idempotency_key='k-acc-403'")
+    assert outbox.stats().get('dead', 0) == 0
+    assert outbox.stats().get('retry', 0) == 1
+    rows = outbox.dead_letters()
+    assert rows == []
+
+    # 断网异常同样不转 dead
+    def net_down(url, body, headers, timeout):
+        raise TimeoutError('network unreachable')
+
+    client2 = bsync.SyncClient(cfg, outbox, net_down)
+    for _ in range(5):
+        client2.flush()
+        with outbox._conn() as conn:
+            conn.execute("UPDATE sync_outbox SET next_at=0 WHERE idempotency_key='k-acc-403'")
+    assert outbox.stats().get('dead', 0) == 0

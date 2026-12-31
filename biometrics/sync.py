@@ -438,6 +438,18 @@ class SyncOutbox:
             )
         return status
 
+    def mark_deferred(self, key: str, error: str, next_at: float) -> None:
+        """传输失败或对端 4xx/5xx 暂拒的可恢复重试：累加 attempts 供指数退避增长，但绝不转 dead。
+
+        断网、云端重启、设备审批暂挂、密钥轮换或策略变更都可能导致持续拒绝；一旦误判 dead，
+        通行/考勤事件就会永久不再上报。只有业务端明确丢弃的事件才应进入 dead 状态。
+        """
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE sync_outbox SET attempts=attempts+1, status='retry', next_at=?, last_error=? WHERE idempotency_key=?",
+                (next_at, error[:500], key),
+            )
+
     def stats(self) -> Dict[str, int]:
         with self._lock, self._conn() as conn:
             rows = conn.execute('SELECT status, COUNT(*) AS n FROM sync_outbox GROUP BY status').fetchall()
@@ -495,12 +507,31 @@ class SyncClient:
             **sync_auth_headers(self.config.secret, 'POST', self.config.endpoint,
                                 body.encode('utf-8'), style='caos'),
         }
+        # 设备名单启用 device_guard 后，已登记设备必须携带 Ed25519 设备私钥签名头（X-Device-*），
+        # 仅靠共享 HMAC 会被判 legacy 未带私钥签名而返回 403（生产实测导致 access 通行事件被误杀为 dead）。
+        try:
+            from managers import local_edge_device_headers
+            dev_headers = local_edge_device_headers() or {}
+            if isinstance(dev_headers, dict):
+                headers.update(dev_headers)
+        except Exception:
+            pass
         try:
             result = self.transport(self.config.endpoint, body, headers, self.config.timeout)
         except Exception as exc:
+            import urllib.error
+            is_policy_reject = isinstance(exc, urllib.error.HTTPError) and 400 <= int(exc.code or 0) < 500
             for it in items:
-                self.outbox.mark_retry(it['idempotency_key'], str(exc),
-                                       self._next_at(it['attempts'] + 1), self.config.max_attempts)
+                if is_policy_reject:
+                    # 4xx 策略拒绝：固定较慢重试（60s~900s），不触发指数暴涨，恢复审批/密钥后自动续传
+                    delay = min(900.0, max(60.0, self.config.base_delay * (2 ** min(int(it['attempts']), 5))))
+                    next_at = time.time() + delay
+                    err_msg = f'HTTP {int(exc.code)} policy reject: {str(exc)[:200]}'
+                else:
+                    # 断网/超时/5xx：指数退避（封顶 1 小时），始终可恢复，绝不转 dead 丢数据
+                    next_at = self._next_at(int(it['attempts']) + 1)
+                    err_msg = str(exc)
+                self.outbox.mark_deferred(it['idempotency_key'], err_msg, next_at)
             return {'sent': 0, 'acked': 0, 'failed': len(items), 'error': str(exc)}
 
         accepted = result.get('accepted') or []
@@ -512,7 +543,7 @@ class SyncClient:
         if failed > 0:
             for it in items:
                 if it['idempotency_key'] not in accepted and it['idempotency_key'] not in duplicates:
-                    self.outbox.mark_retry(it['idempotency_key'], '云端未确认',
-                                           self._next_at(it['attempts'] + 1), self.config.max_attempts)
+                    self.outbox.mark_deferred(it['idempotency_key'], '云端未确认',
+                                              self._next_at(int(it['attempts']) + 1))
         return {'sent': len(items), 'acked': acked, 'failed': max(failed, 0),
                 'duplicates': len(duplicates)}
