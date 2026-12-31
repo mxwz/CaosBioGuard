@@ -689,6 +689,13 @@
                         <label class="btn btn-outline-primary" for="enrollModeNew">新建人员</label>
                     </div>
                     <div id="enrollExistingBox">
+                        <div class="input-group input-group-sm mb-1">
+                            <span class="input-group-text"><i class="fas fa-search"></i></span>
+                            <input class="form-control form-control-sm" id="enrollSubjectSearch" autocomplete="off"
+                                   placeholder="搜索姓名 / 拼音 / 首字母 / 注册编号 / 登录账号（支持中间字与模糊匹配）"
+                                   aria-label="搜索已有人员">
+                            <button class="btn btn-outline-secondary btn-sm" type="button" id="enrollSubjectSearchClear" title="清空搜索">清空</button>
+                        </div>
                         <select class="form-select" id="enrollSubjectSelect" aria-label="选择已有人员">
                             <option value="">请选择已有人员（姓名 / 注册编号 / 登录账号）</option>
                         </select>

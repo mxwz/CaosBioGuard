@@ -779,6 +779,21 @@ function enrollExistingPeople() {
         String(a.display_name || a.name || a.subject).localeCompare(String(b.display_name || b.name || b.subject), 'zh-CN'));
 }
 
+function enrollSearchMatches(s, rawQuery) {
+    const query = normalizeSearch(rawQuery);
+    if (!query) return true;
+    const disp = String(s.display_name || s.name || s.subject || '');
+    const hay = normalizeSearch([
+        disp, s.subject || '', s.reg_no || '', s.login_account || '',
+        s.pinyin || '', s.pinyin_initials || ''
+    ].join(' '));
+    if (hay.includes(query)) return true;
+    // 支持中间字/跳字模糊：姓名、全拼、首字母任意子序列按顺序命中
+    return isSubsequence(query, normalizeSearch(disp))
+        || isSubsequence(query, normalizeSearch(s.pinyin || ''))
+        || isSubsequence(query, normalizeSearch(s.pinyin_initials || ''));
+}
+
 function enrollPersonLabel(s) {
     const disp = s.display_name || s.name || s.subject;
     return `${disp} ｜ 注册编号 ${s.reg_no || '未生成'} ｜ 登录账号 ${s.login_account || '未生成'}`;
@@ -802,10 +817,23 @@ function renderEnrollSubjectOptions(keepValue) {
     const sel = document.getElementById('enrollSubjectSelect');
     if (!sel) return;
     const prev = keepValue !== undefined ? String(keepValue) : String(sel.value || '');
-    const people = enrollExistingPeople();
-    sel.innerHTML = '<option value="">请选择已有人员（姓名 / 注册编号 / 登录账号）</option>' +
-        people.map(s => `<option value="${escHtml(s.subject)}">${escHtml(enrollPersonLabel(s))}</option>`).join('');
-    if (people.some(s => String(s.subject) === prev)) sel.value = prev;
+    const all = enrollExistingPeople();
+    const rawQuery = String(document.getElementById('enrollSubjectSearch')?.value || '');
+    const filtered = all.filter(s => enrollSearchMatches(s, rawQuery));
+    const current = all.find(s => String(s.subject) === prev) || null;
+    const shown = (current && !filtered.includes(current)) ? [current, ...filtered] : filtered;
+    let placeholder = '请选择已有人员（姓名 / 注册编号 / 登录账号）';
+    if (rawQuery.trim()) {
+        placeholder = filtered.length
+            ? `匹配 ${filtered.length} 人（共 ${all.length} 人），请选择已有人员`
+            : `未找到匹配人员（共 ${all.length} 人），可调整搜索词或切换到「新建人员」`;
+    } else if (all.length) {
+        placeholder = `请选择已有人员（共 ${all.length} 人，可按姓名/拼音/首字母/编号搜索）`;
+    }
+    sel.innerHTML = `<option value="">${escHtml(placeholder)}</option>` +
+        shown.map(s => `<option value="${escHtml(s.subject)}">${escHtml(enrollPersonLabel(s))}</option>`).join('');
+    if (current) sel.value = String(current.subject);
+    else sel.value = '';
     updateEnrollSelectedIdentity();
 }
 
@@ -853,6 +881,12 @@ function syncEnrollPersonMode() {
 document.querySelectorAll('input[name="enrollPersonMode"]').forEach(r =>
     r.addEventListener('change', syncEnrollPersonMode));
 document.getElementById('enrollSubjectSelect')?.addEventListener('change', updateEnrollSelectedIdentity);
+document.getElementById('enrollSubjectSearch')?.addEventListener('input', () => renderEnrollSubjectOptions());
+document.getElementById('enrollSubjectSearchClear')?.addEventListener('click', () => {
+    const el = document.getElementById('enrollSubjectSearch');
+    if (el) { el.value = ''; el.focus(); }
+    renderEnrollSubjectOptions();
+});
 document.getElementById('enrollName')?.addEventListener('input', () => {
     const cb = document.getElementById('enrollCreateNew');
     if (cb) cb.checked = false;
@@ -864,6 +898,8 @@ document.getElementById('enrollModal').addEventListener('hidden.bs.modal', () =>
     destroySignatureWizard();
 });
 document.getElementById('enrollModal').addEventListener('shown.bs.modal', () => {
+    const searchEl = document.getElementById('enrollSubjectSearch');
+    if (searchEl) searchEl.value = '';
     syncEnrollPersonMode();
     detectOnlineDevices().then(dev => { ONLINE_DEV = dev; paintOnlineDevices(); });
 });
