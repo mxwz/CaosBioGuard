@@ -276,9 +276,6 @@
                 ? { text: '边缘自动读卡器：已就绪', cls: 'text-bg-success', ok: true }
                 : { text: '未接自动读卡器（可键盘刷卡）', cls: 'text-bg-warning', ok: true };
         }
-        if (key === 'totp') {
-            return { text: '边缘动态码输入：可用', cls: 'text-bg-success', ok: true };
-        }
         return es[key] === false
             ? { text: '边缘当前不可用', cls: 'text-bg-warning', ok: false }
             : { text: '边缘可用', cls: 'text-bg-success', ok: true };
@@ -582,8 +579,6 @@
             top.appendChild(el('span', 'fw-semibold small', f.label || f.key));
             if (f.key === 'nfc') {
                 top.appendChild(f.enrolled ? badge('已绑 1 张有效卡', 'text-bg-success') : badge('未绑卡', 'text-bg-secondary'));
-            } else if (f.key === 'totp') {
-                top.appendChild(f.enrolled ? badge('已绑定动态码', 'text-bg-success') : badge('未绑定动态码', 'text-bg-secondary'));
             } else {
                 top.appendChild(f.enrolled ? badge('已录入', 'text-bg-success') : badge('未录入', 'text-bg-secondary'));
             }
@@ -595,7 +590,6 @@
             var noteText = f.note || '';
             if (f.key === 'face') noteText = '人脸模板请在上方特征列表/人脸管理或边缘端录入；把「人脸」加入组合后即表示该人员需要刷脸。';
             if (f.key === 'nfc') noteText = '一人一卡：绑定新卡成功会同步注销本人其余旧卡。NFC 仅作辅助因子：只能放在必须与其他生物特征同时满足的位置（如 NFC 且（人脸 或 指纹）），不能单独通过或放进可绕过的「或」分支。绑定/解卡请切到「NFC 卡管理」页签。';
-            if (f.key === 'totp') noteText = '标准 TOTP 动态码（Microsoft Authenticator 等，6 位 / 30 秒刷新）。请先切到「动态码 2FA」页签扫码绑定身份验证器并输入 6 位码确认；可与其它因子组成「且 / 或」规则，如「人脸 且 动态码（2FA）」。含动态码的策略在边缘端会弹出核验面板输入动态码，不走纯无感放行。';
             if (f.key === 'voiceprint') noteText = '自由朗读声纹无随机口令内容校验，禁止用于任何认证策略与后台登录；声纹核验请使用「声纹·数字口令」。下方声纹模板仍可用于数字口令比对。';
             if (f.legacy_voice_only) noteText = '存在旧版声纹模板（区分度不足），请在本页重新录入新版声纹后再用于数字口令核验。';
             card.appendChild(el('div', 'small text-muted', noteText));
@@ -923,7 +917,9 @@
             (list || []).forEach(function (item) {
                 var o = document.createElement('option');
                 o.value = item.subject;
-                o.textContent = item.subject + ' · ' + (item.mode_label || '');
+                var desc = item.admin_account ? ('管理员登录账号' + (item.policy && item.policy.enabled && item.policy.factors ? ' · ' + (item.mode_label || '') : '')) : (item.mode_label || '');
+                if (item.admin_account) o.dataset.adminAccount = '1';
+                o.textContent = item.subject + ' · ' + desc;
                 sel.appendChild(o);
             });
             if (prev) sel.value = prev;

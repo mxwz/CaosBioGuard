@@ -4,8 +4,9 @@
 - 单一因子（仅指纹 / 仅人脸 / 仅 NFC 等）与嵌套组合（如 ``NFC 且（人脸 或 指纹）``）都无需
   点击按钮或逐个弹窗确认：主屏常驻感知摄像头人脸、Live 20R 指纹采集器与 NFC 读卡器，
   按策略任意顺序刷脸 / 按指纹 / 贴 NFC，条件满足即自动放行；
-- 只做「被动可采集」因子（face / nfc / fingerprint）的无感自动判定；含签名 / 声纹口令 /
-  动态码（TOTP）的策略仍回落到显式核验面板（这些因子必须签字、朗读或输入 6 位码，本质上无法无感）；
+- 只做「被动可采集」因子（face / nfc / fingerprint）的无感自动判定；含签名 / 声纹口令
+  的策略仍回落到显式核验面板（这些因子必须签字或朗读，本质上无法无感）；
+  （动态码 TOTP 仅用于云端 Web 管理后台登录二次验证，不参与门禁通行策略/边缘主屏核验）
 - 同一时刻只跟随一个人：换了主体立即清空上一个人的已通过因子，绝不跨人拼凑；
 - 失败不缓存、可重试；会话超时自动清空，避免半截因子长期悬挂被他人续用。
 """
@@ -36,7 +37,7 @@ from biometrics.mfa import (
 )
 
 PASSIVE_FACTORS = ('face', 'nfc', 'fingerprint')
-ACTIVE_FACTORS = ('signature', 'voice_challenge', 'totp')
+ACTIVE_FACTORS = ('signature', 'voice_challenge')
 
 
 def passive_policy_expr(policy: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -605,6 +606,7 @@ class FingerprintWatchThread(QThread):
                     'ok': True, 'raw': raw, 'width': w, 'height': h,
                     'quality': int(data.get('quality') or 0),
                     'serial': str(data.get('serial') or ''),
+                    'template_b64': str(data.get('template_b64') or ''),
                 })
             rc = None
             try:

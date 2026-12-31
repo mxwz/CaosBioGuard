@@ -1057,7 +1057,7 @@ def check_auth():
             return redirect(url_for('login'))
 
     # Allow API endpoints to bypass session auth (they should use tokens if needed, but for now we open them for client sync)
-    allowed_endpoints = ['login', 'static', 'favicon_ico', 'about_badge_svg', 'sync_config', 'api_face_sync_push', 'api_face_sync_meta', 'api_face_sync_one', 'api_face_sync_all', 'api_face_delete', 'mobile_app', 'health', 'api_sync_events', 'api_sync_conflicts', 'api_sync_commands', 'api_sync_command_ack', 'api_sync_bio_changes', 'api_sync_bio_apply', 'api_sync_bio_apply_outbox', 'api_voice_challenge_start']
+    allowed_endpoints = ['login', 'login_2fa', 'logout', 'static', 'favicon_ico', 'about_badge_svg', 'sync_config', 'api_face_sync_push', 'api_face_sync_meta', 'api_face_sync_one', 'api_face_sync_all', 'api_face_delete', 'mobile_app', 'health', 'api_sync_events', 'api_sync_conflicts', 'api_sync_commands', 'api_sync_command_ack', 'api_sync_bio_changes', 'api_sync_bio_apply', 'api_sync_bio_apply_outbox', 'api_voice_challenge_start']
     
     # We must explicitly allow the delete method, since the endpoint name might be generated differently
     if request.path.startswith('/api/face/') and request.method == 'DELETE':
@@ -1414,6 +1414,112 @@ def _verify_web_face_liveness(img, bbox, kps=None):
     return True, ''
 
 
+_LOGIN_2FA_PENDING_TTL = 300.0
+
+
+def _login_totp_store():
+    """打开 TOTP 凭据所在生物特征库（只用于登录二次验证与绑定检测）。"""
+    from biometrics.store import BioTemplateStore
+    return BioTemplateStore(os.path.join(BASE_DIR, 'dd', 'biometrics.db'),
+                            config_manager=config_manager)
+
+
+def _login_2fa_required_for(name: str) -> bool:
+    """该管理员账号是否绑定了登录二次验证（TOTP）。
+
+    登录第一因子阶段只读检查 sqlite 凭据表，不构造 BioTemplateStore（避免无谓初始化/解密开销）；
+    数据库不存在、表未创建或未确认绑定时均视为未绑定。真正的动态码校验仍走 totp 模块。
+    """
+    import sqlite3
+    db_path = os.path.join(BASE_DIR, 'dd', 'biometrics.db')
+    if not os.path.isfile(db_path):
+        return False
+    try:
+        uri = 'file:' + db_path.replace('?', '%3F').replace('#', '%23') + '?mode=ro'
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            row = conn.execute(
+                'SELECT confirmed_at FROM bio_totp_credentials WHERE subject=?', (str(name),)
+            ).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        return False
+    return bool(row and row[0])
+
+
+def _finalize_login_session(name: str, login_type: str, *, via_2fa: bool = False,
+                            flash_msg: str = ''):
+    """签发正式登录会话（所有第一因子 + 可选 TOTP 二次验证均通过后调用）。"""
+    session.clear()
+    session.permanent = True
+    session['logged_in'] = True
+    session['user'] = name
+    if name == 'admin':
+        session['display_name'] = 'admin'
+    else:
+        try:
+            from web_admin import identity as _identity_mod
+            from biometrics import BioTemplateStore as _BTS
+            _id_store = _BTS(os.path.join(BASE_DIR, 'dd', 'biometrics.db'), config_manager=config_manager)
+            session['display_name'] = _identity_mod.get_person(_id_store, name)['display_name']
+        except Exception:
+            session['display_name'] = name
+    session['login_type'] = login_type
+    session['auth_epoch'] = admin_security.get_auth_epoch(BASE_DIR, name)
+    session['user_avatar_device'] = 'admin'
+    session['last_active'] = time.time()
+    if via_2fa:
+        session['login_2fa'] = True
+    if login_type == 'password':
+        log_detail = f'{name} 密码登录成功' + ('（已通过动态码二次验证）' if via_2fa else '')
+    else:
+        log_detail = f'{login_type} login success' + (' (2FA)' if via_2fa else '')
+    try:
+        db_manager.add_admin_log(name, 'login', 'web_admin', log_detail, 'high')
+    except Exception as exc:
+        logger.warning('记录登录日志失败: %s', exc)
+    flash(flash_msg or f'欢迎回来, {name}', 'success')
+    return redirect(url_for('index'))
+
+
+def _begin_login_after_primary(name: str, login_type: str, *, flash_msg: str = ''):
+    """第一因子通过后的分流：绑定 TOTP 则进入待二次验证态，否则直接签发会话。"""
+    try:
+        need_2fa = _login_2fa_required_for(name)
+    except Exception as exc:
+        logger.warning('检查登录动态码 2FA 状态失败: %s', exc)
+        flash('登录二次验证状态检查失败，请稍后重试', 'error')
+        return redirect(url_for('login'))
+    if not need_2fa:
+        return _finalize_login_session(name, login_type, via_2fa=False, flash_msg=flash_msg)
+    bucket = session.get('_login_bucket')  # 保留回环限流分桶，避免进入 2FA 后被换桶绕过
+    session.clear()  # 防会话固定：二次验证通过后再签发正式会话
+    session.permanent = True
+    if bucket:
+        session['_login_bucket'] = bucket
+    session['pending_2fa'] = True
+    session['pending_user'] = name
+    session['pending_login_type'] = login_type
+    session['pending_2fa_ts'] = time.time()
+    try:
+        if name == 'admin':
+            session['pending_display_name'] = 'admin'
+        else:
+            from web_admin import identity as _identity_mod
+            from biometrics import BioTemplateStore as _BTS
+            _id_store = _BTS(os.path.join(BASE_DIR, 'dd', 'biometrics.db'), config_manager=config_manager)
+            session['pending_display_name'] = _identity_mod.get_person(_id_store, name)['display_name']
+    except Exception:
+        session['pending_display_name'] = name
+    return redirect(url_for('login_2fa'))
+
+
+def _clear_pending_2fa():
+    for k in ('pending_2fa', 'pending_user', 'pending_login_type', 'pending_2fa_ts', 'pending_display_name'):
+        session.pop(k, None)
+
+
 def _complete_feature_login(name: str, modality: str):
     role = _admin_role_for_login(name)
     login_key = 'voice_challenge' if modality in ('voiceprint', 'voice_challenge') else str(modality)
@@ -1439,25 +1545,7 @@ def _complete_feature_login(name: str, modality: str):
             logger.warning('登录范围校验失败，按安全策略拒绝登录: %s', _se)
             flash('登录权限状态校验异常，请稍后重试或使用密码登录', 'error')
             return redirect(url_for('login'))
-    session.clear()  # 防会话固定：登录成功后清空旧会话状态再签发身份
-    session.permanent = True
-    session['logged_in'] = True
-    session['user'] = name
-    try:
-        from web_admin import identity as _identity_mod
-        from biometrics import BioTemplateStore as _BTS
-        _id_store = BioTemplateStore(os.path.join(BASE_DIR, 'dd', 'biometrics.db'), config_manager=config_manager)
-        session['display_name'] = ('admin' if name == 'admin' else
-                                   _identity_mod.get_person(_id_store, name)['display_name'])
-    except Exception:
-        session['display_name'] = name
-    session['login_type'] = login_key
-    session['auth_epoch'] = admin_security.get_auth_epoch(BASE_DIR, name)
-    session['user_avatar_device'] = 'admin'
-    session['last_active'] = time.time()
-    db_manager.add_admin_log(name, 'login', 'web_admin', f'{login_key} login success', 'high')
-    flash(f'欢迎回来, {name}', 'success')
-    return redirect(url_for('index'))
+    return _begin_login_after_primary(name, login_key)
 
 
 # ---------------------------------------------------------------------------
@@ -1618,24 +1706,8 @@ def login():
             except Exception as _pexc:
                 logger.error('密码登录校验异常: %s', _pexc)
             if auth_user:
-                session.clear()
-                session.permanent = True
-                session['logged_in'] = True
-                session['user'] = auth_user
-                try:
-                    from web_admin import identity as _identity_mod, feature_ops as _fops_id
-                    _id_ctx = _fops_id.FeatureContext(BASE_DIR, config_manager, defer_store=True)
-                    session['display_name'] = ('admin' if auth_user == 'admin' else
-                                               _identity_mod.get_person(_id_ctx.store, auth_user)['display_name'])
-                except Exception:
-                    session['display_name'] = auth_user
-                session['login_type'] = 'password'
-                session['auth_epoch'] = admin_security.get_auth_epoch(BASE_DIR, auth_user)
-                session['last_active'] = time.time()
                 _clear_login_attempts(rate_key)
-                db_manager.add_admin_log(auth_user, 'login', 'web_admin', f'{auth_user} 密码登录成功', 'high')
-                flash('登录成功', 'success')
-                return redirect(url_for('index'))
+                return _begin_login_after_primary(auth_user, 'password', flash_msg='登录成功')
             db_manager.add_admin_log(username_in or 'unknown', 'login_failed', 'web_admin',
                                      'Password login failed（密码错误、非管理员账号或未设置密码）', 'medium')
             flash('账号或密码错误（非内置管理员需在管理员名单内并已设置登录密码）', 'error')
@@ -1744,8 +1816,100 @@ def login():
         return redirect(url_for('login'))
 
     # GET request
+    if session.get('pending_2fa') and request.args.get('cancel') == '1':
+        session.clear()
+        flash('已取消登录', 'info')
+        return redirect(url_for('login'))
+    if session.get('pending_2fa'):
+        return redirect(url_for('login_2fa'))
     return render_template('login.html', login_modalities=_available_admin_login_modalities(),
                            bio_modalities=_admin_bio_modalities())
+
+
+@app.route('/login/2fa', methods=['GET', 'POST'])
+def login_2fa():
+    """云端 Web 后台登录二次验证（TOTP 动态码，独立于门禁通行策略）。"""
+    if session.get('logged_in'):
+        return redirect(url_for('index'))
+    pending = bool(session.get('pending_2fa') and session.get('pending_user'))
+    if not pending:
+        flash('请先完成账号验证，再输入动态码', 'info')
+        return redirect(url_for('login'))
+    user = str(session.get('pending_user') or '')
+    login_type = str(session.get('pending_login_type') or '')
+    try:
+        pending_ts = float(session.get('pending_2fa_ts') or 0)
+    except (TypeError, ValueError):
+        pending_ts = 0.0
+    if pending_ts <= 0 or (time.time() - pending_ts) > _LOGIN_2FA_PENDING_TTL:
+        session.clear()
+        flash('二次验证已超时，请重新登录', 'error')
+        return redirect(url_for('login'))
+    display_name = str(session.get('pending_display_name') or user)
+    # 角色/黑名单在 2FA 待确认期间仍可能变化，进入验证与提交时都重新确认
+    role = _admin_role_for_login(user)
+    if not role or _is_subject_blacklisted_web(user):
+        session.clear()
+        flash('该账号已失去后台登录权限，请重新登录', 'error')
+        return redirect(url_for('login'))
+    try:
+        still_bound = _login_2fa_required_for(user)
+    except Exception as exc:
+        logger.warning('读取登录动态码状态失败: %s', exc)
+        still_bound = True
+    if not still_bound:
+        session.clear()
+        flash('该账号的动态码二次验证已解绑，请重新登录', 'error')
+        return redirect(url_for('login'))
+
+    if request.method == 'POST':
+        rate_key = _login_bucket_key(request.remote_addr or 'unknown')
+        if _login_rate_limited(rate_key):
+            flash('验证失败次数过多，请 15 分钟后再试', 'error')
+            return render_template('login_totp.html', pending_user=display_name,
+                                   pending_login_type=login_type), 429
+        code_raw = str(request.form.get('code') or '').strip().replace(' ', '')
+        if len(code_raw) != 6 or not code_raw.isdigit():
+            _record_failed_login(rate_key)
+            db_manager.add_admin_log(user, 'login_failed', 'web_admin',
+                                     '登录动态码 2FA 格式无效', 'medium')
+            flash('请输入身份验证器上的 6 位数字动态码', 'error')
+            return render_template('login_totp.html', pending_user=display_name,
+                                   pending_login_type=login_type), 400
+        try:
+            from biometrics import totp as _totp_mod
+            out = _totp_mod.verify_for_subject(_login_totp_store(), user, code_raw)
+        except Exception as exc:
+            logger.warning('登录动态码校验异常: %s', exc)
+            _record_failed_login(rate_key)
+            flash('动态码校验异常，请稍后重试', 'error')
+            return render_template('login_totp.html', pending_user=display_name,
+                                   pending_login_type=login_type), 500
+        if out.get('passed'):
+            _clear_login_attempts(rate_key)
+            return _finalize_login_session(
+                user, login_type, via_2fa=True,
+                flash_msg=('登录成功，已通过动态码二次验证' if login_type == 'password'
+                           else f'欢迎回来, {user}'))
+        _record_failed_login(rate_key)
+        reason = str(out.get('reason') or '动态码验证失败')
+        if out.get('locked'):
+            flash('动态码连续错误次数过多，请稍后再试', 'error')
+        elif out.get('replay'):
+            flash('该动态码已使用过，请等待身份验证器刷新后输入新的 6 位码', 'error')
+        else:
+            flash(f'动态码验证失败：{reason}', 'error')
+        try:
+            db_manager.add_admin_log(user, 'login_failed', 'web_admin',
+                                     f'登录动态码 2FA 未通过：{reason}', 'medium')
+        except Exception:
+            pass
+        return render_template('login_totp.html', pending_user=display_name,
+                               pending_login_type=login_type), 400
+
+    return render_template('login_totp.html', pending_user=display_name,
+                           pending_login_type=login_type)
+
 
 @app.route('/logout')
 def logout():

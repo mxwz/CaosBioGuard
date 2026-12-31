@@ -30,7 +30,6 @@ from .types import BioSample
 from . import voice_challenge
 from . import nfc as nfc_mod
 from . import nfc_reader
-from . import totp as totp_mod
 from .hardware import (
     EDGE_LIVE_VERIFY_MODALITIES,
     LIVE_CAPABLE_VENDOR_MODALITIES,
@@ -54,9 +53,6 @@ FACTOR_DEFS: List[Dict[str, Any]] = [
     {'key': 'nfc', 'modality': 'nfc', 'label': 'NFC 门禁卡',
      'kind': 'nfc', 'group': 'credential',
      'hint': 'NFC/IC 门禁卡；支持普通卡号或 PC/SC、PN532 扇区密钥加密卡（卡内密钥 HMAC 挑战应答防复制）。两种模式均仅作辅助因子，须与人脸/签名/声纹数字口令组成 all，禁止单独放行或用于 any'},
-    {'key': 'totp', 'modality': 'totp', 'label': '动态码（2FA）',
-     'kind': 'totp', 'group': 'credential',
-     'hint': 'Microsoft Authenticator / Google Authenticator 兼容的动态码（TOTP：SHA1、6 位、30 秒刷新）；可单独认证，也常与人脸/指纹等组成 2FA。需先到「认证因子配置 → 动态码 2FA」扫码绑定身份验证器'},
     {'key': 'voiceprint', 'modality': 'voiceprint', 'label': '声纹·自由朗读',
      'kind': 'audio', 'group': 'builtin', 'challenge': False,
      'hint': '已禁止用于认证（不可作为核验/登录因子）；录入声纹模板仅作为「声纹·数字口令挑战」的说话人底库'},
@@ -415,6 +411,8 @@ def factor_modality(key: str) -> str:
 
 def subject_modality_enrolled(store: Any, subject: str, key: str) -> Tuple[bool, str]:
     """检查主体对应因子是否有可用模板（跨 device_id 匹配）。"""
+    if key not in FACTOR_MAP:
+        return False, f'未知认证因子：{key}'
     modality = factor_modality(key)
     if key in ('voice_challenge', 'voiceprint'):
         if find_v2_voice_template(store, subject) is not None:
@@ -425,9 +423,6 @@ def subject_modality_enrolled(store: Any, subject: str, key: str) -> Tuple[bool,
     if key == 'nfc':
         n = len(nfc_mod.list_nfc_cards(store, subject))
         return (n > 0), ('' if n > 0 else '尚未绑定 NFC 门禁卡（请先在 NFC 卡管理中绑定卡片）')
-    if key == 'totp':
-        ok = totp_mod.is_bound(store, subject)
-        return ok, ('' if ok else '尚未绑定动态码身份验证器（请先在「认证因子配置 → 动态码 2FA」扫码绑定）')
     entry = store.get_entry(subject, modality, device_id=None)
     return (entry is not None), ('' if entry is not None else f'{FACTOR_MAP[key]["label"]} 尚未录入模板')
 
@@ -706,13 +701,6 @@ def factor_catalog(store: Any, subject: Optional[str] = None, *,
                 hw_reason = '浏览器麦克风录音（服务端麦克风采不采用）：' + (
                     '服务器本机有麦' if mic.get('ok') else '服务器本机未接麦（不影响浏览器录音）')
                 note = 'Web 端支持浏览器录音或导入 WAV 文件；现场核验终端若要用此因子，该终端需接麦克风实采'
-        elif k == 'totp':
-            # 动态码 2FA：纯软件验证器（Microsoft/Google Authenticator 等），不依赖读卡器/摄像头/麦克风
-            hw_ok, selectable, enrollable_local = True, True, True
-            hw_reason = '无需专用硬件：手机或电脑上的 Microsoft Authenticator 等 TOTP 应用'
-            note = ('先在「认证因子配置 → 动态码 2FA」页签为本人扫码绑定身份验证器并输入 6 位码确认；'
-                    '推荐与人脸/指纹/签名等组成「且」组合构成双因子认证。同一 6 位码只能使用一次，'
-                    '服务器与手机时间需保持同步。')
         elif k in _EDGE_VENDOR_KEYS:
             # 三层分开：算法引擎(cv2)可用 ≠ 采集硬件在场 ≠ 现场核验有实时采集控件。
             # 旧代码把 cv2 可用当「模组可用」，导致无指纹传感器也允许勾指纹进门禁策略，现场无法提交而锁死。
@@ -837,14 +825,6 @@ def sample_from_payload_for_factor(key: str, payload: Dict[str, Any]) -> Optiona
     if not isinstance(sub, dict):
         sub = {}
     modality = factor_modality(key)
-    if modality == 'totp':
-        code = sub.get('code') or sub.get('totp_code') or sub.get('otp') or sub.get('dynamic_code')
-        if code is None and isinstance(payload.get('sample'), str):
-            code = payload.get('sample')
-        s = re.sub(r'\s+', '', str(code or ''))
-        if len(s) != 6 or not s.isdigit():
-            return None
-        return BioSample('totp', {'code': s})
     if modality == 'nfc':
         raw_uid = sub.get('uid') or sub.get('uid_hex') or sub.get('card_uid') or sub.get('uid_text')
         if not raw_uid:
@@ -1100,20 +1080,6 @@ def evaluate_factors(
                     device_id=device_id,
                     device_aliases=device_aliases,
                 )
-                continue
-
-            if f == 'totp':
-                _data = sample.data if isinstance(sample, BioSample) else sample
-                _code = _data.get('code') if isinstance(_data, dict) else _data
-                _out = totp_mod.verify_for_subject(store, subject, _code)
-                results[f] = {
-                    'factor': f, 'label': FACTOR_MAP[f]['label'],
-                    'state': 'pass' if _out.get('passed') else 'fail',
-                    'passed': bool(_out.get('passed')),
-                    'score': 1.0 if _out.get('passed') else 0.0,
-                    'threshold': 1.0,
-                    'reason': str(_out.get('reason') or ''),
-                }
                 continue
 
             if device_id:

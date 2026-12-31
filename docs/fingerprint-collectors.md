@@ -65,7 +65,7 @@
 
 ```ini
 [Fingerprint]
-collectors = [{"id":"fp_3f2a1b9c8d","name":"前台指纹仪","driver_id":"zkteco_live20r","device_key":"usb:1972264802971","params":{"timeout_sec":15,"capture_mode":"0","device_index":0},"created_at":1767200000}]
+collectors = [{"id":"fp_3f2a1b9c8d","name":"前台指纹仪","driver_id":"zkteco_live20r","device_key":"usb:1972264802971","params":{"timeout_sec":15,"capture_mode":"0","device_index":0,"match_backend":"local"},"created_at":1767200000}]
 selected = fp_3f2a1b9c8d
 ```
 
@@ -87,6 +87,36 @@ selected = fp_3f2a1b9c8d
 | `timeout_sec` | int | 15 | 5–30 秒 | 等待手指按下的超时；超时返回失败可重试。`capture_fingerprint(timeout=...)` 显式传入时以调用方为准 |
 | `capture_mode` | select | `0` | `0` 探测模式 / `1` 流模式 | SDK 取像模式（参数码 5）；`0` 按需取帧省资源，`1` 连续出图（个别固件更跟手）；默认 0 不传 `--mode` |
 | `device_index` | int | 0 | 0–7 | 设备没有序列号/总线地址可定位时的兜底 SDK 序号 |
+| `match_backend` | select | `local` | `local` 本机 OpenCV 细节点算法 / `sdk` 厂商 SDK 算法 | 选择 `sdk` 后验指优先使用厂商 ZKFinger 算法在主机 CPU 上比对（树莓派 5 实测提取 ~51ms、比对 ~4ms/模板，比本机算法快；**并非传感器芯片内部硬件比对**）。需新录入/重新录入指纹以在模板 `meta` 中缓存 SDK 模板；无 SDK 模板的旧指纹或 Windows 未装官方 SDK 环境自动回退本机算法 |
+
+### 4.1 指纹性能配置（`[Biometrics]` 段，默认启用优化）
+
+以下配置项位于 `edge.ini`（终端）或云端/一体化配置的 `[Biometrics]` 段；不写即采用默认优化值，显式关闭可回退旧实现：
+
+| 配置项 | 默认 | 说明 |
+|---|---|---|
+| `fingerprint_fast_quality` | `true` | 质量门控与模板提取共用一次预处理/Gabor 增强/细节点分析（`FingerprintEngine.quality_and_extract`），避免 `quality()` + `extract()` 重复计算；关闭后按旧流程分别计算 |
+| `fingerprint_fast_compare` | `true` | 细节点比对第二阶段唯一配对改用 NumPy 精确向量化；保持与原 Python 循环相同的最佳平移、严格距离/角度阈值和首次最小距离平局规则，不使用近似检索；关闭后走旧 Python 双重循环 |
+| `fingerprint_watch_release_sec` | `0.5` | 边缘主屏 `--watch` 常驻监听采到一帧后等待手指离开的最长秒数（防抖）；旧硬编码为 2.0，`0` 表示不等待。只在输出该帧之后等待，不延迟首次核验 |
+| `fingerprint_task_priority` | `true` | 边缘主屏指纹核验任务以 Qt `QThreadPool.HighPriority` 提交，尽快拿到线程执行；关闭后按普通优先级。不会暂停人脸检测，保证「人脸 且 指纹」双因子两条链路都能正常工作 |
+
+示例：
+
+```ini
+[Biometrics]
+fingerprint_fast_quality = true
+fingerprint_fast_compare = true
+fingerprint_watch_release_sec = 0.5
+fingerprint_task_priority = true
+```
+
+实现与回退说明：
+
+- 优化前后只影响耗时：同一张指纹图的细节点数组、质量分与比对分数完全一致（已用 300×400 Live 20R 真实样本在树莓派 5 回归验证：`quality_and_extract` 旧 0.492 秒 → 新 0.166 秒，质量分均为 0.93897、细节点数组完全一致；多人多指时第二阶段 NumPy 向量化收益更明显）。
+- `match_backend=sdk` 的厂商模板提取/比对由 `biometrics/fingerprint_sdk.py` 的**独立工作进程**完成：Linux 启动子进程时显式设置 `LD_LIBRARY_PATH=live20r/libs/<arch>`，加载 `libzkfinger10.so` 的 `BIOKEY_*` 算法接口；Windows 通过 `libzkfp.dll` 的 `ZKFPM_*` 接口（要求官方 SDK 已安装可用，否则返回不可用并自动回退 `local`）。
+- **崩溃隔离（重要）**：树莓派实测在 Web/终端主进程里直接初始化 `libzkfinger10.so` 的 `BIOKEY_INIT_SIMPLE` 会段错误；放进独立工作进程后完全正常（树莓派 5 实测：可用性首次探测约 1.0 秒，提取模板 0.051 秒，比对 0.004–0.011 秒/模板，自比对分数 1000；临时库完整 `match_one`（含质量门控 + SDK 比对）0.217 秒，`details.backend='vendor_sdk'`）。厂商库再怎么崩溃也只杀掉工作进程，主进程记录 `last_error()` 并自动回退本机 OpenCV 算法，不会拖垮 Web 或终端。
+- 录入指纹时 `BiometricService.enroll` 会优先保留采集子进程 `capture_one.py` 在已打开设备上下文中产出的 `sdk_template_b64`（边缘端录入/监听样本自带）；Web 上传图片样本由工作进程从图像提取 SDK 模板（树莓派实测可用）。现有旧模板若没有该字段，切换到 `sdk` 后仍使用本机算法，不会拒识；切换回 `local` 随时生效。
+- 厂商 `BIOKEY_VERIFY` / `ZKFPM_MatchFinger` 分数范围 0–1000，推荐阈值 50；服务层统一换算为 0–1（阈值 0.05）并保留 1:N 第二名 margin 检查（0.04）。
 
 - 驱动 `ready()` 调 `fingerprint_capture.driver_status()`：Linux 需要 `libzkfpcap.so`+`libzkfinger10.so`；
   Windows 需要 `libzkfp.dll`、`ZKFPCap.dll`、`fpslib.dll`、`zkfpslibLow.dll`、`fppswsk12.dll`、

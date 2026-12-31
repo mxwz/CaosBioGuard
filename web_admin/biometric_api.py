@@ -1201,15 +1201,27 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
                 subjects.update(str(s) for s in (face_people_fn() or []))
             except Exception:
                 pass
+        # Web 登录二次验证（TOTP）绑定对象是管理员登录账号：内置 admin + 管理员名单中的账号
+        # 即使尚未录入任何生物模板/门禁策略，也必须能在选择列表中出现。
+        admin_accounts = {'admin'}
+        try:
+            from web_admin.admin_roles import load_roles as _load_roles
+            admin_accounts.update(str(n) for n in (_load_roles(str(base)).keys()))
+        except Exception:
+            pass
+        subjects.update(admin_accounts)
         items = []
         for s in sorted(subjects):
             pol = pol_map.get(s)
+            is_admin_acct = s in admin_accounts
             items.append({
                 'subject': s,
                 'policy': pol,
-                'mode_label': ((('多因子：' + str(pol.get('expr_text') or '')) if pol.get('expr_text') else
-                                f"多因子（{'全部通过' if pol['rule'] == 'all' else '任一通过'}）：{len(pol['factors'])} 项")
-                               if pol and pol.get('enabled') and pol.get('factors') else '默认（人脸单因子）'),
+                'admin_account': bool(is_admin_acct),
+                'mode_label': (('多因子：' + str(pol.get('expr_text') or '')) if pol.get('expr_text') else
+                               f"多因子（{'全部通过' if pol['rule'] == 'all' else '任一通过'}）：{len(pol['factors'])} 项")
+                               if pol and pol.get('enabled') and pol.get('factors') else
+                               ('管理员登录账号' if is_admin_acct else '默认（人脸单因子）'),
             })
         return jsonify({'status': 'ok', 'data': items})
 
@@ -1349,6 +1361,19 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             'nfc_cards': nfc_mod.list_nfc_cards(store, subject),
         }})
 
+    def _is_admin_login_subject(subject: str) -> bool:
+        """TOTP 仅用于云端 Web 管理后台登录二次验证，绑定对象必须是管理员登录账号。"""
+        s = str(subject or '').strip()
+        if not s:
+            return False
+        if s == 'admin':
+            return True
+        try:
+            from web_admin.admin_roles import get_role
+            return bool(get_role(str(base), s))
+        except Exception:
+            return False
+
     @bp.get('/totp/status')
     def totp_status():
         guard = _guard()
@@ -1374,6 +1399,8 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             return _err('缺少 subject')
         if len(subject) > 64:
             return _err('subject 过长')
+        if not _is_admin_login_subject(subject):
+            return _err('动态码 2FA 仅用于云端 Web 管理后台登录，请选择管理员登录账号', 400)
         try:
             if _rate_limited('totp_begin', subject, per_subject_limit=20, per_ip_limit=60):
                 return _err('动态码绑定请求过于频繁，请稍后再试', 429)
@@ -1399,6 +1426,8 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             return guard
         if not subject:
             return _err('缺少 subject')
+        if not _is_admin_login_subject(subject):
+            return _err('动态码 2FA 仅用于云端 Web 管理后台登录，请选择管理员登录账号', 400)
         code = str(payload.get('code') or '').strip()
         try:
             if _rate_limited('totp_confirm', subject, per_subject_limit=10, per_ip_limit=30):

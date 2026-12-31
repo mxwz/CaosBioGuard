@@ -40,9 +40,17 @@ FP_SPEC = ModalitySpec(
 class FingerprintEngine(ImageEngine):
     spec = FP_SPEC
 
-    def __init__(self, work_size: int = 384, min_minutiae: int = 10):
+    def __init__(self, work_size: int = 384, min_minutiae: int = 10,
+                 fast_quality: bool = True, fast_compare: bool = True):
         self.work_size = work_size
         self.min_minutiae = min_minutiae
+        # 性能优化开关（默认开启；可由 [Biometrics] 配置回退旧实现，见 fingerprint_perf.py）
+        self.fast_quality = bool(fast_quality)
+        self.fast_compare = bool(fast_compare)
+
+    def configure_perf(self, *, fast_quality: bool = True, fast_compare: bool = True) -> None:
+        self.fast_quality = bool(fast_quality)
+        self.fast_compare = bool(fast_compare)
 
     def check_available(self) -> Tuple[bool, str]:
         if cv2 is None:
@@ -183,16 +191,8 @@ class FingerprintEngine(ImageEngine):
         return arr
 
     # ------------------------------------------------------------------
-    def quality(self, sample: BioSample) -> QualityReport:
-        base = image_quality(self._image(sample))
-        if cv2 is None:
-            return base
-        try:
-            gray, mask, theta = self._prepare(self._image(sample))
-            enhanced, _ = self._enhance(gray, mask)
-            minutiae = self._minutiae(enhanced, mask, theta)
-        except Exception as exc:
-            return QualityReport(0.0, False, base.metrics, [f'指纹处理失败: {exc}'])
+    def _quality_report(self, base, gray: np.ndarray, mask: np.ndarray,
+                        theta: np.ndarray, minutiae: np.ndarray) -> QualityReport:
         area = float((mask > 0).mean())
         coherence = float(np.abs(np.exp(1j * 2 * theta[mask > 0])).mean()) if area > 0 else 0.0
         metrics = dict(base.metrics)
@@ -206,14 +206,31 @@ class FingerprintEngine(ImageEngine):
         return QualityReport(score=clip01(score), passed=bool(score >= 0.45 and len(minutiae) >= self.min_minutiae),
                              metrics=metrics, issues=issues)
 
-    def extract(self, sample: BioSample) -> BioTemplate:
+    def _analyze(self, sample: BioSample):
+        """一次预处理 + Gabor 增强 + 细节点提取，质量门控与模板提取共用中间结果。"""
         img = self._image(sample)
-        report = self.quality(sample)
-        if not report.passed:
-            raise ValueError('指纹质量不合格：' + '；'.join(report.issues or ['细节点不足']))
-        gray, mask, theta = self._prepare(img)
-        enhanced, _ = self._enhance(gray, mask)
-        minutiae = self._minutiae(enhanced, mask, theta)
+        base = image_quality(img)
+        if cv2 is None:
+            return base, None
+        try:
+            gray, mask, theta = self._prepare(img)
+            enhanced, _ = self._enhance(gray, mask)
+            minutiae = self._minutiae(enhanced, mask, theta)
+        except Exception as exc:
+            return QualityReport(0.0, False, base.metrics, [f'指纹处理失败: {exc}']), None
+        report = self._quality_report(base, gray, mask, theta, minutiae)
+        return report, {'gray': gray, 'mask': mask, 'theta': theta,
+                        'enhanced': enhanced, 'minutiae': minutiae}
+
+    def quality(self, sample: BioSample) -> QualityReport:
+        report, _ctx = self._analyze(sample)
+        return report
+
+    def _template_from_ctx(self, sample: BioSample, report: QualityReport, ctx: Dict[str, Any]) -> BioTemplate:
+        theta = ctx['theta']
+        mask = ctx['mask']
+        enhanced = ctx['enhanced']
+        minutiae = ctx['minutiae']
         # 方向直方图（8 维）作为全局辅助特征
         hist, _ = np.histogram(theta[mask > 0], bins=8, range=(-math.pi / 2, math.pi / 2), density=False)
         hist = hist.astype(np.float32) / max(hist.sum(), 1.0)
@@ -225,6 +242,13 @@ class FingerprintEngine(ImageEngine):
             slot = normalize_finger_slot(raw_slot, default='')
             meta['finger_slot'] = slot
             meta['backend'] = finger_backend(slot)
+        # 厂商 SDK 模板（若录入时已提取）：随模板 meta 落库，供可选 SDK 比对后端使用；
+        # 不是密钥材料，且只在服务层显式开启 match_backend=sdk 时读取。
+        sdk_tpl_b64 = ''
+        if isinstance(getattr(sample, 'meta', None), dict):
+            sdk_tpl_b64 = str(sample.meta.get('sdk_template_b64') or '').strip()
+        if sdk_tpl_b64:
+            meta['sdk_template_b64'] = sdk_tpl_b64
         return BioTemplate(
             modality=self.name,
             version=1,
@@ -232,6 +256,44 @@ class FingerprintEngine(ImageEngine):
             meta=meta,
             quality=report.score,
         )
+
+    def quality_and_extract(self, sample: BioSample):
+        """质量门控 + 模板提取共用一次分析（fast_quality=True 时显著减少重复计算）。
+
+        返回 ``(QualityReport, BioTemplate | None)``：质量未通过或处理异常时模板为 None。
+        """
+        if not self.fast_quality:
+            report = self.quality(sample)
+            if not report.passed:
+                return report, None
+            try:
+                return report, self.extract(sample)
+            except Exception:
+                return report, None
+        report, ctx = self._analyze(sample)
+        if ctx is None or not report.passed:
+            return report, None
+        return report, self._template_from_ctx(sample, report, ctx)
+
+    def extract(self, sample: BioSample) -> BioTemplate:
+        if self.fast_quality:
+            report, ctx = self._analyze(sample)
+            if ctx is None:
+                raise ValueError('指纹处理失败：' + '；'.join(report.issues or ['样本无法解析']))
+            if not report.passed:
+                raise ValueError('指纹质量不合格：' + '；'.join(report.issues or ['细节点不足']))
+            return self._template_from_ctx(sample, report, ctx)
+        # 兼容旧行为：分别做一次质量评估和一次提取（各跑一遍预处理/增强/细节点）
+        report = self.quality(sample)
+        if not report.passed:
+            raise ValueError('指纹质量不合格：' + '；'.join(report.issues or ['细节点不足']))
+        img = self._image(sample)
+        gray, mask, theta = self._prepare(img)
+        enhanced, _ = self._enhance(gray, mask)
+        minutiae = self._minutiae(enhanced, mask, theta)
+        ctx = {'gray': gray, 'mask': mask, 'theta': theta,
+               'enhanced': enhanced, 'minutiae': minutiae}
+        return self._template_from_ctx(sample, report, ctx)
 
     # ------------------------------------------------------------------
     def compare(self, a: BioTemplate, b: BioTemplate) -> float:
@@ -262,19 +324,37 @@ class FingerprintEngine(ImageEngine):
         tx, ty = best_bin[0] * bin_size, best_bin[1] * bin_size
 
         # 2) 在最佳平移下做唯一配对
-        used = set()
         matched = 0
-        for i, (xa, ya, ta, ka) in enumerate(ma):
-            best_j, best_d = -1, 1e9
-            for j, (xb, yb, tb, kb) in enumerate(mb):
-                if j in used or kb != ka:
+        if self.fast_compare:
+            # 精确 NumPy 向量化：逐 i 按原顺序贪心配对，严格阈值与「首次最小距离」平局规则不变
+            used_mask = np.zeros(len(mb), dtype=bool)
+            mb_x = mb[:, 0]
+            mb_y = mb[:, 1]
+            mb_t = mb[:, 2]
+            mb_k = mb[:, 3]
+            for (xa, ya, ta, ka) in ma:
+                d = np.hypot((mb_x - xa) - tx, (mb_y - ya) - ty)
+                ang = np.abs(_angle_diff(mb_t, ta))
+                valid = (~used_mask) & (mb_k == ka) & (d < 0.045) & (ang < 0.5)
+                if not valid.any():
                     continue
-                d = math.hypot((xb - xa) - tx, (yb - ya) - ty)
-                if d < 0.045 and abs(_angle_diff(tb, ta)) < 0.5 and d < best_d:
-                    best_j, best_d = j, d
-            if best_j >= 0:
-                used.add(best_j)
+                cand = np.flatnonzero(valid)
+                j = int(cand[int(np.argmin(d[cand]))])
+                used_mask[j] = True
                 matched += 1
+        else:
+            used = set()
+            for i, (xa, ya, ta, ka) in enumerate(ma):
+                best_j, best_d = -1, 1e9
+                for j, (xb, yb, tb, kb) in enumerate(mb):
+                    if j in used or kb != ka:
+                        continue
+                    d = math.hypot((xb - xa) - tx, (yb - ya) - ty)
+                    if d < 0.045 and abs(_angle_diff(tb, ta)) < 0.5 and d < best_d:
+                        best_j, best_d = j, d
+                if best_j >= 0:
+                    used.add(best_j)
+                    matched += 1
         overlap = 2.0 * matched / max(len(ma) + len(mb), 1)
         hist_score = cosine_score(a.arrays.get('orient_hist', np.zeros((1, 8))).reshape(-1),
                                   b.arrays.get('orient_hist', np.zeros((1, 8))).reshape(-1))
@@ -284,6 +364,9 @@ class FingerprintEngine(ImageEngine):
 
     def liveness(self, sample: BioSample) -> LivenessReport:
         report = self.quality(sample)
+        return self.liveness_from_report(report)
+
+    def liveness_from_report(self, report: QualityReport) -> LivenessReport:
         # 图像级只能判断「像不像一张好指纹」，无法识别导电假指/硅胶膜
         score = 0.55 + 0.35 * report.score
         return LivenessReport(

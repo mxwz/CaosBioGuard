@@ -1,7 +1,14 @@
-"""动态码 2FA（TOTP / Authenticator）算法、绑定、防重放与策略集成测试。"""
+"""动态码 2FA（TOTP / Authenticator）算法、绑定、防重放、云边同步与 Web 登录二次验证测试。
+
+TOTP 定位：仅用于云端 Web 管理后台登录后的二次验证（第一因子通过后再输入 6 位动态码），
+不再作为门禁/通行认证策略因子，也不用于边缘端主屏核验或边缘管理台登录。
+"""
 from __future__ import annotations
 
 import base64
+import json
+import sqlite3
+import time
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -13,7 +20,6 @@ from biometrics.mfa import (
     subject_modality_enrolled,
 )
 from biometrics.store import BioTemplateStore, TemplateCipher
-from biometrics.types import BioSample
 
 
 @pytest.fixture()
@@ -56,7 +62,6 @@ def test_totp_rfc6238_vectors_and_uri():
 def test_totp_enroll_confirm_verify_replay_and_lock(store):
     now = 1_700_000_000.0
     assert totp_mod.is_bound(store, 'alice') is False
-    assert subject_modality_enrolled(store, 'alice', 'totp')[0] is False
 
     # 未发绑定直接确认失败
     assert totp_mod.confirm_enroll(store, 'alice', '123456', now=now)['ok'] is False
@@ -78,7 +83,6 @@ def test_totp_enroll_confirm_verify_replay_and_lock(store):
     assert conf['ok'] is True
     assert conf['status']['bound'] is True and conf['status']['pending'] is False
     assert totp_mod.status(store, 'alice', now=now)['label'] == 'Alice 手机'
-    assert subject_modality_enrolled(store, 'alice', 'totp')[0] is True
     # 库里不能是明文密钥
     with store._conn() as conn:
         raw = conn.execute('SELECT secret_enc FROM bio_totp_credentials WHERE subject=?', ('alice',)).fetchone()
@@ -135,44 +139,24 @@ def test_totp_rebind_keeps_old_until_confirmed_and_expiry(store):
     assert totp_mod.is_bound(store, 'bob') is False
 
 
-def test_totp_factor_policy_and_evaluate(store, monkeypatch):
-    assert 'totp' in FACTOR_MAP
+def test_totp_not_access_factor(store):
+    """TOTP 仅用于 Web 登录 2FA：不再进入门禁因子表/策略目录/核验评估。"""
+    assert 'totp' not in FACTOR_MAP
     ps = PolicyStore(store)
-    expr = {'op': 'and', 'children': [{'factor': 'face'}, {'factor': 'totp'}]}
-    errs = ps.validate(expr=expr, enforce_live_drivers=False)
-    assert errs == []
-    # 未绑定时开启 check_enrolled_for 拦截
-    errs_totp_only = ps.validate(expr={'factor': 'totp'}, check_enrolled_for='alice', enforce_live_drivers=False)
-    assert any('动态码' in e for e in errs_totp_only)
+    errs = ps.validate(expr={'factor': 'totp'}, check_enrolled_for='alice', enforce_live_drivers=False)
+    assert errs, '门禁策略不应接受已移除的 totp 因子'
+    cat = factor_catalog(store, 'alice', context='web', registry=None, config_manager=None)
+    assert all(x['key'] != 'totp' for x in cat)
+    assert sample_from_payload_for_factor('totp', {'code': '123456'}) is None
+    assert subject_modality_enrolled(store, 'alice', 'totp')[0] is False
 
     now = 1_700_002_000.0
     sec = totp_mod.begin_enroll(store, 'alice', now=now)['secret']
     assert totp_mod.confirm_enroll(store, 'alice', totp_mod.totp_at(sec, now), now=now)['ok'] is True
-    # 动态码已绑定后，仅 TOTP 因子的策略可以通过已录入校验
-    assert ps.validate(expr={'factor': 'totp'}, check_enrolled_for='alice', enforce_live_drivers=False) == []
-    ps.save('alice', expr=expr, enabled=True, enforce_enrolled=False, enforce_live_drivers=False)
-
-    sample = sample_from_payload_for_factor('totp', {'code': ' 123 456 '})
-    assert isinstance(sample, BioSample) and sample.kind == 'totp'
-    assert sample_from_payload_for_factor('totp', {'code': 'abcdef'}) is None
-
-    # 用 face 预通过 + totp 真实核验（face 不传样本，由 pre_results 承担）
-    # evaluate_factors 未传 now 时按服务器时钟核验，这里固定 TOTP 时钟到 now 以稳定复现
-    monkeypatch.setattr(totp_mod.time, 'time', lambda: now)
-    pre = {'face': {'factor': 'face', 'passed': True, 'score': 0.95, 'state': 'pass'}}
-    code = totp_mod.totp_at(sec, now + 30)
-    out = evaluate_factors(None, store, 'alice', {'totp': {'code': code}}, pre_results=pre)
-    assert out['passed'] is True, out
-    assert out['results']['totp']['passed'] is True
-    # 同一动态码再次核验被防重放拒绝
-    out2 = evaluate_factors(None, store, 'alice', {'totp': {'code': code}}, pre_results=pre)
-    assert out2['passed'] is False
-    assert '已使用' in out2['results']['totp']['reason']
-
-    # 策略目录包含 totp 且可选择、已绑定状态为 true
-    cat = factor_catalog(store, 'alice', context='web', registry=None, config_manager=None)
-    t = [x for x in cat if x['key'] == 'totp'][0]
-    assert t['selectable'] is True and t['policy_selectable'] is True and t['enrolled'] is True
+    out = evaluate_factors(None, store, 'alice', {'totp': {'code': totp_mod.totp_at(sec, now + 30)}})
+    assert out['passed'] is False
+    # 绑定 TOTP 不影响门禁侧任何模态的已录入状态
+    assert subject_modality_enrolled(store, 'alice', 'face')[0] is False
 
 
 def test_totp_sync_cross_store_uses_receiver_cipher(tmp_path):
@@ -206,10 +190,6 @@ def test_totp_sync_cross_store_uses_receiver_cipher(tmp_path):
 
 
 def test_totp_web_api_begin_confirm_status_delete_and_outbox(tmp_path, monkeypatch):
-    import json
-    import sqlite3
-    import time
-
     from flask import Flask
 
     key = Fernet.generate_key().decode()
@@ -240,13 +220,17 @@ def test_totp_web_api_begin_confirm_status_delete_and_outbox(tmp_path, monkeypat
 
     # 未登录拒绝
     anon = app.test_client()
-    assert anon.get('/api/biometrics/totp/status?subject=alice').status_code == 401
-    assert anon.post('/api/biometrics/totp/begin', json={'subject': 'alice'}).status_code == 401
+    assert anon.get('/api/biometrics/totp/status?subject=admin').status_code == 401
+    assert anon.post('/api/biometrics/totp/begin', json={'subject': 'admin'}).status_code == 401
 
-    st0 = client.get('/api/biometrics/totp/status?subject=alice').get_json()['data']
+    # 普通员工不是管理员登录账号：禁止绑定 Web 登录 TOTP
+    bad_subject = client.post('/api/biometrics/totp/begin', json={'subject': 'alice'})
+    assert bad_subject.status_code == 400
+
+    st0 = client.get('/api/biometrics/totp/status?subject=admin').get_json()['data']
     assert st0['bound'] is False
 
-    r = client.post('/api/biometrics/totp/begin', json={'subject': 'alice', 'label': 'Alice 手机'})
+    r = client.post('/api/biometrics/totp/begin', json={'subject': 'admin', 'label': 'Admin 手机'})
     assert r.status_code == 200, r.get_data(as_text=True)
     d = r.get_json()['data']
     assert d['manual_key'].replace(' ', '') == d['secret']
@@ -255,18 +239,18 @@ def test_totp_web_api_begin_confirm_status_delete_and_outbox(tmp_path, monkeypat
 
     # 错误码被拒绝（420 秒外）
     wrong = totp_mod.totp_at(d['secret'], time.time() + 420)
-    bad = client.post('/api/biometrics/totp/confirm', json={'subject': 'alice', 'code': wrong})
+    bad = client.post('/api/biometrics/totp/confirm', json={'subject': 'admin', 'code': wrong})
     assert bad.status_code == 400
 
     code = totp_mod.totp_at(d['secret'], time.time())
-    ok = client.post('/api/biometrics/totp/confirm', json={'subject': 'alice', 'code': code})
+    ok = client.post('/api/biometrics/totp/confirm', json={'subject': 'admin', 'code': code})
     assert ok.status_code == 200, ok.get_data(as_text=True)
     st = ok.get_json()['data']
-    assert st['bound'] is True and st['label'] == 'Alice 手机'
+    assert st['bound'] is True and st['label'] == 'Admin 手机'
     assert 'secret' not in st
 
     # 持久化状态不返回密钥，且 outbox 写入 totp set 项并可供其他节点同步
-    st2 = client.get('/api/biometrics/totp/status?subject=alice').get_json()['data']
+    st2 = client.get('/api/biometrics/totp/status?subject=admin').get_json()['data']
     assert st2['bound'] is True and 'secret' not in st2
     db = tmp_path / 'dd' / 'biometrics.db'
     conn = sqlite3.connect(str(db))
@@ -275,17 +259,17 @@ def test_totp_web_api_begin_confirm_status_delete_and_outbox(tmp_path, monkeypat
         row = conn.execute(
             "SELECT entity, op, payload FROM bio_sync_outbox WHERE entity='totp' ORDER BY seq DESC LIMIT 1"
         ).fetchone()
-        cred = conn.execute('SELECT secret_enc FROM bio_totp_credentials WHERE subject=?', ('alice',)).fetchone()
+        cred = conn.execute('SELECT secret_enc FROM bio_totp_credentials WHERE subject=?', ('admin',)).fetchone()
     finally:
         conn.close()
     assert row is not None and row['op'] == 'set'
     payload = json.loads(row['payload'])
-    assert payload['subject'] == 'alice' and payload.get('secret_b64')
+    assert payload['subject'] == 'admin' and payload.get('secret_b64')
     assert cred is not None and b'CAOSBIO1:' in bytes(cred['secret_enc'])
     assert d['secret'].encode() not in bytes(cred['secret_enc'])
 
     # 解绑后状态清空并写 delete 墓碑
-    rdel = client.post('/api/biometrics/totp/delete', json={'subject': 'alice'})
+    rdel = client.post('/api/biometrics/totp/delete', json={'subject': 'admin'})
     assert rdel.status_code == 200, rdel.get_data(as_text=True)
     assert rdel.get_json()['data']['deleted'] is True
     assert rdel.get_json()['data']['totp']['bound'] is False
@@ -300,48 +284,135 @@ def test_totp_web_api_begin_confirm_status_delete_and_outbox(tmp_path, monkeypat
     assert row2 is not None and row2['op'] == 'delete'
 
 
-def test_edge_mfa_dialog_has_totp_card_and_accepts_code(store):
-    """边缘主屏多因子弹窗：含 totp 策略时出现 6 位动态码输入卡，输入正确码后自动放行。"""
+class _LoginCM:
+    def __init__(self, key: str):
+        self.key = key
+        self.sec = {
+            'WebAdmin': {'token': '', 'port': '6100'},
+            'Cloud': {'enabled': 'false'},
+            'Sync': {'secret': 'test-sync-secret-123456'},
+            'Kiosk': {'liveness_mode': 'off'},
+        }
+
+    def get_web_admin_config(self):
+        return dict(self.sec.get('WebAdmin') or {})
+
+    def get_section(self, name):
+        return dict(self.sec.get(name, {}) or {})
+
+    def set_section(self, name, values):
+        self.sec.setdefault(name, {}).update(values or {})
+
+    def get_encryption_key(self):
+        return self.key
+
+    def get_enums(self):
+        return {}
+
+    def get_session_timeout(self):
+        return 60
+
+
+class _LoginDb:
+    def __init__(self):
+        self.logs = []
+        self.database = {}
+
+    def add_admin_log(self, user, action, target, detail, level='normal', *a, **kw):
+        self.logs.append((str(user), str(action), str(target), str(detail)))
+
+
+def _login_env(tmp_path, monkeypatch):
     import os
-    import time
-    os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-    from PySide6.QtWidgets import QApplication, QWidget
-    app = QApplication.instance() or QApplication([])
+    import sys
+    key = Fernet.generate_key().decode()
+    monkeypatch.setenv('CAOS_BIO_ALLOW_PLAINTEXT', '0')
+    monkeypatch.setenv('CAOS_ENCRYPTION_KEY', key)
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for p in (repo, os.path.join(repo, 'web_admin')):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    from web_admin import app as web_app, admin_security
+    cm = _LoginCM(key)
+    db = _LoginDb()
+    monkeypatch.setattr(web_app, 'BASE_DIR', str(tmp_path))
+    monkeypatch.setattr(web_app, 'db_manager', db)
+    monkeypatch.setattr(web_app, 'config_manager', cm)
+    monkeypatch.setattr(web_app.app.config, 'ADMIN_TOKEN', '', raising=False)
+    web_app._LOGIN_ATTEMPTS.clear()
+    return web_app, cm, db, admin_security
 
+
+def test_web_login_totp_second_factor_forced_and_verified(tmp_path, monkeypatch):
+    """绑定 TOTP 的管理员：第一因子通过后仅进入 pending 2FA，输对动态码才建立登录会话。"""
+    web_app, cm, db, admin_security = _login_env(tmp_path, monkeypatch)
+    pwd = 'AdminPass2027'
+    admin_security.set_password(str(tmp_path), 'admin', pwd)
+    # 绑定内置 admin 的 TOTP
+    store = BioTemplateStore(str(tmp_path / 'dd' / 'biometrics.db'),
+                             config_manager=cm)
     now = time.time()
-    sec = totp_mod.begin_enroll(store, 'alice', now=now)['secret']
-    assert totp_mod.confirm_enroll(store, 'alice', totp_mod.totp_at(sec, now), now=now)['ok'] is True
-    PolicyStore(store).save('alice', expr={'factor': 'totp'}, enabled=True,
-                            enforce_enrolled=True, enforce_live_drivers=False)
+    sec = totp_mod.begin_enroll(store, 'admin', label='Admin Phone', now=now)['secret']
+    assert totp_mod.confirm_enroll(store, 'admin', totp_mod.totp_at(sec, now), now=now)['ok'] is True
 
-    from sideUI.terminal.mfa_widgets import MfaSessionDialog
-    host = QWidget()
-    dlg = MfaSessionDialog(host, 'alice', None, store, None, timeout_sec=30.0)
-    try:
-        ref = dlg._card_widgets.get('totp')
-        assert ref is not None and ref.get('totp_edit') is not None
-        edit = ref['totp_edit']
-        assert edit.maxLength() == 6
-        # 只保留数字，最多 6 位
-        edit.setText('12ab34')
-        assert edit.text() == '1234'
-        edit.setText('')
-        dlg._submit_totp('totp', edit)
-        assert dlg._finished_clean is False and 'totp' not in dlg._passed
+    client = web_app.app.test_client()
+    ip = {'REMOTE_ADDR': '10.20.0.5'}
+    r1 = client.post('/login', data={'login_type': 'password', 'username': 'admin', 'password': pwd},
+                     environ_base=ip)
+    assert r1.status_code in (302, 303), r1.get_data(as_text=True)
+    assert '/login/2fa' in r1.headers.get('Location', '')
+    with client.session_transaction() as s:
+        assert s.get('pending_2fa') and s.get('pending_user') == 'admin'
+        assert not s.get('logged_in'), '第一因子通过后未完成动态码前不得建立正式登录会话'
+    # 待验证态访问业务接口应回到登录页，不得进入后台
+    r_index = client.get('/api/features/status', environ_base=ip)
+    assert r_index.status_code in (302, 303, 401, 403, 404)
+    # 待验证态访问 /login 也会回到 /login/2fa
+    r_get = client.get('/login', environ_base=ip)
+    assert r_get.status_code in (302, 303) and '/login/2fa' in r_get.headers.get('Location', '')
+    # 错误动态码 400，仍不得登录
+    wrong = totp_mod.totp_at(sec, time.time() + 420)
+    r_bad = client.post('/login/2fa', data={'code': wrong}, environ_base=ip)
+    assert r_bad.status_code == 400
+    with client.session_transaction() as s:
+        assert s.get('pending_2fa') and not s.get('logged_in')
+    # 正确动态码通过，建立正式会话且标记 login_2fa
+    good = totp_mod.totp_at(sec, time.time())
+    r_ok = client.post('/login/2fa', data={'code': good}, environ_base=ip)
+    assert r_ok.status_code in (302, 303), r_ok.get_data(as_text=True)
+    with client.session_transaction() as s:
+        assert s.get('logged_in') is True and s.get('user') == 'admin'
+        assert s.get('login_type') == 'password' and s.get('login_2fa') is True
+        assert not s.get('pending_2fa')
+    assert any('动态码二次验证' in log[3] for log in db.logs)
 
-        emitted = []
-        dlg.verified.connect(emitted.append)
-        edit.setText(totp_mod.totp_at(sec, time.time()))
-        dlg._submit_totp('totp', edit)
-        app.processEvents()
-        assert dlg.result() == 1 and len(emitted) == 1
-        assert emitted[0]['subject'] == 'alice'
-        assert '动态码' in emitted[0]['summary']
-        assert edit.text() == ''
-    finally:
-        dlg.reject()
-        dlg.close()
-        dlg.deleteLater()
-        host.close()
-        host.deleteLater()
-        app.processEvents()
+
+def test_web_login_totp_pending_cancel_and_unbind_guard(tmp_path, monkeypatch):
+    """pending 2FA 可取消；若账号在待验证期间被解绑，不允许继续提交旧 pending 登录。"""
+    web_app, cm, db, admin_security = _login_env(tmp_path, monkeypatch)
+    pwd = 'AdminPass2027'
+    admin_security.set_password(str(tmp_path), 'admin', pwd)
+    store = BioTemplateStore(str(tmp_path / 'dd' / 'biometrics.db'), config_manager=cm)
+    now = time.time()
+    sec = totp_mod.begin_enroll(store, 'admin', now=now)['secret']
+    assert totp_mod.confirm_enroll(store, 'admin', totp_mod.totp_at(sec, now), now=now)['ok'] is True
+    client = web_app.app.test_client()
+    ip = {'REMOTE_ADDR': '10.20.0.6'}
+    r1 = client.post('/login', data={'login_type': 'password', 'username': 'admin', 'password': pwd},
+                     environ_base=ip)
+    assert '/login/2fa' in r1.headers.get('Location', '')
+    # 取消返回登录
+    r_cancel = client.get('/logout', environ_base=ip)
+    assert r_cancel.status_code in (302, 303)
+    with client.session_transaction() as s:
+        assert not s.get('pending_2fa') and not s.get('logged_in')
+
+    # 再次让第一因子通过进入 pending；随后模拟解绑，再打开 2FA 页面应被送回登录
+    r2 = client.post('/login', data={'login_type': 'password', 'username': 'admin', 'password': pwd},
+                     environ_base=ip)
+    assert '/login/2fa' in r2.headers.get('Location', '')
+    assert totp_mod.unbind(store, 'admin') is True
+    r_after = client.get('/login/2fa', environ_base=ip)
+    assert r_after.status_code in (302, 303) and '/login' in r_after.headers.get('Location', '')
+    with client.session_transaction() as s:
+        assert not s.get('logged_in') and not s.get('pending_2fa')

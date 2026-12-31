@@ -465,6 +465,20 @@ def snapshot(force: bool = False) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 注册 / 更新 / 选用 / 删除（写入 edge.ini [Fingerprint]）
 # ---------------------------------------------------------------------------
+def active_or_first_params() -> Dict[str, Any]:
+    """读取当前已选采集器（若未显式选择且仅注册 1 台则取该台）的参数；不探测 USB。"""
+    ensure_loaded()
+    with _LOCK:
+        collectors, selected = _read_raw()
+    if selected:
+        coll = next((c for c in collectors if c['id'] == selected), None)
+        if coll is not None:
+            return dict(coll.get('params') or {})
+    if len(collectors) == 1:
+        return dict(collectors[0].get('params') or {})
+    return {}
+
+
 def list_collectors() -> List[Dict[str, Any]]:
     collectors, _ = _load_state()
     return collectors

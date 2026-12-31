@@ -5,6 +5,7 @@ UI、Web API、手机端、小程序都只调用这一层，避免各端各写�
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
@@ -13,6 +14,8 @@ from .liveness import FacePadGate, LivenessPolicy
 from .registry import BiometricRegistry
 from .store import BioTemplateStore
 from .types import BioSample, BioTemplate, MatchResult, QualityReport
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -45,6 +48,19 @@ class BiometricService:
         self.liveness_policy = liveness_policy or LivenessPolicy()
         self.pad_gate: Optional[FacePadGate] = self._build_default_gate()
         self._sync_face_gate()
+        # 指纹性能优化配置（默认启用优化；可显式配置回退旧路径）
+        try:
+            from .fingerprint_perf import load_perf_config
+            self.fingerprint_perf = load_perf_config(config_manager)
+            fp_engine = self.registry.resolve('fingerprint')
+            if hasattr(fp_engine, 'configure_perf'):
+                fp_engine.configure_perf(
+                    fast_quality=bool(self.fingerprint_perf.get('fingerprint_fast_quality', True)),
+                    fast_compare=bool(self.fingerprint_perf.get('fingerprint_fast_compare', True)),
+                )
+        except Exception:
+            self.fingerprint_perf = {}
+        self._fp_sdk_warned = False
 
     def _build_default_gate(self) -> FacePadGate:
         from .liveness import FaceLivenessDetector
@@ -82,7 +98,20 @@ class BiometricService:
 
         templates: List[BioTemplate] = []
         issues: List[str] = []
+        if modality == 'fingerprint':
+            for sample in samples:
+                self._attach_sdk_template(sample)
         for sample in samples:
+            if hasattr(engine, 'quality_and_extract'):
+                report, tpl = engine.quality_and_extract(sample)
+                if not report.passed or report.score < min_quality:
+                    issues.extend(report.issues or [f'质量分 {report.score:.2f} 低于 {min_quality}'])
+                    continue
+                if tpl is None:
+                    issues.append('特征提取失败: 质量分析未产生可用模板')
+                    continue
+                templates.append(tpl)
+                continue
             report: QualityReport = engine.quality(sample)
             if not report.passed or report.score < min_quality:
                 issues.extend(report.issues or [f'质量分 {report.score:.2f} 低于 {min_quality}'])
@@ -147,6 +176,118 @@ class BiometricService:
             return False, {'mode': 'error', 'error': str(exc)}
         return bool(report.passed), report.to_dict()
 
+    def _attach_sdk_template(self, sample: BioSample) -> None:
+        """录入指纹时（若厂商 SDK 可用）缓存一份 SDK 模板到样本 meta，供可选 SDK 比对后端使用。"""
+        try:
+            if not isinstance(getattr(sample, 'meta', None), dict):
+                sample.meta = {}
+            if sample.meta.get('sdk_template_b64'):
+                return
+            if getattr(sample, 'kind', '') != 'image':
+                return
+            from . import fingerprint_sdk
+            if not fingerprint_sdk.available():
+                return
+            tpl = fingerprint_sdk.extract_from_bgr(sample.data)
+            if tpl:
+                sample.meta['sdk_template_b64'] = fingerprint_sdk.b64encode_template(tpl)
+        except Exception:
+            return
+
+    def _sdk_match_available_for_fingerprint(self) -> bool:
+        try:
+            from . import fingerprint_sdk
+            if fingerprint_sdk.active_match_backend() != 'sdk':
+                return False
+            if not fingerprint_sdk.available():
+                if not self._fp_sdk_warned:
+                    logger.warning('指纹采集器已配置厂商 SDK 比对，但 SDK 不可用，回退本机算法: %s',
+                                   fingerprint_sdk.last_error())
+                    self._fp_sdk_warned = True
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _probe_sdk_template(self, sample: BioSample) -> Optional[bytes]:
+        try:
+            if isinstance(getattr(sample, 'meta', None), dict):
+                raw = sample.meta.get('sdk_template_b64')
+                if raw:
+                    from . import fingerprint_sdk
+                    tpl = fingerprint_sdk.b64decode_template(str(raw))
+                    if tpl:
+                        return tpl
+            from . import fingerprint_sdk
+            if getattr(sample, 'kind', '') == 'image':
+                return fingerprint_sdk.extract_from_bgr(sample.data)
+        except Exception:
+            return None
+        return None
+
+    def _match_fingerprint_sdk(self, sample: BioSample, device_id: Optional[str],
+                               candidates: Optional[Sequence[tuple[str, BioTemplate]]],
+                               threshold: Optional[float],
+                               for_device: Optional[str]) -> Optional[MatchResult]:
+        """厂商 SDK 比对（1:1/1:N）；没有任何可用 SDK 模板时返回 None 以回退本机算法。"""
+        try:
+            from . import fingerprint_sdk
+            from .device_scope import meta_allows_device
+        except Exception:
+            return None
+        probe_sdk = self._probe_sdk_template(sample)
+        if not probe_sdk:
+            return None
+        pool: Sequence[tuple[str, BioTemplate]]
+        if candidates is not None:
+            pool = list(candidates)
+        else:
+            if self.store is None:
+                return None
+            pool = self.store.gallery('fingerprint', device_id, backend=None, for_device=for_device) or []
+        if not pool:
+            return None
+        sdk_threshold = 0.05  # 厂商 VERIFY_THRESHOLD=50 / 1000
+        th = float(threshold) if threshold is not None else sdk_threshold
+        best_by_subject: Dict[str, float] = {}
+        used_any = False
+        for subj, tmpl in pool:
+            meta = getattr(tmpl, 'meta', {}) or {}
+            if for_device and not meta_allows_device(meta, for_device):
+                continue
+            raw = meta.get('sdk_template_b64')
+            if not raw:
+                continue
+            tpl_sdk = fingerprint_sdk.b64decode_template(str(raw))
+            if not tpl_sdk:
+                continue
+            used_any = True
+            raw_score = fingerprint_sdk.verify(probe_sdk, tpl_sdk)
+            if raw_score < 0:
+                continue
+            score = max(0.0, min(1.0, float(raw_score) / 1000.0))
+            if score > best_by_subject.get(subj, -1.0):
+                best_by_subject[subj] = score
+        if not used_any:
+            return None
+        ranked = sorted(best_by_subject.items(), key=lambda kv: kv[1], reverse=True)
+        if not ranked:
+            return MatchResult('fingerprint', 0.0, th, False,
+                               details={'backend': 'vendor_sdk', 'fallback_reason': 'SDK 比对无有效结果'})
+        best_subj, best_score = ranked[0]
+        second = ranked[1][1] if len(ranked) > 1 else 0.0
+        margin = max(0.0, best_score - second)
+        passed = bool(best_score >= th and (len(ranked) == 1 or margin >= 0.04))
+        details = {
+            'backend': 'vendor_sdk',
+            'sdk_threshold': int(round(sdk_threshold * 1000)),
+            'sdk_score': int(round(best_score * 1000)),
+            'candidates_sdk': len(ranked),
+            'margin': round(margin, 4),
+        }
+        return MatchResult('fingerprint', best_score, th, passed,
+                           subject=best_subj if passed else '', margin=margin, details=details)
+
     def match_one(self, modality: str, sample: BioSample, device_id: Optional[str] = None,
                   candidates: Optional[Sequence[tuple[str, BioTemplate]]] = None,
                   threshold: Optional[float] = None, require_liveness: bool = True,
@@ -156,25 +297,52 @@ class BiometricService:
             candidates = [(subj, t) for subj, t in candidates
                           if meta_allows_device(getattr(t, 'meta', {}), for_device)]
         engine = self.registry.resolve(modality)
-        report = engine.quality(sample)
-        if not report.passed:
-            return MatchResult(modality, 0.0, threshold or engine.threshold, False,
-                               details={'quality': report.to_dict(), 'reason': '质量门控未通过'})
-        live_ok, live_detail = (True, {})
-        if require_liveness:
-            live_ok, live_detail = self._guard_liveness(modality, sample)
-            if not live_ok:
+        use_fast = bool(hasattr(engine, 'quality_and_extract') and getattr(engine, 'fast_quality', False))
+        probe: Optional[BioTemplate] = None
+        if use_fast:
+            report, probe = engine.quality_and_extract(sample)
+            if not report.passed:
                 return MatchResult(modality, 0.0, threshold or engine.threshold, False,
-                                   details={'liveness': live_detail, 'reason': '活体未通过'})
-        try:
-            probe = engine.extract(sample)
-            if candidates and getattr(engine, 'policy', '') == 'fusion':
-                backend = candidates[0][1].meta.get('backend')
-                if backend:
-                    probe = replace(probe, meta=dict(probe.meta, backend=backend))
-        except Exception as exc:
-            return MatchResult(modality, 0.0, threshold or engine.threshold, False,
-                               details={'reason': f'特征提取失败: {exc}'})
+                                   details={'quality': report.to_dict(), 'reason': '质量门控未通过'})
+            live_ok, live_detail = (True, {})
+            if require_liveness:
+                if hasattr(engine, 'liveness_from_report'):
+                    lr = engine.liveness_from_report(report)
+                    live_ok, live_detail = bool(lr.passed), lr.to_dict()
+                else:
+                    live_ok, live_detail = self._guard_liveness(modality, sample)
+                if not live_ok:
+                    return MatchResult(modality, 0.0, threshold or engine.threshold, False,
+                                       details={'quality': report.to_dict(), 'liveness': live_detail,
+                                                'reason': '活体未通过'})
+        else:
+            report = engine.quality(sample)
+            if not report.passed:
+                return MatchResult(modality, 0.0, threshold or engine.threshold, False,
+                                   details={'quality': report.to_dict(), 'reason': '质量门控未通过'})
+            live_ok, live_detail = (True, {})
+            if require_liveness:
+                live_ok, live_detail = self._guard_liveness(modality, sample)
+                if not live_ok:
+                    return MatchResult(modality, 0.0, threshold or engine.threshold, False,
+                                       details={'liveness': live_detail, 'reason': '活体未通过'})
+        # 指纹可选厂商 SDK 比对（需采集器注册参数 match_backend=sdk 且模板已缓存 SDK 模板；否则回退本机算法）
+        if modality == 'fingerprint' and self._sdk_match_available_for_fingerprint():
+            sdk_res = self._match_fingerprint_sdk(sample, device_id, candidates, threshold, for_device)
+            if sdk_res is not None:
+                sdk_res.quality = float(probe.quality) if probe is not None else float(report.score)
+                sdk_res.details = dict(sdk_res.details or {}, quality=report.to_dict(), liveness=live_detail)
+                return sdk_res
+        if probe is None:
+            try:
+                probe = engine.extract(sample)
+                if candidates and getattr(engine, 'policy', '') == 'fusion':
+                    backend = candidates[0][1].meta.get('backend')
+                    if backend:
+                        probe = replace(probe, meta=dict(probe.meta, backend=backend))
+            except Exception as exc:
+                return MatchResult(modality, 0.0, threshold or engine.threshold, False,
+                                   details={'reason': f'特征提取失败: {exc}'})
 
         sig_pool: Optional[List[tuple[str, BioTemplate]]] = None
         if candidates is None:

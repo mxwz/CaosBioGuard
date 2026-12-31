@@ -621,7 +621,8 @@ _ACTIVE_TASKS = set()
 
 def run_task(pool: QThreadPool, fn: Callable[[], Any],
              on_done: Optional[Callable[[Any], None]] = None,
-             on_error: Optional[Callable[[str], None]] = None) -> None:
+             on_error: Optional[Callable[[str], None]] = None,
+             priority: Optional[int] = None) -> None:
     runner = TaskRunner(fn)
     _ACTIVE_TASKS.add(runner)
     if on_done:
@@ -630,4 +631,10 @@ def run_task(pool: QThreadPool, fn: Callable[[], Any],
         runner.signals.failed.connect(on_error)
     runner.signals.finished.connect(lambda *_: _ACTIVE_TASKS.discard(runner))
     runner.signals.failed.connect(lambda *_: _ACTIVE_TASKS.discard(runner))
-    pool.start(runner)
+    if priority is None:
+        pool.start(runner)
+    else:
+        try:
+            pool.start(runner, int(priority))
+        except Exception:
+            pool.start(runner)

@@ -45,6 +45,13 @@ class ZKTecoLive20RDriver(CollectorDriver):
         CollectorParam(
             'device_index', '设备序号（兜底）', kind='int', default=0, minimum=0, maximum=7,
             help='当采集器没有序列号/总线地址可定位时按 SDK 设备序号选择（多台同型号时从 0 开始）。'),
+        CollectorParam(
+            'match_backend', '指纹比对后端（是否使用厂商 SDK 比对）', kind='select', default='local',
+            options=(('local', '本机 OpenCV 细节点算法（默认，兼容已有模板）'),
+                     ('sdk', '厂商 SDK 算法（Live 20R 较快，需重新录入以缓存 SDK 模板）')),
+            help='选择 sdk 后验指优先用厂商 ZKFinger 算法在主机 CPU 上比对（实测比本机算法快，'
+                 '并非传感器芯片内部硬件比对）；需新录入/重新录入指纹保存 SDK 模板，'
+                 '已有无 SDK 模板的旧指纹会自动回退本机算法。'),
     )
 
     def ready(self) -> Tuple[bool, str]:

@@ -69,6 +69,7 @@ docs/*
 !docs/hardware-design.md
 !docs/hardware-selection-and-pairing.md
 !docs/fingerprint-collectors.md
+!docs/totp-2fa.md
 !docs/application-guide.md
 !docs/vendor-sdk-backends.md
 !docs/plugin-sdk.md

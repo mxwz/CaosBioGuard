@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#060e0c">
+    <title>Caos BioGuard · 登录二次验证</title>
+    <link href="{{ url_for('static', filename='vendor/bootstrap/bootstrap.min.css') }}" rel="stylesheet">
+    <link href="{{ url_for('static', filename='vendor/fontawesome/css/all.min.css') }}" rel="stylesheet">
+    <link href="{{ url_for('static', filename='css/theme.css', v=theme_v) }}" rel="stylesheet">
+    <link href="{{ url_for('static', filename='css/field.css', v=theme_v) }}" rel="stylesheet">
+    <link href="{{ url_for('static', filename='css/deck.css', v=theme_v) }}" rel="stylesheet">
+    <link rel="icon" href="{{ url_for('static', filename='favicon.ico', v=theme_v) }}" sizes="any">
+    <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg', v=theme_v) }}">
+</head>
+<body class="login-page">
+<div class="login-ambient" aria-hidden="true">
+    <span class="orb orb-a"></span>
+    <span class="orb orb-b"></span>
+    <span class="orb orb-c"></span>
+    <div class="grid"></div>
+</div>
+<main class="login-shell" id="loginShell">
+    <div class="login-brandbar">
+        <span class="stage-brand">
+            <span class="brand-mark">
+                <img src="{{ url_for('static', filename='logo-128.png') }}" alt="Caos BioGuard">
+            </span>
+            <span class="brand-text">
+                <strong>Caos BioGuard</strong>
+                <small>门禁考勤管理后台</small>
+            </span>
+        </span>
+    </div>
+    <section class="login-panel-wrap">
+        <div class="login-card">
+            <div class="login-card-glow" aria-hidden="true"></div>
+            <div class="login-head">
+                <h2 class="login-title">动态码二次验证</h2>
+                <p class="login-sub">第一因素已通过：{{ pending_user }}。请输入 Microsoft Authenticator / Google Authenticator 等身份验证器当前显示的 6 位动态码。</p>
+            </div>
+            {% with messages = get_flashed_messages(with_categories=true) %}
+                {% if messages %}
+                    {% for category, message in messages %}
+                        <div class="alert alert-{{ category if category != 'error' else 'danger' }} alert-dismissible fade show" role="alert">
+                            <i class="fas {{ 'fa-circle-check' if category == 'success' else 'fa-circle-exclamation' }} me-2"></i>{{ message }}
+                            <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="关闭"></button>
+                        </div>
+                    {% endfor %}
+                {% endif %}
+            {% endwith %}
+            <form action="{{ url_for('login_2fa') }}" method="post" autocomplete="off">
+                <div class="login-field">
+                    <div class="field-label">
+                        <label for="totpCode">6 位动态码</label>
+                        <span>必填</span>
+                    </div>
+                    <i class="fas fa-shield-halved"></i>
+                    <input type="text" class="form-control" id="totpCode" name="code" required
+                           inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code"
+                           placeholder="请输入 6 位数字动态码" autofocus>
+                </div>
+                <button type="submit" class="btn btn-primary w-100 mt-3">
+                    <i class="fas fa-right-to-bracket me-1"></i>验证并登录
+                </button>
+            </form>
+            <div class="mt-3 text-center">
+                <a href="{{ url_for('logout') }}">取消并返回登录</a>
+            </div>
+            <p class="login-sub mt-3 mb-0">同一动态码 30 秒内仅可使用一次；连续输错会触发锁定。若手机遗失或验证器丢失，请联系系统超级管理员在后台解绑后重新登录绑定。</p>
+        </div>
+    </section>
+</main>
+</body>
+</html>

@@ -1834,6 +1834,12 @@ class TerminalWindow(QMainWindow):
         mode = str((coll.get('params') or {}).get('capture_mode', '0') or '0')
         if mode not in ('', '0'):
             args += ['--mode', mode]
+        try:
+            from biometrics.fingerprint_perf import fetch_watch_release_sec
+            rel = float(fetch_watch_release_sec(self.config))
+        except Exception:
+            rel = 0.5
+        args += ['--release-sec', f'{max(0.0, min(10.0, rel)):.2f}']
         return args, ''
 
     def _start_fp_watch(self) -> None:
@@ -1973,7 +1979,9 @@ class TerminalWindow(QMainWindow):
 
         def _match():
             from biometrics.types import BioSample
-            return service.verify_1n('fingerprint', BioSample.image(img), require_liveness=False)
+            sdk_b64 = str(data.get('template_b64') or '').strip()
+            sample = BioSample.image(img, sdk_template_b64=sdk_b64) if sdk_b64 else BioSample.image(img)
+            return service.verify_1n('fingerprint', sample, require_liveness=False)
 
         def _done(res):
             self._seamless_fp_busy = False
@@ -1985,7 +1993,13 @@ class TerminalWindow(QMainWindow):
                 self._seamless_set_override(f'指纹核验异常：{msg}', 'warn', 3000)
 
         try:
-            run_task(self._pool, _match, _done, _err)
+            try:
+                from biometrics.fingerprint_perf import load_perf_config
+                fp_prio = (getattr(QThreadPool, 'HighPriority', None)
+                           if bool(load_perf_config(self.config).get('fingerprint_task_priority', True)) else None)
+            except Exception:
+                fp_prio = None
+            run_task(self._pool, _match, _done, _err, priority=fp_prio)
         except Exception as exc:  # noqa: BLE001
             self._seamless_fp_busy = False
             self._seamless_set_override(f'指纹核验异常：{exc}', 'warn', 3000)

@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import sys
@@ -54,7 +55,7 @@ def _write_raw_atomic(path: str, data: bytes) -> None:
 def _base_result(fp: Live20R) -> dict:
     return {
         "ok": False, "width": int(fp.width), "height": int(fp.height), "quality": 0,
-        "template_len": 0, "serial": "", "firmware": 0, "error": "",
+        "template_len": 0, "template_b64": "", "serial": "", "firmware": 0, "error": "",
     }
 
 
@@ -73,6 +74,7 @@ def _capture_once(fp: Live20R, args: argparse.Namespace, timeout: float | None) 
         return result
     result["ok"] = True
     result["template_len"] = len(tpl)
+    result["template_b64"] = base64.b64encode(bytes(tpl)).decode("ascii")
     try:
         result["quality"] = int(fp.quality()) if tpl else 0
     except Exception:
@@ -102,6 +104,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="SDK .so/.dll 所在目录（默认 $LIVE20R_LIB_DIR 或 live20r/libs/<arch>）")
     parser.add_argument("--watch", action="store_true",
                         help="常驻监听模式：每采到一帧输出一行 JSON（无感核验监听进程用）")
+    parser.add_argument("--release-sec", type=float, default=2.0,
+                        help="watch 模式采到一帧后等待手指离开的最长秒数（防抖；<=0 关闭等待）")
     args = parser.parse_args(argv)
 
     lib_dir = os.path.abspath(args.lib_dir or default_lib_dir())
@@ -153,16 +157,19 @@ def main(argv: list[str] | None = None) -> int:
                     res = _capture_once(fp, args, poll_timeout)
                     if res.get("ok"):
                         print(json.dumps(res, ensure_ascii=False), flush=True)
-                        # 等手指离开采集窗再继续上报，避免同一根手指一直按着被连续判定成多次按压
-                        release_deadline = time.monotonic() + 2.0
-                        while not stop["v"] and time.monotonic() < release_deadline:
-                            try:
-                                still = fp.wait_capture(timeout=0.25)
-                            except Exception:
-                                still = None
-                            if still is None:
-                                break
-                            time.sleep(0.04)
+                        # 等手指离开采集窗再继续上报，避免同一根手指一直按着被连续判定成多次按压；
+                        # 等待时长由 --release-sec（[Biometrics] fingerprint_watch_release_sec）控制，0 关闭。
+                        release_sec = float(getattr(args, "release_sec", 2.0) or 0.0)
+                        if release_sec > 0:
+                            release_deadline = time.monotonic() + release_sec
+                            while not stop["v"] and time.monotonic() < release_deadline:
+                                try:
+                                    still = fp.wait_capture(timeout=0.25)
+                                except Exception:
+                                    still = None
+                                if still is None:
+                                    break
+                                time.sleep(0.04)
                     # 超时不输出；模板提取失败偶发时也不刷屏，继续监听
         except ZKFingerError as exc:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), flush=True)
