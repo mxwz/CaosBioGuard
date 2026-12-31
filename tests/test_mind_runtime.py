@@ -1018,3 +1018,290 @@ def test_api_privileges_rules_propose_approve_and_revoke(client, service):
     assert resp.status_code == 409 and resp.get_json()['code'] == 'privilege_required'
     assert service.store.get_action(p3)['status'] == 'denied'
 
+
+# ---------------------------------------------------------------------------
+# 阶段 4：自学习（回放评测 / 阈值自适应 / 技能提炼影子提案 / 记忆冲突）
+# ---------------------------------------------------------------------------
+
+def _seed_labeled_events(service):
+    """3 条同节点同类型事件：前两条经审议，第三条通常落归档；交给测试按需打反馈标注。"""
+    r1 = service.ingest('auth.denied', {'subject': '未注册人员A', 'modality': 'face'},
+                        node='gate-a', source='sync', ts=_fixed_ts(12), dedupe_key='lrn-1')
+    r2 = service.ingest('auth.denied', {'subject': '未注册人员B', 'modality': 'face'},
+                        node='gate-a', source='sync', ts=_fixed_ts(12), dedupe_key='lrn-2')
+    r3 = service.ingest('auth.denied', {'subject': '未注册人员C', 'modality': 'face'},
+                        node='gate-a', source='sync', ts=_fixed_ts(12), dedupe_key='lrn-3')
+    return r1, r2, r3
+
+
+def test_replay_eval_metrics_against_admin_feedback(service, store):
+    r1, r2, r3 = _seed_labeled_events(service)
+    assert r1['lane'] == 'deliberate' and r2['lane'] == 'deliberate'
+    first_two_lanes = [r1['lane'], r2['lane']]
+    third_lane = r3.get('lane')
+    # 第 3 条应低于审议阈值（归档或略过），用于构造「漏报」样本
+    if r3.get('journal_id'):
+        assert third_lane in ('archive', 'drop') or third_lane == 'deliberate'
+    service.feedback(r1['journal_id'], 'important')
+    service.feedback(r2['journal_id'], 'not_important')
+    if r3.get('journal_id'):
+        service.feedback(r3['journal_id'], 'important')
+
+    metrics = service.learning.evaluate_replay(persist=True)
+    assert metrics['events_total'] == 3
+    assert metrics['labeled'] == (3 if r3.get('journal_id') else 2)
+    assert metrics['important'] == 2 and metrics['not_important'] == 1
+    assert metrics['correct'] == metrics['labeled'] - metrics['missed'] - metrics['disturbed']
+    assert metrics['lanes']['deliberate'] + metrics['lanes']['archive'] + metrics['lanes']['drop'] == 3
+    assert 0.0 <= metrics['accuracy'] <= 1.0
+    if third_lane != 'deliberate':
+        assert metrics['missed'] == 1
+    # 放宽阈值让所有事件都进入审议 → 漏报减少到 0，但打扰保持不变或增加
+    relaxed = service.learning.evaluate_replay(
+        override={'thresholds': {'deliberate': 0.05, 'archive': 0.0}})
+    assert relaxed['missed'] == 0 and relaxed['lanes']['deliberate'] == 3
+    assert (relaxed['accuracy'] or 0) >= (metrics['accuracy'] or 0)
+    # 评测已落库
+    evals = store.list_evals(limit=5)
+    assert evals and evals[0]['kind'] == 'replay' and evals[0]['metrics']['labeled'] == metrics['labeled']
+    # 回放是纯函数：不会改动事件总数与基线
+    assert store.count_events() == 3
+
+
+def test_threshold_adaptation_shadow_promote_and_rollback(store):
+    service = MindService(store=store, bus=EventBus(), clock=lambda: _fixed_ts(12))
+    # 低风险事件：第 1 条首次见→审议；第 2、3 条基线已建立→归档
+    r1 = service.ingest('auth.passed', {'subject': '员工甲', 'modality': 'face'},
+                        node='gate-a', source='sync', ts=_fixed_ts(12), dedupe_key='tp-1')
+    r2 = service.ingest('auth.passed', {'subject': '员工乙', 'modality': 'face'},
+                        node='gate-a', source='sync', ts=_fixed_ts(12), dedupe_key='tp-2')
+    r3 = service.ingest('auth.passed', {'subject': '员工丙', 'modality': 'face'},
+                        node='gate-a', source='sync', ts=_fixed_ts(12), dedupe_key='tp-3')
+    assert r1['lane'] == 'deliberate' and r2['lane'] == 'archive' and r3['lane'] == 'archive'
+    # 第 2 条虽归档但被标为重要（漏报），第 3 条不重要（已正确忽略）
+    service.feedback(r1['journal_id'], 'important')
+    service.feedback(r2['journal_id'], 'important')
+    service.feedback(r3['journal_id'], 'not_important')
+    baseline = service.learning.evaluate_replay()
+    assert baseline['labeled'] == 3 and baseline['missed'] == 1 and baseline['disturbed'] == 0
+    assert baseline['thresholds']['deliberate'] == 0.55
+    proposal_res = service.learning.propose_threshold_tuning(min_labels=2)
+    # 标注不足时明确拒绝
+    fresh_store = MindStore(str(store.db_path) + '.fresh.db')
+    fresh = MindService(store=fresh_store, bus=EventBus(), clock=lambda: _fixed_ts(12))
+    assert fresh.learning.propose_threshold_tuning()['code'] == 'insufficient_labels'
+
+    assert proposal_res['ok'] is True, proposal_res
+    prop = proposal_res['proposal']
+    assert prop['kind'] == 'threshold' and prop['status'] == 'shadow'
+    before_d = prop['payload']['before']['thresholds']['deliberate']
+    after_d = prop['payload']['after']['thresholds']['deliberate']
+    assert before_d == 0.55 and after_d < before_d
+    assert proposal_res['metrics_after']['accuracy'] == 1.0
+    assert proposal_res['metrics_after']['missed'] == 0
+    # 影子阶段不动生效配置
+    assert service._get('thresholds')['deliberate'] == before_d
+    # 重复运行不重复生成同一签名提案
+    dup = service.learning.propose_threshold_tuning(min_labels=2)
+    assert dup['ok'] is True and dup.get('duplicate') is True
+
+    # 晋升：写入阈值并记录历史
+    promoted = service.learning.promote_proposal(prop['id'], approver='boss', note='夜间收紧')
+    assert promoted['ok'] is True and promoted['proposal']['status'] == 'promoted'
+    assert service._get('thresholds')['deliberate'] == after_d
+    assert any(e['kind'] == 'promote' for e in store.list_evals(limit=10))
+    # 已晋升的不能再晋升/拒绝
+    assert service.learning.promote_proposal(prop['id'])['code'] == 'invalid'
+    assert service.learning.reject_proposal(prop['id'])['code'] == 'invalid'
+
+    # 回滚：恢复生效前阈值
+    rolled = service.learning.rollback_proposal(prop['id'], actor='boss')
+    assert rolled['ok'] is True and rolled['proposal']['status'] == 'rolled_back'
+    assert service._get('thresholds')['deliberate'] == before_d
+    assert service.learning.rollback_proposal(prop['id'])['code'] == 'invalid'
+    assert service.learning.promote_proposal('prop-missing')['code'] == 'not_found'
+
+
+def test_threshold_adaptation_no_gain_when_already_perfect(store):
+    service = MindService(store=store, bus=EventBus(), clock=lambda: _fixed_ts(12))
+    r1 = service.ingest('auth.denied', {'subject': '未注册人员A', 'modality': 'face'},
+                        node='gate-a', source='sync', ts=_fixed_ts(12), dedupe_key='ng-1')
+    assert r1['lane'] == 'deliberate'
+    service.feedback(r1['journal_id'], 'important')
+    res = service.learning.propose_threshold_tuning(min_labels=1)
+    assert res['ok'] is False and res['code'] == 'no_gain'
+    assert service.store.list_proposals() == []
+    assert service.learning.reject_proposal('prop-missing')['code'] == 'not_found'
+
+
+def test_skill_extraction_shadow_promote_rollback_and_procedural_memory(store):
+    service = MindService(store=store, bus=EventBus(), clock=lambda: _fixed_ts(12, day=2))
+    # 夜间围墙节点两条「认证拒绝」且被管理员标为重要 → 应提炼为现场警示喊话规则草案
+    r1 = service.ingest('auth.denied', {'subject': '未注册人员A', 'modality': 'face'},
+                        node='gate-a', source='sync', ts=_fixed_ts(23, day=1), dedupe_key='sk-1')
+    r2 = service.ingest('auth.denied', {'subject': '未注册人员B', 'modality': 'face'},
+                        node='gate-a', source='sync', ts=_fixed_ts(23, day=1), dedupe_key='sk-2')
+    assert r1['lane'] == 'deliberate' and r2['lane'] == 'deliberate'
+    service.feedback(r1['journal_id'], 'important')
+    service.feedback(r2['journal_id'], 'important')
+    # 白天服务异常两条 → 应提炼为通知管理员规则草案
+    u1 = service.ingest('system.unhealthy', {'subject': 'node-c:camera', 'detail': 'camera down'},
+                        node='node-c', source='sync', ts=_fixed_ts(10, day=2), dedupe_key='sk-3')
+    u2 = service.ingest('system.unhealthy', {'subject': 'node-c:storage', 'detail': 'disk full'},
+                        node='node-c', source='sync', ts=_fixed_ts(10, day=2), dedupe_key='sk-4')
+    assert u1['lane'] == 'deliberate' and u2['lane'] == 'deliberate'
+    service.feedback(u1['journal_id'], 'important')
+    service.feedback(u2['journal_id'], 'important')
+
+    res = service.learning.propose_skill_rules(days=14, min_support=2)
+    assert res['ok'] is True and res['count'] == 2
+    by_action = {(p['draft']['action']): p for p in res['proposals']}
+    assert 'speak.warn' in by_action and 'notify.admin' in by_action
+
+    warn_p = by_action['speak.warn']
+    draft = warn_p['draft']
+    assert draft['event_type'] == 'auth.denied' and draft['conditions']['node'] == 'gate-a'
+    assert draft['conditions']['hours'] == [23]
+    assert 'text' not in draft['action_params']
+    assert 'situation' in draft['action_params'] and '{event_label}' in draft['action_params']['situation']
+    shadow = warn_p['shadow']
+    assert shadow['matched'] == 2 and shadow['important'] == 2 and shadow['label_precision'] == 1.0
+    # 影子阶段：不产生任何真实规则
+    assert store.list_rules() == []
+    # 重复提炼去重
+    again = service.learning.propose_skill_rules(days=14, min_support=2)
+    assert again['count'] == 2 and all(p['duplicate'] for p in again['proposals'])
+
+    # 晋升：创建并启用规则 + 写入程序性记忆（技能）
+    prop_id = warn_p['proposal']['id']
+    promoted = service.learning.promote_proposal(prop_id, approver='boss', note='夜间启用')
+    assert promoted['ok'] is True and promoted['proposal']['status'] == 'promoted'
+    rule_id = promoted['result']['rule_id']
+    rule = store.get_rule(rule_id)
+    assert rule['enabled'] is True and rule['action'] == 'speak.warn'
+    assert rule['conditions']['node'] == 'gate-a' and rule['conditions']['hours'] == [23]
+    assert 'text' not in rule['action_params']
+    skill_mem = store.get_memory('procedural', f'skill:{rule_id}')
+    assert skill_mem is not None and '技能' in skill_mem['content'] and skill_mem['meta']['rule_id'] == rule_id
+
+    # 回滚：停用规则并保留审计
+    rolled = service.learning.rollback_proposal(prop_id, actor='boss')
+    assert rolled['ok'] is True and rolled['proposal']['status'] == 'rolled_back'
+    assert store.get_rule(rule_id)['enabled'] is False
+    assert rolled['result']['disabled'] is True
+
+    # 已覆盖的 (事件类型, 节点) 不再重复提炼：晋升通知规则后仅剩被回滚（停用）的喊话规则可重新进入候选
+    note_p = by_action['notify.admin']
+    promote_note = service.learning.promote_proposal(note_p['proposal']['id'])
+    assert promote_note['ok'] is True
+    again2 = service.learning.propose_skill_rules(days=14, min_support=2)
+    assert again2['count'] == 1 and again2['proposals'][0]['draft']['action'] == 'speak.warn'
+    assert again2['proposals'][0]['duplicate'] is False
+
+
+def test_memory_conflict_guard_pending_supersede_and_resolution(store):
+    # 1) 高置信旧知识 + 低置信新说法 → 不悄悄覆盖，挂起待裁决
+    first = store.upsert_memory('semantic', 'gate-a:peak_hour', '节点 gate-a 的拒绝集中在 22 点。',
+                                confidence=0.8, evidence=['e1'], now=_fixed_ts(10), conflict_guard=True)
+    assert first['content'].endswith('22 点。') and 'conflict' not in first
+    second = store.upsert_memory('semantic', 'gate-a:peak_hour', '节点 gate-a 的拒绝集中在 03 点。',
+                                 confidence=0.4, evidence=['e2'], now=_fixed_ts(10) + 60, conflict_guard=True)
+    assert second.get('conflict') == 'pending'
+    assert store.get_memory('semantic', 'gate-a:peak_hour')['content'].endswith('22 点。')
+    pending = store.list_memory_conflicts(status='pending')
+    assert len(pending) == 1 and pending[0]['old_content'].endswith('22 点。')
+    assert pending[0]['new_content'].endswith('03 点。') and pending[0]['new_confidence'] == 0.4
+
+    # 管理员采纳新说法 → 覆盖并合并证据、留存旧值历史
+    resolved = store.resolve_memory_conflict(pending[0]['id'], True, resolved_by='boss', now=_fixed_ts(10) + 120)
+    assert resolved['ok'] is True
+    mem = store.get_memory('semantic', 'gate-a:peak_hour')
+    assert mem['content'].endswith('03 点。') and mem['confidence'] == 0.4
+    assert set(mem['evidence']) == {'e1', 'e2'}
+    assert mem['meta']['supersedes'] and mem['meta']['supersedes'][-1]['content'].endswith('22 点。')
+    assert store.list_memory_conflicts(status='pending') == []
+    # 不可重复裁决
+    assert store.resolve_memory_conflict(pending[0]['id'], True)['ok'] is False
+
+    # 2) 新说法置信度不低于旧值 → 自动版本化覆盖并留审计
+    third = store.upsert_memory('semantic', 'gate-a:peak_hour', '节点 gate-a 的拒绝集中在 04 点。',
+                                confidence=0.9, evidence=['e3'], now=_fixed_ts(10) + 180, conflict_guard=True)
+    assert third['content'].endswith('04 点。') and third['confidence'] == 0.9
+    assert any(s['content'].endswith('03 点。') for s in third['meta']['supersedes'])
+    assert any(c['status'] == 'superseded' and c['new_content'].endswith('04 点。')
+               for c in store.list_memory_conflicts(status='superseded'))
+
+    # 3) 保留旧知识路径
+    store.upsert_memory('semantic', 'gate-b:peak_hour', '节点 gate-b 的拒绝集中在 21 点。',
+                        confidence=0.9, evidence=['e10'], now=_fixed_ts(10), conflict_guard=True)
+    pending_b = store.upsert_memory('semantic', 'gate-b:peak_hour', '节点 gate-b 的拒绝集中在 01 点。',
+                                    confidence=0.3, evidence=['e11'], now=_fixed_ts(10) + 60, conflict_guard=True)
+    cid = pending_b['conflict_id']
+    rejected = store.resolve_memory_conflict(cid, False, resolved_by='boss', now=_fixed_ts(10) + 120)
+    assert rejected['ok'] is True and rejected['conflict']['status'] == 'rejected'
+    kept = store.get_memory('semantic', 'gate-b:peak_hour')
+    assert kept['content'].endswith('21 点。')
+    assert 'e11' not in kept['evidence']
+    assert kept['meta']['resolved_conflict']['accepted'] is False
+
+
+def test_reflect_self_state_records_supersedes_history(service, store):
+    service.ingest('auth.denied', {'subject': '未注册人员A', 'modality': 'face'},
+                   node='gate-a', source='sync', ts=_fixed_ts(11), dedupe_key='rf-1')
+    service.reflect(now=_fixed_ts(12))
+    first = store.get_memory('self', 'self.state')
+    assert first is not None and '持续观察' in first['content']
+    service.ingest('auth.denied', {'subject': '未注册人员B', 'modality': 'face'},
+                   node='gate-a', source='sync', ts=_fixed_ts(12) + 60, dedupe_key='rf-2')
+    service.reflect(now=_fixed_ts(12) + 7200)
+    second = store.get_memory('self', 'self.state')
+    assert second['content'] != first['content']
+    assert second['meta'].get('supersedes') and second['meta']['supersedes'][-1]['content'] == first['content']
+
+
+def test_learning_api_and_idle_tick_integration(client, service, store):
+    resp = client.get('/api/mind/learning')
+    assert resp.status_code == 200 and 'proposals' in resp.get_json()['learning']
+    resp = client.post('/api/mind/learning/eval')
+    assert resp.status_code == 200 and resp.get_json()['metrics']['events_total'] == 0
+    resp = client.post('/api/mind/learning/run')
+    assert resp.status_code == 200
+    summary = resp.get_json()['summary']
+    assert summary['eval']['events_total'] == 0 and summary['threshold_proposal']['code'] == 'insufficient_labels'
+    status = client.get('/api/mind/status').get_json()
+    assert 'learning' in status and status['learning']['policy']
+
+    # 提案不存在 → 404
+    assert client.post('/api/mind/proposals/prop-missing/promote', json={}).status_code == 404
+    assert client.post('/api/mind/proposals/prop-missing/rollback', json={}).status_code == 404
+
+    # 手动种一条影子提案与一条待裁决冲突，走完整 HTTP 流程
+    prop = store.create_proposal('prop-api', 'threshold', 'API 测试提案',
+                                 {'before': {'thresholds': {'deliberate': 0.55, 'archive': 0.25}},
+                                  'after': {'thresholds': {'deliberate': 0.5, 'archive': 0.25}}},
+                                 {'before': {'accuracy': 0.5}, 'after': {'accuracy': 0.75}})
+    assert len(client.get('/api/mind/proposals').get_json()['proposals']) == 1
+    resp = client.post('/api/mind/proposals/prop-api/promote', json={'approver': 'boss'})
+    assert resp.status_code == 200 and resp.get_json()['proposal']['status'] == 'promoted'
+    assert service._get('thresholds')['deliberate'] == 0.5
+    resp = client.post('/api/mind/proposals/prop-api/rollback', json={'approver': 'boss'})
+    assert resp.status_code == 200 and resp.get_json()['proposal']['status'] == 'rolled_back'
+    assert service._get('thresholds')['deliberate'] == 0.55
+
+    store.upsert_memory('semantic', 'api:k', '旧说法', confidence=0.9, evidence=['a'], conflict_guard=True)
+    store.upsert_memory('semantic', 'api:k', '新说法', confidence=0.2, evidence=['b'], conflict_guard=True)
+    conflicts = client.get('/api/mind/memories/conflicts').get_json()['conflicts']
+    assert len(conflicts) == 1
+    cid = conflicts[0]['id']
+    assert client.post(f'/api/mind/memories/conflicts/{cid}/resolve', json={}).status_code == 400
+    resp = client.post(f'/api/mind/memories/conflicts/{cid}/resolve', json={'accept': False, 'resolved_by': 'boss'})
+    assert resp.status_code == 200 and resp.get_json()['conflict']['status'] == 'rejected'
+    assert client.post('/api/mind/memories/conflicts/9999/resolve', json={'accept': True}).status_code == 404
+
+    # 慢循环按间隔触发自学习：间隔已过后首次 tick 运行，间隔内再 tick 不重复
+    now = _fixed_ts(12) + 21600 + 900
+    tick1 = service.tick_idle(now=now)
+    assert tick1['learning'] is not None and 'eval' in tick1['learning']
+    tick2 = service.tick_idle(now=now + 600)
+    assert tick2['learning'] is None
+

@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, List, Optional
 from .actions import ACTION_CATALOG, RISK_LEVELS, ActionService
 from .bus import EventBus, get_global_bus
 from .events import MindEvent, event_label, new_event
+from .learning import MindLearner
 from .salience import (
     DEFAULT_THRESHOLDS, DEFAULT_WEIGHTS, HABITUATION_WINDOW_SECONDS,
     compute_salience, route_lane,
@@ -47,6 +48,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     'speech_loud_level': 100,
     # 管理员授权（默认普通用户；授权后持久启用管理员权限，可收回）
     'admin_grant': {},
+    # 自学习（回放评测 / 阈值自适应 / 技能提炼影子提案）
+    'learning_interval_seconds': 21600,
 }
 
 _DICT_MERGE_KEYS = ('weights', 'thresholds')
@@ -163,6 +166,7 @@ class MindService:
         self._loop: Any = None
         self._lifecycle_lock = threading.Lock()
         self.actions = ActionService(self)
+        self.learning = MindLearner(self)
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -714,7 +718,7 @@ class MindService:
                 'self', 'self.state',
                 f'我已在云端持续观察 {days} 天：累计记录事件 {self.store.count_events()} 条，'
                 f'长期记忆 {self.store.count_memories()} 条；最近一次复盘：{date_text}。',
-                confidence=0.9, now=now,
+                confidence=0.9, now=now, conflict_guard=True,
             )
 
         memories_created = max(0, self.store.count_memories() - memories_before)
@@ -774,7 +778,7 @@ class MindService:
         if not bool(self._get('enabled')) or self.paused:
             return {'ok': False, 'paused': True, 'lease_recovery': recovered}
         result: Dict[str, Any] = {'ok': True, 'probe': None, 'reflection': None,
-                                  'lease_recovery': recovered}
+                                  'lease_recovery': recovered, 'learning': None}
         probe_interval = float(self._get('device_probe_interval_seconds') or 60)
         last_probe = float(self.store.get_setting('last_probe_at', 0) or 0)
         if now - last_probe >= probe_interval:
@@ -789,6 +793,11 @@ class MindService:
                 result['reflection'] = self.reflect(now)
             except Exception:  # noqa: BLE001
                 logger.warning('慢循环复盘失败', exc_info=True)
+        # 自学习：按间隔跑回放评测 / 阈值与技能影子提案（只生成 shadow，不自动生效）
+        try:
+            result['learning'] = self.learning.maybe_run(now)
+        except Exception:  # noqa: BLE001
+            logger.warning('慢循环自学习失败', exc_info=True)
         return result
 
     # ------------------------------------------------------------------
@@ -820,6 +829,7 @@ class MindService:
             'speech_max_chars': self._get('speech_max_chars'),
             'speech_timeout_seconds': self._get('speech_timeout_seconds'),
             'speech_loud_level': self._get('speech_loud_level'),
+            'learning_interval_seconds': self._get('learning_interval_seconds'),
         }
 
     def voice_status(self) -> Dict[str, Any]:
@@ -847,6 +857,7 @@ class MindService:
             'leases': self.store.list_active_leases(now=self._clock()),
             'rules': self.store.list_rules(limit=50),
             'privileges': self.actions.privilege_status(),
+            'learning': self.learning.snapshot(),
             'catalog': ACTION_CATALOG,
             'risk_levels': RISK_LEVELS,
         }

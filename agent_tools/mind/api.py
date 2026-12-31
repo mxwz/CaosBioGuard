@@ -29,7 +29,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
             snapshot = {'runtime': {}, 'settings': {}, 'journal': [], 'memories': [],
                         'reflections': [], 'events': [], 'voice': {},
                         'actions': [], 'leases': [], 'rules': [], 'privileges': {},
-                        'catalog': {}, 'risk_levels': {}}
+                        'learning': {}, 'catalog': {}, 'risk_levels': {}}
         return render_template('mind.html', snapshot=snapshot, version_text=version_text)
 
     @bp.route('/api/mind/status', methods=['GET'])
@@ -376,5 +376,123 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
             return jsonify({'status': 'ok', 'result': result, 'action': result.get('action')})
         return jsonify({'status': 'error', 'error': result.get('error') or '拒绝失败',
                         'code': result.get('code') or 'failed'}), http_status
+
+    # -- 自学习（阶段 4：回放评测 / 阈值自适应 / 技能提炼影子提案 / 记忆冲突） ----
+    @bp.route('/api/mind/learning', methods=['GET'])
+    def api_learning():
+        try:
+            return jsonify({'status': 'ok', 'learning': service.learning.snapshot()})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('读取自学习状态失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
+    @bp.route('/api/mind/learning/eval', methods=['POST'])
+    def api_learning_eval():
+        try:
+            metrics = service.learning.evaluate_replay(persist=True)
+            return jsonify({'status': 'ok', 'metrics': metrics})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('回放评测失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
+    @bp.route('/api/mind/learning/run', methods=['POST'])
+    def api_learning_run():
+        try:
+            summary = service.learning.run_cycle(persist_eval=True)
+            return jsonify({'status': 'ok', 'summary': summary})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('运行自学习失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
+    @bp.route('/api/mind/proposals', methods=['GET'])
+    def api_proposals():
+        kind = str(request.args.get('kind') or '').strip()
+        status = str(request.args.get('status') or '').strip()
+        limit = _as_int(request.args.get('limit'), 30, 1, 200)
+        try:
+            items = service.store.list_proposals(kind=kind, status=status, limit=limit)
+            return jsonify({'status': 'ok', 'proposals': items})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('读取影子提案失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
+    def _proposal_result_response(result: dict, action_name: str):
+        if result.get('ok'):
+            return jsonify({'status': 'ok', 'result': result, 'proposal': result.get('proposal')})
+        code = str(result.get('code') or 'invalid')
+        http_status = {'not_found': 404, 'invalid': 400}.get(code, 500)
+        return jsonify({'status': 'error', 'error': result.get('error') or f'{action_name}失败',
+                        'code': code}), http_status
+
+    @bp.route('/api/mind/proposals/<pid>/promote', methods=['POST'])
+    def api_proposal_promote(pid: str):
+        data = request.get_json(silent=True) or {}
+        try:
+            result = service.learning.promote_proposal(
+                pid, approver=str(data.get('approver') or data.get('requested_by') or 'admin'),
+                note=str(data.get('note') or ''),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('晋升影子提案失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        return _proposal_result_response(result, '晋升')
+
+    @bp.route('/api/mind/proposals/<pid>/reject', methods=['POST'])
+    def api_proposal_reject(pid: str):
+        data = request.get_json(silent=True) or {}
+        try:
+            result = service.learning.reject_proposal(
+                pid, actor=str(data.get('approver') or data.get('requested_by') or 'admin'),
+                note=str(data.get('note') or ''),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('拒绝影子提案失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        return _proposal_result_response(result, '拒绝')
+
+    @bp.route('/api/mind/proposals/<pid>/rollback', methods=['POST'])
+    def api_proposal_rollback(pid: str):
+        data = request.get_json(silent=True) or {}
+        try:
+            result = service.learning.rollback_proposal(
+                pid, actor=str(data.get('approver') or data.get('requested_by') or 'admin'),
+                note=str(data.get('note') or ''),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('回滚提案失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        return _proposal_result_response(result, '回滚')
+
+    @bp.route('/api/mind/memories/conflicts', methods=['GET'])
+    def api_memory_conflicts():
+        status = str(request.args.get('status') if request.args.get('status') is not None else 'pending').strip()
+        kind = str(request.args.get('kind') or '').strip()
+        try:
+            items = service.store.list_memory_conflicts(status=status, kind=kind, limit=100)
+            return jsonify({'status': 'ok', 'conflicts': items})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('读取记忆冲突失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
+    @bp.route('/api/mind/memories/conflicts/<int:cid>/resolve', methods=['POST'])
+    def api_memory_conflict_resolve(cid: int):
+        data = request.get_json(silent=True) or {}
+        if 'accept' not in data or not isinstance(data.get('accept'), bool):
+            return jsonify({'status': 'error', 'error': '需要明确 accept: true（采纳新说法）或 false（保留旧知识）'}), 400
+        try:
+            result = service.learning.resolve_conflict(
+                cid, bool(data.get('accept')),
+                resolved_by=str(data.get('resolved_by') or data.get('approver') or 'admin'),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('裁决记忆冲突失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if not result.get('ok'):
+            code = str(result.get('code') or 'invalid')
+            http_status = {'not_found': 404, 'invalid': 400}.get(code, 500)
+            return jsonify({'status': 'error', 'error': result.get('error') or '裁决失败',
+                            'code': code}), http_status
+        return jsonify({'status': 'ok', 'result': result,
+                        'conflict': result.get('conflict'), 'memory': result.get('memory')})
 
     return bp

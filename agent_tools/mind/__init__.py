@@ -17,6 +17,7 @@ from .actions import (
 from .api import create_mind_blueprint
 from .bus import EventBus, emit_global, get_global_bus
 from .events import EVENT_LABELS, LANE_LABELS, MindEvent, event_label, new_event
+from .learning import MindLearner
 from .salience import compute_salience, route_lane
 from .service import MindService
 from .store import MindStore
@@ -25,7 +26,7 @@ from .voice import SpeechService
 __all__ = [
     'build_mind', 'MindStore', 'MindService', 'MindEvent', 'new_event', 'emit_global',
     'get_global_bus', 'EventBus', 'compute_salience', 'route_lane', 'event_label',
-    'EVENT_LABELS', 'LANE_LABELS', 'SpeechService',
+    'EVENT_LABELS', 'LANE_LABELS', 'SpeechService', 'MindLearner',
     'ActionService', 'SystemVolume', 'ACTION_CATALOG', 'RISK_LEVELS', 'SPEECH_PURPOSES',
     'check_speech_text',
 ]

@@ -183,6 +183,28 @@
         </div>
     </section>
 
+    <section class="card mind-panel" id="mindLearningPanel">
+        <header>
+            <span>自学习（回放评测 · 影子提案 · 记忆冲突）</span>
+            <small>先影子后晋升 · 可回滚 · 评测指标不下降 · 冲突不悄悄覆盖</small>
+        </header>
+        <div class="mind-speak">
+            <div class="mind-mem" id="learningSummary"></div>
+            <div class="mind-form-foot">
+                <span class="mind-hint">「运行一轮自学习」会回放历史事件并与管理员的「重要 / 不重要」标注对比，只生成影子提案，不会自动生效；晋升或回滚由管理员决定。</span>
+                <span style="display:inline-flex;gap:8px;flex-wrap:wrap">
+                    <button type="button" class="btn btn-ghost btn-sm" id="learningEval"><i class="fas fa-chart-line"></i> 立即回放评测</button>
+                    <button type="button" class="btn btn-primary btn-sm" id="learningRun"><i class="fas fa-graduation-cap"></i> 运行一轮自学习</button>
+                </span>
+            </div>
+            <div class="mind-speak-result" id="learningResult"></div>
+            <div class="mind-subline" style="color:var(--muted);font-size:.76rem"><b>影子提案</b>（阈值自适应 / 技能提炼的常设规则草案）</div>
+            <div class="mind-list" id="mindProposals" style="max-height:340px"></div>
+            <div class="mind-subline" style="color:var(--muted);font-size:.76rem"><b>待裁决的记忆冲突</b>（新说法置信度低于已有知识时不会悄悄覆盖）</div>
+            <div class="mind-list" id="mindConflicts" style="max-height:220px"></div>
+        </div>
+    </section>
+
     <div class="mind-grid">
         <section class="card mind-panel">
             <header>
@@ -233,6 +255,8 @@
     };
     var KIND_LABELS = { semantic: '语义', procedural: '程序', social: '关系', self: '自我', episodic: '情景' };
     var ACTION_LABELS = { speak: '语音播报', 'notify.admin': '通知管理员', 'speak.warn': '现场警示喊话', 'speak.live': '现场对话', 'privilege.grant': '授权管理员权限', 'privilege.revoke': '收回管理员权限' };
+    var PROPOSAL_KIND_LABELS = { threshold: '阈值自适应', rule: '技能提炼规则' };
+    var PROPOSAL_STATUS_LABELS = { shadow: '影子观察', promoted: '已晋升', rejected: '已拒绝', rolled_back: '已回滚' };
     var STATUS_LABELS = { done: '完成', failed: '失败', executing: '执行中', blocked: '租约占用', denied: '已拒绝', recovered: '已恢复', pending: '待批准' };
 
     function esc(value) {
@@ -268,6 +292,7 @@
             { k: '长期记忆', v: r.memories_total || 0, s: '语义/自我等，仅复盘写入' },
             { k: '动作账本', v: r.actions_total || 0, s: '近 24h ' + (r.actions_24h || 0) + ' 次 · L1/L2/L3' },
             { k: '常设规则', v: ((state && state.rules) || []).length, s: '启用 ' + ((state && state.rules) || []).filter(function (x) { return x.enabled; }).length + ' 条' },
+            { k: '影子提案', v: (((state && state.learning) || {}).proposals || []).filter(function (x) { return x.status === 'shadow'; }).length, s: '记忆冲突 ' + (((state && state.learning) || {}).conflicts || []).length + ' 条待裁决' },
             { k: '最近复盘', v: r.last_reflection ? fmtTs(r.last_reflection.ts).slice(5, 16) : '尚未', s: r.last_reflection ? (r.last_reflection.engine === 'llm' ? '模型复盘' : '规则复盘') : '慢循环每小时一次' }
         ];
         document.getElementById('mindStats').innerHTML = cards.map(function (c) {
@@ -519,8 +544,95 @@
         }).join('');
     }
 
+    function renderLearning() {
+        var L = (state && state.learning) || {};
+        var summaryBox = document.getElementById('learningSummary');
+        var ev = L.last_eval || null;
+        var m = (ev && ev.metrics) || {};
+        var accText = (m.accuracy === null || m.accuracy === undefined) ? '暂无标注' : (Math.round(m.accuracy * 1000) / 10 + '%');
+        summaryBox.innerHTML = '<div class="mind-mem"><span class="kind">最近回放评测</span>' +
+            (ev ? ('准确率 ' + esc(accText) + ' · 标注 ' + esc(m.labeled || 0) + ' 条（重要 ' + esc(m.important || 0) +
+                ' / 不重要 ' + esc(m.not_important || 0) + '）· 漏报 ' + esc(m.missed || 0) + ' · 打扰 ' + esc(m.disturbed || 0) +
+                ' · 事件 ' + esc(m.events_total || 0) + ' 条 · ' + esc(fmtTs(ev.ts))) : '尚未运行') +
+            '</div><div class="meta" style="color:var(--muted);font-size:.74rem;line-height:1.6">' +
+            '上次自学习：' + esc(L.last_run_at ? fmtTs(L.last_run_at) : '尚未') +
+            ' · 间隔 ' + esc(L.interval_seconds || 21600) + ' 秒 · ' + esc(L.policy || '') + '</div>';
+
+        var proposals = L.proposals || [];
+        var pBox = document.getElementById('mindProposals');
+        if (!proposals.length) {
+            pBox.innerHTML = '<div class="mind-empty">还没有影子提案。积累几条管理员反馈后点「运行一轮自学习」，会给出阈值自适应建议与从经历中提炼的常设规则草案。</div>';
+        } else {
+            pBox.innerHTML = proposals.map(function (p) {
+                var status = p.status || 'shadow';
+                var cls = status === 'promoted' ? 'ok' : (status === 'rejected' || status === 'rolled_back') ? 'danger' : 'warn';
+                var shadow = p.shadow || {};
+                var payload = p.payload || {};
+                var chips = '<span class="mind-chip ' + cls + '">' + esc(PROPOSAL_STATUS_LABELS[status] || status) + '</span>' +
+                    '<span class="mind-chip">' + esc(PROPOSAL_KIND_LABELS[p.kind] || p.kind) + '</span>' +
+                    '<span class="mind-chip">' + esc(fmtTs(p.ts)) + '</span>';
+                var detail = '';
+                if (p.kind === 'threshold') {
+                    var before = (payload.before || {}).thresholds || {};
+                    var after = (payload.after || {}).thresholds || {};
+                    var sb = shadow.before || {};
+                    var sa = shadow.after || {};
+                    detail = '<div class="mind-subline"><b>变更</b>：审议阈值 ' + esc(before.deliberate) + ' → ' + esc(after.deliberate) +
+                        '（归档阈值 ' + esc(after.archive) + '）</div>' +
+                        '<div class="mind-subline"><b>影子评测</b>：准确率 ' + esc(sb.accuracy) + ' → ' + esc(sa.accuracy) +
+                        ' · 漏报 ' + esc(sb.missed) + ' → ' + esc(sa.missed) + ' · 打扰 ' + esc(sb.disturbed) + ' → ' + esc(sa.disturbed) + '</div>';
+                } else {
+                    var draft = payload.draft || {};
+                    var cond = draft.conditions || {};
+                    var ap = draft.action_params || {};
+                    detail = '<div class="mind-subline"><b>草案</b>：事件 ' + esc(eventLabel(draft.event_type)) +
+                        ' · 动作 ' + esc(ACTION_LABELS[draft.action] || draft.action) +
+                        ' · 条件 ' + esc(JSON.stringify(cond)) + '</div>' +
+                        '<div class="mind-subline"><b>模板</b>：' + esc(ap.situation || ap.content || '') + '</div>' +
+                        '<div class="mind-subline"><b>影子评估</b>：历史命中 ' + esc(shadow.matched || 0) + ' 次 · 约 ' +
+                        esc(shadow.triggers_per_day || 0) + ' 次/天 · 重要 ' + esc(shadow.important || 0) + ' / 不重要 ' +
+                        esc(shadow.not_important || 0) + ' · 支撑 ' + esc(payload.support || 0) + ' 条账本</div>';
+                }
+                var err = p.result && p.result.rule && p.result.rule_id ? ' · 规则 ' + p.result.rule_id : '';
+                var btns = '';
+                if (status === 'shadow') {
+                    btns = '<button type="button" class="mind-mini-btn ok" data-proposal-promote="' + esc(p.id) + '">晋升生效</button>' +
+                        '<button type="button" class="mind-mini-btn danger" data-proposal-reject="' + esc(p.id) + '">拒绝</button>';
+                } else if (status === 'promoted') {
+                    btns = '<button type="button" class="mind-mini-btn warn" data-proposal-rollback="' + esc(p.id) + '">回滚</button>' + esc(err);
+                }
+                return '<div class="mind-item is-archive">' +
+                    '<div class="mind-item-top">' + chips + '</div>' +
+                    '<p class="mind-thought">' + esc(p.title || p.id) + '</p>' + detail +
+                    (p.note ? '<div class="mind-subline"><b>备注</b>：' + esc(p.note) + '</div>' : '') +
+                    (p.decided_by ? '<div class="mind-subline">处理人 ' + esc(p.decided_by) + ' · ' + esc(fmtTs(p.decided_at)) + '</div>' : '') +
+                    (btns ? '<div class="mind-actions-row">' + btns + '</div>' : '') +
+                    '</div>';
+            }).join('');
+        }
+
+        var conflicts = L.conflicts || [];
+        var cBox = document.getElementById('mindConflicts');
+        if (!conflicts.length) {
+            cBox.innerHTML = '<div class="mind-empty">没有待裁决的记忆冲突。</div>';
+        } else {
+            cBox.innerHTML = conflicts.map(function (c) {
+                return '<div class="mind-item is-archive">' +
+                    '<div class="mind-item-top"><span class="mind-chip warn">待裁决</span>' +
+                    '<span class="mind-chip">' + esc(KIND_LABELS[c.kind] || c.kind) + ' · ' + esc(c.key) + '</span>' +
+                    '<span style="margin-left:auto;color:var(--muted)">' + esc(fmtTs(c.ts)) + '</span></div>' +
+                    '<div class="mind-subline"><b>已有知识</b>（置信度 ' + esc(c.old_confidence) + '）：' + esc(c.old_content) + '</div>' +
+                    '<div class="mind-subline"><b>新说法</b>（置信度 ' + esc(c.new_confidence) + '）：' + esc(c.new_content) + '</div>' +
+                    '<div class="mind-actions-row">' +
+                    '<button type="button" class="mind-mini-btn ok" data-conflict-accept="' + esc(c.id) + '">采纳新说法</button>' +
+                    '<button type="button" class="mind-mini-btn danger" data-conflict-reject="' + esc(c.id) + '">保留旧知识</button>' +
+                    '</div></div>';
+            }).join('');
+        }
+    }
+
     function renderAll() {
-        renderStats(); renderPrivileges(); renderJournal(); renderMemories(); renderReflections(); renderVoice(); renderRules(); renderActions();
+        renderStats(); renderPrivileges(); renderJournal(); renderMemories(); renderReflections(); renderVoice(); renderRules(); renderLearning(); renderActions();
     }
 
     function refresh() {
@@ -692,6 +804,96 @@
             box.textContent = '失败：' + e.message;
             toast('创建规则失败：' + e.message);
         });
+    });
+
+    document.getElementById('learningEval').addEventListener('click', function () {
+        var btn = this;
+        var box = document.getElementById('learningResult');
+        btn.disabled = true;
+        box.textContent = '正在回放历史事件与反馈标注…';
+        fetch('/api/mind/learning/eval', { method: 'POST', credentials: 'same-origin' })
+            .then(function (r) { return r.json(); }).then(function (data) {
+                btn.disabled = false;
+                if (!data || data.status !== 'ok') throw new Error((data && data.error) || '评测失败');
+                var m = data.metrics || {};
+                box.textContent = '回放评测完成：事件 ' + (m.events_total || 0) + ' 条，标注 ' + (m.labeled || 0) +
+                    ' 条，准确率 ' + (m.accuracy === null || m.accuracy === undefined ? '暂无' : m.accuracy) +
+                    '，漏报 ' + (m.missed || 0) + '，打扰 ' + (m.disturbed || 0) + '。';
+                toast('回放评测完成');
+                refresh();
+            }).catch(function (e) {
+                btn.disabled = false;
+                box.textContent = '失败：' + e.message;
+                toast('评测失败：' + e.message);
+            });
+    });
+
+    document.getElementById('learningRun').addEventListener('click', function () {
+        var btn = this;
+        var box = document.getElementById('learningResult');
+        btn.disabled = true;
+        box.textContent = '正在回放评测并生成影子提案…';
+        fetch('/api/mind/learning/run', { method: 'POST', credentials: 'same-origin' })
+            .then(function (r) { return r.json(); }).then(function (data) {
+                btn.disabled = false;
+                if (!data || data.status !== 'ok') throw new Error((data && data.error) || '运行失败');
+                var s = data.summary || {};
+                var tp = s.threshold_proposal || {};
+                var sk = (s.skill_proposals || []).length;
+                box.textContent = '自学习完成：' + (tp.ok ? ('阈值提案 ' + (tp.duplicate ? '已存在' : '已生成')) :
+                    ('阈值未调参（' + (tp.code || 'no_gain') + '）')) + '；技能规则提案 ' + sk + ' 条；待裁决冲突 ' +
+                    (s.conflicts_pending || 0) + ' 条。影子提案需管理员晋升才生效。';
+                toast('自学习完成（影子提案待晋升）');
+                refresh();
+            }).catch(function (e) {
+                btn.disabled = false;
+                box.textContent = '失败：' + e.message;
+                toast('自学习失败：' + e.message);
+            });
+    });
+
+    document.getElementById('mindProposals').addEventListener('click', function (ev) {
+        var promoteBtn = ev.target.closest('button[data-proposal-promote]');
+        var rejectBtn = ev.target.closest('button[data-proposal-reject]');
+        var rollbackBtn = ev.target.closest('button[data-proposal-rollback]');
+        if (!promoteBtn && !rejectBtn && !rollbackBtn) return;
+        var btn = promoteBtn || rejectBtn || rollbackBtn;
+        var pid = promoteBtn ? promoteBtn.getAttribute('data-proposal-promote') :
+            rejectBtn ? rejectBtn.getAttribute('data-proposal-reject') : rollbackBtn.getAttribute('data-proposal-rollback');
+        var suffix = promoteBtn ? 'promote' : (rejectBtn ? 'reject' : 'rollback');
+        var tips = {
+            promote: '晋升后该提案立即生效（阈值写入配置，或新建并启用常设规则）。可随后回滚。继续？',
+            reject: '确认拒绝这条影子提案？',
+            rollback: '回滚后恢复到提案生效前的配置（阈值恢复原值 / 规则停用）。继续？'
+        };
+        if (!window.confirm(tips[suffix])) return;
+        fetch('/api/mind/proposals/' + encodeURIComponent(pid) + '/' + suffix, {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ approver: 'admin' })
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '操作失败');
+            toast(suffix === 'promote' ? '提案已晋升生效' : (suffix === 'reject' ? '提案已拒绝' : '提案已回滚'));
+            refresh();
+        }).catch(function (e) { toast('操作失败：' + e.message); });
+    });
+
+    document.getElementById('mindConflicts').addEventListener('click', function (ev) {
+        var acceptBtn = ev.target.closest('button[data-conflict-accept]');
+        var rejectBtn = ev.target.closest('button[data-conflict-reject]');
+        if (!acceptBtn && !rejectBtn) return;
+        var accept = !!acceptBtn;
+        var cid = (acceptBtn || rejectBtn).getAttribute(accept ? 'data-conflict-accept' : 'data-conflict-reject');
+        if (!window.confirm(accept ? '采纳新说法会覆盖已有知识并在历史中保留旧值，继续？' : '保留旧知识，拒绝新说法？')) return;
+        fetch('/api/mind/memories/conflicts/' + encodeURIComponent(cid) + '/resolve', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ accept: accept, resolved_by: 'admin' })
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '裁决失败');
+            toast(accept ? '已采纳新说法' : '已保留旧知识');
+            refresh();
+        }).catch(function (e) { toast('裁决失败：' + e.message); });
     });
 
     document.getElementById('speakRun').addEventListener('click', function () {

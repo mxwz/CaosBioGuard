@@ -147,6 +147,48 @@ CREATE TABLE IF NOT EXISTS mind_rules (
 );
 CREATE INDEX IF NOT EXISTS idx_mind_rules_enabled ON mind_rules(enabled, event_type);
 
+CREATE TABLE IF NOT EXISTS mind_proposals (
+    id TEXT PRIMARY KEY,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'shadow',
+    title TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL DEFAULT '{}',
+    shadow TEXT NOT NULL DEFAULT '{}',
+    signature TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT 'mind',
+    decided_by TEXT NOT NULL DEFAULT '',
+    decided_at REAL NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    result TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_mind_proposals_status ON mind_proposals(status, kind, ts);
+
+CREATE TABLE IF NOT EXISTS mind_evals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'replay',
+    params TEXT NOT NULL DEFAULT '{}',
+    metrics TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS mind_memory_conflicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    old_content TEXT NOT NULL DEFAULT '',
+    old_confidence REAL NOT NULL DEFAULT 0,
+    new_content TEXT NOT NULL DEFAULT '',
+    new_confidence REAL NOT NULL DEFAULT 0,
+    evidence TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    resolved_by TEXT NOT NULL DEFAULT '',
+    resolved_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_mind_conflicts_status ON mind_memory_conflicts(status, kind, key);
+
 CREATE TABLE IF NOT EXISTS mind_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT 'null',
@@ -175,6 +217,11 @@ def _loads(value: Any, default: Any) -> Any:
 
 def _like_escape(text: str) -> str:
     return str(text).replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+
+def _normalize_claim(text: Any) -> str:
+    """用于判断同一记忆的新旧说法是否「实质不同」：去首尾、压缩空白。"""
+    return ' '.join(str(text or '').split())
 
 
 class MindStore:
@@ -494,8 +541,14 @@ class MindStore:
 
     def upsert_memory(self, kind: str, key: str, content: str, confidence: float = 0.5,
                       evidence: Optional[List[str]] = None, meta: Optional[Dict[str, Any]] = None,
-                      now: Optional[float] = None, expires_at: float = 0) -> Dict[str, Any]:
-        """同一 (kind, key) 再写入视为「再次确认」：合并证据、取较高置信度。"""
+                      now: Optional[float] = None, expires_at: float = 0,
+                      conflict_guard: bool = False) -> Dict[str, Any]:
+        """同一 (kind, key) 再写入视为「再次确认」：合并证据、取较高置信度。
+
+        ``conflict_guard=True`` 时启用知识冲突处理：内容变化但新置信度低于旧值 →
+        不悄悄覆盖，登记一条待裁决冲突并保留旧知识；新置信度不低于旧值 → 版本化覆盖，
+        在 ``meta.supersedes`` 留存旧说法并在冲突表留审计记录。
+        """
         now = float(now if now is not None else time.time())
         kind = str(kind or 'semantic')
         key = str(key or '')
@@ -506,26 +559,75 @@ class MindStore:
             confidence = max(0.0, min(1.0, float(confidence)))
         except (TypeError, ValueError):
             confidence = 0.5
+        new_content = str(content)
         with self._lock:
             existing = self.get_memory(kind, key)
             if existing:
+                old_content = str(existing.get('content') or '')
+                old_conf = float(existing.get('confidence') or 0)
+                merged_meta = dict(existing.get('meta') or {})
+                if isinstance(meta, dict):
+                    merged_meta.update(meta)
+                merged_meta['confirmations'] = int(merged_meta.get('confirmations') or 1) + 1
+                content_changed = _normalize_claim(old_content) != _normalize_claim(new_content)
+                if conflict_guard and content_changed and confidence < old_conf - 1e-9:
+                    merged_meta['pending_conflict_at'] = now
+                    merged_meta['pending_content'] = new_content[:300]
+                    merged_meta['pending_confidence'] = confidence
+                    with self._conn() as conn:
+                        cur = conn.execute(
+                            'INSERT INTO mind_memory_conflicts(ts, kind, key, old_content, old_confidence, '
+                            'new_content, new_confidence, evidence, source, status) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                            (now, kind, key, old_content[:1000], old_conf, new_content[:1000], confidence,
+                             _dumps(evidence), 'upsert', 'pending'),
+                        )
+                        conflict_id = int(cur.lastrowid)
+                        conn.execute(
+                            'UPDATE mind_memories SET meta=?, updated_at=? WHERE id=?',
+                            (_dumps(merged_meta), now, int(existing['id'])),
+                        )
+                    rec = self.get_memory(kind, key) or {}
+                    rec['conflict_id'] = conflict_id
+                    rec['conflict'] = 'pending'
+                    return rec
                 merged_evidence: List[str] = list(existing.get('evidence') or [])
                 for item in evidence:
                     if item not in merged_evidence:
                         merged_evidence.append(item)
                 merged_evidence = merged_evidence[-80:]
-                merged_meta = dict(existing.get('meta') or {})
-                if isinstance(meta, dict):
-                    merged_meta.update(meta)
-                merged_meta['confirmations'] = int(merged_meta.get('confirmations') or 1) + 1
-                new_confidence = max(float(existing.get('confidence') or 0), confidence)
-                with self._conn() as conn:
-                    conn.execute(
-                        'UPDATE mind_memories SET content=?, confidence=?, evidence=?, meta=?, '
-                        'updated_at=?, last_confirmed_at=?, expires_at=? WHERE id=?',
-                        (str(content), new_confidence, _dumps(merged_evidence), _dumps(merged_meta),
-                         now, now, float(expires_at or 0), int(existing['id'])),
-                    )
+                if conflict_guard and content_changed:
+                    history = list(merged_meta.get('supersedes') or [])
+                    history.append({
+                        'content': old_content[:200], 'confidence': round(old_conf, 3),
+                        'updated_at': float(existing.get('updated_at') or 0), 'superseded_at': now,
+                    })
+                    merged_meta['supersedes'] = history[-5:]
+                    merged_meta['conflicts_count'] = int(merged_meta.get('conflicts_count') or 0) + 1
+                    for stale in ('pending_conflict_at', 'pending_content', 'pending_confidence'):
+                        merged_meta.pop(stale, None)
+                    with self._conn() as conn:
+                        conn.execute(
+                            'INSERT INTO mind_memory_conflicts(ts, kind, key, old_content, old_confidence, '
+                            'new_content, new_confidence, evidence, source, status, resolved_by, resolved_at) '
+                            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                            (now, kind, key, old_content[:1000], old_conf, new_content[:1000], confidence,
+                             _dumps(evidence), 'upsert', 'superseded', 'auto', now),
+                        )
+                        conn.execute(
+                            'UPDATE mind_memories SET content=?, confidence=?, evidence=?, meta=?, '
+                            'updated_at=?, last_confirmed_at=?, expires_at=? WHERE id=?',
+                            (new_content, confidence, _dumps(merged_evidence), _dumps(merged_meta),
+                             now, now, float(expires_at or 0), int(existing['id'])),
+                        )
+                else:
+                    new_confidence = max(old_conf, confidence)
+                    with self._conn() as conn:
+                        conn.execute(
+                            'UPDATE mind_memories SET content=?, confidence=?, evidence=?, meta=?, '
+                            'updated_at=?, last_confirmed_at=?, expires_at=? WHERE id=?',
+                            (new_content, new_confidence, _dumps(merged_evidence), _dumps(merged_meta),
+                             now, now, float(expires_at or 0), int(existing['id'])),
+                        )
             else:
                 merged_meta = dict(meta or {})
                 merged_meta.setdefault('confirmations', 1)
@@ -534,7 +636,7 @@ class MindStore:
                         'INSERT INTO mind_memories(kind, key, content, confidence, evidence, meta, '
                         ' status, created_at, updated_at, last_confirmed_at, expires_at)'
                         ' VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                        (kind, key, str(content), confidence, _dumps(evidence), _dumps(merged_meta),
+                        (kind, key, new_content, confidence, _dumps(evidence), _dumps(merged_meta),
                          'active', now, now, now, float(expires_at or 0)),
                     )
         return self.get_memory(kind, key) or {}
@@ -847,6 +949,242 @@ class MindStore:
         with self._lock, self._conn() as conn:
             cur = conn.execute('DELETE FROM mind_rules WHERE id=?', (str(rule_id),))
             return bool(cur.rowcount)
+
+    # ------------------------------------------------------------------
+    # 自学习：影子提案 / 回放评测 / 记忆冲突
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _proposal_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'id': row['id'],
+            'ts': row['ts'],
+            'kind': row['kind'],
+            'status': row['status'],
+            'title': row['title'],
+            'payload': _loads(row['payload'], {}),
+            'shadow': _loads(row['shadow'], {}),
+            'signature': row['signature'],
+            'created_by': row['created_by'],
+            'decided_by': row['decided_by'],
+            'decided_at': row['decided_at'],
+            'note': row['note'],
+            'result': _loads(row['result'], {}),
+        }
+
+    def create_proposal(self, proposal_id: str, kind: str, title: str,
+                        payload: Optional[Dict[str, Any]] = None,
+                        shadow: Optional[Dict[str, Any]] = None, *,
+                        signature: str = '', created_by: str = 'mind',
+                        status: str = 'shadow', ts: Optional[float] = None) -> Dict[str, Any]:
+        now = float(ts if ts is not None else time.time())
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                'INSERT OR REPLACE INTO mind_proposals(id, ts, kind, status, title, payload, shadow, '
+                ' signature, created_by) VALUES(?,?,?,?,?,?,?,?,?)',
+                (str(proposal_id), now, str(kind), str(status), str(title or '')[:160],
+                 _dumps(payload or {}), _dumps(shadow or {}), str(signature or ''),
+                 str(created_by or 'mind')),
+            )
+        return self.get_proposal(proposal_id) or {}
+
+    def get_proposal(self, proposal_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM mind_proposals WHERE id=?', (str(proposal_id),)).fetchone()
+        return self._proposal_row(row) if row else None
+
+    def list_proposals(self, kind: str = '', status: str = '', limit: int = 50) -> List[Dict[str, Any]]:
+        sql = 'SELECT * FROM mind_proposals WHERE 1=1'
+        params: List[Any] = []
+        if kind:
+            sql += ' AND kind=?'
+            params.append(str(kind))
+        if status:
+            sql += ' AND status=?'
+            params.append(str(status))
+        sql += ' ORDER BY ts DESC, rowid DESC LIMIT ?'
+        params.append(max(1, min(200, int(limit or 50))))
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._proposal_row(r) for r in rows]
+
+    def find_shadow_proposal(self, signature: str, kind: str = '') -> Optional[Dict[str, Any]]:
+        if not signature:
+            return None
+        sql = "SELECT * FROM mind_proposals WHERE status='shadow' AND signature=?"
+        params: List[Any] = [str(signature)]
+        if kind:
+            sql += ' AND kind=?'
+            params.append(str(kind))
+        sql += ' ORDER BY ts DESC LIMIT 1'
+        with self._lock, self._conn() as conn:
+            row = conn.execute(sql, params).fetchone()
+        return self._proposal_row(row) if row else None
+
+    _PROPOSAL_FIELDS = ('status', 'title', 'payload', 'shadow', 'decided_by', 'decided_at',
+                        'note', 'result')
+
+    def update_proposal(self, proposal_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
+        sets: List[str] = []
+        params: List[Any] = []
+        for key, value in fields.items():
+            if key not in self._PROPOSAL_FIELDS:
+                continue
+            if key in ('payload', 'shadow', 'result'):
+                value = _dumps(value or {})
+            sets.append(f'{key}=?')
+            params.append(value)
+        if not sets:
+            return self.get_proposal(proposal_id)
+        params.append(str(proposal_id))
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(f'UPDATE mind_proposals SET {", ".join(sets)} WHERE id=?', params)
+            if not cur.rowcount:
+                return None
+        return self.get_proposal(proposal_id)
+
+    def add_eval(self, kind: str, params: Dict[str, Any], metrics: Dict[str, Any],
+                 ts: Optional[float] = None) -> int:
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                'INSERT INTO mind_evals(ts, kind, params, metrics) VALUES(?,?,?,?)',
+                (float(ts if ts is not None else time.time()), str(kind or 'replay'),
+                 _dumps(params or {}), _dumps(metrics or {})),
+            )
+            return int(cur.lastrowid)
+
+    def list_evals(self, limit: int = 10) -> List[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                'SELECT * FROM mind_evals ORDER BY ts DESC, id DESC LIMIT ?',
+                (max(1, min(100, int(limit or 10))),),
+            ).fetchall()
+        return [{
+            'id': r['id'], 'ts': r['ts'], 'kind': r['kind'],
+            'params': _loads(r['params'], {}), 'metrics': _loads(r['metrics'], {}),
+        } for r in rows]
+
+    @staticmethod
+    def _conflict_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'id': row['id'],
+            'ts': row['ts'],
+            'kind': row['kind'],
+            'key': row['key'],
+            'old_content': row['old_content'],
+            'old_confidence': row['old_confidence'],
+            'new_content': row['new_content'],
+            'new_confidence': row['new_confidence'],
+            'evidence': _loads(row['evidence'], []),
+            'source': row['source'],
+            'status': row['status'],
+            'resolved_by': row['resolved_by'],
+            'resolved_at': row['resolved_at'],
+        }
+
+    def get_memory_conflict(self, conflict_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM mind_memory_conflicts WHERE id=?',
+                               (int(conflict_id),)).fetchone()
+        return self._conflict_row(row) if row else None
+
+    def list_memory_conflicts(self, status: str = 'pending', kind: str = '', key: str = '',
+                              limit: int = 50) -> List[Dict[str, Any]]:
+        sql = 'SELECT * FROM mind_memory_conflicts WHERE 1=1'
+        params: List[Any] = []
+        if status:
+            sql += ' AND status=?'
+            params.append(str(status))
+        if kind:
+            sql += ' AND kind=?'
+            params.append(str(kind))
+        if key:
+            sql += ' AND key=?'
+            params.append(str(key))
+        sql += ' ORDER BY ts DESC, id DESC LIMIT ?'
+        params.append(max(1, min(200, int(limit or 50))))
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._conflict_row(r) for r in rows]
+
+    def add_memory_conflict(self, kind: str, key: str, old_content: str, old_confidence: float,
+                            new_content: str, new_confidence: float, *,
+                            evidence: Optional[List[str]] = None, source: str = '',
+                            status: str = 'pending', ts: Optional[float] = None) -> int:
+        now = float(ts if ts is not None else time.time())
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                'INSERT INTO mind_memory_conflicts(ts, kind, key, old_content, old_confidence, '
+                'new_content, new_confidence, evidence, source, status) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                (now, str(kind), str(key), str(old_content)[:1000], float(old_confidence),
+                 str(new_content)[:1000], float(new_confidence),
+                 _dumps([str(x) for x in (evidence or []) if x]), str(source or ''), str(status)),
+            )
+            return int(cur.lastrowid)
+
+    def resolve_memory_conflict(self, conflict_id: int, accept: bool,
+                                resolved_by: str = 'admin', now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """裁决一条待处理的记忆冲突：accept=True 采纳新说法，否则保留旧知识。"""
+        now = float(now if now is not None else time.time())
+        conflict = self.get_memory_conflict(conflict_id)
+        if conflict is None:
+            return None
+        if conflict.get('status') != 'pending':
+            return {'ok': False, 'code': 'invalid', 'error': f"冲突状态为 {conflict.get('status')}，不可重复裁决",
+                    'conflict': conflict}
+        kind, key = str(conflict['kind']), str(conflict['key'])
+        memory = self.get_memory(kind, key)
+        if memory is None:
+            memory = self.upsert_memory(kind, key, conflict['new_content'], conflict['new_confidence'],
+                                        evidence=list(conflict.get('evidence') or []),
+                                        now=now, conflict_guard=False)
+        meta = dict(memory.get('meta') or {})
+        meta.pop('pending_conflict_at', None)
+        meta.pop('pending_content', None)
+        meta.pop('pending_confidence', None)
+        if accept:
+            merged_evidence = list(memory.get('evidence') or [])
+            for item in conflict.get('evidence') or []:
+                if item and item not in merged_evidence:
+                    merged_evidence.append(item)
+            merged_evidence = merged_evidence[-80:]
+            history = list(meta.get('supersedes') or [])
+            history.append({
+                'content': str(memory.get('content') or '')[:200],
+                'confidence': round(float(memory.get('confidence') or 0), 3),
+                'updated_at': float(memory.get('updated_at') or 0), 'superseded_at': now,
+                'resolved_conflict': int(conflict_id),
+            })
+            meta['supersedes'] = history[-5:]
+            meta['conflicts_count'] = int(meta.get('conflicts_count') or 0) + 1
+            meta['resolved_conflict'] = {'id': int(conflict_id), 'accepted': True,
+                                         'resolved_by': str(resolved_by or 'admin'), 'at': now}
+            with self._lock, self._conn() as conn:
+                conn.execute(
+                    'UPDATE mind_memories SET content=?, confidence=?, evidence=?, meta=?, '
+                    'updated_at=?, last_confirmed_at=? WHERE id=?',
+                    (str(conflict['new_content']), float(conflict['new_confidence']),
+                     _dumps(merged_evidence), _dumps(meta), now, now, int(memory['id'])),
+                )
+                conn.execute(
+                    "UPDATE mind_memory_conflicts SET status='accepted', resolved_by=?, resolved_at=? WHERE id=?",
+                    (str(resolved_by or 'admin'), now, int(conflict_id)),
+                )
+                conn.execute(
+                    "UPDATE mind_memory_conflicts SET status='superseded', resolved_by=?, resolved_at=? "
+                    "WHERE kind=? AND key=? AND status='pending' AND id<>?",
+                    (str(resolved_by or 'admin'), now, kind, key, int(conflict_id)),
+                )
+        else:
+            meta['resolved_conflict'] = {'id': int(conflict_id), 'accepted': False,
+                                         'resolved_by': str(resolved_by or 'admin'), 'at': now}
+            with self._lock, self._conn() as conn:
+                conn.execute('UPDATE mind_memories SET meta=? WHERE id=?', (_dumps(meta), int(memory['id'])))
+                conn.execute(
+                    "UPDATE mind_memory_conflicts SET status='rejected', resolved_by=?, resolved_at=? WHERE id=?",
+                    (str(resolved_by or 'admin'), now, int(conflict_id)),
+                )
+        return {'ok': True, 'conflict': self.get_memory_conflict(conflict_id),
+                'memory': self.get_memory(kind, key)}
 
     # ------------------------------------------------------------------
     # 汇总
