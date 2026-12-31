@@ -643,11 +643,26 @@
             </div>
             <div class="modal-body">
                 <div class="mb-3">
-                    <label class="form-label">姓名 <span class="text-danger">*</span></label>
-                    <input class="form-control" id="enrollName" placeholder="可重名；系统自动分配唯一注册编号与随机登录账号">
-                    <div class="form-check mt-2">
-                        <input class="form-check-input" type="checkbox" id="enrollCreateNew">
-                        <label class="form-check-label small" for="enrollCreateNew">创建新的同名人员（即使姓名已存在，也新建独立档案，不覆盖他人特征）</label>
+                    <label class="form-label d-block">人员归属 <span class="text-danger">*</span></label>
+                    <div class="btn-group btn-group-sm mb-2" role="group" aria-label="人员归属方式">
+                        <input type="radio" class="btn-check" name="enrollPersonMode" id="enrollModeExisting" value="existing" checked>
+                        <label class="btn btn-outline-primary" for="enrollModeExisting">选择已有人员</label>
+                        <input type="radio" class="btn-check" name="enrollPersonMode" id="enrollModeNew" value="new">
+                        <label class="btn btn-outline-primary" for="enrollModeNew">新建人员</label>
+                    </div>
+                    <div id="enrollExistingBox">
+                        <select class="form-select" id="enrollSubjectSelect" aria-label="选择已有人员">
+                            <option value="">请选择已有人员（姓名 / 注册编号 / 登录账号）</option>
+                        </select>
+                        <div id="enrollSelectedIdentity" class="form-text">按注册编号与随机登录账号区分同名人员，避免重复建档。</div>
+                    </div>
+                    <div id="enrollNewBox" hidden>
+                        <input class="form-control" id="enrollName" placeholder="填写姓名（可重名，系统自动分配唯一注册编号与随机登录账号）">
+                        <div id="enrollNameDupWarn" class="alert alert-warning py-2 px-3 small mt-2 d-none" role="alert"></div>
+                        <div class="form-check mt-2 d-none" id="enrollCreateNewWrap">
+                            <input class="form-check-input" type="checkbox" id="enrollCreateNew">
+                            <label class="form-check-label small text-danger" for="enrollCreateNew">我确认新建同名独立档案（原同名人员的特征、密码、角色与 NFC 不会被覆盖）</label>
+                        </div>
                     </div>
                 </div>
 

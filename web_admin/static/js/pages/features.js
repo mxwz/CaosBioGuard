@@ -774,11 +774,97 @@ function initSampleBlock(block) {
     else if (m === 'signature') initSignatureCapture(block);
 }
 
+function enrollExistingPeople() {
+    return [...SUBJECTS].filter(s => s && s.subject).sort((a, b) =>
+        String(a.display_name || a.name || a.subject).localeCompare(String(b.display_name || b.name || b.subject), 'zh-CN'));
+}
+
+function enrollPersonLabel(s) {
+    const disp = s.display_name || s.name || s.subject;
+    return `${disp} ｜ 注册编号 ${s.reg_no || '未生成'} ｜ 登录账号 ${s.login_account || '未生成'}`;
+}
+
+function updateEnrollSelectedIdentity() {
+    const sel = document.getElementById('enrollSubjectSelect');
+    const tip = document.getElementById('enrollSelectedIdentity');
+    if (!sel || !tip) return;
+    const person = enrollExistingPeople().find(s => String(s.subject) === String(sel.value));
+    if (!person) {
+        tip.className = 'form-text';
+        tip.textContent = '按注册编号与随机登录账号区分同名人员，避免重复建档。';
+        return;
+    }
+    tip.className = 'form-text text-info';
+    tip.textContent = `已选：${person.display_name || person.name || person.subject} · 注册编号 ${person.reg_no || '未生成'} · 登录账号 ${person.login_account || '未生成'}（内部标识 ${person.subject}）`;
+}
+
+function renderEnrollSubjectOptions(keepValue) {
+    const sel = document.getElementById('enrollSubjectSelect');
+    if (!sel) return;
+    const prev = keepValue !== undefined ? String(keepValue) : String(sel.value || '');
+    const people = enrollExistingPeople();
+    sel.innerHTML = '<option value="">请选择已有人员（姓名 / 注册编号 / 登录账号）</option>' +
+        people.map(s => `<option value="${escHtml(s.subject)}">${escHtml(enrollPersonLabel(s))}</option>`).join('');
+    if (people.some(s => String(s.subject) === prev)) sel.value = prev;
+    updateEnrollSelectedIdentity();
+}
+
+function updateEnrollNewNameState() {
+    const input = document.getElementById('enrollName');
+    const warn = document.getElementById('enrollNameDupWarn');
+    const wrap = document.getElementById('enrollCreateNewWrap');
+    const cb = document.getElementById('enrollCreateNew');
+    if (!input || !warn || !wrap || !cb) return;
+    const raw = input.value.trim();
+    const dups = raw ? enrollExistingPeople().filter(s =>
+        String(s.display_name || s.name || s.subject) === raw || String(s.subject) === raw) : [];
+    if (!dups.length) {
+        warn.classList.add('d-none');
+        warn.innerHTML = '';
+        wrap.classList.add('d-none');
+        cb.checked = false;
+        return;
+    }
+    wrap.classList.remove('d-none');
+    warn.classList.remove('d-none');
+    warn.innerHTML = '已存在同名人员：' + dups.map(s =>
+        `<button type="button" class="btn btn-link btn-sm p-0 align-baseline enroll-pick-existing" data-subject="${escHtml(s.subject)}">`
+        + `${escHtml(s.display_name || s.name || s.subject)}（${escHtml(s.reg_no || '无注册编号')} / ${escHtml(s.login_account || '无登录账号')}）</button>`).join('、')
+        + '。请直接点击姓名改为选择已有人员，避免重复建档；确需另建独立档案请勾选下方确认。';
+    warn.querySelectorAll('.enroll-pick-existing').forEach(btn => btn.addEventListener('click', () => {
+        const mode = document.getElementById('enrollModeExisting');
+        if (mode) mode.checked = true;
+        syncEnrollPersonMode();
+        const sel = document.getElementById('enrollSubjectSelect');
+        if (sel) { sel.value = btn.dataset.subject || ''; updateEnrollSelectedIdentity(); }
+    }));
+}
+
+function syncEnrollPersonMode() {
+    const mode = document.querySelector('input[name="enrollPersonMode"]:checked')?.value || 'existing';
+    const exBox = document.getElementById('enrollExistingBox');
+    const newBox = document.getElementById('enrollNewBox');
+    if (exBox) exBox.hidden = mode !== 'existing';
+    if (newBox) newBox.hidden = mode !== 'new';
+    if (mode === 'existing') renderEnrollSubjectOptions();
+    else updateEnrollNewNameState();
+}
+
+document.querySelectorAll('input[name="enrollPersonMode"]').forEach(r =>
+    r.addEventListener('change', syncEnrollPersonMode));
+document.getElementById('enrollSubjectSelect')?.addEventListener('change', updateEnrollSelectedIdentity);
+document.getElementById('enrollName')?.addEventListener('input', () => {
+    const cb = document.getElementById('enrollCreateNew');
+    if (cb) cb.checked = false;
+    updateEnrollNewNameState();
+});
+
 document.getElementById('enrollModal').addEventListener('hidden.bs.modal', () => {
     stopAllOnline();
     destroySignatureWizard();
 });
 document.getElementById('enrollModal').addEventListener('shown.bs.modal', () => {
+    syncEnrollPersonMode();
     detectOnlineDevices().then(dev => { ONLINE_DEV = dev; paintOnlineDevices(); });
 });
 
@@ -1041,6 +1127,9 @@ async function postEnroll(form) {
 }
 
 document.getElementById('enrollSubmit').addEventListener('click', async () => {
+    const personMode = document.querySelector('input[name="enrollPersonMode"]:checked')?.value || 'existing';
+    const subjectSelect = document.getElementById('enrollSubjectSelect');
+    const createNewCb = document.getElementById('enrollCreateNew');
     const name = document.getElementById('enrollName').value.trim();
     const checked = [...document.querySelectorAll('.modality-check:checked')].map(c => c.value);
     const devices = [...document.querySelectorAll('.device-admin-check:checked, .device-checkbox:checked')]
@@ -1057,7 +1146,17 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
     });
     const box = document.getElementById('enrollResult');
     const show = (cls, text) => { box.className = 'alert mt-3 mb-0 ' + cls; box.textContent = text; };
-    if (!name) return show('alert-warning', '请填写姓名');
+    if (personMode === 'existing') {
+        if (!subjectSelect || !subjectSelect.value) return show('alert-warning', '请选择已有人员，或切换到「新建人员」');
+    } else {
+        if (!name) return show('alert-warning', '请填写姓名');
+        const dups = enrollExistingPeople().filter(s =>
+            String(s.display_name || s.name || s.subject) === name || String(s.subject) === name);
+        if (dups.length && !(createNewCb && createNewCb.checked)) {
+            const who = dups.map(s => `${s.display_name || s.name || s.subject}（${s.reg_no || '无注册编号'} / ${s.login_account || '无登录账号'}）`).join('、');
+            return show('alert-warning', `已存在同名人员：${who}。请切换到「选择已有人员」直接选人；如确需另建独立档案，请勾选「我确认新建同名独立档案」`);
+        }
+    }
     if (!checked.length) return show('alert-warning', '至少选择一个特征');
     if (adminChecked && !adminKeys.length) return show('alert-warning', '管理员至少选择一种登录钥匙');
     if (adminChecked && document.getElementById('enrollListType').value === 'black') {
@@ -1066,8 +1165,14 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
     const missingInfo = missingRequiredInfo();
     if (missingInfo) return show('alert-warning', `请填写必填项：${missingInfo}`);
     const form = new FormData();
-    form.append('name', name);
-    if (document.getElementById('enrollCreateNew')?.checked) form.append('create_new', '1');
+    if (personMode === 'existing') {
+        const picked = enrollExistingPeople().find(s => String(s.subject) === String(subjectSelect.value));
+        form.append('name', picked ? (picked.display_name || picked.name || picked.subject) : subjectSelect.value);
+        form.append('subject', subjectSelect.value);
+    } else {
+        form.append('name', name);
+        if (createNewCb?.checked) form.append('create_new', '1');
+    }
     form.append('device_ids', JSON.stringify(devices.length ? devices : ['admin']));
     form.append('groups', JSON.stringify(groups));
     form.append('list_type', document.getElementById('enrollListType').value);
@@ -1661,6 +1766,7 @@ document.getElementById('importLogsBtn').addEventListener('click', async () => {
                 if (!s || !s.can_select) SELECTED_SUBJECTS.delete(nm);
             });
             SUBJECTS.splice(0, SUBJECTS.length, ...fresh);
+            if (typeof renderEnrollSubjectOptions === 'function') renderEnrollSubjectOptions();
             const table = document.getElementById('subjectTable');
             const tbody = table ? table.querySelector('tbody') : null;
             if (!tbody) return false;
