@@ -531,6 +531,37 @@ def test_qt_enroll_panel_hardware_precheck(qapp, env, monkeypatch):
         _flush_qt(qapp)
 
 
+def test_qt_feature_enroll_direct_fingerprint_button(qapp, env, monkeypatch):
+    """人员页「＋ 录入指纹」直接以指纹模态打开面板，且四个模态都有醒目按钮。"""
+    from sideUI.terminal import mfa_widgets as mw
+
+    monkeypatch.setattr(mw, 'cached_mic_probe', lambda ttl=20.0: {'ok': False, 'detail': '无麦', 'device': ''})
+    monkeypatch.setattr('biometrics.hardware.fingerprint_live_status',
+                        lambda cm=None, force=False: (True, 'ZKTeco Live20R 在线可采集'))
+    panel = mw.FeatureEnrollPanel(_fake_console(env), initial_subject='指纹直入测试员',
+                                  initial_modality='fingerprint')
+    try:
+        assert panel.mod_combo.currentData() == 'fingerprint'
+        assert panel.fp_box.isHidden() is False
+        assert panel.sig_box.isHidden() is True
+        assert panel._mod_buttons['fingerprint'].isChecked() is True
+        assert panel._mod_buttons['signature'].isChecked() is False
+        assert panel.submit_btn.text() == '录入并保存指纹'
+        assert panel.submit_btn.isEnabled() is True
+        # 点击「声纹」快捷按钮能切过去
+        panel._mod_buttons['voiceprint'].click()
+        qapp.processEvents()
+        assert panel.mod_combo.currentData() == 'voiceprint'
+        assert panel.voice_box.isHidden() is False
+        assert panel._mod_buttons['voiceprint'].isChecked() is True
+        assert panel._mod_buttons['fingerprint'].isChecked() is False
+    finally:
+        panel.cleanup()
+        panel.close()
+        panel.deleteLater()
+        _flush_qt(qapp)
+
+
 def test_qt_policy_panel_unwired_never_enabled_even_force(qapp, env, monkeypatch):
     from sideUI.terminal import mfa_widgets as mw
 

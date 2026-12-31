@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -119,6 +120,50 @@ class BiometricApiTests(unittest.TestCase):
         r = self.client.post('/api/biometrics/consent/withdraw', json=payload)
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.get_json()['data']['status'], 'withdrawn')
+    def test_fingerprint_live_capture_and_enroll_api(self):
+        img = fingerprint_image(3)
+        h, w = img.shape[:2]
+        fake_res = {'ok': True, 'image': img, 'raw': img.tobytes(), 'width': w, 'height': h,
+                    'quality': 93, 'template_len': 1186, 'error': ''}
+        with mock.patch('biometrics.hardware.fingerprint_live_status',
+                        return_value=(True, '测试采集器 在线可采集')), \
+                mock.patch('biometrics.fingerprint_capture.capture_fingerprint',
+                           return_value=fake_res) as cap_fn:
+            r = self.client.post('/api/biometrics/fingerprint/live-capture', json={'timeout_sec': 8})
+            self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+            body = r.get_json()
+            self.assertEqual(body['status'], 'ok')
+            data = body['data']
+            self.assertTrue(data['image_base64'].startswith('data:image/png;base64,'))
+            self.assertEqual((data['width'], data['height']), (w, h))
+            self.assertEqual(data['quality'], 93)
+            self.assertEqual(data['template_len'], 1186)
+            cap_fn.assert_called_once()
+            self.assertEqual(cap_fn.call_args.kwargs.get('timeout'), 8.0)
+
+            # 把采集结果提交入库：走既有原子注册接口
+            r2 = self.client.post('/api/biometrics/enroll', json={
+                'subject': 'web-fp-live',
+                'modality': 'fingerprint',
+                'image_base64': data['image_base64'],
+                'device_id': 'WEB',
+            })
+            self.assertEqual(r2.status_code, 200, r2.get_data(as_text=True))
+            self.assertTrue(r2.get_json()['data']['ok'])
+
+    def test_fingerprint_live_capture_without_collector_returns_hint(self):
+        with mock.patch('biometrics.hardware.fingerprint_live_status',
+                        return_value=(False, '未检测到指纹采集器')):
+            r = self.client.post('/api/biometrics/fingerprint/live-capture', json={'timeout_sec': 8})
+        self.assertEqual(r.status_code, 409)
+        msg = r.get_json().get('error', '')
+        self.assertIn('浏览器本身不能直接读取 USB 指纹仪', msg)
+
+    def test_fingerprint_live_capture_requires_admin(self):
+        c = self.app.test_client()
+        r = c.post('/api/biometrics/fingerprint/live-capture', json={'timeout_sec': 8})
+        self.assertEqual(r.status_code, 401)
+
     def test_plugin_install_and_enable_api(self):
         plugin_toml = '''
 schema_version = "1.0"

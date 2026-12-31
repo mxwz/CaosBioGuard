@@ -282,8 +282,8 @@
             <strong>使用说明：</strong>
             ① 未配置策略的人员默认走<strong>人脸单因子</strong>，原有流程完全不变。
             ② 单因子（如仅手写签名、仅声纹口令）或多因子均可；<strong>全部通过（all）</strong>表示所选因子须逐一通过，<strong>任一通过（any）</strong>表示任意一项通过即可放行。
-            ③ 人脸模板请在上方「特征管理」或边缘终端录入；手写签名、声纹口令可直接在本页为任意人员录入。
-            ④ 上方「边缘端硬件支持与实时录入能力」已实时显示树莓派本机有没有麦克风/扬声器/摄像头等；下方策略卡片上的徽标展示「边缘现场」条件。策略作用于边缘门禁核验：硬件暂时未接的声纹因子可预配，但保存前会要求确认；未接入现场实时采集驱动的厂商因子（指纹/虹膜等）不允许配入门禁策略，以防现场无法核验锁死门禁。
+            ③ 人脸模板请在上方「特征管理」或边缘终端录入；手写签名、声纹口令可直接按本页页签录入；指纹请在下方「指纹现场录入」页签由<strong>连接了 Live 20R 采集器的那台机器</strong>的 Web 服务现场按压采集（浏览器本身不能直接读 USB 指纹仪；若打开的是云端页面而云端没接采集器，请到树莓派本机 Web 或边缘终端录入）。
+            ④ 上方「边缘端硬件支持与实时录入能力」已实时显示树莓派本机有没有麦克风/扬声器/摄像头/指纹采集器等；下方策略卡片上的徽标展示「边缘现场」条件。策略作用于边缘门禁核验：硬件暂时未接的声纹/指纹因子可预配，但保存前会提醒确认；未接入现场实时采集驱动的厂商因子（虹膜/掌纹/静脉等）不允许配入门禁策略，以防现场无法核验锁死门禁。
         </div>
 
         <div class="row g-2 align-items-end mb-3">
@@ -336,6 +336,7 @@
             <li class="nav-item"><button type="button" class="nav-link active" data-mfa-tab="sig">手写签名录入</button></li>
             <li class="nav-item"><button type="button" class="nav-link" data-mfa-tab="voice">声纹口令录入与参数</button></li>
             <li class="nav-item"><button type="button" class="nav-link" data-mfa-tab="nfc">NFC 卡管理</button></li>
+            <li class="nav-item"><button type="button" class="nav-link" data-mfa-tab="fingerprint">指纹现场录入</button></li>
             <li class="nav-item"><button type="button" class="nav-link" data-mfa-tab="verify">因子核验测试（防重放验证）</button></li>
             <li class="nav-item"><button type="button" class="nav-link" data-mfa-tab="calib">声纹阈值实测校准</button></li>
         </ul>
@@ -491,6 +492,43 @@
                             数据库只保存域分离哈希、尾号掩码与 Fernet 加密的卡内密钥模板，不在 meta/日志/接口回显秘密。即便做了扇区密钥加密，MIFARE Classic Crypto-1 仍有已知算法弱点，
                             因此加密卡也只用于提高复制门槛，不替代强生物因子。
                         </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 指纹现场录入（由当前 Web 服务所在主机的采集器现场采集） -->
+        <div id="mfaTabFingerprint" hidden>
+            <div class="row g-3">
+                <div class="col-lg-6">
+                    <div class="border rounded p-3 h-100">
+                        <strong class="small d-block mb-2">指纹现场采集（当前 Web 服务所在主机的指纹采集器）</strong>
+                        <div class="small text-muted mb-2">
+                            浏览器本身不能直接读 USB 指纹仪，这里由<strong>运行本页面的服务器</strong>调用本机拔插式指纹采集器（ZKTeco Live 20R 或已注册的其它驱动）现场采集。
+                            如果本页在云端打开而云端服务器没有接采集器，会明确报错；请改用树莓派本机的 Web 管理端，或到边缘终端「人员与模板 → ＋ 录入指纹」。
+                        </div>
+                        <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
+                            <button type="button" class="btn btn-primary btn-sm" id="mfaFpCaptureBtn">
+                                <i class="fas fa-fingerprint me-1"></i>按压采集指纹
+                            </button>
+                            <label class="form-label small mb-0 ms-2" for="mfaFpTimeout">等待手指</label>
+                            <input type="number" id="mfaFpTimeout" class="form-control form-control-sm" style="width:80px" min="5" max="30" value="15">
+                            <span class="small text-muted">秒（5–30）</span>
+                        </div>
+                        <div id="mfaFpCaptureMsg" class="small text-muted">尚未采集。点击「按压采集指纹」后，请把手指按在采集器上并保持不动。</div>
+                    </div>
+                </div>
+                <div class="col-lg-6">
+                    <div class="border rounded p-3 h-100 text-center">
+                        <div class="mb-2">
+                            <img id="mfaFpPreview" alt="指纹采集预览" style="max-width:180px;width:100%;border:1px solid #dee2e6;border-radius:6px;display:none">
+                        </div>
+                        <div id="mfaFpMeta" class="small text-muted mb-2">采集后在此预览 300×400 灰度图、质量与模板长度。</div>
+                        <div class="d-flex flex-wrap gap-2 justify-content-center">
+                            <button type="button" class="btn btn-success btn-sm" id="mfaFpSubmitBtn" disabled>提交指纹录入</button>
+                            <button type="button" class="btn btn-outline-secondary btn-sm" id="mfaFpClearBtn">清空</button>
+                        </div>
+                        <div id="mfaFpResult" class="small text-muted mt-2"></div>
                     </div>
                 </div>
             </div>

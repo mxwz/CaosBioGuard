@@ -17,6 +17,7 @@ import hmac
 import json
 import os
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -67,6 +68,7 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
     )
     registry = build_biometric_registry(config_manager=config_manager)
     service = BiometricService(registry, store, config_manager=config_manager)
+    fp_capture_lock = threading.Lock()
 
     def _token_ok() -> bool:
         if session.get('logged_in'):
@@ -324,6 +326,17 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
                 except Exception:
                     pass
             return 'application/json'
+        if modality == 'fingerprint':
+            # 边缘服务器现场采集统一返回 PNG；文件上传仍按 mimetype 分支处理
+            b64_img = payload.get('image_base64') or payload.get('image')
+            if isinstance(b64_img, str):
+                try:
+                    head = base64.b64decode((b64_img.split(',', 1)[-1])[:32])
+                    if head.startswith(b'\x89PNG'):
+                        return 'image/png'
+                except Exception:
+                    pass
+            return 'image/png'
         return 'image/jpeg'
 
     @bp.get('/health')
@@ -983,7 +996,6 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
     # ------------------------------------------------------------------
     policy_store = mfa_mod.PolicyStore(store)
     import secrets
-    import threading
     import time
 
     _issued_challenges: Dict[str, Dict[str, Any]] = {}
@@ -1124,6 +1136,8 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
                 'speaker': bool((ehw.get('speaker') or {}).get('ok')),
                 'touch_panel': bool((ehw.get('touch_panel') or {}).get('ok')),
                 'nfc_auto_reader': bool((ehw.get('nfc') or {}).get('ok')),
+                'fingerprint': bool((ehw.get('fingerprint') or {}).get('ok')),
+                'fingerprint_detail': str((ehw.get('fingerprint') or {}).get('detail') or ''),
                 'hostname': str((eb.get('host_info') or {}).get('hostname') or ''),
                 'platform_model': str((eb.get('host_info') or {}).get('model') or ''),
                 'host_info': eb.get('host_info') or {},
@@ -1180,6 +1194,71 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
                                if pol and pol.get('enabled') and pol.get('factors') else '默认（人脸单因子）'),
             })
         return jsonify({'status': 'ok', 'data': items})
+
+    @bp.post('/fingerprint/live-capture')
+    def fingerprint_live_capture():
+        """Web 管理端触发「Web 服务所在主机」的指纹采集器现场采集一帧。
+
+        浏览器无法直接访问 USB 采集器；当 Web 服务运行在接有 Live 20R（或拔插式注册表中
+        其它指纹采集器）的边缘机/本机时，由服务端阻塞等待手指按压（最长 timeout_sec 秒），
+        返回 PNG data URL 供前端预览，再走既有 /api/biometrics/enroll 原子入库。
+        仅管理员可调用；同一时刻只允许一个采集请求，防并发抢占采集器。
+        """
+        guard = _admin_guard()
+        if guard:
+            return guard
+        payload = _payload()
+        raw_timeout = payload.get('timeout_sec', payload.get('timeout', 15))
+        try:
+            timeout_sec = float(raw_timeout)
+        except (TypeError, ValueError):
+            return _err('timeout_sec 必须为数值', 400)
+        timeout_sec = max(5.0, min(30.0, timeout_sec))
+        if _rate_limited('fp_live_capture', '', per_subject_limit=30, per_ip_limit=60):
+            return _err('指纹采集请求过于频繁，请稍后再试', 429)
+        from biometrics.hardware import fingerprint_live_status
+        try:
+            live_ok, live_why = fingerprint_live_status(config_manager)
+        except Exception as exc:
+            return _err(f'检测指纹采集器失败：{exc}', 500)
+        if not live_ok:
+            return _err(
+                '当前 Web 服务所在主机没有可用的指纹采集器：' + str(live_why or '未检测到设备') +
+                '。浏览器本身不能直接读取 USB 指纹仪；请到连接了采集器的树莓派/边缘终端的「人员与模板 → 录入指纹」，'
+                '或打开树莓派本机 Web 管理端的「指纹现场录入」操作。', 409)
+        if not fp_capture_lock.acquire(blocking=False):
+            return _err('指纹采集器正被另一请求占用，请稍候再试', 409)
+        try:
+            from biometrics.fingerprint_capture import capture_fingerprint
+            res = capture_fingerprint(timeout=timeout_sec)
+        except Exception as exc:
+            return _err(f'指纹采集异常：{exc}', 500)
+        finally:
+            fp_capture_lock.release()
+        if not isinstance(res, dict) or not res.get('ok'):
+            err = str((res or {}).get('error') or '指纹采集失败') if isinstance(res, dict) else '指纹采集失败'
+            return _err(err, 400)
+        img = res.get('image')
+        if img is None:
+            return _err('指纹采集结果缺少图像', 500)
+        try:
+            import cv2
+            img_arr = np.asarray(img)
+            ok_png, buf = cv2.imencode('.png', img_arr)
+        except Exception as exc:
+            return _err(f'指纹图像编码失败：{exc}', 500)
+        if not ok_png:
+            return _err('指纹图像编码失败', 500)
+        b64 = 'data:image/png;base64,' + base64.b64encode(buf.tobytes()).decode('ascii')
+        h, w = (int(img_arr.shape[0]), int(img_arr.shape[1])) if img_arr.ndim >= 2 else (0, 0)
+        return jsonify({'status': 'ok', 'data': {
+            'image_base64': b64,
+            'width': int(res.get('width') or w),
+            'height': int(res.get('height') or h),
+            'quality': int(res.get('quality') or 0),
+            'template_len': int(res.get('template_len') or 0),
+            'timeout_sec': timeout_sec,
+        }})
 
     @bp.get('/nfc/cards')
     def nfc_cards_list():

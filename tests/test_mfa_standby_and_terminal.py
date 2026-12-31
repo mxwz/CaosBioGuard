@@ -512,6 +512,7 @@ def test_admin_modal_panels_and_standby_card_smoke(qapp, store_env):
     try:
         console = win.console
         assert console.factor_enroll_btn is not None
+        assert console.fp_enroll_btn is not None
         assert console.policy_btn is not None
 
         # 管理台面板：因子配置弹窗保存策略后关闭
@@ -531,6 +532,16 @@ def test_admin_modal_panels_and_standby_card_smoke(qapp, store_env):
         console._open_feature_enroll()
         qapp.processEvents()
         assert isinstance(console._mfa_modal_panel, FeatureEnrollPanel)
+        console._close_mfa_modal(True)
+        qapp.processEvents()
+        assert console._mfa_modal_host is None
+
+        # 「＋ 录入指纹」入口直接打开指纹模态
+        console._open_fingerprint_enroll()
+        qapp.processEvents()
+        fp_panel = console._mfa_modal_panel
+        assert isinstance(fp_panel, FeatureEnrollPanel)
+        assert fp_panel.mod_combo.currentData() == 'fingerprint'
         console._close_mfa_modal(True)
         qapp.processEvents()
         assert console._mfa_modal_host is None

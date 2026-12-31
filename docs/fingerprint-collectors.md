@@ -4,6 +4,11 @@
 > 目标：指纹采集器像摄像头一样可替换——内置 ZKTeco Live 20R/Live 10R 驱动只是默认实现，
 > 现场换别的型号只需加一个驱动插件；同时插入多台时能区分、注册、选用，并在云端 Web 与
 > 边缘终端管理台都能设置。
+>
+> **⚠ 验证状态提醒（2026-12-31）**：树莓派 Linux 已实测通过（采集、模板提取、注册/选用/采集超时、
+> 边缘 API 均验证）；**Windows 目前只完成驱动加载与代码路径验证，尚未在插有 Live 20R 且安装了
+> 官方 USB 驱动的 Windows 真机上跑通端到端采集**。后续接上 Windows 真机时需按 §9.2 的待验证清单
+> 逐项确认（官方 `setup.exe` 需管理员权限运行一次，再执行 `capture_one.py` 与 Web/终端注册选用）。
 
 ## 1. 架构总览
 
@@ -136,6 +141,37 @@ WebAdmin 端口（`_edge_base_url`），签名使用云边同一套 HMAC V2（�
 6. `mfa_widgets.FingerprintCapturePanel` 在 QThread 调本函数，界面保持可交互；`mfa.PolicyStore`
    与 `factor_catalog` 依赖 `fingerprint_live_status()` 的实时能力判断。
 
+### 5.5 具体怎么录入指纹（两种入口）
+
+> 浏览器（手机/电脑）本身不能直接读 USB 指纹采集器；指纹采集必须发生在**连接了采集器的机器**上。
+> 采集器若是拔插式已注册多台，按 §2 的「当前生效采集器」规则决定用哪一台（已选用优先，否则第一台在线设备）。
+
+**入口 A：边缘终端管理台（树莓派触摸屏 / 现场一体机，推荐）**
+
+1. 长按管理员入口进入管理台 → **人员与模板**页（左侧导航第 2 项）。
+2. 先选中/选中已有人员，或直接点 **「＋ 录入指纹」** 按钮（已从原来的「录入签名/声纹/NFC」拆出独立入口，打开即默认选中「指纹」模态；面板顶部也有「手写签名 / 声纹 / 指纹 / NFC 门禁卡」四个大按钮，可随时切换）。
+3. 面板会显示当前模态硬件状态：
+   - 显示「Live 20R 实时采集」且底部按钮为 **「录入并保存指纹」**（可点击）说明本机采集器在线；
+   - 若显示「未检测到 Live 20R」，先检查采集器 USB、udev 规则或到 **参数 → 指纹采集器（拔插式）** 点「重新检测」/「注册并选用」。
+4. 点 **「按压采集指纹（Live 20R）」** → 把手指按在采集器上保持不动（默认等待 15 秒，面板可调 5–30 秒）→ 成功后右侧出现 300×400 指纹预览。
+5. 点底部 **「录入并保存指纹」** → 指纹引擎提细节点模板，原始图像加密，模板与样本原子入库；成功后提示「录入成功」并清空预览。
+6. 回到多因子策略卡片用 **「认证因子」** 把 fingerprint 加入该人员的 all 策略（单指纹默认仅作为多因子之一；指纹能力由 `fingerprint_live_status` 实时门控）。
+
+**入口 B：Web 管理端「特征管理 → 多因子认证策略与特征录入 → 指纹现场录入」页签**
+
+1. 用管理员登录 Web 管理端，进入「特征管理」页找到多因子认证卡片，切到 **「指纹现场录入」** 页签。
+2. 上方选中/输入人员姓名；点 **「按压采集指纹」**（等待 5–30 秒可调），把手指按在**运行当前 Web 服务的这台机器**所连接的采集器上。
+   - 如果 Web 页面开在云端/另一台电脑，而云端服务器没有接采集器，会明确提示「当前 Web 服务所在主机没有可用的指纹采集器」，请改走入口 A 或打开**树莓派本机**的 Web 管理端。
+   - 服务端同一时刻只允许一个采集请求（并发返回 409），仅管理员可调用。
+3. 采集成功后页面显示指纹预览、图像尺寸、质量与模板长度；点 **「提交指纹录入」** 调既有原子注册接口入库。也可在「特征管理 → 添加特征 → 指纹」用采集器导出的 PNG 文件录入。
+
+**对应 API（Web 现场录入）**
+
+| 方法 | 路径 | 请求体 | 说明 |
+|---|---|---|---|
+| POST | `/api/biometrics/fingerprint/live-capture` | `{timeout_sec?: 5..30}` | 仅管理员；调用当前 Web 服务所在主机的生效采集器采一帧，返回 PNG data URL / 宽高 / quality / template_len；无采集器 409、超时无手指 400、并发 409 |
+| POST | `/api/biometrics/enroll` | `{subject, modality:"fingerprint", image_base64, device_id?, replace_lower_quality?}` | 既有原子注册接口；指纹走 `enroll_with_capture`，模板与加密原始图像一起提交，失败回滚 |
+
 ## 6. 边缘 HTTP 接口
 
 蓝图：`web_admin/edge_fingerprint.py`，前缀 `/api/edge/fingerprint/collectors`。所有请求要求
@@ -250,13 +286,23 @@ class MyFpDriver(CollectorDriver):
   `/api/local_fingerprint_collectors` 应看到 `drivers` 含 `zkteco_live20r`、`devices` 有
   `usb:1972264802971`、`active.ok=true`；再用 `capture_one.py` 实测一张（`--backend zkfpm` 可选）。
 
-### 9.2 Windows（x64，已接入，真机端到端待现场确认）
+### 9.2 Windows（x64，已接入，⚠ 真机端到端未验证）
 
 - 运行库目录 `live20r/libs/x86_64/`（便携 DLL 13 个，不入 git）；官方 `setup.exe` 需管理员运行一次
-  装 USB 驱动；
+  装 USB 驱动与系统运行库；
 - `live20r/capture_one.py --backend zkfpm` 自动走 `Live20RPortable`；
-- 当前开发机 `ZKFPM_Init()` 在未插设备/未装官方驱动的情况下返回 -1，属预期；插入设备并装好驱动后
-  请先运行 `python live20r/capture_one.py --raw fp.raw --timeout 15` 验证，再在 Web/终端里注册选用。
+- 当前开发机已验证：`driver_status()` 返回驱动就绪（6 个必需 DLL 齐全）；`registry.snapshot()` 驱动
+  `zkteco_live20r ready=True`；但开发机当前未插 Live 20R 且无管理员权限运行官方 `setup.exe`，
+  `ZKFPM_Init()` 在无设备/未装驱动时返回 -1（预期），**尚未在 Windows 真机跑通端到端采集**
+  （文档与交付说明必须保留此未验证项，不能声称 Windows 真机已测）。
+- **后续 Windows 真机待验证清单**（接上设备时逐项确认）：
+  1. 以管理员运行 `ZKFinger_SDK_5.0.0.32_Windows\setup.exe` 安装 USB 驱动/系统库，重新插拔 Live 20R；
+  2. `live20r/capture_one.py --raw fp.raw --timeout 15` 输出 `ok:true`、`300×400`、`120000` 字节；
+  3. `biometrics.fingerprint_capture.driver_status()` 就绪、`registry.snapshot(force=True)` 出现
+     `usb:<序列号>` 在线设备；
+  4. Web 参数页/终端管理台注册采集器 → 选用 → Web 或终端「录入指纹」实际按压入库成功；
+  5. 多台采集器（若有两台）按序列号区分，拔掉所选设备时严格报离线不偷换；
+  6. 如某步失败，把 `capture_one.py` 输出与 `registry.snapshot()` 的 `ready_reason/device.detail` 记录到本文档排障表。
 
 ## 10. 故障排查
 

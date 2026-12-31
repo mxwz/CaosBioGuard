@@ -213,7 +213,9 @@
         calibBusy: false,
         nfcUid: '',
         verifyNfcUid: '',
-        edgeHardware: {}
+        edgeHardware: {},
+        fpCapture: null,
+        fpBusy: false
     };
 
     function activeSubject() {
@@ -241,7 +243,12 @@
     function edgeHwBadgeFor(key) {
         var eh = state.edgeHardware || {};
         var es = eh.edge_selectable || {};
-        if (key === 'fingerprint' || key === 'palmprint' || key === 'vein' ||
+        if (key === 'fingerprint') {
+            return eh.fingerprint
+                ? { text: '边缘指纹采集器：已就绪', cls: 'text-bg-success', ok: true }
+                : { text: '边缘未检测到指纹采集器', cls: 'text-bg-warning', ok: false, hardNo: true };
+        }
+        if (key === 'palmprint' || key === 'vein' ||
             key === 'iris' || key === 'retina' || key === 'gait') {
             return { text: '边缘现场：未接实时采集控件', cls: 'text-bg-secondary', ok: false, hardNo: true };
         }
@@ -314,6 +321,7 @@
                 row.appendChild(badge('扬声器/音频输出 ' + (eh0.speaker ? '有接口' : '未检测到'), eh0.speaker ? 'text-bg-info' : 'text-bg-secondary'));
                 row.appendChild(badge('触摸屏 ' + (eh0.touch_panel ? '有' : '无（可用鼠标/触控板签字）'), eh0.touch_panel ? 'text-bg-info' : 'text-bg-secondary'));
                 row.appendChild(badge('NFC 自动读卡器 ' + (eh0.nfc_auto_reader ? '已接' : '未接'), eh0.nfc_auto_reader ? 'text-bg-info' : 'text-bg-secondary'));
+                row.appendChild(badge('指纹采集器 ' + (eh0.fingerprint ? '已就绪' : '未检测到'), eh0.fingerprint ? 'text-bg-success' : 'text-bg-secondary'));
                 banner.appendChild(row);
                 if (!eh0.microphone) {
                     banner.appendChild(el('div', 'small mt-1',
@@ -861,9 +869,113 @@
         box.appendChild(card);
     }
 
+    /* ---------- 指纹现场录入（服务端采集器） ---------- */
+    function clearFpCapture(msg) {
+        state.fpCapture = null;
+        var img = $('mfaFpPreview');
+        if (img) {
+            img.removeAttribute('src');
+            img.style.display = 'none';
+        }
+        if ($('mfaFpMeta')) $('mfaFpMeta').textContent = '采集后在此预览 300×400 灰度图、质量与模板长度。';
+        if ($('mfaFpSubmitBtn')) $('mfaFpSubmitBtn').disabled = true;
+        if (msg !== undefined) setMsg($('mfaFpResult'), msg, '');
+    }
+
+    function captureFingerprintLive() {
+        if (state.fpBusy) return;
+        var s = ensureSubject('指纹采集');
+        if (!s) return;
+        var sec = parseInt(($('mfaFpTimeout') && $('mfaFpTimeout').value) || '15', 10);
+        if (isNaN(sec)) sec = 15;
+        sec = Math.max(5, Math.min(30, sec));
+        state.fpBusy = true;
+        state.fpCapture = null;
+        var btn = $('mfaFpCaptureBtn');
+        var submitBtn = $('mfaFpSubmitBtn');
+        if (btn) btn.disabled = true;
+        if (submitBtn) submitBtn.disabled = true;
+        if ($('mfaFpPreview')) $('mfaFpPreview').style.display = 'none';
+        if ($('mfaFpMeta')) $('mfaFpMeta').textContent = '等待手指按压采集器（最长 ' + sec + ' 秒）…';
+        setMsg($('mfaFpResult'), '正在等待采集器上的手指按压，请把手指按在采集器上并保持不动…', '');
+        // 提示放在采集卡片旁，避免提交结果区来回闪烁
+        var capMsg = $('mfaFpCaptureMsg');
+        if (capMsg) {
+            capMsg.className = 'small text-primary';
+            capMsg.textContent = '正在等待按压（最长 ' + sec + ' 秒）…请把手指按在指纹采集器上并保持不动。';
+        }
+        post('/api/biometrics/fingerprint/live-capture', {timeout_sec: sec}).then(function (d) {
+            state.fpBusy = false;
+            if (btn) btn.disabled = false;
+            state.fpCapture = {image_base64: d.image_base64};
+            var img = $('mfaFpPreview');
+            if (img) {
+                img.src = d.image_base64;
+                img.style.display = 'inline-block';
+            }
+            if ($('mfaFpMeta')) {
+                $('mfaFpMeta').textContent = '采集成功：' + (d.width || '-') + '×' + (d.height || '-') +
+                    ' · 质量 ' + (d.quality || 0) + ' · 模板长度 ' + (d.template_len || 0) + ' 字节（尚未入库，请点右侧「提交指纹录入」）';
+            }
+            if ($('mfaFpCaptureMsg')) {
+                $('mfaFpCaptureMsg').className = 'small text-success';
+                $('mfaFpCaptureMsg').textContent = '采集完成。确认右侧预览无误后，点击「提交指纹录入」写入「' + s + '」的模板库。';
+            }
+            if (submitBtn) submitBtn.disabled = false;
+            setMsg($('mfaFpResult'), '', '');
+        }).catch(function (e) {
+            state.fpBusy = false;
+            if (btn) btn.disabled = false;
+            if ($('mfaFpCaptureMsg')) {
+                $('mfaFpCaptureMsg').className = 'small text-danger';
+                $('mfaFpCaptureMsg').textContent = '采集失败：' + errText(e);
+            }
+            setMsg($('mfaFpResult'), '采集失败：' + errText(e), 'error');
+        });
+    }
+
+    function submitFingerprintLive() {
+        if (state.fpBusy) return;
+        var s = ensureSubject('指纹录入');
+        if (!s) return;
+        if (!state.fpCapture || !state.fpCapture.image_base64) {
+            setMsg($('mfaFpResult'), '请先点击「按压采集指纹」完成现场采集，再提交。', 'warn');
+            return;
+        }
+        state.fpBusy = true;
+        var btn = $('mfaFpSubmitBtn');
+        var capBtn = $('mfaFpCaptureBtn');
+        if (btn) btn.disabled = true;
+        if (capBtn) capBtn.disabled = true;
+        setMsg($('mfaFpResult'), '正在提取指纹细节点模板并原子写入模板库…', '');
+        post('/api/biometrics/enroll', {
+            subject: s,
+            modality: 'fingerprint',
+            image_base64: state.fpCapture.image_base64,
+            device_id: 'WEB',
+            replace_lower_quality: true
+        }).then(function (r) {
+            state.fpBusy = false;
+            if (capBtn) capBtn.disabled = false;
+            clearFpCapture('');
+            if ($('mfaFpCaptureMsg')) {
+                $('mfaFpCaptureMsg').className = 'small text-success';
+                $('mfaFpCaptureMsg').textContent = '已为「' + s + '」完成指纹录入。可继续采集下一枚手指。';
+            }
+            var extra = (r && r.issues && r.issues.length) ? ('（' + r.issues.join('；') + '）') : '';
+            setMsg($('mfaFpResult'), '✔ 指纹录入成功，模板与加密原始图像已原子写入。' + extra, 'ok');
+            loadSubject(s);
+        }).catch(function (e) {
+            state.fpBusy = false;
+            if (capBtn) capBtn.disabled = false;
+            if (btn) btn.disabled = false;
+            setMsg($('mfaFpResult'), '指纹录入失败（已回滚，不残留半份模板）：' + errText(e), 'error');
+        });
+    }
+
     /* ---------- Tab 切换 ---------- */
     function switchTab(name) {
-        var tabs = {sig: 'mfaTabSig', voice: 'mfaTabVoice', nfc: 'mfaTabNfc', verify: 'mfaTabVerify', calib: 'mfaTabCalib'};
+        var tabs = {sig: 'mfaTabSig', voice: 'mfaTabVoice', nfc: 'mfaTabNfc', fingerprint: 'mfaTabFingerprint', verify: 'mfaTabVerify', calib: 'mfaTabCalib'};
         Object.keys(tabs).forEach(function (k) {
             $(tabs[k]).hidden = (k !== name);
         });
@@ -949,7 +1061,7 @@
             // 门禁策略作用于边缘现场：所选因子若边缘本机缺实采硬件，明确列出并二次确认，防误配锁门
             var eh = state.edgeHardware || {};
             var es = eh.edge_selectable || {};
-            var labelsMap = {face: '人脸', signature: '手写签名', voice_challenge: '声纹·数字口令', nfc: 'NFC 门禁卡'};
+            var labelsMap = {face: '人脸', signature: '手写签名', voice_challenge: '声纹·数字口令', nfc: 'NFC 门禁卡', fingerprint: '指纹'};
             var lacking = factors.filter(function (k) { return es[k] === false && k !== 'face'; });
             if (lacking.length) {
                 var names = lacking.map(function (k) { return labelsMap[k] || k; }).join('、');
@@ -1303,6 +1415,24 @@
         $('mfaNfcSectorSaveKeyBtn').addEventListener('click', function () { saveSectorConfig($('mfaNfcSectorSaveKeyBtn')); });
         $('mfaNfcSectorBindBtn').addEventListener('click', function () { bindSectorCardLive($('mfaNfcSectorBindBtn')); });
         $('mfaVerifyNfcSectorBtn').addEventListener('click', function () { verifySectorCardLive($('mfaVerifyNfcSectorBtn')); });
+
+        // 指纹现场录入（服务端采集器）
+        if ($('mfaFpCaptureBtn')) {
+            $('mfaFpCaptureBtn').addEventListener('click', captureFingerprintLive);
+        }
+        if ($('mfaFpSubmitBtn')) {
+            $('mfaFpSubmitBtn').addEventListener('click', submitFingerprintLive);
+        }
+        if ($('mfaFpClearBtn')) {
+            $('mfaFpClearBtn').addEventListener('click', function () {
+                if (state.fpBusy) return;
+                clearFpCapture('已清空待提交指纹（已写入库中的模板不受影响）。');
+                if ($('mfaFpCaptureMsg')) {
+                    $('mfaFpCaptureMsg').className = 'small text-muted';
+                    $('mfaFpCaptureMsg').textContent = '尚未采集。点击「按压采集指纹」后，请把手指按在采集器上并保持不动。';
+                }
+            });
+        }
 
         // 校准
         addCalibRow('');

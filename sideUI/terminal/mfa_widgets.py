@@ -734,7 +734,8 @@ class FeatureEnrollPanel(_BaseModalPanel):
 
     _sectorBindDone = Signal(object)
 
-    def __init__(self, console: Any, initial_subject: str = '', parent: Optional[QWidget] = None) -> None:
+    def __init__(self, console: Any, initial_subject: str = '', parent: Optional[QWidget] = None,
+                 initial_modality: str = '') -> None:
         super().__init__(parent, max_width=860)
         self._closed = False
         self._sector_binding = False
@@ -800,6 +801,28 @@ class FeatureEnrollPanel(_BaseModalPanel):
         self.mod_combo.currentIndexChanged.connect(self._switch_mod)
         row.addWidget(self.mod_combo, 1)
         body.addLayout(row)
+
+        # 醒目的一排模态切换按钮：手机上/触屏上不用点下拉框也能看到全部可录入特征
+        mod_row = QHBoxLayout()
+        mod_row.setSpacing(8)
+        self._mod_buttons: Dict[str, QPushButton] = {}
+        _th = THEME_MANAGER.current
+        for _key, _label in (('signature', '手写签名'), ('voiceprint', '声纹'),
+                             ('fingerprint', '指纹'), ('nfc', 'NFC 门禁卡')):
+            _mb = QPushButton(_label)
+            _mb.setCheckable(True)
+            _mb.setMinimumHeight(38)
+            _mb.setCursor(Qt.PointingHandCursor)
+            _mb.setStyleSheet(
+                f'QPushButton {{ padding: 6px 12px; border: 1px solid {_th.border}; border-radius: 8px;'
+                f' background: {_th.surface_2}; color: {_th.text}; }}'
+                f'QPushButton:checked {{ background: {_th.accent}; color: #061018; font-weight: 700;'
+                f' border-color: {_th.accent}; }}')
+            _mb.clicked.connect(lambda _=False, k=_key: self._select_modality(k))
+            mod_row.addWidget(_mb)
+            self._mod_buttons[_key] = _mb
+        mod_row.addStretch(1)
+        body.addLayout(mod_row)
 
         hw_row = QHBoxLayout()
         self.hw_status_label = QLabel('正在检测当前模态硬件…')
@@ -927,7 +950,12 @@ class FeatureEnrollPanel(_BaseModalPanel):
 
         self._new_digits()
         self._refresh_nfc_cards()
-        self._switch_mod(0)
+        _start_idx = self.mod_combo.findData(str(initial_modality or ''))
+        if _start_idx >= 0 and _start_idx != self.mod_combo.currentIndex():
+            self.mod_combo.blockSignals(True)
+            self.mod_combo.setCurrentIndex(_start_idx)
+            self.mod_combo.blockSignals(False)
+        self._switch_mod(self.mod_combo.currentIndex())
         self._sectorBindDone.connect(self._on_sector_bind_done)
 
     def _safe_subjects(self) -> List[str]:
@@ -968,13 +996,22 @@ class FeatureEnrollPanel(_BaseModalPanel):
         length = int(voice_settings(self.config).get('challenge_length', 6) or 6)
         self.digits_label.setText(' '.join(list(generate_challenge(length))))
 
+    def _select_modality(self, key: str) -> None:
+        idx = self.mod_combo.findData(str(key or ''))
+        if idx >= 0:
+            self.mod_combo.setCurrentIndex(idx)
+
     def _switch_mod(self, _index: int) -> None:
         mod = str(self.mod_combo.currentData() or 'signature')
+        for k, b in getattr(self, '_mod_buttons', {}).items():
+            b.setChecked(k == mod)
         self.sig_box.setVisible(mod == 'signature')
         self.voice_box.setVisible(mod == 'voiceprint')
         self.nfc_box.setVisible(mod == 'nfc')
         self.fp_box.setVisible(mod == 'fingerprint')
         self.file_box.setVisible(mod not in ('signature', 'voiceprint', 'nfc', 'fingerprint'))
+        if hasattr(self, 'submit_btn'):
+            self.submit_btn.setText('录入并保存指纹' if mod == 'fingerprint' else '录入并原子保存')
         self._refresh_mod_hw(force=False)
 
     def _refresh_mod_hw(self, force: bool = False) -> None:

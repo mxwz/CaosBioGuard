@@ -414,27 +414,38 @@ class AdminConsole(QWidget):
         self.people_filter.setFixedWidth(200)
         self.people_filter.textChanged.connect(self._filter_people)
         bar.addWidget(self.people_filter)
+        layout.addLayout(bar)
+
+        # 录入入口单独一行，避免在 1024×600 小屏被挤成看不清；指纹与其它特征都有明确按钮
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
         self.enroll_btn = QPushButton('＋ 录入人脸')
         self.enroll_btn.setProperty('class', 'primary')
         self.enroll_btn.setMinimumHeight(36)
         self.enroll_btn.clicked.connect(self._open_enroll)
-        bar.addWidget(self.enroll_btn)
-        self.factor_enroll_btn = QPushButton('录入签名/声纹/NFC')
+        actions.addWidget(self.enroll_btn)
+        self.fp_enroll_btn = QPushButton('＋ 录入指纹')
+        self.fp_enroll_btn.setMinimumHeight(36)
+        self.fp_enroll_btn.setToolTip('打开指纹录入面板（当前生效的拔插式采集器，如 ZKTeco Live 20R），现场按压采集并保存模板')
+        self.fp_enroll_btn.clicked.connect(self._open_fingerprint_enroll)
+        actions.addWidget(self.fp_enroll_btn)
+        self.factor_enroll_btn = QPushButton('更多特征（签名/声纹/NFC）')
         self.factor_enroll_btn.setMinimumHeight(36)
-        self.factor_enroll_btn.setToolTip('录入手写签名、绑定 NFC 门禁卡；声纹仅限本机麦克风现场实采（不支持导入音频文件）')
+        self.factor_enroll_btn.setToolTip('录入手写签名、声纹（本机麦克风现场实采）、NFC 门禁卡；录入指纹请直接点左侧「＋ 录入指纹」')
         self.factor_enroll_btn.clicked.connect(self._open_feature_enroll)
-        bar.addWidget(self.factor_enroll_btn)
+        actions.addWidget(self.factor_enroll_btn)
         self.policy_btn = QPushButton('认证因子')
         self.policy_btn.setMinimumHeight(36)
         self.policy_btn.setToolTip('为选中人员配置单因子或多因子核验策略（all / any），不配置则默认人脸单因子')
         self.policy_btn.clicked.connect(self._open_policy_config)
-        bar.addWidget(self.policy_btn)
+        actions.addWidget(self.policy_btn)
+        actions.addStretch(1)
         self.del_btn = QPushButton('删除选中')
         self.del_btn.setProperty('class', 'danger')
         self.del_btn.setMinimumHeight(36)
         self.del_btn.clicked.connect(self._delete_selected)
-        bar.addWidget(self.del_btn)
-        layout.addLayout(bar)
+        actions.addWidget(self.del_btn)
+        layout.addLayout(actions)
 
         self.people_table = QTableWidget(0, 4)
         self.people_table.setHorizontalHeaderLabels(['主体', '人脸模板', '多模态模板', '最近更新'])
@@ -2683,7 +2694,7 @@ class AdminConsole(QWidget):
                 return item.text().strip()
         return ''
 
-    def _open_feature_enroll(self) -> None:
+    def _open_feature_enroll(self, initial_modality: str = '') -> None:
         if self._mfa_modal_host is not None:
             return
         from .mfa_widgets import FeatureEnrollPanel
@@ -2694,7 +2705,8 @@ class AdminConsole(QWidget):
         host.setStyleSheet('QWidget#AdminModalHost { background: rgba(0, 0, 0, 130); }')
         layout = QVBoxLayout(host)
         layout.setContentsMargins(16, 16, 16, 16)
-        panel = FeatureEnrollPanel(self, initial_subject=self._selected_subject(), parent=host)
+        panel = FeatureEnrollPanel(self, initial_subject=self._selected_subject(), parent=host,
+                                   initial_modality=initial_modality)
         panel.setMinimumHeight(min(600, max(460, self.height() - 60)))
         layout.addWidget(panel, 1, Qt.AlignCenter)
         host.show()
@@ -2702,6 +2714,10 @@ class AdminConsole(QWidget):
         self._mfa_modal_host = host
         self._mfa_modal_panel = panel
         panel.closed.connect(self._close_mfa_modal)
+
+    def _open_fingerprint_enroll(self) -> None:
+        """人员页「＋ 录入指纹」：直接打开指纹模态，避免误以为只能录入签名。"""
+        self._open_feature_enroll(initial_modality='fingerprint')
 
     def _open_policy_config(self) -> None:
         if self._mfa_modal_host is not None:
