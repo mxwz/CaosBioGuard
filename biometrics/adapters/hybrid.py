@@ -49,6 +49,10 @@ class HybridEngine(ModalityEngine):
 
     @staticmethod
     def _mark(template: BioTemplate, backend: str, vendor: str = '') -> BioTemplate:
+        existing = str((template.meta or {}).get('backend') or '').lower()
+        if backend == 'model' and existing.startswith('model:'):
+            # 指纹多手指槽位约定 model:<slot>，混合引擎不得把它覆盖回 model
+            return template
         template.meta['backend'] = backend
         if vendor:
             template.meta['vendor'] = vendor
@@ -94,7 +98,7 @@ class HybridEngine(ModalityEngine):
             score = self.adapter.compare(a, b)
             if score is not None:
                 return clip01(score)
-        if backend == 'model':
+        if backend == 'model' or backend.startswith('model:'):
             return self.model.compare(a, b)
 
         model_score: Optional[float] = None

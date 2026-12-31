@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Tuple
 import numpy as np
 
 from ..base import ImageEngine, clip01, cosine_score, ensure_gray, image_quality, resize_gray
+from ..fingerprint_slots import finger_backend, normalize_finger_slot
 from ..types import BioSample, BioTemplate, LivenessReport, ModalitySpec, QualityReport
 
 try:
@@ -216,11 +217,19 @@ class FingerprintEngine(ImageEngine):
         # 方向直方图（8 维）作为全局辅助特征
         hist, _ = np.histogram(theta[mask > 0], bins=8, range=(-math.pi / 2, math.pi / 2), density=False)
         hist = hist.astype(np.float32) / max(hist.sum(), 1.0)
+        meta: Dict[str, Any] = {'count': int(len(minutiae)), 'work_size': int(enhanced.shape[0])}
+        # 手指槽位：显式指定时写入 meta 并用 model:<slot> 作为 backend 行键（一人多指互不覆盖）；
+        # 未指定（例如旧接口/历史导入）保持 backend 默认 model，完全向后兼容。
+        raw_slot = sample.meta.get('finger_slot') if isinstance(getattr(sample, 'meta', None), dict) else ''
+        if str(raw_slot or '').strip():
+            slot = normalize_finger_slot(raw_slot, default='')
+            meta['finger_slot'] = slot
+            meta['backend'] = finger_backend(slot)
         return BioTemplate(
             modality=self.name,
             version=1,
             arrays={'minutiae': minutiae, 'orient_hist': hist.reshape(1, -1)},
-            meta={'count': int(len(minutiae)), 'work_size': int(enhanced.shape[0])},
+            meta=meta,
             quality=report.score,
         )
 

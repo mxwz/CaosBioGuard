@@ -21,6 +21,8 @@
 
 人脸模态在 `/api/biometrics/enroll|verify` 返回 `409`，请继续使用 `/faces`、`/api/face_compare`，避免同一人脸双写。
 
+指纹多手指槽位：`POST /api/biometrics/enroll`（`modality="fingerprint"`）可带 `finger_slot`（`left_thumb/left_index/left_middle/left_ring/left_little/right_thumb/right_index/right_middle/right_ring/right_little`，缺省 `right_thumb`，非法值 400）；同一人可录多根手指，每根一条独立模板，核验时任意一根已录入手指通过即可。`GET /api/biometrics/fingerprint/slots?subject=<姓名>` 返回该人员已录入手指槽位与质量分。
+
 ## 样本格式
 
 `POST /enroll` 与 `/verify` 支持两种请求：

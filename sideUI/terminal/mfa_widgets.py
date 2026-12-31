@@ -28,6 +28,9 @@ from ui_kit import THEME_MANAGER
 from ui_kit.widgets import SignaturePad
 
 from biometrics.enroll_tx import enroll_with_capture
+from biometrics.fingerprint_slots import (
+    DEFAULT_FINGER_SLOT, FINGER_SLOTS, finger_slot_label,
+)
 from biometrics import nfc as nfc_mod
 from biometrics import nfc_reader
 from biometrics import nfc_crypto
@@ -913,15 +916,32 @@ class FeatureEnrollPanel(_BaseModalPanel):
         fpv = QVBoxLayout(self.fp_box)
         fpv.setContentsMargins(0, 0, 0, 0)
         fpv.setSpacing(8)
-        fphint = QLabel('指纹采集（ZKTeco Live 20R）：点击「按压采集指纹」后把手指按在采集器上（500dpi，300×400 灰度图）。'
-                        '采集到的图像由指纹引擎（方向场增强 + 细节点）提取模板入库，原始图像加密保存；'
+        fphint = QLabel('指纹采集（ZKTeco Live 20R）：先选「录入哪根手指」，再点击「按压采集指纹」把对应手指按在采集器上（500dpi，300×400 灰度图）。'
+                        '同一个人可录入多根手指（左右手各五指），每根手指单独一条模板互不覆盖；核验时任意一根已录入手指通过即可。'
                         '边缘端仅支持采集器现场实采，不支持导入图像文件。')
         fphint.setWordWrap(True)
         fphint.setStyleSheet('font-size:12px; color:#9aa6bd;')
         fpv.addWidget(fphint)
+        fp_slot_row = QHBoxLayout()
+        fp_slot_row.setSpacing(8)
+        fp_slot_row.addWidget(QLabel('录入哪根手指：'))
+        self.fp_slot_combo = QComboBox()
+        self.fp_slot_combo.setMinimumHeight(34)
+        for _slot_key, _slot_label in FINGER_SLOTS:
+            self.fp_slot_combo.addItem(_slot_label, _slot_key)
+        _default_idx = self.fp_slot_combo.findData(DEFAULT_FINGER_SLOT)
+        if _default_idx >= 0:
+            self.fp_slot_combo.setCurrentIndex(_default_idx)
+        fp_slot_row.addWidget(self.fp_slot_combo, 1)
+        fpv.addLayout(fp_slot_row)
+        self.fp_slots_label = QLabel('该人员已录入手指：尚未录入')
+        self.fp_slots_label.setWordWrap(True)
+        self.fp_slots_label.setStyleSheet('font-size:12px; color:#9aa6bd;')
+        fpv.addWidget(self.fp_slots_label)
         self.fp_panel = FingerprintCapturePanel(self, timeout=15.0)
         fpv.addWidget(self.fp_panel)
         body.addWidget(self.fp_box)
+        self.subject_combo.currentTextChanged.connect(lambda _t: self._refresh_fp_slots())
 
         self.file_box = QWidget(self)
         fb = QHBoxLayout(self.file_box)
@@ -963,6 +983,24 @@ class FeatureEnrollPanel(_BaseModalPanel):
             return [str(s) for s in (self.store.subjects() or [])]
         except Exception:
             return []
+
+    def _refresh_fp_slots(self) -> None:
+        if not hasattr(self, 'fp_slots_label'):
+            return
+        subj = self.subject_combo.currentText().strip()
+        if not subj:
+            self.fp_slots_label.setText('该人员已录入手指：请先选择或输入人员')
+            return
+        try:
+            slots = self.store.finger_slots(subj) if hasattr(self.store, 'finger_slots') else []
+        except Exception:
+            slots = []
+        if not slots:
+            self.fp_slots_label.setText('该人员已录入手指：尚未录入（至少录入一根，建议左右手各录一根备用）')
+            return
+        parts = [f"{s.get('label') or finger_slot_label(s.get('slot'))}（质量 {float(s.get('quality') or 0):.2f}）"
+                 for s in slots]
+        self.fp_slots_label.setText('该人员已录入手指：' + '、'.join(parts))
 
     def _refresh_nfc_cards(self) -> None:
         if not hasattr(self, 'nfc_bound_combo'):
@@ -1012,6 +1050,8 @@ class FeatureEnrollPanel(_BaseModalPanel):
         self.file_box.setVisible(mod not in ('signature', 'voiceprint', 'nfc', 'fingerprint'))
         if hasattr(self, 'submit_btn'):
             self.submit_btn.setText('录入并保存指纹' if mod == 'fingerprint' else '录入并原子保存')
+        if mod == 'fingerprint':
+            self._refresh_fp_slots()
         self._refresh_mod_hw(force=False)
 
     def _refresh_mod_hw(self, force: bool = False) -> None:
@@ -1151,12 +1191,14 @@ class FeatureEnrollPanel(_BaseModalPanel):
                     if img is None or getattr(img, 'size', 0) == 0:
                         self._set_result('请先点击「按压采集指纹」并把手指按在采集器上完成现场实采。', False)
                         return
-                    samples = [BioSample.image(np.asarray(img).copy())]
+                    fp_slot = str(self.fp_slot_combo.currentData() or DEFAULT_FINGER_SLOT)
+                    samples = [BioSample.image(np.asarray(img).copy(), finger_slot=fp_slot)]
                     raw_bytes = self.fp_panel.raw_bytes or b''
                     if not raw_bytes:
                         ok_png, buf = cv2.imencode('.png', img)
                         raw_bytes = bytes(buf.tobytes()) if ok_png else b''
                     mime = 'image/png'
+                    fp_slot_label = finger_slot_label(fp_slot)
                 else:
                     path = self._vendor_file_path
                     if not path:
@@ -1174,7 +1216,11 @@ class FeatureEnrollPanel(_BaseModalPanel):
                     service, self.store, self.capture_repo, subject, modality, samples, raw_bytes,
                     device_id=device_id, image_mime=mime, min_quality=0.45,
                     replace_lower_quality=True,
-                    capture_meta={'source': 'terminal_admin', 'operator': 'admin_console'},
+                    capture_meta={
+                        'source': 'terminal_admin', 'operator': 'admin_console',
+                        **({'finger_slot': str(self.fp_slot_combo.currentData() or DEFAULT_FINGER_SLOT)}
+                           if modality == 'fingerprint' else {}),
+                    },
                     require_capture=True,
                 )
             if out.get('ok'):
@@ -1192,13 +1238,19 @@ class FeatureEnrollPanel(_BaseModalPanel):
                     self.nfc_panel.clear_card()
                     self._refresh_nfc_cards()
                 else:
-                    self._set_result(
-                        f'✔ 「{subject}」{FACTOR_MAP.get(modality, {}).get("label", modality)}录入成功，模板与加密原始样本已原子写入。{extra}',
-                        True)
+                    if modality == 'fingerprint':
+                        self._set_result(
+                            f'✔ 「{subject}」{fp_slot_label}指纹录入成功，模板与加密原始样本已原子写入。{extra}',
+                            True)
+                    else:
+                        self._set_result(
+                            f'✔ 「{subject}」{FACTOR_MAP.get(modality, {}).get("label", modality)}录入成功，模板与加密原始样本已原子写入。{extra}',
+                            True)
                 if modality == 'signature':
                     self.sig_box.reset_collected()
                 if modality == 'fingerprint':
                     self.fp_panel.clear()
+                    self._refresh_fp_slots()
             else:
                 detail = out.get('error') or ''
                 if not detail and out.get('payload'):
@@ -1764,8 +1816,8 @@ class MfaSessionDialog(QDialog):
                 av.addLayout(row)
                 ref['submit_btns'] = [b_submit]
             elif key == 'fingerprint':
-                hint = QLabel('请点击下方「按压采集指纹」，把已录入指纹的那根手指按在 ZKTeco Live 20R 采集器上，'
-                              '再点「提交指纹核验」（采集 500dpi 灰度图，与已录入模板 1:1 比对）。')
+                hint = QLabel('请点击下方「按压采集指纹」，把任意一根已录入的手指按在 ZKTeco Live 20R 采集器上，'
+                              '再点「提交指纹核验」（采集 500dpi 灰度图，与本人已录入的多根手指模板逐一 1:1 比对，取最高分）。')
                 hint.setWordWrap(True)
                 hint.setStyleSheet('color:#9fb0d0; font-size:12px;')
                 av.addWidget(hint)

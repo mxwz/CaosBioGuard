@@ -283,21 +283,25 @@ class TemplateGallery:
 
     def match(self, probe: BioTemplate, compare_fn, threshold: float,
               margin_threshold: float = 0.0) -> MatchResult:
-        scores = []
+        # 同一人员可能有多份模板（例如同一人的多根已录入指纹）：margin 看「最高分人员」与
+        # 「其他人员最高分」的差距，不能把本人另一根手指当成 runner-up 误杀。
+        best_by_subject: Dict[str, float] = {}
         for subject, tmpl in self.entries:
-            scores.append((float(compare_fn(probe, tmpl)), subject))
-        if not scores:
+            score = float(compare_fn(probe, tmpl))
+            if subject not in best_by_subject or score > best_by_subject[subject]:
+                best_by_subject[subject] = score
+        if not best_by_subject:
             return MatchResult(probe.modality, 0.0, threshold, False, '', probe.quality)
-        scores.sort(key=lambda x: x[0], reverse=True)
-        best_score, best_subject = scores[0]
-        second = scores[1][0] if len(scores) > 1 else 0.0
+        ranked = sorted(best_by_subject.items(), key=lambda kv: kv[1], reverse=True)
+        best_subject, best_score = ranked[0]
+        second = ranked[1][1] if len(ranked) > 1 else 0.0
         margin = best_score - second
         passed = best_score >= threshold and margin >= margin_threshold
         return MatchResult(
             modality=probe.modality, score=best_score, threshold=threshold,
             passed=bool(passed), subject=best_subject, quality=probe.quality,
             margin=margin,
-            details={'runner_up': scores[1][1] if len(scores) > 1 else '', 'candidates': len(scores)},
+            details={'runner_up': ranked[1][0] if len(ranked) > 1 else '', 'candidates': len(self.entries)},
         )
 
 

@@ -548,6 +548,15 @@ def test_qt_feature_enroll_direct_fingerprint_button(qapp, env, monkeypatch):
         assert panel._mod_buttons['signature'].isChecked() is False
         assert panel.submit_btn.text() == '录入并保存指纹'
         assert panel.submit_btn.isEnabled() is True
+        # 手指槽位：左右手各五指共 10 项，默认右手拇指，可切换另一根手指
+        assert panel.fp_slot_combo.count() == 10
+        assert panel.fp_slot_combo.currentData() == 'right_thumb'
+        assert panel.fp_slot_combo.itemText(0) == '左手拇指'
+        _li = panel.fp_slot_combo.findData('left_index')
+        assert _li >= 0
+        panel.fp_slot_combo.setCurrentIndex(_li)
+        assert panel.fp_slot_combo.currentData() == 'left_index'
+        assert panel.fp_slots_label.text().startswith('该人员已录入手指：')
         # 点击「声纹」快捷按钮能切过去
         panel._mod_buttons['voiceprint'].click()
         qapp.processEvents()

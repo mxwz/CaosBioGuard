@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import os
 import shutil
@@ -150,6 +151,77 @@ class BiometricApiTests(unittest.TestCase):
             })
             self.assertEqual(r2.status_code, 200, r2.get_data(as_text=True))
             self.assertTrue(r2.get_json()['data']['ok'])
+
+    def test_fingerprint_multi_slot_enroll_and_verify_any_finger(self):
+        def _data_url(seed):
+            return 'data:image/png;base64,' + base64.b64encode(self._png(seed)).decode()
+
+        for slot, seed in (('right_thumb', 1), ('left_index', 2)):
+            r = self.client.post('/api/biometrics/enroll', json={
+                'subject': 'api-multi', 'modality': 'fingerprint',
+                'finger_slot': slot, 'image_base64': _data_url(seed),
+                'device_id': 'WEB',
+            })
+            self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+            body = r.get_json()['data']
+            self.assertTrue(body['ok'])
+            self.assertEqual(body.get('detail', {}).get('finger_slot'), slot)
+
+        r = self.client.get('/api/biometrics/fingerprint/slots?subject=api-multi')
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        info = r.get_json()['data']
+        slots = {s['slot']: s for s in info['slots']}
+        self.assertIn('right_thumb', slots)
+        self.assertIn('left_index', slots)
+        self.assertEqual(slots['right_thumb']['label'], '右手拇指')
+        self.assertEqual(slots['left_index']['label'], '左手食指')
+        self.assertEqual(info['slot_labels']['left_thumb'], '左手拇指')
+
+        # 同一人的第二根手指（左手食指）可独立核验通过；1:N 无 subject 也命中本人
+        r = self.client.post('/api/biometrics/verify', data={
+            'subject': 'api-multi', 'modality': 'fingerprint',
+            'file': (io.BytesIO(self._png(2)), 'fp2.png'),
+        }, content_type='multipart/form-data')
+        body = r.get_json()
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        self.assertTrue(body['data']['passed'], body)
+        self.assertEqual(body['data']['match']['subject'], 'api-multi')
+
+        r = self.client.post('/api/biometrics/verify', data={
+            'modality': 'fingerprint',
+            'file': (io.BytesIO(self._png(2)), 'fp2.png'),
+        }, content_type='multipart/form-data')
+        body = r.get_json()
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        self.assertTrue(body['data']['passed'], body)
+        self.assertEqual(body['data']['match']['subject'], 'api-multi')
+
+        # 不传 finger_slot 时默认右手拇指，只替换该槽位，不新增第三根手指
+        r = self.client.post('/api/biometrics/enroll', json={
+            'subject': 'api-multi', 'modality': 'fingerprint',
+            'image_base64': _data_url(1), 'device_id': 'WEB',
+        })
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        self.assertEqual(r.get_json()['data'].get('detail', {}).get('finger_slot'), 'right_thumb')
+        info = self.client.get('/api/biometrics/fingerprint/slots?subject=api-multi').get_json()['data']
+        self.assertEqual({s['slot'] for s in info['slots']}, {'right_thumb', 'left_index'})
+
+        # 非法槽位必须 400
+        r = self.client.post('/api/biometrics/enroll', json={
+            'subject': 'api-multi', 'modality': 'fingerprint',
+            'finger_slot': 'left_toe', 'image_base64': _data_url(1), 'device_id': 'WEB',
+        })
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('未知指纹手指槽位', r.get_json().get('error', ''))
+
+    def test_fingerprint_slots_api_requires_auth_and_subject(self):
+        r = self.client.get('/api/biometrics/fingerprint/slots?subject=api-multi')
+        self.assertEqual(r.status_code, 200)
+        r = self.client.get('/api/biometrics/fingerprint/slots')
+        self.assertEqual(r.status_code, 400)
+        c = self.app.test_client()
+        r = c.get('/api/biometrics/fingerprint/slots?subject=api-multi')
+        self.assertEqual(r.status_code, 401)
 
     def test_fingerprint_live_capture_without_collector_returns_hint(self):
         with mock.patch('biometrics.hardware.fingerprint_live_status',

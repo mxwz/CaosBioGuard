@@ -319,7 +319,7 @@ class BioTemplateStore:
                     logger.warning(f'模板解码失败 {row["subject"]}/{modality}: {exc}')
             return out
 
-        grouped: Dict[str, List[Tuple[sqlite3.Row, BioTemplate]]] = {}
+        grouped: Dict[Any, List[Tuple[sqlite3.Row, BioTemplate]]] = {}
         for row in rows:
             try:
                 t = BioTemplate.decode(self.cipher.decrypt(row['template']))
@@ -328,13 +328,76 @@ class BioTemplateStore:
                 continue
             if not _row_meta_allows(row, t.meta):
                 continue
-            grouped.setdefault(row['subject'], []).append((row, t))
+            if modality == 'fingerprint':
+                # 指纹按「人 + 手指槽位」分组：同一人录入多根手指时每根都作为独立候选模板返回，
+                # 1:N 检索与本人核验都能命中任意一根已录入手指（同槽位只保留质量最高/首选 sdk 的一行）。
+                # 兼容旧模板：没有 finger_slot 且 backend=model 的归入空槽位。
+                slot = str((t.meta or {}).get('finger_slot') or '').strip().lower()
+                if not slot:
+                    raw_b = str(row['backend'] or '')
+                    if raw_b.startswith('model:'):
+                        slot = raw_b.split(':', 1)[1]
+                grouped.setdefault((row['subject'], slot), []).append((row, t))
+            else:
+                grouped.setdefault(row['subject'], []).append((row, t))
         out = []
-        for subject, entries in grouped.items():
+        for key, entries in grouped.items():
+            subject = key[0] if isinstance(key, tuple) else key
             preferred = next(((r, t) for r, t in entries if r['backend'] == 'sdk'), None)
             row_t = preferred or max(entries, key=lambda rt: rt[0]['quality'])
             out.append((subject, row_t[1]))
         return out
+
+    def load_all(self, subject: str, modality: str, device_id: Optional[str] = None,
+                 backend: Optional[str] = None) -> List[BioTemplate]:
+        """返回某人在某模态下的全部模板行（按质量降序；指纹多手指核验用）。"""
+        sql = 'SELECT template FROM bio_templates WHERE subject=? AND modality=?'
+        args: List[Any] = [subject, modality]
+        if device_id:
+            sql += ' AND device_id=?'
+            args.append(device_id)
+        if backend:
+            sql += ' AND backend=?'
+            args.append(backend)
+        sql += ' ORDER BY quality DESC, updated_at DESC'
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, args).fetchall()
+        out: List[BioTemplate] = []
+        for row in rows:
+            try:
+                out.append(BioTemplate.decode(self.cipher.decrypt(row['template'])))
+            except Exception as exc:
+                logger.warning(f'模板解码失败 {subject}/{modality}: {exc}')
+        return out
+
+    def finger_slots(self, subject: str, device_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """返回某人已录入的指纹手指槽位（含质量/后端），不解密模板，仅读元数据列。"""
+        from .fingerprint_slots import finger_slot_label, slot_label_from_meta
+        sql = "SELECT backend, quality, meta, updated_at FROM bio_templates WHERE subject=? AND modality='fingerprint'"
+        args: List[Any] = [subject]
+        if device_id:
+            sql += ' AND device_id=?'
+            args.append(device_id)
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, args).fetchall()
+        best: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            try:
+                meta = json.loads(row['meta'] or '{}')
+            except Exception:
+                meta = {}
+            slot = slot_label_from_meta(meta, row['backend'])
+            item = {
+                'slot': slot,
+                'label': finger_slot_label(slot),
+                'quality': round(float(row['quality'] or 0), 3),
+                'backend': str(row['backend'] or ''),
+                'updated_at': float(row['updated_at'] or 0),
+            }
+            prev = best.get(slot)
+            if prev is None or item['quality'] > prev['quality']:
+                best[slot] = item
+        return sorted(best.values(), key=lambda x: x['updated_at'], reverse=True)
 
     def subjects(self, modality: Optional[str] = None, device_id: Optional[str] = None) -> List[str]:
         sql = 'SELECT DISTINCT subject FROM bio_templates'
@@ -409,6 +472,11 @@ class BioTemplateStore:
                        aliases: Optional[Dict[str, str]] = None):
         """1:N 检索：返回最佳 MatchResult（含 margin）。``for_device`` 非空时按设备作用域过滤。"""
         backend = probe.meta.get('backend')
+        if modality == 'fingerprint' and (
+                not backend or str(backend) == 'model' or str(backend).startswith('model:')):
+            # 指纹模板按手指槽位存为 model:<slot>，探针没有槽位概念（统一 model），
+            # 1:N / 核验必须检索该人所有槽位，不能只查 backend='model' 漏掉其余手指。
+            backend = None
         entries = self.gallery(modality, device_id, backend=backend,
                                for_device=for_device, aliases=aliases)
         if not entries:

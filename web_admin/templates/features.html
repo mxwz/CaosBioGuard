@@ -507,6 +507,26 @@
                             浏览器本身不能直接读 USB 指纹仪，这里由<strong>运行本页面的服务器</strong>调用本机拔插式指纹采集器（ZKTeco Live 20R 或已注册的其它驱动）现场采集。
                             如果本页在云端打开而云端服务器没有接采集器，会明确报错；请改用树莓派本机的 Web 管理端，或到边缘终端「人员与模板 → ＋ 录入指纹」。
                         </div>
+                        <div class="row g-2 align-items-end mb-2">
+                            <div class="col-sm-5">
+                                <label class="form-label small mb-1" for="mfaFpSlot">录入哪根手指</label>
+                                <select id="mfaFpSlot" class="form-select form-select-sm">
+                                    <option value="left_thumb">左手拇指</option>
+                                    <option value="left_index">左手食指</option>
+                                    <option value="left_middle">左手中指</option>
+                                    <option value="left_ring">左手无名指</option>
+                                    <option value="left_little">左手小指</option>
+                                    <option value="right_thumb" selected>右手拇指</option>
+                                    <option value="right_index">右手食指</option>
+                                    <option value="right_middle">右手中指</option>
+                                    <option value="right_ring">右手无名指</option>
+                                    <option value="right_little">右手小指</option>
+                                </select>
+                            </div>
+                            <div class="col-sm-7 small text-muted">
+                                同一个人可录入多根手指（左右手各五指），每根手指独立一条模板互不覆盖；核验时任意一根已录入手指通过即可。
+                            </div>
+                        </div>
                         <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
                             <button type="button" class="btn btn-primary btn-sm" id="mfaFpCaptureBtn">
                                 <i class="fas fa-fingerprint me-1"></i>按压采集指纹
@@ -515,7 +535,8 @@
                             <input type="number" id="mfaFpTimeout" class="form-control form-control-sm" style="width:80px" min="5" max="30" value="15">
                             <span class="small text-muted">秒（5–30）</span>
                         </div>
-                        <div id="mfaFpCaptureMsg" class="small text-muted">尚未采集。点击「按压采集指纹」后，请把手指按在采集器上并保持不动。</div>
+                        <div id="mfaFpCaptureMsg" class="small text-muted">尚未采集。点击「按压采集指纹」后，请把所选手指按在采集器上并保持不动。</div>
+                        <div id="mfaFpSlots" class="small text-muted mt-2">该人员已录入手指：请先在上方选中人员。</div>
                     </div>
                 </div>
                 <div class="col-lg-6">

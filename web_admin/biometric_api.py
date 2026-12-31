@@ -39,6 +39,11 @@ from biometrics.signature_workflow import (
     validate_and_build_signature_bundle,
 )
 from biometrics.engines.signature import canonical_input_type
+from biometrics.fingerprint_slots import (
+    DEFAULT_FINGER_SLOT,
+    FINGER_SLOT_LABELS,
+    normalize_finger_slot,
+)
 from biometrics.enroll_tx import enroll_with_capture
 from biometrics import mfa as mfa_mod
 from biometrics import voice_challenge as vc_mod
@@ -801,6 +806,14 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             if sample is None:
                 return _err('缺少可解析的样本')
             samples_list = [sample]
+        finger_slot = ''
+        if modality == 'fingerprint':
+            try:
+                finger_slot = normalize_finger_slot(payload.get('finger_slot'), default=DEFAULT_FINGER_SLOT)
+            except ValueError as exc:
+                return _err(str(exc), 400)
+            for smp in samples_list:
+                smp.meta['finger_slot'] = finger_slot
         raw_source = _raw_source_bytes(inner_payload if isinstance(inner_payload, dict) else payload)
         if raw_source is None and modality == 'voiceprint' and payload.get('audio_list'):
             raw_source = base64.b64decode(str(payload['audio_list'][0]).split(',', 1)[-1])
@@ -820,7 +833,8 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             device_id=device_id, image_mime=image_mime,
             min_quality=min_q,
             replace_lower_quality=bool(payload.get('replace_lower_quality', True)),
-            capture_meta={'source': 'web_biometric_api'}, require_capture=True,
+            capture_meta={'source': 'web_biometric_api', **({'finger_slot': finger_slot} if finger_slot else {})},
+            require_capture=True,
         )
         if out['code'] in (500, 400) and out['payload'] is None:
             return _err(out['error'], int(out['code']))
@@ -1194,6 +1208,20 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
                                if pol and pol.get('enabled') and pol.get('factors') else '默认（人脸单因子）'),
             })
         return jsonify({'status': 'ok', 'data': items})
+
+    @bp.get('/fingerprint/slots')
+    def fingerprint_slots():
+        guard = _guard()
+        if guard:
+            return guard
+        subject = str(request.args.get('subject') or '').strip()
+        if not subject:
+            return _err('缺少 subject', 400)
+        return jsonify({'status': 'ok', 'data': {
+            'subject': subject,
+            'slots': store.finger_slots(subject),
+            'slot_labels': FINGER_SLOT_LABELS,
+        }})
 
     @bp.post('/fingerprint/live-capture')
     def fingerprint_live_capture():

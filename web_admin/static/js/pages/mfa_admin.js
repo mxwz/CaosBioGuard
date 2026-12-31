@@ -665,6 +665,7 @@
                     ? ('当前策略：' + (state.policy.rule === 'all' ? '全部通过' : '任一通过') + '，因子：' + state.policy.factors.join(' + '))
                     : '当前未配置专属策略，默认使用人脸单因子。';
                 setMsg($('mfaPolicyMsg'), ruleTxt, 'ok');
+                if ($('mfaFpSlots')) loadFpSlots(subject);
             })
             .catch(function (e) {
                 setMsg($('mfaPolicyMsg'), '加载失败：' + errText(e), 'error');
@@ -870,6 +871,37 @@
     }
 
     /* ---------- 指纹现场录入（服务端采集器） ---------- */
+    function fpSlotLabel() {
+        var sel = $('mfaFpSlot');
+        if (!sel) return '指纹';
+        var opt = sel.options[sel.selectedIndex];
+        return (opt && opt.textContent) || '指纹';
+    }
+
+    function loadFpSlots(subject) {
+        var node = $('mfaFpSlots');
+        if (!node) return Promise.resolve();
+        var s = (subject !== undefined ? subject : (activeSubject() || '')).trim();
+        if (!s) {
+            node.textContent = '该人员已录入手指：请先在上方选中人员。';
+            return Promise.resolve();
+        }
+        return get('/api/biometrics/fingerprint/slots?subject=' + encodeURIComponent(s)).then(function (d) {
+            var slots = (d && d.slots) || [];
+            if (!slots.length) {
+                node.textContent = '「' + s + '」尚未录入指纹。';
+                return;
+            }
+            var labels = (d && d.slot_labels) || {};
+            var parts = slots.map(function (x) {
+                return (x.label || labels[x.slot] || x.slot) + '（质量 ' + Number(x.quality || 0).toFixed(2) + '）';
+            });
+            node.textContent = '「' + s + '」已录入手指：' + parts.join('、');
+        }).catch(function (e) {
+            node.textContent = '读取已录入手指失败：' + errText(e);
+        });
+    }
+
     function clearFpCapture(msg) {
         state.fpCapture = null;
         var img = $('mfaFpPreview');
@@ -904,8 +936,7 @@
             capMsg.className = 'small text-primary';
             capMsg.textContent = '正在等待按压（最长 ' + sec + ' 秒）…请把手指按在指纹采集器上并保持不动。';
         }
-        post('/api/biometrics/fingerprint/live-capture', {timeout_sec: sec}).then(function (d) {
-            state.fpBusy = false;
+        post('/api/biometrics/fingerprint/live-capture', {timeout_sec: sec}).then(function (d) {            state.fpBusy = false;
             if (btn) btn.disabled = false;
             state.fpCapture = {image_base64: d.image_base64};
             var img = $('mfaFpPreview');
@@ -919,7 +950,7 @@
             }
             if ($('mfaFpCaptureMsg')) {
                 $('mfaFpCaptureMsg').className = 'small text-success';
-                $('mfaFpCaptureMsg').textContent = '采集完成。确认右侧预览无误后，点击「提交指纹录入」写入「' + s + '」的模板库。';
+                $('mfaFpCaptureMsg').textContent = '采集完成（' + fpSlotLabel() + '）。确认右侧预览无误后，点击「提交指纹录入」写入「' + s + '」的对应手指模板。';
             }
             if (submitBtn) submitBtn.disabled = false;
             setMsg($('mfaFpResult'), '', '');
@@ -947,10 +978,14 @@
         var capBtn = $('mfaFpCaptureBtn');
         if (btn) btn.disabled = true;
         if (capBtn) capBtn.disabled = true;
-        setMsg($('mfaFpResult'), '正在提取指纹细节点模板并原子写入模板库…', '');
+        var slotEl = $('mfaFpSlot');
+        var slotKey = (slotEl && slotEl.value) || 'right_thumb';
+        var slotLabel = fpSlotLabel();
+        setMsg($('mfaFpResult'), '正在提取「' + s + ' · ' + slotLabel + '」的指纹细节点模板并原子写入模板库…', '');
         post('/api/biometrics/enroll', {
             subject: s,
             modality: 'fingerprint',
+            finger_slot: slotKey,
             image_base64: state.fpCapture.image_base64,
             device_id: 'WEB',
             replace_lower_quality: true
@@ -960,11 +995,12 @@
             clearFpCapture('');
             if ($('mfaFpCaptureMsg')) {
                 $('mfaFpCaptureMsg').className = 'small text-success';
-                $('mfaFpCaptureMsg').textContent = '已为「' + s + '」完成指纹录入。可继续采集下一枚手指。';
+                $('mfaFpCaptureMsg').textContent = '已为「' + s + '」完成「' + slotLabel + '」指纹录入。可切换手指继续采集下一根。';
             }
             var extra = (r && r.issues && r.issues.length) ? ('（' + r.issues.join('；') + '）') : '';
-            setMsg($('mfaFpResult'), '✔ 指纹录入成功，模板与加密原始图像已原子写入。' + extra, 'ok');
+            setMsg($('mfaFpResult'), '✔ 「' + s + '」' + slotLabel + '录入成功，模板与加密原始图像已原子写入。' + extra, 'ok');
             loadSubject(s);
+            loadFpSlots(s);
         }).catch(function (e) {
             state.fpBusy = false;
             if (capBtn) capBtn.disabled = false;
@@ -985,6 +1021,7 @@
         });
         if (name === 'sig') ensureSigPad();
         if (name === 'nfc') loadSectorConfig();
+        if (name === 'fingerprint') loadFpSlots();
         if (name === 'verify') {
             ensureVerifySigPad();
             if (state.verifySigPad && state.verifySigPad._resize) state.verifySigPad._resize();

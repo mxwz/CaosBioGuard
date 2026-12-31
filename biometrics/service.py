@@ -126,6 +126,8 @@ class BiometricService:
                     detail={'samples_used': len(templates), 'accepted': len(templates), 'saved': False},
                 )
         detail: Dict[str, Any] = {'samples_used': len(templates), 'accepted': len(templates), 'saved': True}
+        if modality == 'fingerprint' and final.meta.get('finger_slot'):
+            detail['finger_slot'] = final.meta.get('finger_slot')
         if modality == 'signature' and final.meta.get('channels'):
             detail['channels'] = final.meta.get('channels')
             detail['dynamic'] = bool(final.meta.get('dynamic'))
@@ -250,7 +252,11 @@ class BiometricService:
         per_modality = {}
         for modality, sample in samples.items():
             engine = self.registry.resolve(modality)
-            if getattr(engine, 'policy', '') == 'fusion':
+            if modality == 'fingerprint':
+                # 同一人可录入多根手指（每根手指一行独立模板）：逐根比对后取最高分，
+                # 任意一根已录入手指通过即视为该模态通过；缺指/未录入该手指自然不得分。
+                backend_templates = self.store.load_all(subject, modality, device_id)
+            elif getattr(engine, 'policy', '') == 'fusion':
                 backend_templates = [
                     tmpl for backend in ('model', 'sdk')
                     if (tmpl := self.store.load(subject, modality, device_id, backend=backend)) is not None
@@ -266,6 +272,14 @@ class BiometricService:
             per_modality[modality] = {'liveness': detail}
             if not ok:
                 liveness_all = False
+                continue
+            if modality == 'fingerprint':
+                r = self.match_one(modality, sample, device_id,
+                                   candidates=[(subject, tmpl) for tmpl in backend_templates],
+                                   require_liveness=False)
+                r.subject = subject
+                results.append(r)
+                per_modality[modality].update(r.to_dict())
                 continue
             backend_results = []
             for tmpl in backend_templates:
