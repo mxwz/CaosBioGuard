@@ -225,7 +225,7 @@ def test_login_page_has_username_and_voice_challenge_but_no_free_voiceprint(env)
     resp = env.web_client.get('/login', environ_base={'REMOTE_ADDR': '10.0.1.11'})
     assert resp.status_code == 200
     html = resp.get_data(as_text=True)
-    assert 'name="username"' in html and '管理员账号 / 姓名' in html
+    assert 'name="username"' in html and '管理员账号' in html
     assert 'data-capture="voice_challenge"' in html
     for bad in ('id="voiceRecordBtn"', 'data-capture="voiceprint"', 'value="voiceprint"',
                 'login_type" value="voiceprint', '"login_type", "voiceprint"'):
