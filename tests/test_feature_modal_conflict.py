@@ -144,6 +144,33 @@ def _post_sig(client, name, modalities=('signature',), overwrite=None, style=2,
     return client.post('/api/features/enroll', data=form, content_type='multipart/form-data')
 
 
+def _fp_png(seed=1):
+    import cv2
+    from tests.synthetic import fingerprint_image
+    img = fingerprint_image(seed)
+    ok, buf = cv2.imencode('.png', img)
+    assert ok
+    return buf.tobytes()
+
+
+def _post_fp(client, name, slot='right_index', seed=1, overwrite=None):
+    form = {
+        'name': name,
+        'modalities': json.dumps(['fingerprint']),
+        'device_ids': '["admin"]',
+        'groups': '["all"]',
+        'list_type': 'white',
+        'is_admin': '0',
+        'admin_modalities': '[]',
+        'info_template': '{}',
+        'finger_slot': slot,
+        'file_fingerprint': (io.BytesIO(_fp_png(seed)), 'fp.png'),
+    }
+    if overwrite is not None:
+        form['overwrite'] = '1' if overwrite else '0'
+    return client.post('/api/features/enroll', data=form, content_type='multipart/form-data')
+
+
 class TestCrossModalityNoFalseWarning:
     def test_existing_face_add_signature_super_admin_direct_200(self, web_env):
         web_env['seed_face']('杨海琦')
@@ -242,3 +269,59 @@ def test_frontend_features_js_no_duplicate_confirm_concat():
     assert '继续会覆盖所选模态的旧记录' not in js
     assert "data.message + '\\n\\n" not in js
     assert 'confirm(msg)' in js
+    # 「添加特征」模态内置手型选指 + 现场采集 + 指纹槽位提交
+    for needle in ('enrollFpHandStage', 'enrollFpHandLeft', 'enrollFpHandRight', 'enrollFpSlot',
+                   'data-fp-finger="thumb"', 'fp-live-capture', 'fingerprint/capability',
+                   "form.append('finger_slot'", 'loadEnrollFpSlotsForCurrentPerson'):
+        assert needle in js, f'features.js 缺少指纹手型/槽位相关实现: {needle}'
+    for finger in ('thumb', 'index', 'middle', 'ring', 'little'):
+        assert f'data-fp-finger="{finger}"' in js
+
+
+class TestFingerprintModalSlotEnroll:
+    """「添加特征 → 指纹」：手型槽位写入、同一人多指不互相覆盖、同指覆盖仅替换该指。"""
+
+    def test_new_finger_no_false_conflict_and_same_finger_overwrite_keeps_others(self, web_env):
+        web_env['login_as']('admin')
+        r1 = _post_fp(web_env['client'], '杨海琦', 'right_index', seed=1)
+        body1 = r1.get_json()
+        assert r1.status_code == 200 and body1['ok'] is True, (r1.status_code, body1)
+        assert body1['saved'][0]['finger_slot'] == 'right_index'
+        assert body1['saved'][0]['finger_slot_label'] == '右手食指'
+        subj = body1['subject'] or '杨海琦'
+
+        # 同一人新增另一根手指：不应弹覆盖确认，且旧手指模板保留
+        r2 = _post_fp(web_env['client'], '杨海琦', 'left_thumb', seed=2)
+        assert r2.status_code == 200 and r2.get_json()['ok'] is True, r2.get_json()
+        slots = {x['slot'] for x in web_env['store'].finger_slots(subj)}
+        assert slots == {'right_index', 'left_thumb'}
+
+        idx_before = web_env['store'].get_entry(subj, 'fingerprint', 'admin',
+                                                backend='model:right_index').template.digest()
+        thumb_before = web_env['store'].get_entry(subj, 'fingerprint', 'admin',
+                                                  backend='model:left_thumb').template.digest()
+
+        # 同一根手指再次录入：409 精确点名手指，旧模板不写库
+        r3 = _post_fp(web_env['client'], '杨海琦', 'right_index', seed=3)
+        body3 = r3.get_json()
+        assert r3.status_code == 409 and body3['code'] == 'exists', (r3.status_code, body3)
+        assert body3['conflict_modalities'] == ['fingerprint']
+        assert '指纹（右手食指）' in body3['message'] and body3['message'].count('覆盖') == 1
+        assert web_env['store'].get_entry(subj, 'fingerprint', 'admin',
+                                          backend='model:right_index').template.digest() == idx_before
+
+        # 确认覆盖：只替换右手食指，左手拇指不受影响
+        r4 = _post_fp(web_env['client'], '杨海琦', 'right_index', seed=3, overwrite=True)
+        assert r4.status_code == 200 and r4.get_json()['ok'] is True, r4.get_json()
+        assert web_env['store'].get_entry(subj, 'fingerprint', 'admin',
+                                          backend='model:right_index').template.digest() != idx_before
+        assert web_env['store'].get_entry(subj, 'fingerprint', 'admin',
+                                          backend='model:left_thumb').template.digest() == thumb_before
+
+    def test_invalid_finger_slot_rejected_400(self, web_env):
+        web_env['login_as']('admin')
+        r = _post_fp(web_env['client'], '杨海琦', 'right_pinky', seed=1)
+        body = r.get_json()
+        assert r.status_code == 400 and body['ok'] is False
+        assert '未知指纹手指槽位' in body['message']
+        assert web_env['store'].finger_slots('杨海琦') == []

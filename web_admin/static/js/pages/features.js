@@ -7,13 +7,26 @@ const ALL_DEVICES = JSON.parse(__J_31269337('p2'));
 const BUSINESS_TEMPLATES = JSON.parse(__J_31269337('p3'));
 const SPEC_MAP = Object.fromEntries(SPECS.map(s => [s.name, s]));
 const SAMPLE_HINT = {
-    face: '人脸图片（jpg/png）', palmprint: '掌纹图片', fingerprint: '指纹图片',
+    face: '人脸图片（jpg/png）', palmprint: '掌纹图片', fingerprint: '指纹灰度图（PNG/JPG/BMP；采集器导出的 300×400 / 500dpi 图像最佳）',
     vein: '静脉图片', iris: '虹膜图片', retina: '眼底图片',
     voiceprint: 'WAV 音频', gait: '短视频（mp4）', signature: '签名图片（PNG/JPG）或分通道校准 JSON；推荐在线录入'
 };
 const SAMPLE_ACCEPT = {
     voiceprint: 'audio/wav,audio/x-wav', gait: 'video/mp4,video/*', signature: 'image/*,.json'
 };
+const FINGER_SLOTS = [
+    ['left_thumb', '左手拇指'], ['left_index', '左手食指'], ['left_middle', '左手中指'],
+    ['left_ring', '左手无名指'], ['left_little', '左手小指'],
+    ['right_thumb', '右手拇指'], ['right_index', '右手食指'], ['right_middle', '右手中指'],
+    ['right_ring', '右手无名指'], ['right_little', '右手小指']
+];
+const FINGER_SLOT_LABELS = Object.fromEntries(FINGER_SLOTS);
+// 「添加特征」模态内的指纹手型选指 & 服务端指纹采集器现场采集状态
+let ENROLL_FP_LAST_SLOT = 'right_thumb';
+let ENROLL_FP_HAND = 'right';
+let ENROLL_FP_ENROLLED = [];
+let FP_SERVER_CAP = null;   // null=检测中；{available, code, reason}
+let ENROLL_FP_CAPTURING = false;
 const ADMIN_KEY_LABELS = {face: '人脸', voice_challenge: '声纹口令', signature: '签名'};
 const IS_SUPER = (__J_31269337('p4') === 'true');
 const MOD_LABELS = {face: '人脸', voiceprint: '声纹', fingerprint: '指纹', palmprint: '掌纹',
@@ -201,6 +214,19 @@ function paintOnlineDevices() {
 }
 
 function onlineCapability(m) {
+    if (m === 'fingerprint') {
+        let cap;
+        if (!FP_SERVER_CAP) {
+            cap = {ok: false, kind: 'collector', label: '检测中…', reason: '正在检测 Web 服务所在主机是否连接指纹采集器…'};
+        } else if (!FP_SERVER_CAP.available) {
+            cap = {ok: false, kind: 'collector',
+                   label: FP_SERVER_CAP.code === 'no_admin' ? '仅内置管理员' : '无采集器',
+                   reason: FP_SERVER_CAP.reason || '当前 Web 服务所在主机没有可用的指纹采集器'};
+        } else {
+            cap = {ok: true, kind: 'collector', reason: ''};
+        }
+        return cap;
+    }
     const kind = ONLINE_KIND[m];
     if (!kind) {
         return {ok: false, label: '不支持', reason: '该模态需要专用采集硬件，浏览器无法直接录入，请使用导入文件'};
@@ -274,7 +300,91 @@ function setDeviceState(block, text, tone) {
     el.classList.toggle('is-error', tone === 'error');
 }
 
+function enrollFpHandHtml() {
+    const options = FINGER_SLOTS.map(([key, label]) =>
+        `<option value="${key}"${key === ENROLL_FP_LAST_SLOT ? ' selected' : ''}>${label}</option>`).join('');
+    return `<div class="enroll-fp-picker border rounded p-2 mb-2" id="enrollFpPicker">
+        <div class="d-flex flex-wrap gap-3 align-items-start">
+            <div class="fp-hand-picker">
+                <div class="d-flex align-items-center justify-content-between gap-2 mb-1">
+                    <span class="small fw-semibold text-nowrap">点击指尖选择手指</span>
+                    <div class="btn-group btn-group-sm flex-shrink-0" role="group" aria-label="选择左手或右手">
+                        <button type="button" class="btn btn-outline-primary text-nowrap" id="enrollFpHandLeft" data-hand="left" aria-pressed="false">左手</button>
+                        <button type="button" class="btn btn-primary active text-nowrap" id="enrollFpHandRight" data-hand="right" aria-pressed="true">右手</button>
+                    </div>
+                </div>
+                <div class="fp-hand-stage" id="enrollFpHandStage" data-hand="right">
+                    <svg viewBox="0 0 240 280" class="fp-hand-svg" role="group" aria-label="手型选指：点击指尖选择要录入的手指">
+                        <path class="fp-palm" d="M78 148 C62 162 60 196 68 222 C72 240 78 258 88 274 L184 274 C194 258 200 240 204 222 C210 196 206 162 192 148 Z"/>
+                        <path class="fp-palm-line" d="M92 262 Q135 271 178 262"/>
+                        <path class="fp-palm-line" d="M88 212 Q135 228 195 208"/>
+                        <g class="fp-svg-finger" data-fp-finger="thumb" data-fp-zh="拇指" transform="translate(66 198) rotate(-35)" tabindex="0" role="button" aria-label="拇指" aria-pressed="false">
+                            <title>拇指</title>
+                            <rect class="fp-finger-body" x="-15" y="-49" width="30" height="98" rx="15"/>
+                            <g class="fp-finger-ridges"><ellipse cx="0" cy="-34" rx="14" ry="10.5"/><ellipse cx="0" cy="-34" rx="10" ry="7.5"/><ellipse cx="0" cy="-34" rx="6" ry="4.5"/></g>
+                            <circle class="fp-enrolled-dot" cx="9" cy="-41" r="4"/>
+                        </g>
+                        <g class="fp-svg-finger" data-fp-finger="index" data-fp-zh="食指" transform="translate(96 128)" tabindex="0" role="button" aria-label="食指" aria-pressed="false">
+                            <title>食指</title>
+                            <rect class="fp-finger-body" x="-15.5" y="-63" width="31" height="126" rx="15.5"/>
+                            <g class="fp-finger-ridges"><ellipse cx="0" cy="-44" rx="14" ry="10.5"/><ellipse cx="0" cy="-44" rx="10" ry="7.5"/><ellipse cx="0" cy="-44" rx="6" ry="4.5"/></g>
+                            <circle class="fp-enrolled-dot" cx="9" cy="-55" r="4"/>
+                        </g>
+                        <g class="fp-svg-finger" data-fp-finger="middle" data-fp-zh="中指" transform="translate(128 114)" tabindex="0" role="button" aria-label="中指" aria-pressed="false">
+                            <title>中指</title>
+                            <rect class="fp-finger-body" x="-16" y="-75" width="32" height="150" rx="16"/>
+                            <g class="fp-finger-ridges"><ellipse cx="0" cy="-56" rx="14" ry="10.5"/><ellipse cx="0" cy="-56" rx="10" ry="7.5"/><ellipse cx="0" cy="-56" rx="6" ry="4.5"/></g>
+                            <circle class="fp-enrolled-dot" cx="9" cy="-66" r="4"/>
+                        </g>
+                        <g class="fp-svg-finger" data-fp-finger="ring" data-fp-zh="无名指" transform="translate(160 126)" tabindex="0" role="button" aria-label="无名指" aria-pressed="false">
+                            <title>无名指</title>
+                            <rect class="fp-finger-body" x="-15.5" y="-65" width="31" height="130" rx="15.5"/>
+                            <g class="fp-finger-ridges"><ellipse cx="0" cy="-46" rx="14" ry="10.5"/><ellipse cx="0" cy="-46" rx="10" ry="7.5"/><ellipse cx="0" cy="-46" rx="6" ry="4.5"/></g>
+                            <circle class="fp-enrolled-dot" cx="9" cy="-57" r="4"/>
+                        </g>
+                        <g class="fp-svg-finger" data-fp-finger="little" data-fp-zh="小指" transform="translate(189 146)" tabindex="0" role="button" aria-label="小指" aria-pressed="false">
+                            <title>小指</title>
+                            <rect class="fp-finger-body" x="-14" y="-50" width="28" height="100" rx="14"/>
+                            <g class="fp-finger-ridges"><ellipse cx="0" cy="-32" rx="12" ry="9"/><ellipse cx="0" cy="-32" rx="8.5" ry="6.5"/><ellipse cx="0" cy="-32" rx="5" ry="4"/></g>
+                            <circle class="fp-enrolled-dot" cx="8" cy="-42" r="4"/>
+                        </g>
+                    </svg>
+                </div>
+                <div class="small text-muted text-center mt-1"><span class="fp-legend-dot fp-legend-dot-enrolled"></span>绿色=已录入 <span class="fp-legend-dot fp-legend-dot-selected ms-2"></span>蓝色=当前选中</div>
+            </div>
+            <div class="flex-grow-1" style="min-width:190px">
+                <label class="form-label small mb-1" for="enrollFpSlot">精确选择（与手型联动）</label>
+                <select id="enrollFpSlot" class="form-select form-select-sm mb-2">${options}</select>
+                <div id="enrollFpSlotLabel" class="fw-semibold text-primary mb-1">当前选中：${FINGER_SLOT_LABELS[ENROLL_FP_LAST_SLOT] || '右手拇指'}</div>
+                <div class="small text-muted">先点「左手 / 右手」，再点手型上带指纹纹路的指尖即可选中要录入的手指。同一个人可录入多根手指，每根手指独立一条模板互不覆盖。</div>
+                <div id="enrollFpSlots" class="small text-muted mt-2">该人员已录入手指：请先选择人员。</div>
+            </div>
+        </div>
+    </div>`;
+}
+
+function fpCollectorPaneHtml(cap) {
+    const cls = cap.ok ? 'text-muted' : 'text-danger';
+    const msg = cap.ok ? '尚未采集。点击「按压采集指纹」后，请把所选手指按在采集器上并保持不动。'
+                       : (cap.reason || '当前 Web 服务所在主机没有可用的指纹采集器');
+    return `<div class="sample-pane d-none" data-pane="online">
+        <div class="online-hint mb-2">由运行本页面的服务器调用其连接的指纹采集器（如 Live 20R）。请先在上方手型选中要录入的手指，再点击按压采集；采集结果会随下方「提交」一起入库到所选手指槽位。</div>
+        <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
+            <button type="button" class="btn btn-sm btn-primary fp-live-capture" ${cap.ok ? '' : 'disabled'}><i class="fas fa-fingerprint me-1"></i>按压采集指纹</button>
+            <label class="form-label small mb-0">等待手指</label>
+            <input type="number" class="form-control form-control-sm fp-live-timeout" style="width:80px" min="5" max="30" value="15">
+            <span class="small text-muted">秒（5–30）</span>
+        </div>
+        <div class="fp-live-msg small ${cls}">${escHtml(msg)}</div>
+        <div class="mt-2 d-flex gap-2 align-items-start">
+            <img class="fp-live-preview" alt="指纹采集预览" style="max-width:120px;width:100%;border:1px solid #dee2e6;border-radius:6px;display:none">
+            <div class="fp-live-meta small text-muted"></div>
+        </div>
+    </div>`;
+}
+
 function onlinePaneHtml(m, cap) {
+    if (cap.kind === 'collector') return fpCollectorPaneHtml(cap);
     if (!cap.ok) {
         return `<div class="sample-pane d-none" data-pane="online">
             <div class="online-unsupported"><i class="fas fa-ban me-1"></i>${escHtml(cap.reason)}</div>
@@ -406,6 +516,18 @@ function resetOnlineUI(m) {
     if (devState) {
         devState.textContent = '未检测';
         devState.classList.remove('is-ok', 'is-error');
+    }
+    // 指纹现场采集：清空预览、提示与已采样本
+    const fpPreview = block.querySelector('.fp-live-preview');
+    if (fpPreview) { fpPreview.style.display = 'none'; fpPreview.removeAttribute('src'); }
+    const fpMeta = block.querySelector('.fp-live-meta');
+    if (fpMeta) fpMeta.textContent = '';
+    const fpMsg = block.querySelector('.fp-live-msg');
+    if (fpMsg && block.dataset.sample === 'fingerprint') {
+        const cap = onlineCapability('fingerprint');
+        fpMsg.className = 'fp-live-msg small ' + (cap.ok ? 'text-muted' : 'text-danger');
+        fpMsg.textContent = cap.ok ? '尚未采集。点击「按压采集指纹」后，请把所选手指按在采集器上并保持不动。'
+                                   : (cap.reason || '当前无法现场采集');
     }
     const clearBtn = block.querySelector('.online-clear');
     if (clearBtn) clearBtn.click();
@@ -761,6 +883,289 @@ function initSignatureCapture(block) {
     });
 }
 
+/* ---------- 「添加特征」模态：指纹手型选指 + 服务端采集器现场采集 ---------- */
+function enrollFpSlotLabel() {
+    const sel = document.getElementById('enrollFpSlot');
+    if (!sel) return FINGER_SLOT_LABELS[ENROLL_FP_LAST_SLOT] || '右手拇指';
+    const opt = sel.options[sel.selectedIndex];
+    return (opt && opt.textContent) || FINGER_SLOT_LABELS[sel.value] || '右手拇指';
+}
+
+function enrollFpCurrentSubject() {
+    const mode = document.querySelector('input[name="enrollPersonMode"]:checked')?.value || 'existing';
+    if (mode !== 'existing') return '';
+    const sel = document.getElementById('enrollSubjectSelect');
+    return sel && sel.value ? String(sel.value) : '';
+}
+
+function syncEnrollFpHandPicker() {
+    const sel = document.getElementById('enrollFpSlot');
+    if (!sel) return;
+    const slot = sel.value || 'right_thumb';
+    const hand = String(slot).indexOf('left_') === 0 ? 'left' : 'right';
+    const finger = String(slot).split('_')[1] || 'thumb';
+    ENROLL_FP_HAND = hand;
+    ENROLL_FP_LAST_SLOT = slot;
+    const stage = document.getElementById('enrollFpHandStage');
+    if (stage) stage.setAttribute('data-hand', hand);
+    [['left', document.getElementById('enrollFpHandLeft')], ['right', document.getElementById('enrollFpHandRight')]].forEach(pair => {
+        const h = pair[0], btn = pair[1];
+        if (!btn) return;
+        const on = h === hand;
+        btn.classList.toggle('active', on);
+        btn.classList.toggle('btn-primary', on);
+        btn.classList.toggle('btn-outline-primary', !on);
+        btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    document.querySelectorAll('#enrollFpHandStage [data-fp-finger]').forEach(g => {
+        const f = g.getAttribute('data-fp-finger');
+        const s = hand + '_' + f;
+        const selNow = f === finger;
+        g.classList.toggle('selected', selNow);
+        g.classList.toggle('enrolled', ENROLL_FP_ENROLLED.indexOf(s) >= 0);
+        g.setAttribute('aria-pressed', selNow ? 'true' : 'false');
+        g.setAttribute('aria-label', (hand === 'left' ? '左手' : '右手') + (g.getAttribute('data-fp-zh') || f));
+    });
+    const labelEl = document.getElementById('enrollFpSlotLabel');
+    if (labelEl) labelEl.textContent = '当前选中：' + enrollFpSlotLabel();
+}
+
+function clearEnrollFpCapture(keepMsg) {
+    delete ONLINE_FILES.fingerprint;
+    const block = document.querySelector('.sample-block[data-sample="fingerprint"]');
+    if (!block) return;
+    const input = block.querySelector('.sample-input[data-modality="fingerprint"]');
+    if (input) input.value = '';
+    const preview = block.querySelector('.fp-live-preview');
+    if (preview) { preview.style.display = 'none'; preview.removeAttribute('src'); }
+    const meta = block.querySelector('.fp-live-meta');
+    if (meta) meta.textContent = '';
+    const msg = block.querySelector('.fp-live-msg');
+    if (msg && !keepMsg) {
+        const cap = onlineCapability('fingerprint');
+        msg.className = 'fp-live-msg small ' + (cap.ok ? 'text-muted' : 'text-danger');
+        msg.textContent = cap.ok ? '尚未采集。点击「按压采集指纹」后，请把所选手指按在采集器上并保持不动。'
+                                 : (cap.reason || '当前无法现场采集');
+    }
+}
+
+function selectEnrollFpSlot(slot, opts) {
+    const sel = document.getElementById('enrollFpSlot');
+    if (!sel) return;
+    const exists = [...sel.options].some(o => o.value === slot);
+    if (!exists) return;
+    const prev = ENROLL_FP_LAST_SLOT;
+    sel.value = slot;
+    syncEnrollFpHandPicker();
+    if ((!opts || opts.announce !== false) && prev && prev !== slot) {
+        clearEnrollFpCapture(true);
+        const block = document.querySelector('.sample-block[data-sample="fingerprint"]');
+        const msg = block && block.querySelector('.fp-live-msg');
+        if (msg) {
+            msg.className = 'fp-live-msg small text-muted';
+            msg.textContent = '已选择「' + enrollFpSlotLabel() + '」。请按压采集该手指，或重新选择该手指的指纹图片。';
+        }
+    }
+}
+
+function setEnrollFpHand(hand) {
+    const sel = document.getElementById('enrollFpSlot');
+    if (!sel) return;
+    const finger = String(sel.value || 'right_thumb').split('_')[1] || 'thumb';
+    selectEnrollFpSlot((hand === 'left' ? 'left' : 'right') + '_' + finger);
+}
+
+function bindEnrollFpHandPicker() {
+    const sel = document.getElementById('enrollFpSlot');
+    if (!sel) return;
+    if (!ENROLL_FP_LAST_SLOT || ![...sel.options].some(o => o.value === ENROLL_FP_LAST_SLOT)) {
+        ENROLL_FP_LAST_SLOT = 'right_thumb';
+    }
+    sel.value = ENROLL_FP_LAST_SLOT;
+    [['left', document.getElementById('enrollFpHandLeft')], ['right', document.getElementById('enrollFpHandRight')]].forEach(pair => {
+        const hand = pair[0], btn = pair[1];
+        if (!btn || btn._fpBound) return;
+        btn._fpBound = true;
+        btn.addEventListener('click', () => setEnrollFpHand(hand));
+    });
+    document.querySelectorAll('#enrollFpHandStage [data-fp-finger]').forEach(g => {
+        if (g._fpBound) return;
+        g._fpBound = true;
+        const pick = () => selectEnrollFpSlot(ENROLL_FP_HAND + '_' + g.getAttribute('data-fp-finger'));
+        g.addEventListener('click', pick);
+        g.addEventListener('keydown', ev => {
+            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pick(); }
+        });
+    });
+    if (!sel._fpBound) {
+        sel._fpBound = true;
+        sel.addEventListener('change', () => selectEnrollFpSlot(sel.value));
+    }
+    syncEnrollFpHandPicker();
+}
+
+function loadEnrollFpSlotsForCurrentPerson() {
+    const node = document.getElementById('enrollFpSlots');
+    if (!node) return Promise.resolve();
+    const subject = enrollFpCurrentSubject();
+    if (!subject) {
+        ENROLL_FP_ENROLLED = [];
+        node.textContent = '该人员已录入手指：请先选择人员。';
+        syncEnrollFpHandPicker();
+        return Promise.resolve();
+    }
+    return fetch('/api/biometrics/fingerprint/slots?subject=' + encodeURIComponent(subject), {credentials: 'same-origin'})
+        .then(r => r.json().then(body => {
+            if (!r.ok || body.status !== 'ok') throw new Error((body && (body.error || body.message)) || ('HTTP ' + r.status));
+            return body.data || {};
+        }))
+        .then(d => {
+            if (enrollFpCurrentSubject() !== subject) return;   // 等待期间已切换人员，丢弃过期响应
+            const slots = d.slots || [];
+            ENROLL_FP_ENROLLED = slots.map(x => x.slot);
+            syncEnrollFpHandPicker();
+            if (!slots.length) {
+                node.textContent = '「' + subject + '」尚未录入指纹。';
+                return;
+            }
+            const labels = d.slot_labels || FINGER_SLOT_LABELS;
+            node.textContent = '「' + subject + '」已录入手指：' + slots.map(x =>
+                (x.label || labels[x.slot] || x.slot) + '（质量 ' + Number(x.quality || 0).toFixed(2) + '）').join('、');
+        })
+        .catch(err => {
+            if (enrollFpCurrentSubject() !== subject) return;
+            ENROLL_FP_ENROLLED = [];
+            syncEnrollFpHandPicker();
+            node.textContent = '读取已录入手指失败：' + (err && err.message ? err.message : err);
+        });
+}
+
+function fetchFingerprintCapability(force) {
+    if (FP_SERVER_CAP && !force) {
+        applyFingerprintCapabilityToDom();
+        return Promise.resolve(FP_SERVER_CAP);
+    }
+    return fetch('/api/biometrics/fingerprint/capability', {credentials: 'same-origin'})
+        .then(r => r.json().then(body => {
+            if (!r.ok || body.status !== 'ok') throw new Error((body && (body.error || body.message)) || ('HTTP ' + r.status));
+            return body.data || {};
+        }))
+        .then(d => {
+            FP_SERVER_CAP = {
+                available: !!d.available,
+                hardware_online: !!d.hardware_online,
+                code: d.code || (d.available ? 'ok' : 'no_hardware'),
+                reason: d.reason || ''
+            };
+        })
+        .catch(err => {
+            FP_SERVER_CAP = {available: false, hardware_online: false, code: 'no_hardware',
+                             reason: '读取指纹采集器状态失败：' + (err && err.message ? err.message : err)};
+        })
+        .then(() => {
+            applyFingerprintCapabilityToDom();
+            return FP_SERVER_CAP;
+        });
+}
+
+function applyFingerprintCapabilityToDom() {
+    const block = document.querySelector('.sample-block[data-sample="fingerprint"]');
+    if (!block) return;
+    const cap = onlineCapability('fingerprint');
+    const btn = block.querySelector('.sample-switch button[data-mode="online"]');
+    if (btn) {
+        btn.disabled = !cap.ok;
+        btn.textContent = '现场采集' + (cap.ok ? '' : ' · ' + cap.label);
+        btn.title = cap.reason || '';
+    }
+    const capBtn = block.querySelector('.fp-live-capture');
+    if (capBtn && !ENROLL_FP_CAPTURING) capBtn.disabled = !cap.ok;
+    const msg = block.querySelector('.fp-live-msg');
+    if (msg && !ONLINE_FILES.fingerprint && !ENROLL_FP_CAPTURING) {
+        msg.className = 'fp-live-msg small ' + (cap.ok ? 'text-muted' : 'text-danger');
+        msg.textContent = cap.ok ? '尚未采集。点击「按压采集指纹」后，请把所选手指按在采集器上并保持不动。'
+                                 : (cap.reason || '当前无法现场采集');
+    }
+    if (!cap.ok && block.dataset.mode === 'online') setSampleMode(block, 'file');
+}
+
+function dataUrlToFile(dataUrl, filename) {
+    const parts = String(dataUrl || '').split(',');
+    if (parts.length < 2) throw new Error('采集结果格式错误');
+    const mimeMatch = /data:([^;]+)/.exec(parts[0]);
+    const mime = (mimeMatch && mimeMatch[1]) || 'image/png';
+    const bin = atob(parts[1]);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return new File([arr], filename, {type: mime});
+}
+
+function initFingerprintCollectorCapture(block) {
+    const btn = block.querySelector('.fp-live-capture');
+    if (!btn || btn._fpBound) return;
+    btn._fpBound = true;
+    btn.addEventListener('click', async () => {
+        if (ENROLL_FP_CAPTURING) return;
+        const tInput = block.querySelector('.fp-live-timeout');
+        let sec = parseInt((tInput && tInput.value) || '15', 10);
+        if (isNaN(sec)) sec = 15;
+        sec = Math.max(5, Math.min(30, sec));
+        const slot = (document.getElementById('enrollFpSlot') && document.getElementById('enrollFpSlot').value) || 'right_thumb';
+        const slotLabel = enrollFpSlotLabel();
+        const msg = block.querySelector('.fp-live-msg');
+        const meta = block.querySelector('.fp-live-meta');
+        const preview = block.querySelector('.fp-live-preview');
+        ENROLL_FP_CAPTURING = true;
+        btn.disabled = true;
+        delete ONLINE_FILES.fingerprint;
+        if (preview) { preview.style.display = 'none'; preview.removeAttribute('src'); }
+        if (meta) meta.textContent = '';
+        if (msg) {
+            msg.className = 'fp-live-msg small text-primary';
+            msg.textContent = '正在等待按压（最长 ' + sec + ' 秒）…请把' + slotLabel + '按在指纹采集器上并保持不动。';
+        }
+        try {
+            const resp = await fetch('/api/biometrics/fingerprint/live-capture', {
+                method: 'POST', credentials: 'same-origin',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({timeout_sec: sec})
+            });
+            let body = {};
+            try { body = await resp.json(); } catch (_) { body = {}; }
+            if (!resp.ok || body.status !== 'ok') {
+                throw new Error((body && (body.error || body.message)) || ('HTTP ' + resp.status));
+            }
+            const d = body.data || {};
+            if (!d.image_base64) throw new Error('采集结果缺少图像');
+            if (!document.body.contains(block)) return;   // 模态已关闭，丢弃迟到响应
+            ONLINE_FILES.fingerprint = dataUrlToFile(d.image_base64, 'fingerprint_live_' + slot + '.png');
+            if (preview) { preview.src = d.image_base64; preview.style.display = 'inline-block'; }
+            if (meta) {
+                meta.textContent = '采集成功：' + (d.width || '-') + '×' + (d.height || '-') +
+                    ' · 质量 ' + (d.quality || 0) + ' · 模板长度 ' + (d.template_len || 0) + ' 字节' +
+                    ' · 将写入「' + slotLabel + '」（尚未入库，请点击本弹窗底部「提交」）';
+            }
+            if (msg) {
+                msg.className = 'fp-live-msg small text-success';
+                msg.textContent = '采集完成（' + slotLabel + '）。确认预览与手型选中的手指一致后，点击底部「提交」。';
+            }
+        } catch (err) {
+            if (document.body.contains(block)) {
+                if (msg) {
+                    msg.className = 'fp-live-msg small text-danger';
+                    msg.textContent = '采集失败：' + (err && err.message ? err.message : err);
+                }
+            }
+        } finally {
+            ENROLL_FP_CAPTURING = false;
+            if (document.body.contains(block)) {
+                const cap = onlineCapability('fingerprint');
+                btn.disabled = !cap.ok;
+            }
+        }
+    });
+}
+
 function initSampleBlock(block) {
     const m = block.dataset.sample;
     block.querySelectorAll('.sample-switch button').forEach(btn => {
@@ -772,6 +1177,10 @@ function initSampleBlock(block) {
     if (m === 'face') initFaceCapture(block);
     else if (m === 'voiceprint') initVoiceCapture(block);
     else if (m === 'signature') initSignatureCapture(block);
+    else if (m === 'fingerprint') {
+        bindEnrollFpHandPicker();
+        initFingerprintCollectorCapture(block);
+    }
 }
 
 function enrollExistingPeople() {
@@ -876,11 +1285,15 @@ function syncEnrollPersonMode() {
     if (newBox) newBox.hidden = mode !== 'new';
     if (mode === 'existing') renderEnrollSubjectOptions();
     else updateEnrollNewNameState();
+    if (document.getElementById('enrollFpSlots')) loadEnrollFpSlotsForCurrentPerson();
 }
 
 document.querySelectorAll('input[name="enrollPersonMode"]').forEach(r =>
     r.addEventListener('change', syncEnrollPersonMode));
-document.getElementById('enrollSubjectSelect')?.addEventListener('change', updateEnrollSelectedIdentity);
+document.getElementById('enrollSubjectSelect')?.addEventListener('change', () => {
+    updateEnrollSelectedIdentity();
+    loadEnrollFpSlotsForCurrentPerson();
+});
 document.getElementById('enrollSubjectSearch')?.addEventListener('input', () => renderEnrollSubjectOptions());
 document.getElementById('enrollSubjectSearchClear')?.addEventListener('click', () => {
     const el = document.getElementById('enrollSubjectSearch');
@@ -896,11 +1309,13 @@ document.getElementById('enrollName')?.addEventListener('input', () => {
 document.getElementById('enrollModal').addEventListener('hidden.bs.modal', () => {
     stopAllOnline();
     destroySignatureWizard();
+    clearEnrollFpCapture();
 });
 document.getElementById('enrollModal').addEventListener('shown.bs.modal', () => {
     const searchEl = document.getElementById('enrollSubjectSearch');
     if (searchEl) searchEl.value = '';
     syncEnrollPersonMode();
+    fetchFingerprintCapability(true);
     detectOnlineDevices().then(dev => { ONLINE_DEV = dev; paintOnlineDevices(); });
 });
 
@@ -915,18 +1330,20 @@ function renderSampleFields() {
         return;
     }
     box.innerHTML = `<div class="sample-tip"><i class="fas fa-circle-info me-1"></i>
-            可以导入现成文件，也可以直接在浏览器里在线录入；灰掉的「在线录入」表示当前设备或浏览器不支持。</div>` +
+            可以导入现成文件，也可以直接在浏览器/当前 Web 服务所在主机在线录入；灰掉的「在线录入 / 现场采集」表示当前设备、浏览器或服务器不支持。</div>` +
         checked.map(m => {
             const cap = onlineCapability(m);
+            const modeName = m === 'fingerprint' ? '现场采集' : '在线录入';
             return `<div class="border rounded p-2 sample-block" data-sample="${m}" data-mode="file">
                 <div class="sample-head">
                     <span class="fw-semibold">${sampleTitle(m)} <span class="text-danger">*</span></span>
                     <div class="sample-switch" role="group" aria-label="${escHtml(sampleTitle(m))}注册方式">
                         <button type="button" class="is-active" data-mode="file">导入文件</button>
                         <button type="button" data-mode="online" ${cap.ok ? '' : 'disabled'}
-                                title="${escHtml(cap.reason || '')}">在线录入${cap.ok ? '' : ' · ' + cap.label}</button>
+                                title="${escHtml(cap.reason || '')}">${modeName}${cap.ok ? '' : ' · ' + cap.label}</button>
                     </div>
                 </div>
+                ${m === 'fingerprint' ? enrollFpHandHtml() : ''}
                 <div class="sample-pane" data-pane="file">
                     <input class="form-control form-control-sm sample-input" type="file"
                            data-modality="${m}" accept="${SAMPLE_ACCEPT[m] || 'image/*'}">
@@ -936,6 +1353,10 @@ function renderSampleFields() {
             </div>`;
         }).join('');
     box.querySelectorAll('.sample-block').forEach(initSampleBlock);
+    if (checked.includes('fingerprint')) {
+        fetchFingerprintCapability();
+        loadEnrollFpSlotsForCurrentPerson();
+    }
     detectOnlineDevices().then(dev => { ONLINE_DEV = dev; paintOnlineDevices(); });
     syncAdminKeyAvailability();
 }
@@ -1216,6 +1637,10 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
     form.append('admin_modalities', JSON.stringify(adminKeys));
     form.append('info_template', JSON.stringify(infoTemplate));
     form.append('modalities', JSON.stringify(checked));
+    if (checked.includes('fingerprint')) {
+        const fpSlotEl = document.getElementById('enrollFpSlot');
+        form.append('finger_slot', (fpSlotEl && fpSlotEl.value) || 'right_thumb');
+    }
     for (const m of checked) {
         const block = document.querySelector(`.sample-block[data-sample="${m}"]`);
         const mode = block && block.dataset.mode === 'online' ? 'online' : 'file';
@@ -1234,7 +1659,9 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
         if (mode === 'online') {
             const file = ONLINE_FILES[m];
             if (!file) {
-                return show('alert-warning', `请先完成「${sampleTitle(m)}」的在线采集`);
+                return show('alert-warning', m === 'fingerprint'
+                    ? '请先点击「按压采集指纹」完成现场采集，或切换到「导入文件」'
+                    : `请先完成「${sampleTitle(m)}」的在线采集`);
             }
             form.append(`file_${m}`, file, file.name);
             continue;
@@ -1264,7 +1691,8 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
             data = await resp.json();
         }
         if (data.saved && data.saved.length) {
-            const okNames = [...new Set(data.saved.map(s => SPEC_MAP[s.modality]?.label || s.modality))].join('、');
+            const okNames = [...new Set(data.saved.map(s => (SPEC_MAP[s.modality]?.label || s.modality) +
+                (s.finger_slot_label ? `（${s.finger_slot_label}）` : '')))].join('、');
             const failText = (data.failed || []).map(f =>
                 `${SPEC_MAP[f.modality]?.label || f.modality}${f.device_id ? '(' + f.device_id + ')' : ''}：${f.reason}`).join('；');
             show(data.failed && data.failed.length ? 'alert-warning' : 'alert-success',

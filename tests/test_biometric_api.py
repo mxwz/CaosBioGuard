@@ -121,6 +121,24 @@ class BiometricApiTests(unittest.TestCase):
         r = self.client.post('/api/biometrics/consent/withdraw', json=payload)
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.get_json()['data']['status'], 'withdrawn')
+    def test_fingerprint_capability_reports_hardware_and_admin(self):
+        with mock.patch('biometrics.hardware.fingerprint_live_status',
+                        return_value=(True, '测试采集器 在线可采集')):
+            r = self.client.get('/api/biometrics/fingerprint/capability')
+            self.assertEqual(r.status_code, 200)
+            d = r.get_json()['data']
+            self.assertTrue(d['available'])
+            self.assertTrue(d['hardware_online'])
+            self.assertEqual(d['code'], 'ok')
+        with mock.patch('biometrics.hardware.fingerprint_live_status',
+                        return_value=(False, '未检测到设备')):
+            r2 = self.client.get('/api/biometrics/fingerprint/capability')
+            d2 = r2.get_json()['data']
+            self.assertFalse(d2['available'])
+            self.assertFalse(d2['hardware_online'])
+            self.assertEqual(d2['code'], 'no_hardware')
+            self.assertIn('未检测到设备', d2['reason'])
+
     def test_fingerprint_live_capture_and_enroll_api(self):
         img = fingerprint_image(3)
         h, w = img.shape[:2]

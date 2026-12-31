@@ -24,6 +24,13 @@ from biometrics.hardware import grab_camera_frame, probe_all, record_microphone
 from biometrics.registry import BiometricRegistry
 from biometrics.service import BiometricService
 from biometrics.engines.signature import canonical_input_type
+from biometrics.fingerprint_slots import (
+    DEFAULT_FINGER_SLOT,
+    FINGER_SLOT_LABELS,
+    finger_backend,
+    finger_slot_label,
+    normalize_finger_slot,
+)
 from biometrics.signature_workflow import (
     sample_from_signature_dict,
     signature_calibration_settings,
@@ -1229,6 +1236,13 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
             return jsonify({'ok': False, 'message': '姓名不能为空'}), 400
         if not modalities:
             return jsonify({'ok': False, 'message': '至少选择一个模态'}), 400
+        # 指纹手指槽位：显式指定左右手 + 手指，缺省为右手拇指；非法值直接 400，避免错存槽位
+        finger_slot = ''
+        if 'fingerprint' in modalities:
+            try:
+                finger_slot = normalize_finger_slot(request.form.get('finger_slot'), default=DEFAULT_FINGER_SLOT)
+            except ValueError as exc:
+                return jsonify({'ok': False, 'message': str(exc)}), 400
         # 唯一身份：姓名可重名，内部键一律解析/创建为注册编号（历史人员保持原键）
         name = raw_name
         created_subject = ''
@@ -1339,13 +1353,28 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
 
         # 不同模态彼此独立：已有「人脸」不冲突于新增「签名」，纯新增其他模态直接放行不告警。
         # 只有本次勾选的模态中，确有该姓名已录入过的同名模态、存在覆盖旧模板风险时才需要确认。
+        # 指纹进一步按「手指槽位」判断：同一人新增另一根手指互不覆盖，只有同一根手指已录入才提示覆盖。
         existing_modalities = _existing_modalities(name)
-        conflict_modalities = [m for m in modalities if m in existing_modalities]
+        conflict_modalities: List[str] = []
+        conflict_labels: List[str] = []
+        for m in modalities:
+            if m == 'fingerprint':
+                try:
+                    existing_fp_slots = {str(x.get('slot') or '') for x in store.finger_slots(name)}
+                except Exception:
+                    existing_fp_slots = set()
+                if finger_slot and finger_slot in existing_fp_slots:
+                    conflict_modalities.append('fingerprint')
+                    conflict_labels.append(f'指纹（{finger_slot_label(finger_slot)}）')
+            elif m in existing_modalities:
+                conflict_modalities.append(m)
+                conflict_labels.append(_MODALITY_LABELS.get(m, m))
         if conflict_modalities and not overwrite:
-            conflict_label = '、'.join(_MODALITY_LABELS.get(m, m) for m in conflict_modalities)
+            conflict_label = '、'.join(conflict_labels)
             return jsonify({
                 'ok': False, 'code': 'exists', 'exists': True,
                 'conflict_modalities': conflict_modalities,
+                'finger_slot': finger_slot or None,
                 'message': (f'{name} 已录入过「{conflict_label}」，继续将覆盖这部分同名模态的旧记录；'
                             f'其他未选中的模态特征不受影响。确定继续吗？')
             }), 409
@@ -1396,9 +1425,11 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
 
         # 覆盖只替换本次选中的同名冲突模态，不会把此人的其他模态一起删掉。
         # 签名不预先删除：service.enroll 成功后原子覆盖，失败时保留旧签名基准。
+        # 指纹也不预先删除：多手指模板按 backend=model:<slot> 分行存放，只由 service.enroll
+        # 按当前槽位 upsert 覆盖，绝不能把此人其余手指一并删掉。
         if overwrite and conflict_modalities:
             for modality in conflict_modalities:
-                if modality == 'signature':
+                if modality in ('signature', 'fingerprint'):
                     continue
                 _delete_subject_modalities(name, modality)
 
@@ -1463,7 +1494,10 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                         if image is None:
                             raise ValueError('图片解析失败')
                         image_for_face = image
-                        sample = BioSample.image(image)
+                        if modality == 'fingerprint' and finger_slot:
+                            sample = BioSample.image(image, finger_slot=finger_slot)
+                        else:
+                            sample = BioSample.image(image)
                 except Exception as exc:  # noqa: BLE001
                     failed.append({'modality': modality, 'device_id': device_id,
                                    'reason': f'样本无法解析：{exc}'})
@@ -1495,8 +1529,12 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                     failed.append({'modality': modality, 'device_id': device_id,
                                    'reason': '；'.join(result.issues) or '未通过校验'})
                     continue
-                saved.append({'modality': modality, 'device_id': device_id,
-                              'quality': round(float(result.quality or 0), 3)})
+                saved_item = {'modality': modality, 'device_id': device_id,
+                              'quality': round(float(result.quality or 0), 3)}
+                if modality == 'fingerprint' and finger_slot:
+                    saved_item['finger_slot'] = finger_slot
+                    saved_item['finger_slot_label'] = FINGER_SLOT_LABELS.get(finger_slot, finger_slot)
+                saved.append(saved_item)
                 if modality in FACE_MODALITIES and image_for_face is not None:
                     try:
                         entry = store.get_entry(name, 'face', device_id)
@@ -1512,13 +1550,20 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
                         failed.append({'modality': 'face(镜像)', 'device_id': device_id,
                                        'reason': str(exc)})
                 try:
-                    entry_saved = store.get_entry(name, modality, device_id)
+                    if modality == 'fingerprint' and finger_slot:
+                        entry_saved = store.get_entry(name, modality, device_id,
+                                                      backend=finger_backend(finger_slot))
+                    else:
+                        entry_saved = store.get_entry(name, modality, device_id)
                     if entry_saved is not None:
+                        cap_meta = {'source': 'web_features', 'groups': groups_str,
+                                    'list_type': list_type}
+                        if modality == 'fingerprint' and finger_slot:
+                            cap_meta['finger_slot'] = finger_slot
                         captures.save_capture(name, modality, raw,
                                               entry_saved.template,
                                               device_id=device_id,
-                                              meta={'source': 'web_features', 'groups': groups_str,
-                                                    'list_type': list_type})
+                                              meta=cap_meta)
                 except Exception:
                     pass
 

@@ -1223,6 +1223,31 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             'slot_labels': FINGER_SLOT_LABELS,
         }})
 
+    @bp.get('/fingerprint/capability')
+    def fingerprint_capability():
+        """当前 Web 服务所在主机是否可现场采集指纹（供「添加特征」模态显示是否可用）。"""
+        guard = _guard()
+        if guard:
+            return guard
+        try:
+            from biometrics.hardware import fingerprint_live_status
+            live_ok, live_why = fingerprint_live_status(config_manager)
+        except Exception as exc:
+            live_ok, live_why = False, f'检测指纹采集器失败：{exc}'
+        can_admin = _is_admin_call()
+        if not live_ok:
+            code, reason = 'no_hardware', str(live_why or '未检测到指纹采集器')
+        elif not can_admin:
+            code, reason = 'no_admin', '当前 Web 服务已连接指纹采集器，但仅内置管理员 admin 可调用现场采集'
+        else:
+            code, reason = 'ok', ''
+        return jsonify({'status': 'ok', 'data': {
+            'available': bool(live_ok and can_admin),
+            'hardware_online': bool(live_ok),
+            'code': code,
+            'reason': reason,
+        }})
+
     @bp.post('/fingerprint/live-capture')
     def fingerprint_live_capture():
         """Web 管理端触发「Web 服务所在主机」的指纹采集器现场采集一帧。
