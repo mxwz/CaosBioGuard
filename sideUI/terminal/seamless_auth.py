@@ -514,6 +514,10 @@ class FingerprintWatchThread(QThread):
             return
         try:
             if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
                 proc.wait(timeout=1.5)
         except Exception:
             try:
@@ -544,6 +548,18 @@ class FingerprintWatchThread(QThread):
         kwargs: Dict[str, Any] = {}
         if os.name == 'nt':
             kwargs['creationflags'] = int(getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        else:
+            # Linux/树莓派：父进程被 pkill/SIGKILL 异常终止时内核向采集子进程补发 SIGTERM，
+            # 防止留下孤儿 watch 进程一直占用 Live 20R USB 设备。
+            def _set_pdeathsig() -> None:
+                try:
+                    import ctypes
+                    import signal as _signal
+                    libc = ctypes.CDLL('libc.so.6', use_errno=True)
+                    libc.prctl(1, int(_signal.SIGTERM))  # PR_SET_PDEATHSIG
+                except Exception:
+                    pass
+            kwargs['preexec_fn'] = _set_pdeathsig
         try:
             if os.path.exists(self._raw_path):
                 try:
@@ -555,6 +571,11 @@ class FingerprintWatchThread(QThread):
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                 encoding='utf-8', errors='replace', bufsize=1, **kwargs)
             self._proc = proc
+            if self._stop_evt.is_set():
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
             for line in (proc.stdout or []):
                 if self._stop_evt.is_set():
                     break
