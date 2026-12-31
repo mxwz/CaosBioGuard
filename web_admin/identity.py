@@ -227,9 +227,15 @@ def ensure_mode_conn(conn: sqlite3.Connection, default: str = MODE_REG_NO) -> st
     return mode
 
 
-def migrate_identity(store: Any, extra_subjects: Iterable[str] = ()) -> None:
-    """确保所有在册人员有唯一注册编号与随机登录账号，并建立全局模式行。"""
+def migrate_identity(store: Any, extra_subjects: Iterable[str] = ()) -> Dict[str, Any]:
+    """确保所有在册人员有唯一注册编号与随机登录账号，并建立全局模式行。
+
+    返回本次真正新增/补齐身份字段的人员与模式行变更标记，供调用方按需补偿同步到云端；
+    已完备时返回空集合，不会产生重复同步。
+    """
     ensure_identity_schema(store)
+    changed_subjects: List[str] = []
+    mode_changed = False
     with store._lock, store._conn() as conn:
         subjects = set(str(s or '').strip() for s in extra_subjects if str(s or '').strip())
         for sql in (
@@ -247,9 +253,31 @@ def migrate_identity(store: Any, extra_subjects: Iterable[str] = ()) -> None:
         subjects.discard('')
         subjects.discard('admin')
         subjects.discard(MODE_SUBJECT)
+
+        def _snap(s: str):
+            r = conn.execute(
+                'SELECT display_name, reg_no, login_account FROM bio_subject_meta WHERE subject=?',
+                (s,)).fetchone()
+            if r is None:
+                return None
+            return (str(_row_get(r, 0) or ''), str(_row_get(r, 1) or ''), str(_row_get(r, 2) or ''))
+
+        before = {s: _snap(s) for s in subjects}
+        mr0 = conn.execute(
+            'SELECT login_mode FROM bio_subject_meta WHERE subject=?', (MODE_SUBJECT,)).fetchone()
+        mode_before = str(_row_get(mr0, 0) or '') if mr0 else ''
         for s in sorted(subjects):
             _ensure_person_conn(conn, s)
         ensure_mode_conn(conn)
+        for s in sorted(subjects):
+            if _snap(s) != before[s]:
+                changed_subjects.append(s)
+        mr1 = conn.execute(
+            'SELECT login_mode FROM bio_subject_meta WHERE subject=?', (MODE_SUBJECT,)).fetchone()
+        mode_after = str(_row_get(mr1, 0) or '') if mr1 else ''
+        if mr0 is None or mode_after != mode_before or not mode_after:
+            mode_changed = True
+    return {'subjects': changed_subjects, 'mode': mode_changed}
 
 
 def get_login_mode(store: Any) -> str:

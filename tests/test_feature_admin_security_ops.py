@@ -340,7 +340,9 @@ def test_admin_password_lifecycle_revoke_and_regrant(env):
 
     # 密码登录成功：默认全局模式为注册编号登录
     from web_admin import identity as _identity_mod
-    _person = _identity_mod.migrate_identity(env.ctx.store, extra_subjects=[subj]) or _identity_mod.get_person(env.ctx.store, subj)
+    _person = _identity_mod.migrate_identity(env.ctx.store, extra_subjects=[subj])
+    if not isinstance(_person, dict) or 'reg_no' not in _person:
+        _person = _identity_mod.get_person(env.ctx.store, subj)
     c_user = env.web_app.app.test_client()
     ip = '10.0.2.10'
     r_login = c_user.post('/login', data={

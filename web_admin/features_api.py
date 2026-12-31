@@ -795,7 +795,36 @@ def create_features_blueprint(config_manager, base_dir: str) -> Blueprint:
         db = _db()
         try:
             extra = set((db.database or {}).keys()) | set((load_roles(str(base)) or {}).keys())
-            identity.migrate_identity(store, extra_subjects=extra)
+            mig = identity.migrate_identity(store, extra_subjects=extra)
+            # 首次迁移或补齐历史人员身份字段时，补偿写 outbox 并推送云端，避免云端副本缺注册编号/模式
+            if mig and (mig.get('subjects') or mig.get('mode')):
+                from web_admin import feature_sync
+                items = []
+                with store._lock, store._conn() as _mc:
+                    for _s in (mig.get('subjects') or []):
+                        _r = _mc.execute(
+                            'SELECT groups, list_type FROM bio_subject_meta WHERE subject=?', (_s,)).fetchone()
+                        _groups = str(_r[0] or 'all') if _r else 'all'
+                        _lt = str(_r[1] or 'white') if _r else 'white'
+                        _payload = {'subject': _s, 'groups': _groups, 'list_type': _lt,
+                                    **identity.subject_meta_fields_conn(_mc, _s)}
+                        items.append(feature_sync.make_item(
+                            f'subj_meta:{_s}', 'subject_meta', 'set', _s, _payload))
+                    if mig.get('mode'):
+                        _mode = _mc.execute(
+                            'SELECT login_mode FROM bio_subject_meta WHERE subject=?',
+                            (identity.MODE_SUBJECT,)).fetchone()
+                        items.append(feature_sync.make_item(
+                            f'subj_meta:{identity.MODE_SUBJECT}', 'subject_meta', 'set',
+                            identity.MODE_SUBJECT,
+                            {'subject': identity.MODE_SUBJECT, 'groups': 'all', 'list_type': 'white',
+                             'login_mode': str((_mode[0] if _mode else '') or 'reg_no')}))
+                if items:
+                    feature_sync.record_items(store, items)
+                    try:
+                        feature_sync.push_bio_outbox_once(store, str(base), config_manager)
+                    except Exception:
+                        pass
         except Exception as _ide:
             logger.warning('身份注册表检查失败: %s', _ide)
         template_defs = _business_templates()
