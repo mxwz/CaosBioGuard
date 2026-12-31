@@ -70,6 +70,262 @@ FACTOR_DEFS: List[Dict[str, Any]] = [
 ]
 FACTOR_MAP = {d['key']: d for d in FACTOR_DEFS}
 
+# 组合策略表达式：叶节点 {"factor": key}，组合节点 {"op": "and"|"or", "children": [...]}
+# 支持任意嵌套（上限防 DoS），如 NFC AND (face OR fingerprint)。旧扁平策略（rule + factors）
+# 读取时按等价表达式自动兼容；新保存的策略同时写入 expr_json 与扁平列供老客户端只读兼容。
+MAX_EXPR_DEPTH = 6
+MAX_EXPR_LEAVES = 16
+MAX_EXPR_NODES = 64
+
+
+def factor_label(key: str) -> str:
+    return str(FACTOR_MAP.get(str(key), {}).get('label') or key)
+
+
+def normalize_expr(expr: Any, *, _depth: int = 1, _budget: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+    """校验并规范化组合策略表达式；不合法抛 ``ValueError``（中文说明）。
+
+    - ``{"factor": "face"}`` 叶节点；``{"op": "and"|"or", "children": [...]}`` 组合节点；
+    - 同操作嵌套组自动拍平、重复子式去重、仅一个子项的组折叠为该子项；
+    - 深度、叶数、节点数均有上限，防止恶意深层/爆炸表达式拖垮同步或核验。
+    """
+    if _budget is None:
+        _budget = {'nodes': 0}
+    if not isinstance(expr, dict):
+        raise ValueError('策略表达式节点必须是对象')
+    if 'factor' in expr:
+        if set(expr.keys()) - {'factor'}:
+            raise ValueError('策略因子叶节点只允许包含 factor 字段')
+        _budget['nodes'] += 1
+        if _budget['nodes'] > MAX_EXPR_NODES:
+            raise ValueError(f'策略表达式过于复杂（节点数超过 {MAX_EXPR_NODES}）')
+        f = str(expr.get('factor') or '').strip()
+        if f not in FACTOR_MAP:
+            raise ValueError(f'未知认证因子: {f}')
+        return {'factor': f}
+    if 'op' in expr or 'children' in expr:
+        if set(expr.keys()) - {'op', 'children'}:
+            raise ValueError('策略组合节点只允许包含 op 与 children 字段')
+        op = str(expr.get('op') or '').strip().lower()
+        if op == 'all':
+            op = 'and'
+        elif op == 'any':
+            op = 'or'
+        if op not in ('and', 'or'):
+            raise ValueError('策略组合节点的 op 只能是 and 或 or')
+        if _depth > MAX_EXPR_DEPTH:
+            raise ValueError(f'策略表达式嵌套层数不能超过 {MAX_EXPR_DEPTH} 层')
+        children = expr.get('children')
+        if not isinstance(children, list) or not children:
+            raise ValueError('策略组合节点的 children 必须是非空数组')
+        _budget['nodes'] += 1
+        if _budget['nodes'] > MAX_EXPR_NODES:
+            raise ValueError(f'策略表达式过于复杂（节点数超过 {MAX_EXPR_NODES}）')
+        flat_children: List[Dict[str, Any]] = []
+        for child in children:
+            norm = normalize_expr(child, _depth=_depth + 1, _budget=_budget)
+            if 'op' in norm and norm['op'] == op:
+                flat_children.extend(norm['children'])
+            else:
+                flat_children.append(norm)
+        dedup: List[Dict[str, Any]] = []
+        seen = set()
+        for child in flat_children:
+            sig = json.dumps(child, sort_keys=True, ensure_ascii=False)
+            if sig not in seen:
+                seen.add(sig)
+                dedup.append(child)
+        if len(dedup) == 1:
+            return dedup[0]
+        leaves = flatten_factors({'op': op, 'children': dedup})
+        if len(leaves) > MAX_EXPR_LEAVES:
+            raise ValueError(f'策略表达式因子数量不能超过 {MAX_EXPR_LEAVES} 个')
+        return {'op': op, 'children': dedup}
+    raise ValueError('策略表达式节点必须包含 factor 或 op/children')
+
+
+def flatten_factors(expr: Optional[Dict[str, Any]]) -> List[str]:
+    """按出现顺序返回表达式中全部不重复的因子键。"""
+    out: List[str] = []
+
+    def walk(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        if 'factor' in node:
+            f = str(node.get('factor') or '')
+            if f in FACTOR_MAP and f not in out:
+                out.append(f)
+            return
+        for c in node.get('children') or []:
+            walk(c)
+
+    walk(expr)
+    return out
+
+
+def expr_from_rule(factors: Sequence[str], rule: str) -> Optional[Dict[str, Any]]:
+    """旧扁平策略（factors + all/any）转为等价表达式，用于向后兼容。"""
+    clean: List[str] = []
+    for f in factors or []:
+        f = str(f)
+        if f in FACTOR_MAP and f not in clean:
+            clean.append(f)
+    if not clean:
+        return None
+    if len(clean) == 1:
+        return {'factor': clean[0]}
+    op = 'or' if str(rule or '').strip().lower() in ('any', 'or') else 'and'
+    return {'op': op, 'children': [{'factor': f} for f in clean]}
+
+
+def expr_rule(expr: Optional[Dict[str, Any]]) -> str:
+    """兼容旧字段 rule：顶层是 or 才返回 ``any``，其余（含单因子）返回 ``all``。"""
+    if isinstance(expr, dict) and expr.get('op') == 'or':
+        return 'any'
+    return 'all'
+
+
+def policy_expr(pol: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """从策略记录取规范表达式：优先 ``expr``，否则由旧 ``rule + factors`` 推导。"""
+    if not isinstance(pol, dict):
+        return None
+    raw = pol.get('expr')
+    if raw:
+        return normalize_expr(raw)
+    return expr_from_rule(list(pol.get('factors') or []), str(pol.get('rule') or 'all'))
+
+
+def is_flat_expr(expr: Optional[Dict[str, Any]]) -> bool:
+    """是否为一层扁平组合（所有子项都是叶因子）。"""
+    if not isinstance(expr, dict) or 'children' not in expr:
+        return False
+    return all(isinstance(c, dict) and 'factor' in c for c in (expr.get('children') or []))
+
+
+def expr_mentions(expr: Optional[Dict[str, Any]], factor: str) -> bool:
+    return str(factor) in flatten_factors(expr)
+
+
+def eval_expr(expr: Optional[Dict[str, Any]], leaf_pass: Any) -> bool:
+    """按叶通过判定求布尔值；表达式中未提供结果的缺省叶由调用方 ``leaf_pass`` 决定。"""
+    if not isinstance(expr, dict):
+        return False
+    if 'factor' in expr:
+        return bool(leaf_pass(str(expr.get('factor') or '')))
+    children = expr.get('children') or []
+    if not children:
+        return False
+    if expr.get('op') == 'or':
+        return any(eval_expr(c, leaf_pass) for c in children)
+    return all(eval_expr(c, leaf_pass) for c in children)
+
+
+def nfc_alone_satisfies(expr: Optional[Dict[str, Any]]) -> bool:
+    """仅 NFC 通过、其余因子全不通过时，表达式是否就能放行（NFC 辅助因子安全红线）。"""
+    return eval_expr(expr, lambda f: f == 'nfc')
+
+
+def describe_expr(expr: Optional[Dict[str, Any]], *, _top: bool = True) -> str:
+    """把表达式渲染为中文可读文本：NFC 门禁卡 且（人脸 或 指纹）。"""
+    if not isinstance(expr, dict):
+        return ''
+    if 'factor' in expr:
+        return factor_label(str(expr.get('factor') or ''))
+    op = expr.get('op')
+    word = ' 或 ' if op == 'or' else ' 且 '
+    parts: List[str] = []
+    for c in expr.get('children') or []:
+        text = describe_expr(c, _top=False)
+        if isinstance(c, dict) and 'op' in c and c.get('op') != op:
+            text = f'（{text}）'
+        parts.append(text)
+    return word.join(p for p in parts if p)
+
+
+def remaining_options(expr: Optional[Dict[str, Any]], passed: Sequence[str]) -> List[List[str]]:
+    """根据已通过因子，计算「还需要通过哪些因子」的析取选项（DNF，供无感核验进度提示）。
+
+    返回如 ``[['face'], ['fingerprint']]`` 表示「人脸 或 指纹」任选其一；
+    ``[['nfc', 'face']]`` 表示两者都还要完成；已满足返回 ``[]``。
+    """
+    if not isinstance(expr, dict):
+        return []
+    passed_set = {str(x) for x in passed}
+
+    def dnf(node: Dict[str, Any]) -> List[List[str]]:
+        if 'factor' in node:
+            f = str(node.get('factor') or '')
+            if f in passed_set:
+                return [[]]  # True
+            return [[f]] if f in FACTOR_MAP else [[]]
+        op = node.get('op')
+        kids = node.get('children') or []
+        if op == 'or':
+            out: List[List[str]] = []
+            for c in kids:
+                out.extend(dnf(c))
+                if any(not t for t in out):
+                    return [[]]
+                if len(out) > 64:
+                    break
+            return out
+        # and
+        acc: List[List[str]] = [[]]
+        for c in kids:
+            sub = dnf(c)
+            if any(not t for t in sub) and len(sub) == 1:
+                continue  # 该子式恒真
+            nxt: List[List[str]] = []
+            seen = set()
+            for a in acc:
+                for b in sub:
+                    merged: List[str] = []
+                    for x in list(a) + list(b):
+                        if x not in merged:
+                            merged.append(x)
+                    key = tuple(sorted(merged))
+                    if key not in seen:
+                        seen.add(key)
+                        nxt.append(merged)
+                    if len(nxt) >= 64:
+                        break
+                if len(nxt) >= 64:
+                    break
+            acc = nxt
+            if not acc:
+                return []
+        return acc
+
+    try:
+        terms = dnf(expr)
+    except Exception:
+        return []
+    if any(not t for t in terms):
+        return []
+    # 去重 + 去掉被更短选项包含的冗余项（如 [face] 已覆盖 [face, fingerprint]）
+    uniq: List[List[str]] = []
+    seen_keys = set()
+    for t in terms:
+        key = frozenset(t)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        uniq.append(list(t))
+    minimal: List[List[str]] = []
+    for t in uniq:
+        st = set(t)
+        if any(set(o) < st for o in uniq):
+            continue
+        minimal.append(t)
+    order = {k: i for i, k in enumerate(flatten_factors(expr))}
+    minimal.sort(key=lambda t: (len(t), [order.get(x, 99) for x in t]))
+    return minimal
+
+
+def options_hint(options: Sequence[Sequence[str]], *, sep: str = ' 或 ') -> str:
+    return sep.join(' + '.join(factor_label(k) for k in opt) for opt in options if opt)
+
+
 # 这些模态没有配置专用硬件采集器时不建议作为现场核验因子（边缘端）
 _EDGE_VENDOR_KEYS = {'fingerprint', 'palmprint', 'vein', 'iris', 'retina', 'gait'}
 
@@ -81,9 +337,20 @@ CREATE TABLE IF NOT EXISTS bio_auth_policies (
     factors_json TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1,
     updated_at REAL NOT NULL,
-    updated_by TEXT NOT NULL DEFAULT ''
+    updated_by TEXT NOT NULL DEFAULT '',
+    expr_json TEXT NOT NULL DEFAULT ''
 )
 '''
+
+
+def _ensure_policy_schema(conn: Any) -> None:
+    """建表并给旧库补 ``expr_json`` 列（幂等，兼容历史库）。"""
+    conn.execute(_POLICY_DDL)
+    cols = {str(r[1]) for r in conn.execute('PRAGMA table_info(bio_auth_policies)').fetchall()}
+    if 'expr_json' not in cols:
+        conn.execute("ALTER TABLE bio_auth_policies ADD COLUMN expr_json TEXT NOT NULL DEFAULT ''")
+
+
 _HW_CACHE: Dict[str, Any] = {'ts': 0.0, 'mic': None}
 
 
@@ -158,7 +425,10 @@ def subject_modality_enrolled(store: Any, subject: str, key: str) -> Tuple[bool,
 
 
 class PolicyStore:
-    """主体级多因子策略表（存于 ``biometrics.db`` 的独立表 ``bio_auth_policies``，不改原表结构）。"""
+    """主体级多因子策略表（存于 ``biometrics.db`` 的独立表 ``bio_auth_policies``，不改原表结构）。
+
+    v0.10.54 起支持嵌套组合表达式 ``expr_json``；旧扁平 ``rule + factors_json`` 继续读写兼容。
+    """
 
     def __init__(self, store: Any):
         self.store = store
@@ -166,9 +436,39 @@ class PolicyStore:
         key = str(getattr(store, 'db_path', id(store)))
         if key not in _POLICY_TABLE_READY:
             with self._lock, self.store._lock, self.store._conn() as conn:
-                conn.execute(_POLICY_DDL)
+                _ensure_policy_schema(conn)
                 conn.commit()
             _POLICY_TABLE_READY.add(key)
+
+    @staticmethod
+    def _row_to_record(row: Any) -> Dict[str, Any]:
+        raw_rule = row['rule'] if row['rule'] in ('all', 'any') else 'all'
+        try:
+            flat_factors = json.loads(row['factors_json'] or '[]')
+        except Exception:
+            flat_factors = []
+        flat_factors = [str(f) for f in flat_factors if str(f) in FACTOR_MAP]
+        expr: Optional[Dict[str, Any]] = None
+        raw_expr = ''
+        try:
+            raw_expr = row['expr_json'] or ''
+        except Exception:
+            raw_expr = ''
+        if raw_expr:
+            try:
+                expr = normalize_expr(json.loads(raw_expr))
+            except Exception:
+                expr = None
+        if expr is None:
+            expr = expr_from_rule(flat_factors, raw_rule)
+        factors = flatten_factors(expr) if expr is not None else flat_factors
+        rule = expr_rule(expr) if expr is not None else raw_rule
+        return {
+            'subject': row['subject'], 'rule': rule, 'factors': factors,
+            'expr': expr, 'expr_text': describe_expr(expr) if expr is not None else '',
+            'enabled': bool(row['enabled']), 'configured': True,
+            'updated_at': float(row['updated_at']), 'updated_by': row['updated_by'],
+        }
 
     def get(self, subject: str) -> Optional[Dict[str, Any]]:
         subject = str(subject or '').strip()
@@ -176,64 +476,61 @@ class PolicyStore:
             return None
         with self.store._lock, self.store._conn() as conn:
             row = conn.execute(
-                'SELECT subject, rule, factors_json, enabled, updated_at, updated_by FROM bio_auth_policies WHERE subject=?',
+                'SELECT subject, rule, factors_json, enabled, updated_at, updated_by, expr_json '
+                'FROM bio_auth_policies WHERE subject=?',
                 (subject,),
             ).fetchone()
         if not row:
             return None
-        try:
-            factors = json.loads(row['factors_json'] or '[]')
-        except Exception:
-            factors = []
-        return {
-            'subject': row['subject'], 'rule': row['rule'] if row['rule'] in ('all', 'any') else 'all',
-            'factors': [str(f) for f in factors if str(f) in FACTOR_MAP],
-            'enabled': bool(row['enabled']), 'configured': True,
-            'updated_at': float(row['updated_at']), 'updated_by': row['updated_by'],
-        }
+        return self._row_to_record(row)
 
     def list_all(self) -> List[Dict[str, Any]]:
         with self.store._lock, self.store._conn() as conn:
             rows = conn.execute(
-                'SELECT subject, rule, factors_json, enabled, updated_at, updated_by FROM bio_auth_policies ORDER BY subject'
+                'SELECT subject, rule, factors_json, enabled, updated_at, updated_by, expr_json '
+                'FROM bio_auth_policies ORDER BY subject'
             ).fetchall()
-        out = []
-        for r in rows:
-            try:
-                factors = json.loads(r['factors_json'] or '[]')
-            except Exception:
-                factors = []
-            out.append({
-                'subject': r['subject'], 'rule': r['rule'] if r['rule'] in ('all', 'any') else 'all',
-                'factors': [str(f) for f in factors if str(f) in FACTOR_MAP],
-                'enabled': bool(r['enabled']), 'configured': True,
-                'updated_at': float(r['updated_at']), 'updated_by': r['updated_by'],
-            })
-        return out
+        return [self._row_to_record(r) for r in rows]
 
     def effective(self, subject: str) -> Dict[str, Any]:
         """核验侧唯一入口：未显式启用策略时返回 ``configured=False``，由调用方走原人脸流程。"""
         rec = self.get(subject)
         if not rec or not rec.get('enabled') or not rec.get('factors'):
             return {'subject': str(subject), 'configured': False, 'enabled': False,
-                    'rule': 'all', 'factors': []}
+                    'rule': 'all', 'factors': [], 'expr': None, 'expr_text': ''}
         return rec
 
-    def validate(self, factors: Sequence[str], rule: str,
+    def validate(self, factors: Optional[Sequence[str]] = None, rule: str = 'all',
                  check_enrolled_for: Optional[str] = None,
-                 enforce_live_drivers: bool = True) -> List[str]:
+                 enforce_live_drivers: bool = True,
+                 expr: Optional[Dict[str, Any]] = None) -> List[str]:
+        """校验策略（兼容旧 ``factors + rule`` 与嵌套 ``expr`` 两种入参）。"""
         errors: List[str] = []
-        if rule not in ('all', 'any'):
-            errors.append('规则 rule 只能是 all（全部通过）或 any（任一通过）')
         clean: List[str] = []
-        for f in factors or []:
-            f = str(f)
-            if f not in FACTOR_MAP:
-                errors.append(f'未知认证因子: {f}')
-            elif f not in clean:
-                clean.append(f)
-        if not clean:
-            errors.append('至少选择一个认证因子（如仅人脸可删除策略恢复默认）')
+        canonical: Optional[Dict[str, Any]] = None
+        if expr is not None:
+            try:
+                canonical = normalize_expr(expr)
+            except ValueError as exc:
+                return [str(exc)]
+            clean = flatten_factors(canonical)
+            rule = expr_rule(canonical)
+        else:
+            if rule not in ('all', 'any'):
+                errors.append('规则 rule 只能是 all（全部通过）或 any（任一通过）')
+            for f in factors or []:
+                f = str(f)
+                if f not in FACTOR_MAP:
+                    errors.append(f'未知认证因子: {f}')
+                elif f not in clean:
+                    clean.append(f)
+            if not clean:
+                errors.append('至少选择一个认证因子（如仅人脸可删除策略恢复默认）')
+            elif rule in ('all', 'any'):
+                try:
+                    canonical = normalize_expr(expr_from_rule(clean, rule))
+                except ValueError as exc:
+                    errors.append(str(exc))
         if enforce_live_drivers:
             def _vendor_unwired(f: str) -> bool:
                 """未接实时采集驱动的厂商因子一律拦截；Live 20R 指纹在驱动+设备就绪时放行。"""
@@ -253,16 +550,21 @@ class PolicyStore:
                 )
         # 安全铁律（不受 enforce_live_drivers 影响，任何环境一律强制）：
         # 1) 禁止自由朗读声纹作为认证因子（无口令内容校验，录音可重放/模仿）；
-        # 2) NFC 卡号可被复制卡/手机模拟，只能作辅助因子，不能单独放行或放进 any 规则。
+        # 2) NFC 卡号可被复制卡/手机模拟，只能作辅助因子：仅 NFC 通过时表达式不得为真
+        #    （覆盖单 NFC、NFC OR 人脸、NFC OR (人脸 AND 指纹) 等所有可绕过形态）。
         if 'voiceprint' in clean:
             errors.append(
                 '安全策略禁止「声纹·自由朗读」用于认证，请改用「声纹·数字口令挑战」(voice_challenge)；'
                 '声纹模板仍可录入用于数字口令的说话人比对'
             )
-        if set(clean) == {'nfc'}:
-            errors.append('NFC 仅作辅助因子，不能作为唯一认证因子（请与人脸、签名或声纹数字口令组成全部通过 all）')
-        if rule == 'any' and 'nfc' in clean:
-            errors.append('NFC 卡号可被复制，不允许用于「任一通过 (any)」规则（请改用「全部通过 (all)」搭配生物特征因子）')
+        if canonical is not None and nfc_alone_satisfies(canonical):
+            if set(clean) == {'nfc'}:
+                errors.append('NFC 仅作辅助因子，不能作为唯一认证因子（请与人脸、签名、指纹或声纹数字口令组合，如：NFC 且（人脸 或 指纹））')
+            else:
+                errors.append(
+                    'NFC 卡号可被复制，只能作辅助因子：当前组合允许仅凭 NFC 就通过（如 NFC 或 人脸 / 把 NFC 放入任一通过分支）；'
+                    '请改为 NFC 且（人脸 或 指纹）这类必须同时具备生物特征的组合'
+                )
         if 'voice_challenge' in clean and 'voiceprint' in clean:
             errors.append('「声纹·数字口令挑战」与「声纹·自由朗读」共用声纹特征，不能同时勾选，请二选一')
         if check_enrolled_for:
@@ -272,30 +574,49 @@ class PolicyStore:
                     errors.append(msg)
         return errors
 
-    def save(self, subject: str, factors: Sequence[str], rule: str = 'all',
+    def save(self, subject: str, factors: Optional[Sequence[str]] = None, rule: str = 'all',
              enabled: bool = True, updated_by: str = 'admin',
              enforce_enrolled: bool = True,
-             enforce_live_drivers: bool = True) -> Dict[str, Any]:
+             enforce_live_drivers: bool = True,
+             expr: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         subject = str(subject or '').strip()
         if not subject:
             raise ValueError('subject 不能为空')
-        clean: List[str] = []
-        for f in factors or []:
-            if str(f) in FACTOR_MAP and str(f) not in clean:
-                clean.append(str(f))
-        errors = self.validate(clean, rule,
-                               check_enrolled_for=(subject if (enabled and enforce_enrolled) else None),
-                               enforce_live_drivers=bool(enforce_live_drivers and enabled))
+        if expr is not None:
+            try:
+                canonical = normalize_expr(expr)
+            except ValueError as exc:
+                raise ValueError(str(exc)) from exc
+            clean = flatten_factors(canonical)
+            rule_eff = expr_rule(canonical)
+            errors = self.validate(clean, rule_eff,
+                                   check_enrolled_for=(subject if (enabled and enforce_enrolled) else None),
+                                   enforce_live_drivers=bool(enforce_live_drivers and enabled),
+                                   expr=canonical)
+        else:
+            clean: List[str] = []
+            for f in factors or []:
+                if str(f) in FACTOR_MAP and str(f) not in clean:
+                    clean.append(str(f))
+            errors = self.validate(clean, rule,
+                                   check_enrolled_for=(subject if (enabled and enforce_enrolled) else None),
+                                   enforce_live_drivers=bool(enforce_live_drivers and enabled))
+            canonical = expr_from_rule(clean, rule) if clean else None
+            rule_eff = expr_rule(canonical) if canonical else (rule if rule in ('all', 'any') else 'all')
         if errors:
             raise ValueError('；'.join(errors))
+        if canonical is None:
+            raise ValueError('至少选择一个认证因子')
         now = time.time()
         with self._lock, self.store._lock, self.store._conn() as conn:
             conn.execute(
-                'INSERT INTO bio_auth_policies (subject, rule, factors_json, enabled, updated_at, updated_by) '
-                'VALUES (?,?,?,?,?,?) ON CONFLICT(subject) DO UPDATE SET '
+                'INSERT INTO bio_auth_policies '
+                '(subject, rule, factors_json, enabled, updated_at, updated_by, expr_json) '
+                'VALUES (?,?,?,?,?,?,?) ON CONFLICT(subject) DO UPDATE SET '
                 'rule=excluded.rule, factors_json=excluded.factors_json, enabled=excluded.enabled, '
-                'updated_at=excluded.updated_at, updated_by=excluded.updated_by',
-                (subject, rule, json.dumps(clean, ensure_ascii=False), 1 if enabled else 0, now, str(updated_by or '')),
+                'updated_at=excluded.updated_at, updated_by=excluded.updated_by, expr_json=excluded.expr_json',
+                (subject, rule_eff, json.dumps(clean, ensure_ascii=False), 1 if enabled else 0, now,
+                 str(updated_by or ''), json.dumps(canonical, ensure_ascii=False)),
             )
             conn.commit()
         return self.get(subject) or {}
@@ -585,25 +906,43 @@ def evaluate_factors(
     pol = policy if policy is not None else ps.effective(subject)
     if not pol or not pol.get('configured', True) or not pol.get('enabled', True) or not pol.get('factors'):
         return {'subject': subject, 'configured': False, 'passed': False, 'done': False,
-                'missing': [], 'results': {}, 'reason': '该人员未配置多因子策略，走默认人脸核验'}
+                'missing': [], 'results': {}, 'reason': '该人员未配置多因子策略，走默认人脸核验',
+                'expr': None, 'expr_text': '', 'remaining_options': [], 'remaining_hint': ''}
 
-    rule = pol.get('rule') if pol.get('rule') in ('all', 'any') else 'all'
-    # 防御未知/历史遗留因子键：只评估受支持的因子，避免下方 FACTOR_MAP[f] 抛 KeyError
-    required = [str(f) for f in (pol.get('factors') or []) if str(f) in FACTOR_MAP]
+    # 策略表达式（优先嵌套 expr；旧策略/联调 override 只有 rule+factors 时自动补等价表达式）
+    try:
+        expr = policy_expr(pol)
+    except ValueError as exc:
+        _er = f'认证策略表达式无效，已按安全底线拒绝执行：{exc}'
+        return {'subject': subject, 'configured': True, 'passed': False, 'done': True,
+                'missing': [], 'results': {}, 'reason': _er, 'expr': None, 'expr_text': '',
+                'remaining_options': [], 'remaining_hint': ''}
+    if expr is None:
+        return {'subject': subject, 'configured': False, 'passed': False, 'done': False,
+                'missing': [], 'results': {}, 'reason': '策略中没有受支持的认证因子，走默认人脸核验',
+                'expr': None, 'expr_text': '', 'remaining_options': [], 'remaining_hint': ''}
+    rule = expr_rule(expr)
+    # 防御未知/历史遗留因子键：表达式规范化已过滤/拒绝未知键
+    required = flatten_factors(expr)
     if not required:
         return {'subject': subject, 'configured': False, 'passed': False, 'done': False,
-                'missing': [], 'results': {}, 'reason': '策略中没有受支持的认证因子，走默认人脸核验'}
+                'missing': [], 'results': {}, 'reason': '策略中没有受支持的认证因子，走默认人脸核验',
+                'expr': None, 'expr_text': '', 'remaining_options': [], 'remaining_hint': ''}
+    expr_meta = {
+        'expr': expr, 'expr_text': describe_expr(expr),
+    }
 
     # 运行时纵深防御（防数据库被手工塞入脏策略、防旧会话残留因子、防联调接口误放行自由朗读）：
     # 1) 自由朗读声纹 voiceprint 一律拒绝（包括 pre_results 里残留的已通过结果）；
-    # 2) 非联调策略下，NFC 单因子或 any 含 NFC 一律 fail-closed。
+    # 2) 非联调策略下，只要表达式在「仅 NFC 通过」时为真就 fail-closed（单 NFC、NFC OR 人脸、
+    #    NFC OR (人脸 AND 指纹) 等所有绕过形态统一拦截）。
     #    注：pol['override']=True 只由 Web 超管测试台 override_policy 分支内部打上（持久化策略表无此列），
     #    供超管单卡硬件联调用；该联调接口不签发会话、不开门禁锁。
     blocked_reason = ''
     if 'voiceprint' in required:
         blocked_reason = '安全策略已禁用「声纹·自由朗读」认证：认证必须朗读数字口令（voice_challenge）'
-    elif not bool(pol.get('override')) and (set(required) == {'nfc'} or (rule == 'any' and 'nfc' in required)):
-        blocked_reason = '安全策略拦截：NFC 仅作辅助因子，须与生物特征/声纹数字口令组成「全部通过 (all)」，禁止单独放行或用于任一通过规则'
+    elif not bool(pol.get('override')) and nfc_alone_satisfies(expr):
+        blocked_reason = '安全策略拦截：NFC 仅作辅助因子，须与生物特征/声纹数字口令组成「且」组合，禁止单独放行或可被 NFC 单独满足的组合'
     if blocked_reason:
         blocked_results = {
             f: {'factor': f, 'label': FACTOR_MAP[f]['label'], 'state': 'fail',
@@ -614,7 +953,7 @@ def evaluate_factors(
             'subject': subject, 'configured': True, 'rule': rule, 'factors': required,
             'passed': False, 'done': True, 'missing': [],
             'results': blocked_results, 'reason': blocked_reason,
-            'challenge_digits': None,
+            'challenge_digits': None, 'remaining_options': [], 'remaining_hint': '', **expr_meta,
         }
     # 中央纵深防御：黑名单人员禁止通过任何多因子组合核验放行（Web 与 Qt 共用）
     if not bool(pol.get('override')) and str(subject or '').strip():
@@ -803,27 +1142,41 @@ def evaluate_factors(
             results[f] = {'factor': f, 'label': FACTOR_MAP[f]['label'], 'state': 'error',
                           'passed': False, 'score': 0.0, 'reason': f'核验异常: {exc}'}
 
-    pass_flags = [bool(results[f]['passed']) for f in required if f in results]
-    if rule == 'any':
-        passed = any(pass_flags)
-        done = passed or not missing
-    else:
-        passed = (not missing) and all(bool(results[f]['passed']) for f in required)
-        done = not missing
-
+    pass_flags = {f: bool(results[f]['passed']) for f in required if f in results}
+    passed = eval_expr(expr, lambda f: bool(pass_flags.get(f, False)))
+    missing_set = set(missing)
+    done = bool(passed) or not missing
+    remaining_opts: List[List[str]] = []
+    remaining_hint = ''
     if passed:
         reason = '多因子核验通过'
     elif missing:
-        labels = '、'.join(FACTOR_MAP[m]['label'] for m in missing)
-        failed_labels = '、'.join(FACTOR_MAP[k]['label'] for k in required if k not in missing and not results[k]['passed'])
-        reason = (f'{failed_labels} 未通过；' if failed_labels else '') + f'还需完成：{labels}'
+        failed_labels = '、'.join(FACTOR_MAP[k]['label'] for k in required if k not in missing_set and not results[k]['passed'])
+        if is_flat_expr(expr) or 'factor' in expr:
+            rem_labels = '、'.join(FACTOR_MAP[m]['label'] for m in missing)
+        else:
+            try:
+                remaining_opts = remaining_options(expr, [k for k, ok in pass_flags.items() if ok])
+            except Exception:
+                remaining_opts = []
+            remaining_hint = options_hint(remaining_opts)
+            rem_labels = remaining_hint or '、'.join(FACTOR_MAP[m]['label'] for m in missing)
+        reason = (f'{failed_labels} 未通过；' if failed_labels else '') + f'还需完成：{rem_labels}'
     else:
         failed_labels = '、'.join(FACTOR_MAP[k]['label'] for k in required if not results[k]['passed'])
         reason = f'未通过因子：{failed_labels}'
+    if not passed and not remaining_hint:
+        try:
+            remaining_opts = remaining_options(expr, [k for k, ok in pass_flags.items() if ok])
+        except Exception:
+            remaining_opts = []
+        remaining_hint = options_hint(remaining_opts)
 
     return {
         'subject': subject, 'configured': True, 'rule': rule, 'factors': required,
         'passed': bool(passed), 'done': bool(done), 'missing': missing,
         'results': results, 'reason': reason,
         'challenge_digits': challenge_digits if 'voice_challenge' in required else None,
+        'remaining_options': remaining_opts, 'remaining_hint': remaining_hint,
+        **expr_meta,
     }

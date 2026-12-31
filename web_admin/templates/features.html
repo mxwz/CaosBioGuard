@@ -281,9 +281,10 @@
         <div class="alert alert-light border small mb-3">
             <strong>使用说明：</strong>
             ① 未配置策略的人员默认走<strong>人脸单因子</strong>，原有流程完全不变。
-            ② 单因子（如仅手写签名、仅声纹口令）或多因子均可；<strong>全部通过（all）</strong>表示所选因子须逐一通过，<strong>任一通过（any）</strong>表示任意一项通过即可放行。
-            ③ 人脸模板请在上方「特征管理」或边缘终端录入；手写签名、声纹口令可直接按本页页签录入；指纹请在上方「添加特征 → 指纹」用手型选择左右手与具体手指后导入图片或由当前 Web 服务所在主机的采集器现场采集，也可在下方「指纹现场录入」页签按压采集（浏览器本身不能直接读 USB 指纹仪；若打开的是云端页面而云端没接采集器，请到树莓派本机 Web 或边缘终端录入）。
-            ④ 上方「边缘端硬件支持与实时录入能力」已实时显示树莓派本机有没有麦克风/扬声器/摄像头/指纹采集器等；下方策略卡片上的徽标展示「边缘现场」条件。策略作用于边缘门禁核验：硬件暂时未接的声纹/指纹因子可预配，但保存前会提醒确认；未接入现场实时采集驱动的厂商因子（虹膜/掌纹/静脉等）不允许配入门禁策略，以防现场无法核验锁死门禁。
+            ② 支持<strong>单因子与任意嵌套组合</strong>：在下方「组合认证规则」里用「且 / 或」分组构建，例如 <code>NFC 门禁卡 且（人脸 或 指纹）</code>。组合中的每个因子仍须各自核验通过；NFC 只能作辅助因子，不能单独通过或放进可绕过的「或」分支。
+            ③ 边缘端主屏为<strong>无感认证</strong>：配置仅含人脸 / NFC / 指纹的组合后，无需点按钮或逐个确认，按策略任意顺序刷脸、贴 NFC、按指纹即可自动判定放行；含手写签名或声纹口令的组合会保留核验面板（需签字/朗读口令，无法完全无感）。
+            ④ 人脸模板请在上方「特征管理」或边缘终端录入；手写签名、声纹口令可直接按本页页签录入；指纹请在上方「添加特征 → 指纹」用手型选择左右手与具体手指后导入图片或由当前 Web 服务所在主机的采集器现场采集，也可在下方「指纹现场录入」页签按压采集（浏览器本身不能直接读 USB 指纹仪；若打开的是云端页面而云端没接采集器，请到树莓派本机 Web 或边缘终端录入）。
+            ⑤ 上方「边缘端硬件支持与实时录入能力」已实时显示树莓派本机有没有麦克风/扬声器/摄像头/指纹采集器等；下方因子卡片上的徽标展示「边缘现场」条件。未接入现场实时采集驱动的厂商因子（虹膜/掌纹/静脉等）不允许配入门禁策略，以防现场无法核验锁死门禁。
         </div>
 
         <div class="row g-2 align-items-end mb-3">
@@ -314,16 +315,24 @@
             <div class="col-12 text-muted small">请先选择或输入人员姓名，点击「加载该人员配置」。</div>
         </div>
 
-        <div class="d-flex flex-wrap align-items-center gap-3 border-top pt-3 mb-3">
-            <div class="btn-group btn-group-sm" role="group" aria-label="多因子通过规则">
-                <input type="radio" class="btn-check" name="mfaRule" id="mfaRuleAll" value="all" checked>
-                <label class="btn btn-outline-primary" for="mfaRuleAll">全部通过 (all)</label>
-                <input type="radio" class="btn-check" name="mfaRule" id="mfaRuleAny" value="any">
-                <label class="btn btn-outline-primary" for="mfaRuleAny">任一通过 (any)</label>
+        <div class="border rounded p-3 mb-3" id="mfaExprPanel">
+            <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+                <strong class="small"><i class="fas fa-sitemap me-1"></i>组合认证规则（支持嵌套「且 / 或」）</strong>
+                <span class="small fw-semibold text-primary" id="mfaExprPreview">尚未添加因子</span>
             </div>
+            <div id="mfaExprBuilder" class="d-grid gap-2">
+                <div class="text-muted small">请先选择或输入人员，然后点上方因子卡片上的「加入策略」，或在规则分组里直接添加因子。</div>
+            </div>
+            <div class="small text-muted mt-2">
+                示例：<code>NFC 门禁卡 且（人脸 或 指纹）</code> 表示先具备 NFC，且人脸或指纹任一通过；顺序不限，边缘主屏会自动感应并判定。
+            </div>
+            <div class="small mt-1" id="mfaExprWarn"></div>
+        </div>
+
+        <div class="d-flex flex-wrap align-items-center gap-3 border-top pt-3 mb-3">
             <div class="form-check form-check-sm mb-0">
                 <input class="form-check-input" type="checkbox" id="mfaEnforceEnrolled" checked>
-                <label class="form-check-label small" for="mfaEnforceEnrolled" title="勾选时，所选因子必须已录入模板才允许保存策略">
+                <label class="form-check-label small" for="mfaEnforceEnrolled" title="勾选时，组合中出现的每个因子必须已录入模板才允许保存策略">
                     仅允许保存已录入的因子
                 </label>
             </div>
@@ -778,6 +787,10 @@
                     </div>
                 </div>
 
+                <div id="enrollNeedPersonHint" class="alert alert-light border text-muted mb-3" role="status">
+                    <i class="fas fa-user-check me-1"></i>请先在上方选择已有人员，或切换到「新建人员」填写姓名；确认人员后才会展开设备、分组、信息模板与特征录入区域。
+                </div>
+                <div id="enrollRestPanel" class="d-none">
                 <div class="mb-3">
                     <label class="form-label d-block">所属设备（可多选）</label>
                     <div class="border rounded p-2" style="max-height:160px;overflow-y:auto;">
@@ -864,6 +877,7 @@
                 </div>
                 <div id="sampleFields" class="vstack gap-2"></div>
                 <div class="alert alert-info mt-3 mb-0 d-none" id="enrollResult"></div>
+                </div><!-- /#enrollRestPanel -->
             </div>
             <div class="modal-footer">
                 <button class="btn btn-outline-secondary" data-bs-dismiss="modal">取消</button>

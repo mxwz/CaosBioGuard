@@ -34,6 +34,8 @@ from biometrics import nfc as nfc_mod
 from biometrics import nfc_reader
 from biometrics import nfc_crypto
 from biometrics.mfa import (FACTOR_MAP, PolicyStore, evaluate_factors, factor_catalog,
+                            describe_expr, eval_expr, expr_rule, flatten_factors,
+                            is_flat_expr, options_hint, policy_expr, remaining_options,
                             voice_settings, write_config_values)
 from biometrics.signature_workflow import signature_calibration_settings
 from biometrics.types import BioSample
@@ -1383,6 +1385,8 @@ class PolicyConfigPanel(_BaseModalPanel):
         self.store = console.repo.bio_store
         self.policy_store = PolicyStore(self.store)
         self._changed = False
+        self._nested_policy = False
+        self._nested_subject = ''
 
         body, foot = self._make_scroll_body()
         title = QLabel('认证因子配置（有什么就设置什么，设置什么就用什么）')
@@ -1448,6 +1452,8 @@ class PolicyConfigPanel(_BaseModalPanel):
 
         b_save = _button('保存策略', 'primary')
         b_save.clicked.connect(self._save)
+        self._save_btn = b_save
+        self._rule_radios = (self.rule_all, self.rule_any)
         b_del = _button('恢复默认人脸单因子')
         b_del.clicked.connect(self._delete)
         b_close = _button('关闭')
@@ -1480,10 +1486,24 @@ class PolicyConfigPanel(_BaseModalPanel):
         pol = self.policy_store.get(subject) if subject else None
         pol_factors = list(pol['factors']) if (pol and pol.get('enabled')) else []
         pol_rule = (pol or {}).get('rule', 'all')
+        self._nested_policy = bool(pol and pol.get('enabled') and pol.get('expr') is not None
+                                   and not is_flat_expr(pol['expr']))
+        self._nested_subject = subject if self._nested_policy else ''
         self.rule_all.setChecked(pol_rule != 'any')
         self.rule_any.setChecked(pol_rule == 'any')
+        for w in (self.rule_all, self.rule_any, self.force_hw_check, self._save_btn):
+            w.setEnabled(not self._nested_policy)
+        if not self._nested_policy:
+            self.msg_label.setStyleSheet('font-size:12px; color:#9aa6bd;')
+            self.msg_label.setText('提示：「声纹·数字口令挑战」包含朗读内容识别与说话人声纹双重校验；未配置策略的人员默认走人脸单因子。')
         if subject:
-            if pol and pol.get('enabled') and pol_factors:
+            if self._nested_policy:
+                self.status_label.setText(
+                    f'当前策略（嵌套组合，只读）：{pol.get("expr_text") or describe_expr(pol.get("expr"))}')
+                self.msg_label.setStyleSheet('font-size:12px; color:#e6b450;')
+                self.msg_label.setText('该人员的策略包含嵌套组合（如「A 且（B 或 C）」），终端管理台无法安全编辑，'
+                                       '请到 Web 管理后台 → 功能配置 → 认证因子配置中修改；本页仅作只读展示。')
+            elif pol and pol.get('enabled') and pol_factors:
                 self.status_label.setText(
                     f'当前策略：{("全部通过 (all)" if pol_rule == "all" else "任一通过 (any)")} → '
                     + ' + '.join(FACTOR_MAP.get(k, {}).get('label', k) for k in pol_factors))
@@ -1507,7 +1527,7 @@ class PolicyConfigPanel(_BaseModalPanel):
             if not policy_selectable:
                 state_txt = '不可用于认证策略'
             initial_checked = (f['key'] in pol_factors and policy_selectable
-                               and not (f['key'] == 'nfc' and (pol_rule == 'any' or list(pol_factors) == ['nfc'])))
+                               and (self._nested_policy or not (f['key'] == 'nfc' and (pol_rule == 'any' or list(pol_factors) == ['nfc']))))
             cb.setChecked(initial_checked)
             cb.setProperty('factor_key', f['key'])
             vb.addWidget(cb)
@@ -1534,6 +1554,10 @@ class PolicyConfigPanel(_BaseModalPanel):
         force = self.force_hw_check.isChecked()
         any_rule = self.rule_any.isChecked()
         for r in self._factor_rows:
+            if self._nested_policy:
+                # 嵌套组合策略：仅只读展示涉及因子，禁止在终端扁平界面修改后覆盖
+                r['cb'].setEnabled(False)
+                continue
             # 安全策略硬约束不受「允许勾选硬件未就绪因子」覆盖：
             # 自由朗读声纹不可作为策略因子；NFC 仅作辅助因子，不可单选也不能在 any 下勾选。
             if not r.get('policy_selectable', True) or (r['key'] == 'nfc' and any_rule):
@@ -1546,6 +1570,10 @@ class PolicyConfigPanel(_BaseModalPanel):
         subject = self.subject_combo.currentText().strip()
         if not subject:
             self.msg_label.setText('请先填写人员姓名。')
+            return
+        if self._nested_policy and subject == self._nested_subject:
+            self.msg_label.setStyleSheet('font-size:12px; color:#e6b450;')
+            self.msg_label.setText('该人员当前为嵌套组合策略，终端管理台不支持修改；请到 Web 管理后台修改。')
             return
         factors = [r['key'] for r in self._factor_rows if r['cb'].isChecked()]
         rule = 'all' if self.rule_all.isChecked() else 'any'
@@ -1596,6 +1624,10 @@ class MfaSessionDialog(QDialog):
         self._face_frame_provider = face_frame_provider
         self.policy = PolicyStore(store).effective(self.subject)
         self._policy_factors = [str(k) for k in (self.policy.get('factors') or []) if str(k) in FACTOR_MAP]
+        try:
+            self._policy_expr = policy_expr(self.policy) if self.policy.get('configured') else None
+        except Exception:
+            self._policy_expr = None
         self._passed: Dict[str, Dict[str, Any]] = {
             k: dict(v) for k, v in (pre_results or {}).items()
             if k in self._policy_factors and k != 'voiceprint'
@@ -1628,8 +1660,11 @@ class MfaSessionDialog(QDialog):
         title.setStyleSheet('font-size:22px; font-weight:800;')
         head.addWidget(title)
         head.addStretch(1)
-        rule_txt = '全部因子通过' if self.policy.get('rule', 'all') == 'all' else '任一因子通过'
+        expr_text = describe_expr(self._policy_expr) if self._policy_expr is not None else ''
+        rule_txt = ('组合规则：' + expr_text) if expr_text else (
+            '全部因子通过' if self.policy.get('rule', 'all') == 'all' else '任一因子通过')
         rlabel = QLabel(f'规则：{rule_txt}')
+        rlabel.setWordWrap(True)
         rlabel.setStyleSheet('font-size:13px; color:#8fa2c8;')
         head.addWidget(rlabel)
         self.time_label = QLabel('')
@@ -1637,9 +1672,12 @@ class MfaSessionDialog(QDialog):
         head.addWidget(self.time_label)
         outer.addLayout(head)
 
-        rule_desc = ('依次完成下方标注「待核验」的因子，全部通过后自动放行；已通过的因子无需重复。'
-                     if self.policy.get('rule', 'all') == 'all' else
-                     '完成下方任意一个「待核验」因子通过即可立即放行。')
+        if expr_text:
+            rule_desc = f'请完成组合规则：{expr_text}。已通过的因子无需重复，条件满足后自动放行。'
+        elif self.policy.get('rule', 'all') == 'all':
+            rule_desc = '依次完成下方标注「待核验」的因子，全部通过后自动放行；已通过的因子无需重复。'
+        else:
+            rule_desc = '完成下方任意一个「待核验」因子通过即可立即放行。'
         dlabel = QLabel(rule_desc)
         dlabel.setWordWrap(True)
         dlabel.setStyleSheet('color:#a8b6d3; font-size:13px;')
@@ -1661,9 +1699,14 @@ class MfaSessionDialog(QDialog):
         self.msg_label = QLabel('请开始核验')
         self.msg_label.setWordWrap(True)
         self.msg_label.setStyleSheet('font-size:14px; color:#9fb0d0;')
-        rule_val = self.policy.get('rule') if self.policy.get('rule') in ('all', 'any') else 'all'
-        self._policy_struct_errors = PolicyStore(self.store).validate(
-            list(self._policy_factors), rule=rule_val, enforce_live_drivers=False)
+        if self.policy.get('expr') is not None or self._policy_expr is not None:
+            err_expr = self.policy.get('expr') if self.policy.get('expr') is not None else self._policy_expr
+            self._policy_struct_errors = PolicyStore(self.store).validate(
+                enforce_live_drivers=False, expr=err_expr)
+        else:
+            rule_val = self.policy.get('rule') if self.policy.get('rule') in ('all', 'any') else 'all'
+            self._policy_struct_errors = PolicyStore(self.store).validate(
+                list(self._policy_factors), rule=rule_val, enforce_live_drivers=False)
         if self._policy_struct_errors:
             self.msg_label.setText(
                 '当前认证策略包含已禁用组合，系统已按安全底线拒绝执行：'
@@ -1696,11 +1739,12 @@ class MfaSessionDialog(QDialog):
             return False
         if not self._policy_factors:
             return False
-        # 预通过结果走捷径前必须先过策略结构校验：自由声纹、单 NFC、any+NFC 脏策略一律不自动放行
-        rule = self.policy.get('rule') if self.policy.get('rule') in ('all', 'any') else 'all'
-        if PolicyStore(self.store).validate(
-                list(self._policy_factors), rule=rule, enforce_live_drivers=False):
+        # 预通过结果走捷径前必须先过策略结构校验：自由声纹、可仅凭 NFC 满足的脏策略一律不自动放行
+        if self._policy_struct_errors:
             return False
+        if self._policy_expr is not None:
+            return bool(eval_expr(self._policy_expr, lambda f: bool((self._passed.get(f) or {}).get('passed'))))
+        rule = self.policy.get('rule') if self.policy.get('rule') in ('all', 'any') else 'all'
         if rule == 'any':
             return any(k in self._passed and self._passed[k].get('passed') for k in self._policy_factors)
         return all(k in self._passed and self._passed[k].get('passed') for k in self._policy_factors)
@@ -1708,10 +1752,11 @@ class MfaSessionDialog(QDialog):
     def _finish_pre_passed(self) -> None:
         if self._finished_clean or not self._pre_results_satisfied():
             return
+        order = flatten_factors(self._policy_expr) if self._policy_expr is not None else self._policy_factors
         passed_labels = ' + '.join(
-            FACTOR_MAP.get(k, {}).get('label', k) for k in self._policy_factors
+            FACTOR_MAP.get(k, {}).get('label', k) for k in order
             if k in self._passed and self._passed[k].get('passed'))
-        scores = [float(self._passed[k].get('score') or 0.0) for k in self._policy_factors
+        scores = [float(self._passed[k].get('score') or 0.0) for k in order
                   if k in self._passed and self._passed[k].get('passed')]
         avg_score = float(sum(scores) / len(scores)) if scores else 1.0
         self.msg_label.setText('✔ 本次会话已通过所需认证因子，直接放行')
@@ -1958,8 +2003,15 @@ class MfaSessionDialog(QDialog):
             labels = FACTOR_MAP.get(key, {}).get('label', key)
             r = (out.get('results') or {}).get(key, {})
             if r.get('passed'):
-                rem = [FACTOR_MAP.get(m, {}).get('label', m) for m in (out.get('missing') or [])]
-                self.msg_label.setText(f'✔ {labels} 已通过' + (f'；还需完成：{"、".join(rem)}' if rem else '；请继续完成其余因子'))
+                rem_txt = ''
+                if self._policy_expr is not None:
+                    try:
+                        rem_txt = options_hint(out.get('remaining_options') or [])
+                    except Exception:
+                        rem_txt = ''
+                if not rem_txt:
+                    rem_txt = '、'.join(FACTOR_MAP.get(m, {}).get('label', m) for m in (out.get('missing') or []))
+                self.msg_label.setText(f'✔ {labels} 已通过' + (f'；还需完成：{rem_txt}' if rem_txt else '；请继续完成其余因子'))
             else:
                 tail = '（已换发新口令，请按上方新数字重读）' if key == 'voice_challenge' else '（可直接在该项下方重新采集重试）'
                 self.msg_label.setText(f"✘ {labels} 未通过：{r.get('reason') or '请重试'}{tail}")

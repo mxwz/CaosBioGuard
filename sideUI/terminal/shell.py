@@ -41,6 +41,10 @@ from biometrics.backlight import BacklightController
 from .standby import StandbyOverlay, StandbyStateMachine
 from .tokens import (LAYOUTS, TerminalTheme, admin_metrics, metrics_for, safe_layout)
 from .tracking import TrackingWorker
+from .seamless_auth import (
+    FingerprintWatchThread, HidBurstDecoder, NfcPollThread, SeamlessAuthEngine,
+    passive_policy_expr, policy_needs_passive_factor,
+)
 from .view import build_view
 from .widgets import AdminAuthSheet, ControlPill, PinDialog
 
@@ -56,6 +60,8 @@ class TerminalWindow(QMainWindow):
     presenceOffline = Signal(str)
     # 人体传感器手动重测完成 → UI
     presenceProbeDone = Signal(object)
+    # 加密 NFC 卡后台读取扇区密钥完成 → UI（密钥对象只经此信号传递并立即用完丢弃）
+    passiveNfcSecret = Signal(object)
 
     def __init__(self, config: Optional[TerminalConfig] = None,
                  layout: Optional[str] = None,
@@ -122,6 +128,22 @@ class TerminalWindow(QMainWindow):
         self._policy_store = None
         self._bio_service = None
         self._in_preview_dialog = False
+        # 主屏无感认证（单一/嵌套组合策略自动采集判定；无弹窗、无按钮确认）
+        self._seamless_engine = None
+        self._seamless_timer: Optional[QTimer] = None
+        self._seamless_fp_thread = None
+        self._seamless_nfc_thread = None
+        self._seamless_fp_next_try = 0.0
+        self._seamless_fp_backoff = 4.0
+        self._seamless_fp_last_err = ''
+        self._seamless_fp_err_notice_ts = 0.0
+        self._seamless_nfc_next_probe = 0.0
+        self._seamless_hid = HidBurstDecoder()
+        self._seamless_override_text = ''
+        self._seamless_override_tone = 'idle'
+        self._seamless_override_until = 0.0
+        self._seamless_guide_was_active = False
+        self._seamless_pill_visible = False
         # 进入管理台时主摄像头会被释放；记录恢复方式，避免退出后台后错误地拉起演示流
         self._admin_camera_mode = 'camera'
         # 演示兜底自动恢复状态：演示只是临时垫场，摄像头被释放后必须能自动回到真实画面
@@ -194,6 +216,7 @@ class TerminalWindow(QMainWindow):
                 except Exception:
                     self.hardware = None
             self._start_threads()
+        self._init_seamless_auth()
         self._start_presence_monitor_if_configured()
         self._apply_theme(self.config.get('UI', 'theme', 'obsidian'), persist=False)
 
@@ -481,6 +504,14 @@ class TerminalWindow(QMainWindow):
             except Exception:
                 pass
         self._suspended = True
+        # 管理台录入弹窗可能要用指纹采集器/读卡器：进入前立刻释放主屏无感监听进程与半截会话
+        self._stop_fp_watch()
+        self._stop_nfc_watch()
+        if self._seamless_engine is not None:
+            self._seamless_engine.reset()
+        self._seamless_override_text = ''
+        self._seamless_override_until = 0.0
+        self._seamless_hid.reset()
         self._tracker.clear()
         self._last_box = None
         self.view.reset_result()
@@ -499,6 +530,15 @@ class TerminalWindow(QMainWindow):
         self.stack.setCurrentWidget(self.view)
         self._suspended = False
         self.view.reset_result()
+        if self._seamless_engine is not None:
+            self._seamless_engine.reset()
+        self._seamless_override_text = ''
+        self._seamless_override_until = 0.0
+        self._seamless_hid.reset()
+        self._seamless_fp_next_try = 0.0
+        self._seamless_nfc_next_probe = 0.0
+        if not self.preview and not self._shutting_down:
+            QTimer.singleShot(80, self._seamless_tick)
         if self._standby_sm is not None:
             self._standby_sm.touch(time.time())
         self._resume_camera_after_admin()
@@ -1428,10 +1468,25 @@ class TerminalWindow(QMainWindow):
                     self._refresh_stats()
                 return
 
-        # 多因子策略路由：仅对配置了「非人脸因子」策略的人员介入，未配置者走原人脸流程
+        # 多因子/组合策略路由：
+        # - 仅含被动因子（人脸 / NFC / 指纹）的策略走主屏无感认证：不弹窗、不点按钮，
+        #   按策略任意顺序采集自动判定；人脸只是其中一个因子时，在这里把人脸结果交给引擎。
+        # - 含签名 / 声纹口令等必须交互因子的策略仍保留显式核验面板（兜底）。
+        # - 未配置策略者继续走原人脸单因子流程。
         if result.name and result.passed and not self._in_preview_dialog:
             pol = self._effective_policy(result.name)
             if pol and pol.get('configured'):
+                passive_expr = passive_policy_expr(pol)
+                if passive_expr is not None:
+                    if policy_needs_passive_factor(pol, 'face'):
+                        if not shown:
+                            return
+                        self._seamless_face_result(result.name, result)
+                    else:
+                        # 纯指纹 / NFC+指纹 等不含人脸的组合：绝不凭人脸放行，只给温和指引
+                        if shown:
+                            self._show_seamless_policy_hint(result.name, pol)
+                    return
                 non_face_factors = [f for f in pol['factors'] if f != 'face']
                 if non_face_factors:
                     if not shown:
@@ -1527,6 +1582,8 @@ class TerminalWindow(QMainWindow):
             self.mfa_pill.setVisible(self._has_nonface_policies())
             self._place_overlays()
         self.view.camera.set_mirror(self.config.get_bool('Terminal', 'mirror', False))
+        if not self.preview and not self._shutting_down:
+            QTimer.singleShot(0, self._seamless_tick)
 
     # ------------------------------------------------------------------
     # 多因子策略与浅待机
@@ -1587,6 +1644,565 @@ class TerminalWindow(QMainWindow):
             self._bio_service = get_bio_service(self.repo.bio_store, self.config)
         return self._bio_service
 
+    # ------------------------------------------------------------------
+    # 主屏无感认证：按策略自动采集人脸 / NFC / 指纹，任意顺序自动判定放行
+    # ------------------------------------------------------------------
+    def _init_seamless_auth(self) -> None:
+        if self.preview or self._shutting_down:
+            return
+        try:
+            self.passiveNfcSecret.connect(self._on_passive_nfc_secret)
+        except Exception:
+            pass
+        self._seamless_timer = QTimer(self)
+        self._seamless_timer.setInterval(900)
+        self._seamless_timer.timeout.connect(self._seamless_tick)
+        self._seamless_timer.start()
+        QTimer.singleShot(1200, self._seamless_tick)
+
+    def _get_seamless_engine(self) -> SeamlessAuthEngine:
+        if self._seamless_engine is None:
+            self._seamless_engine = SeamlessAuthEngine(
+                self.repo.bio_store, self._get_bio_service(),
+                self._policy_store_obj(), self.config,
+            )
+        return self._seamless_engine
+
+    def _stack_is_main(self) -> bool:
+        try:
+            return self.stack.currentWidget() is self.view
+        except Exception:
+            return True
+
+    def _seamless_can_accept(self) -> bool:
+        if self.preview or self._shutting_down or self._suspended or self._mfa_dialog is not None:
+            return False
+        if getattr(self, '_in_preview_dialog', False):
+            return False
+        if getattr(self, '_loading', None) is not None:
+            return False
+        return self._stack_is_main()
+
+    def _seamless_watchers_allowed(self) -> bool:
+        if not self._seamless_can_accept():
+            return False
+        # 深待机（LD2410 无人）会释放摄像头等资源，无感监听也一并暂停，唤醒后下一个 tick 自动恢复
+        if getattr(self, '_deep_standby_camera_stopped', False):
+            return False
+        return True
+
+    def _seamless_policies_needing(self, factor: str) -> bool:
+        try:
+            for p in self._policy_store_obj().list_all():
+                if not p.get('enabled'):
+                    continue
+                if passive_policy_expr(p) is None:
+                    continue
+                if policy_needs_passive_factor(p, factor):
+                    return True
+        except Exception:
+            return False
+        return False
+
+    def _seamless_set_override(self, text: str, tone: str = 'idle', ms: int = 2600) -> None:
+        self._seamless_override_text = str(text or '')
+        self._seamless_override_tone = tone
+        self._seamless_override_until = time.time() + max(0.2, ms / 1000.0)
+        self._seamless_guide_was_active = True
+        if self.view is not None and self._seamless_override_text:
+            try:
+                self.view.set_guide(self._seamless_override_text, tone)
+            except Exception:
+                pass
+
+    def _seamless_refresh_guide(self, now: float) -> None:
+        if self.view is None:
+            return
+        if now < self._seamless_override_until:
+            try:
+                self.view.set_guide(self._seamless_override_text, self._seamless_override_tone)
+            except Exception:
+                pass
+            self._seamless_guide_was_active = True
+            return
+        if self._seamless_override_text:
+            self._seamless_override_text = ''
+            self._seamless_override_tone = 'idle'
+        engine = self._seamless_engine
+        prog = engine.current_progress() if engine is not None else {}
+        if prog and prog.get('subject') and engine.state.active:
+            show = prog.get('last_passed') is not False
+            tone = 'idle' if show else 'warn'
+            guide = str(prog.get('guide') or '请按策略完成核验')
+            try:
+                self.view.set_guide(guide, tone)
+            except Exception:
+                pass
+            self._seamless_guide_was_active = True
+            return
+        if self._seamless_guide_was_active:
+            self._seamless_guide_was_active = False
+            if self._seamless_can_accept():
+                sb = self._standby_sm
+                if sb is None or not sb.active:
+                    try:
+                        self.view.reset_result()
+                    except Exception:
+                        pass
+
+    def _seamless_tick(self) -> None:
+        if self._shutting_down or self.preview:
+            return
+        engine = self._seamless_engine
+        if engine is not None:
+            try:
+                if engine.expire_if_needed():
+                    print('[seamless] 组合核验超时，已清空半截因子', flush=True)
+            except Exception:
+                pass
+        self._seamless_sync_watchers()
+        self._refresh_mfa_pill_visibility()
+        self._seamless_refresh_guide(time.time())
+
+    def _refresh_mfa_pill_visibility(self) -> None:
+        pill = getattr(self, 'mfa_pill', None)
+        if pill is None:
+            return
+        try:
+            want = bool(self._has_nonface_policies()) and not self.preview
+            if bool(pill.isVisible()) != want:
+                pill.setVisible(want)
+                self._place_overlays()
+        except Exception:
+            pass
+
+    # ---- 被动采集器进程/线程管理 ----
+    def _seamless_sync_watchers(self) -> None:
+        allowed = self._seamless_watchers_allowed()
+        need_fp = allowed and self._seamless_policies_needing('fingerprint')
+        if need_fp:
+            if self._seamless_fp_thread is None and time.monotonic() >= self._seamless_fp_next_try:
+                self._start_fp_watch()
+        elif self._seamless_fp_thread is not None:
+            self._stop_fp_watch()
+
+        need_nfc = allowed and self._seamless_policies_needing('nfc')
+        if need_nfc:
+            if self._seamless_nfc_thread is None:
+                nowm = time.monotonic()
+                if nowm >= self._seamless_nfc_next_probe:
+                    self._seamless_nfc_next_probe = nowm + 6.0
+                    self._seamless_ensure_nfc_poll()
+        else:
+            if self._seamless_nfc_thread is not None:
+                self._stop_nfc_watch()
+            self._seamless_nfc_next_probe = 0.0
+
+    def _fingerprint_watch_args(self):
+        if str(os.environ.get('CAOS_DISABLE_SEAMLESS_FP_WATCH', '')).strip() == '1':
+            return None, '已禁用主屏指纹常驻监听'
+        try:
+            from biometrics.fingerprint_collectors import registry as reg
+            act = reg.resolve_active(force=True)
+        except Exception as exc:  # noqa: BLE001
+            return None, f'采集器探测异常：{exc}'
+        if not act.get('ok'):
+            return None, str(act.get('reason') or '未检测到可用的指纹采集器')
+        coll = dict(act.get('collector') or {})
+        did = str(act.get('driver_id') or coll.get('driver_id') or '')
+        if did != 'zkteco_live20r':
+            name = coll.get('name') or did or '未知采集器'
+            return None, f'当前采集器（{name}）暂不支持主屏常驻无感监听；可点「其他核验」手动采集'
+        args = []
+        key = str(coll.get('device_key') or '')
+        serial = ''
+        if key.startswith('usb:'):
+            serial = key[4:]
+        elif key.startswith('pnp:'):
+            tail = key.split('\\')[-1]
+            if len(tail) >= 4 and '&' not in tail:
+                serial = tail
+        if serial:
+            args += ['--serial', serial]
+        else:
+            params = dict(coll.get('params') or {})
+            try:
+                idx = int(params.get('device_index', 0))
+            except (TypeError, ValueError):
+                idx = 0
+            args += ['--index', str(max(0, min(7, idx)))]
+        mode = str((coll.get('params') or {}).get('capture_mode', '0') or '0')
+        if mode not in ('', '0'):
+            args += ['--mode', mode]
+        return args, ''
+
+    def _start_fp_watch(self) -> None:
+        if self._seamless_fp_thread is not None:
+            return
+        extra, reason = self._fingerprint_watch_args()
+        if extra is None:
+            self._seamless_fp_next_try = time.monotonic() + 15.0
+            self._notify_fp_watch_error(reason)
+            return
+        try:
+            th = FingerprintWatchThread(extra_args=extra)
+            th.capture_ready.connect(self._on_passive_fp_capture)
+            th.watch_error.connect(self._on_fp_watch_error)
+            self._seamless_fp_thread = th
+            th.start()
+        except Exception as exc:  # noqa: BLE001
+            self._seamless_fp_thread = None
+            self._seamless_fp_next_try = time.monotonic() + 10.0
+            self._notify_fp_watch_error(f'启动异常：{exc}')
+
+    def _stop_fp_watch(self) -> None:
+        th = self._seamless_fp_thread
+        self._seamless_fp_thread = None
+        self._seamless_fp_busy = False
+        if th is None:
+            return
+        for name in ('capture_ready', 'watch_error'):
+            try:
+                getattr(th, name).disconnect()
+            except Exception:
+                pass
+        try:
+            th.stop()
+            th.wait(2500)
+            th.deleteLater()
+        except Exception:
+            pass
+
+    def _notify_fp_watch_error(self, msg: str) -> None:
+        msg = str(msg or '指纹监听不可用')
+        now = time.time()
+        if msg == self._seamless_fp_last_err and now - self._seamless_fp_err_notice_ts < 120.0:
+            return
+        self._seamless_fp_last_err = msg
+        self._seamless_fp_err_notice_ts = now
+        print(f'[seamless] 指纹无感监听未就绪：{msg}', flush=True)
+        try:
+            self.toast_message(f'指纹无感监听未就绪：{msg}', 'warn')
+        except Exception:
+            pass
+
+    def _on_fp_watch_error(self, msg: str) -> None:
+        sender = None
+        try:
+            sender = self.sender()
+        except Exception:
+            sender = None
+        if sender is not None and sender is not self._seamless_fp_thread:
+            return
+        th = self._seamless_fp_thread
+        self._seamless_fp_thread = None
+        self._seamless_fp_busy = False
+        if th is not None:
+            for name in ('capture_ready', 'watch_error'):
+                try:
+                    getattr(th, name).disconnect()
+                except Exception:
+                    pass
+            try:
+                th.stop()
+                th.wait(1500)
+                th.deleteLater()
+            except Exception:
+                pass
+        self._seamless_fp_next_try = time.monotonic() + 12.0
+        self._notify_fp_watch_error(str(msg or '指纹监听退出'))
+
+    def _seamless_ensure_nfc_poll(self) -> None:
+        if self._seamless_nfc_thread is not None:
+            return
+        try:
+            from biometrics import nfc_reader as _nr
+            probe = _nr.probe_nfc_cached(self.config, ttl=5.0) or {}
+            if not probe.get('ok'):
+                return  # 没有 PC/SC/PN532 自动读卡器：免驱 HID 键盘读卡器由 eventFilter 解码
+        except Exception:
+            return
+        try:
+            th = NfcPollThread(self.config)
+            th.uid_read.connect(self._on_passive_nfc_uid)
+            self._seamless_nfc_thread = th
+            th.start()
+        except Exception as exc:  # noqa: BLE001
+            self._seamless_nfc_thread = None
+            print(f'[seamless] NFC 自动读卡轮询启动失败：{exc}', flush=True)
+
+    def _stop_nfc_watch(self) -> None:
+        th = self._seamless_nfc_thread
+        self._seamless_nfc_thread = None
+        if th is None:
+            return
+        try:
+            th.uid_read.disconnect()
+        except Exception:
+            pass
+        try:
+            th.stop()
+            th.wait(3000)
+            th.deleteLater()
+        except Exception:
+            pass
+
+    # ---- 指纹事件：1:N 识别主体 → 策略评估 ----
+    def _on_passive_fp_capture(self, payload: object) -> None:
+        if not self._seamless_can_accept():
+            return
+        try:
+            sender = self.sender()
+        except Exception:
+            sender = None
+        if sender is not None and sender is not self._seamless_fp_thread:
+            return
+        data = payload if isinstance(payload, dict) else {}
+        try:
+            w, h = int(data.get('width') or 0), int(data.get('height') or 0)
+            raw = data.get('raw') or b''
+            if w <= 0 or h <= 0 or len(raw) != w * h:
+                return
+            img = np.frombuffer(raw, dtype=np.uint8).reshape((h, w)).copy()
+        except Exception:
+            return
+        if getattr(self, '_seamless_fp_busy', False):
+            return
+        self._seamless_fp_busy = True
+        service = self._get_bio_service()
+
+        def _match():
+            from biometrics.types import BioSample
+            return service.verify_1n('fingerprint', BioSample.image(img), require_liveness=False)
+
+        def _done(res):
+            self._seamless_fp_busy = False
+            self._on_passive_fp_match(res)
+
+        def _err(msg):
+            self._seamless_fp_busy = False
+            if self._seamless_can_accept():
+                self._seamless_set_override(f'指纹核验异常：{msg}', 'warn', 3000)
+
+        try:
+            run_task(self._pool, _match, _done, _err)
+        except Exception as exc:  # noqa: BLE001
+            self._seamless_fp_busy = False
+            self._seamless_set_override(f'指纹核验异常：{exc}', 'warn', 3000)
+
+    def _on_passive_fp_match(self, res: object) -> None:
+        if not self._seamless_can_accept():
+            return
+        data = res if isinstance(res, dict) else {}
+        match = data.get('match') if isinstance(data.get('match'), dict) else {}
+        subject = str(match.get('subject') or '').strip()
+        if not data.get('passed') or not subject:
+            if match and subject:
+                # 1:N 找到最相似的人但未过阈值：按未匹配处理，不建立/污染任何人的会话
+                self._seamless_set_override('指纹未匹配，请重新按压已录入的手指', 'warn', 2600)
+            else:
+                self._seamless_set_override('指纹未匹配，请重新按压已录入的手指', 'warn', 2600)
+            return
+        factor_result = {
+            'factor': 'fingerprint', 'label': '指纹', 'state': 'pass', 'passed': True,
+            'score': float(match.get('score') or 0.0),
+            'threshold': float(match.get('threshold') or 0.0),
+            'quality': float(match.get('quality') or 0.0),
+            'reason': '主屏指纹匹配通过',
+            'details': match.get('details') if isinstance(match.get('details'), dict) else {},
+        }
+        self._exit_standby('检测到指纹')
+        try:
+            out = self._get_seamless_engine().submit_factor(subject, 'fingerprint', factor_result)
+        except Exception as exc:  # noqa: BLE001
+            print(f'[seamless] 指纹判定异常：{exc}', flush=True)
+            return
+        self._handle_seamless_result(out)
+
+    # ---- NFC 事件：免驱 HID 刷卡 / PC-SC 自动轮询 / 加密卡扇区读取 ----
+    def _on_passive_nfc_uid(self, uid: object, source: str = 'pcsc') -> None:
+        if not self._seamless_can_accept():
+            return
+        self._exit_standby('检测到 NFC 刷卡')
+        try:
+            from biometrics import nfc as nfc_mod
+            norm = nfc_mod.normalize_uid(str(uid or ''))
+            owners = nfc_mod.card_owner_subjects(self.repo.bio_store, norm)
+        except Exception:
+            return
+        candidates = []
+        for owner in owners:
+            try:
+                pol = self._effective_policy(owner)
+            except Exception:
+                pol = None
+            expr = passive_policy_expr(pol)
+            if expr is not None and policy_needs_passive_factor(pol, 'nfc'):
+                candidates.append((owner, pol))
+        if not candidates:
+            return
+        owner, _pol = candidates[0]
+        encrypted = False
+        try:
+            cards = nfc_mod.list_nfc_cards(self.repo.bio_store, owner)
+            encrypted = any(str(c.get('security_mode') or '') == 'sector_hmac' for c in (cards or []))
+        except Exception:
+            encrypted = False
+        if not encrypted:
+            self._submit_passive_nfc(owner, norm, None)
+            return
+        if str(source) == 'hid':
+            self._seamless_set_override('该 NFC 卡为加密卡，请用本机 PC/SC 读卡器贴卡核验', 'warn', 3200)
+            return
+        nowm = time.monotonic()
+        if nowm - float(getattr(self, '_passive_nfc_secret_ts', 0.0) or 0.0) < 2.0:
+            return
+        self._passive_nfc_secret_ts = nowm
+        self._seamless_set_override('检测到加密卡，正在读取卡内密钥…', 'warn', 2500)
+
+        def _worker(owner_name=owner, uid_hex=norm):
+            try:
+                from biometrics import nfc_crypto
+                r = nfc_crypto.read_live_card_secret(self.config, timeout_sec=5.0)
+            except Exception as exc:  # noqa: BLE001
+                r = {'ok': False, 'error': str(exc)}
+            sec = r.pop('card_secret', None) if isinstance(r, dict) else None
+            r_uid = str((r or {}).get('uid') or '')
+            try:
+                self.passiveNfcSecret.emit({
+                    'owner': owner_name, 'uid': uid_hex, 'read_uid': r_uid,
+                    'ok': bool((r or {}).get('ok')) and sec is not None,
+                    'secret': sec, 'error': str((r or {}).get('error') or ''),
+                })
+            except Exception:
+                sec = None
+
+        threading.Thread(target=_worker, daemon=True, name='seamless-nfc-sector').start()
+
+    def _on_passive_nfc_secret(self, payload: object) -> None:
+        data = payload if isinstance(payload, dict) else {}
+        sec = data.get('secret')
+        owner = str(data.get('owner') or '')
+        uid = str(data.get('uid') or '')
+        try:
+            if not self._seamless_can_accept():
+                return
+            if not data.get('ok') or not isinstance(sec, (bytes, bytearray)) or not owner:
+                self._seamless_set_override(f"加密卡读取失败：{data.get('error') or '请重试'}", 'warn', 3200)
+                return
+            try:
+                from biometrics import nfc as nfc_mod
+                read_uid = nfc_mod.normalize_uid(str(data.get('read_uid') or ''))
+                want_uid = nfc_mod.normalize_uid(uid)
+            except Exception:
+                read_uid, want_uid = '', ''
+            if read_uid and want_uid and read_uid != want_uid:
+                self._seamless_set_override('加密卡读取到的卡号与刚才不一致，请保持卡片贴稳重试', 'warn', 3200)
+                return
+            self._submit_passive_nfc(owner, uid, bytes(sec))
+        finally:
+            sec = None
+            if isinstance(payload, dict):
+                try:
+                    payload['secret'] = None
+                except Exception:
+                    pass
+
+    def _submit_passive_nfc(self, subject: str, uid: str, secret: Optional[bytes]) -> None:
+        if not self._seamless_can_accept():
+            return
+        try:
+            from biometrics import nfc as nfc_mod
+            from biometrics.types import BioSample
+            sample = BioSample('nfc', {'uid': nfc_mod.normalize_uid(uid)})
+            out = self._get_seamless_engine().submit_sample(
+                subject, 'nfc', sample, nfc_live_secret=secret)
+        except Exception as exc:  # noqa: BLE001
+            print(f'[seamless] NFC 判定异常：{exc}', flush=True)
+            return
+        finally:
+            secret = None
+        if out.get('action') == 'ignore':
+            return
+        if out.get('action') == 'grant':
+            self._handle_seamless_result(out)
+            return
+        if out.get('factor_passed') is False:
+            # 加密卡仅靠 UID 或 UID 不匹配等：给出具体失败原因（不记拒绝流水，允许重试）
+            ev = out.get('evaluation') or {}
+            reason = str(out.get('reason') or '')
+            if '加密卡' in reason or '扇区' in reason or '密钥' in reason:
+                self._seamless_set_override('该 NFC 卡为加密卡，需用 PC/SC 读卡器读取卡内密钥后再贴卡', 'warn', 3600)
+        self._handle_seamless_result(out)
+
+    # ---- 统一处理引擎结果 ----
+    def _handle_seamless_result(self, payload: object) -> None:
+        data = payload if isinstance(payload, dict) else {}
+        action = str(data.get('action') or 'ignore')
+        if action == 'ignore':
+            return
+        if action == 'grant':
+            subject = str(data.get('subject') or '')
+            if not subject:
+                return
+            self._exit_standby('组合认证通过')
+            self._seamless_override_text = ''
+            self._seamless_override_until = 0.0
+            self._seamless_guide_was_active = False
+            self._grant_mfa_pass({
+                'subject': subject,
+                'summary': str(data.get('summary') or '组合认证'),
+                'score': float(data.get('score') or 1.0),
+                'results': data.get('results') or {},
+            })
+            return
+        if action in ('progress', 'failed'):
+            self._exit_standby('继续组合核验')
+            try:
+                self.view.reset_result()
+            except Exception:
+                pass
+            guide = str(data.get('guide') or '请按策略完成核验')
+            tone = 'idle' if data.get('factor_passed') else 'warn'
+            try:
+                self.view.set_guide(guide, tone)
+            except Exception:
+                pass
+            self._seamless_guide_was_active = True
+
+    def _seamless_face_result(self, subject: str, result: Any) -> bool:
+        """主屏刷脸识别到已配置无感策略的人员：把「人脸已通过」交给无感引擎评估。"""
+        if not self._seamless_can_accept():
+            return False
+        res = {
+            'factor': 'face', 'label': '人脸', 'state': 'pass', 'passed': True,
+            'score': float(getattr(result, 'score', 0.0) or 0.0),
+            'threshold': 0.0, 'reason': '主屏人脸识别已通过',
+        }
+        try:
+            out = self._get_seamless_engine().submit_factor(subject, 'face', res)
+        except Exception as exc:  # noqa: BLE001
+            print(f'[seamless] 人脸判定异常：{exc}', flush=True)
+            return False
+        if out.get('action') == 'ignore':
+            return False
+        self._handle_seamless_result(out)
+        return True
+
+    def _show_seamless_policy_hint(self, subject: str, pol: Dict) -> None:
+        """未刷脸时（如纯指纹策略）识别到人员后只给温和指引，绝不放行。"""
+        try:
+            from biometrics.mfa import policy_expr, remaining_options, options_hint
+            expr = passive_policy_expr(pol)
+            if expr is None:
+                return
+            opts = remaining_options(expr, [])
+            hint = options_hint(opts)
+            if hint:
+                self._seamless_set_override(f'{subject} · 请完成：{hint}', 'idle', 4200)
+        except Exception:
+            pass
+
     def _start_mfa_session(self, subject: str, pre_results: Optional[Dict] = None) -> bool:
         """打开主屏多因子会话弹窗（非阻塞 WindowModal，避免嵌套 exec 卡死后台定时器）。"""
         if self._mfa_dialog is not None or self._suspended:
@@ -1594,11 +2210,15 @@ class TerminalWindow(QMainWindow):
         pol = self._effective_policy(subject)
         if not pol or not pol.get('configured'):
             return False
-        # 结构安全底线：自由声纹 / 单 NFC / any+NFC 脏策略在预通过直放与弹窗之前统一拒绝
+        # 结构安全底线：自由声纹 / 可仅凭 NFC 满足的脏策略在预通过直放与弹窗之前统一拒绝
         try:
-            rule_val = pol.get('rule') if pol.get('rule') in ('all', 'any') else 'all'
-            struct_errs = self._policy_store_obj().validate(
-                list(pol.get('factors') or []), rule=rule_val, enforce_live_drivers=False)
+            if pol.get('expr') is not None:
+                struct_errs = self._policy_store_obj().validate(
+                    enforce_live_drivers=False, expr=pol.get('expr'))
+            else:
+                rule_val = pol.get('rule') if pol.get('rule') in ('all', 'any') else 'all'
+                struct_errs = self._policy_store_obj().validate(
+                    list(pol.get('factors') or []), rule=rule_val, enforce_live_drivers=False)
         except Exception as exc:
             struct_errs = [str(exc)]
         if struct_errs:
@@ -1607,13 +2227,23 @@ class TerminalWindow(QMainWindow):
                                      '认证策略包含已禁用组合，请联系管理员重新配置')
             self.toast_message('认证策略含禁用项，已拒绝放行：' + '；'.join(struct_errs), 'error')
             return False
-        # any 规则下主屏人脸已通过即已满足策略，无需再弹窗让用户多刷一次卡
-        from biometrics.mfa import FACTOR_MAP
+        # 预通过因子已满足整个组合（嵌套表达式也按语义判断）时无需再弹窗
+        from biometrics.mfa import FACTOR_MAP, policy_expr, expr_rule, eval_expr
         factors = [f for f in (pol.get('factors') or []) if f in FACTOR_MAP]
-        rule = pol.get('rule') if pol.get('rule') in ('all', 'any') else 'all'
+        try:
+            expr_obj = policy_expr(pol)
+            rule = expr_rule(expr_obj)
+        except Exception:
+            expr_obj, rule = None, 'all'
         pre_passed = {k for k, v in (pre_results or {}).items()
                       if k in factors and isinstance(v, dict) and v.get('passed')}
-        if factors and pre_passed and (rule == 'any' or len(pre_passed) == len(set(factors))):
+        pre_satisfied = False
+        if factors and pre_passed:
+            if expr_obj is not None:
+                pre_satisfied = eval_expr(expr_obj, lambda f: f in pre_passed)
+            else:
+                pre_satisfied = (rule == 'any' or len(pre_passed) == len(set(factors)))
+        if pre_satisfied:
             labels = ' + '.join(FACTOR_MAP.get(k, {}).get('label', k) for k in factors if k in pre_passed)
             self._exit_standby('会话内已通过所需多因子')
             self._grant_mfa_pass({
@@ -1621,6 +2251,13 @@ class TerminalWindow(QMainWindow):
                 'results': {k: (pre_results or {})[k] for k in pre_passed},
             })
             return True
+        # 弹窗人工核验期间释放指纹常驻监听（Live 20R 为独占设备，否则弹窗内无法现场按压）
+        self._stop_fp_watch()
+        self._stop_nfc_watch()
+        self._seamless_override_text = ''
+        self._seamless_override_until = 0.0
+        if self._seamless_engine is not None:
+            self._seamless_engine.reset()
         self._exit_standby('开始多因子核验')
         from .mfa_widgets import MfaSessionDialog
         dlg = MfaSessionDialog(
@@ -1646,6 +2283,9 @@ class TerminalWindow(QMainWindow):
             self._standby_sm.touch(time.time())
         if dlg is not None:
             dlg.deleteLater()
+        if not self.preview and not self._shutting_down:
+            self._seamless_fp_next_try = 0.0
+            QTimer.singleShot(120, self._seamless_tick)
 
     def _on_mfa_verified(self, payload: object) -> None:
         data = dict(payload) if isinstance(payload, dict) else {}
@@ -1743,7 +2383,8 @@ class TerminalWindow(QMainWindow):
         combo = QComboBox(chooser)
         for p in candidates:
             labels = '+'.join(FACTOR_MAP.get(k, {}).get('label', k) for k in p['factors'])
-            combo.addItem(f"{p['subject']}  [{'全部通过' if p['rule'] == 'all' else '任一通过'}：{labels}]", p['subject'])
+            rule_label = p.get('expr_text') or ('全部通过' if p['rule'] == 'all' else '任一通过')
+            combo.addItem(f"{p['subject']}  [{rule_label}：{labels}]", p['subject'])
         combo.setMinimumHeight(38)
         lay.addWidget(combo)
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, parent=chooser)
@@ -2108,9 +2749,33 @@ class TerminalWindow(QMainWindow):
             self._recover_camera_step(force=True)
         return was
 
+    def _shutdown_seamless(self) -> None:
+        """退出/关窗时释放无感监听线程并停止定时器（确保指纹采集子进程不残留占用 USB）。"""
+        timer = getattr(self, '_seamless_timer', None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+        try:
+            self._stop_fp_watch()
+        except Exception:
+            pass
+        try:
+            self._stop_nfc_watch()
+        except Exception:
+            pass
+        eng = getattr(self, '_seamless_engine', None)
+        if eng is not None:
+            try:
+                eng.reset()
+            except Exception:
+                pass
+
     def _on_app_about_to_quit(self) -> None:
         """应用退出前解除全局事件过滤器并停止待机轮询（不依赖窗口 closeEvent 一定被调用）。"""
         self._shutting_down = True
+        self._shutdown_seamless()
         app = QApplication.instance()
         if app is not None:
             try:
@@ -2128,7 +2793,37 @@ class TerminalWindow(QMainWindow):
                                QEvent.Type.TouchBegin, QEvent.Type.Wheel):
                 self._exit_standby('触摸/鼠标/按键唤醒')
                 return True
+        # 免驱 USB-HID 键盘读卡器：主屏无输入框焦点时，把高速十六进制卡号+回车解码为 NFC 刷卡
+        if event.type() == QEvent.Type.KeyPress and not getattr(event, 'isAutoRepeat', lambda: False)():
+            try:
+                if self._seamless_watchers_allowed() and self._seamless_policies_needing('nfc'):
+                    ch = self._hid_nfc_char(event)
+                    if ch:
+                        uid = self._seamless_hid.feed_char(ch, time.monotonic())
+                        if uid:
+                            self._on_passive_nfc_uid(uid, source='hid')
+                            return True
+            except Exception:
+                pass
         return super().eventFilter(obj, event)
+
+    @staticmethod
+    def _hid_nfc_char(event) -> str:
+        try:
+            key = event.key()
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                return '\r'
+            mods = event.modifiers()
+            if mods & (Qt.KeyboardModifier.ControlModifier
+                       | Qt.KeyboardModifier.AltModifier
+                       | Qt.KeyboardModifier.MetaModifier):
+                return ''
+            text = str(event.text() or '')
+            if len(text) == 1 and text.upper() in '0123456789ABCDEF':
+                return text
+        except Exception:
+            pass
+        return ''
 
     def _tick_clock(self) -> None:
         self.view.tick_clock()
@@ -2194,6 +2889,7 @@ class TerminalWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._shutting_down = True
         self._suspended = True
+        self._shutdown_seamless()
         app = QApplication.instance()
         if app is not None:
             try:

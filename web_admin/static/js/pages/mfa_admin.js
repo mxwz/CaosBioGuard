@@ -202,6 +202,7 @@
         subject: '',
         catalog: [],
         policy: null,
+        exprDraft: {op: 'and', children: []},
         voiceSettings: {},
         sigPad: null,
         sigSamples: [],
@@ -278,28 +279,261 @@
             : { text: '边缘可用', cls: 'text-bg-success', ok: true };
     }
 
-    function applyPolicyRuleLocks(showNotice) {
-        var ruleEl = document.querySelector('input[name="mfaRule"]:checked');
-        var isAny = (ruleEl ? ruleEl.value : 'all') === 'any';
-        var nfcCb = $('mfaCb_nfc');
-        var vpCb = $('mfaCb_voiceprint');
-        if (vpCb) {
-            vpCb.checked = false;
-            vpCb.disabled = true;
+    /* ---------- 组合策略表达式（支持嵌套 且/或） ---------- */
+    var MAX_EXPR_UI_DEPTH = 4;
+    var PASSIVE_FACTORS = ['face', 'nfc', 'fingerprint'];
+
+    function factorDefByKey(key) {
+        var found = null;
+        (state.catalog || []).forEach(function (f) { if (f.key === key) found = f; });
+        return found;
+    }
+
+    function factorLabelClient(key) {
+        var f = factorDefByKey(key);
+        return (f && f.label) ? f.label : key;
+    }
+
+    function selectableFactorKeys() {
+        var out = [];
+        (state.catalog || []).forEach(function (f) {
+            if (f && f.selectable !== false && f.policy_selectable !== false && f.key !== 'voiceprint') out.push(f.key);
+        });
+        return out;
+    }
+
+    function cloneExpr(node) {
+        if (!node) return null;
+        try { return JSON.parse(JSON.stringify(node)); } catch (e) { return null; }
+    }
+
+    // 与后端 normalize_expr 同语义：拍平同操作嵌套、去重、折叠单项、过滤未知/不可选因子
+    function cleanExpression(node) {
+        if (!node || typeof node !== 'object') return null;
+        if (node.factor) {
+            var f = String(node.factor);
+            return factorDefByKey(f) ? {factor: f} : null;
         }
-        if (nfcCb) {
-            if (isAny) {
-                if (nfcCb.checked && showNotice) {
-                    setMsg($('mfaPolicyMsg'), '已自动取消 NFC：安全策略规定 NFC 只能作为辅助因子与人脸/签名/数字口令声纹组成「全部通过 (all)」，不能放入「任一通过」。', 'warn');
+        var op = (node.op === 'or') ? 'or' : ((node.op === 'and' || node.op === 'all') ? 'and' : '');
+        if (!op || !Array.isArray(node.children)) return null;
+        var kids = [];
+        node.children.forEach(function (c) {
+            var n = cleanExpression(c);
+            if (!n) return;
+            if (n.op === op) kids = kids.concat(n.children); else kids.push(n);
+        });
+        var uniq = [], seen = {};
+        kids.forEach(function (k) {
+            var sig = JSON.stringify(k);
+            if (!seen[sig]) { seen[sig] = true; uniq.push(k); }
+        });
+        if (!uniq.length) return null;
+        if (uniq.length === 1) return uniq[0];
+        return {op: op, children: uniq};
+    }
+
+    function expressionLeaves(node, out) {
+        out = out || [];
+        if (!node || typeof node !== 'object') return out;
+        if (node.factor) {
+            if (out.indexOf(node.factor) < 0) out.push(node.factor);
+            return out;
+        }
+        (node.children || []).forEach(function (c) { expressionLeaves(c, out); });
+        return out;
+    }
+
+    function expressionHas(node, key) {
+        return expressionLeaves(node).indexOf(key) >= 0;
+    }
+
+    function expressionText(node) {
+        if (!node) return '';
+        if (node.factor) return factorLabelClient(node.factor);
+        var op = node.op === 'or' ? 'or' : 'and';
+        var word = op === 'or' ? ' 或 ' : ' 且 ';
+        return (node.children || []).map(function (c) {
+            var t = expressionText(c);
+            if (c && c.op && c.op !== op) t = '（' + t + '）';
+            return t;
+        }).filter(function (x) { return !!x; }).join(word);
+    }
+
+    function expressionEval(node, passFn) {
+        if (!node) return false;
+        if (node.factor) return !!passFn(node.factor);
+        var kids = node.children || [];
+        if (!kids.length) return false;
+        if (node.op === 'or') return kids.some(function (c) { return expressionEval(c, passFn); });
+        return kids.every(function (c) { return expressionEval(c, passFn); });
+    }
+
+    function expressionNfcUnsafe(node) {
+        return expressionEval(node, function (f) { return f === 'nfc'; });
+    }
+
+    function exprNodeAt(root, path) {
+        if (!path || path === 'r') return root;
+        var node = root;
+        String(path).split('.').forEach(function (ix) {
+            if (!node) return;
+            node = (node.children || [])[parseInt(ix, 10)];
+        });
+        return node;
+    }
+
+    function exprParentAndIndex(root, path) {
+        var parts = String(path).split('.');
+        var idx = parseInt(parts.pop(), 10);
+        var parent = exprNodeAt(root, parts.length ? parts.join('.') : 'r');
+        return {parent: parent, index: idx};
+    }
+
+    function exprDefaultDraft() {
+        return {op: 'and', children: []};
+    }
+
+    function renderExprGroup(group, path, depth) {
+        var box = el('div', 'border rounded p-2 mfa-expr-group' + (depth > 1 ? ' ms-3' : ''));
+        box.style.background = 'rgba(13,110,253,0.035)';
+        var head = el('div', 'd-flex flex-wrap align-items-center gap-2 mb-2');
+        head.appendChild(el('span', 'small fw-semibold', depth === 1 ? '总规则' : '子分组'));
+        var sel = document.createElement('select');
+        sel.className = 'form-select form-select-sm mfa-group-op';
+        sel.style.width = 'auto';
+        sel.setAttribute('data-expr-path', path);
+        [['and', '满足全部（且 AND）'], ['or', '满足任一（或 OR）']].forEach(function (pair) {
+            var o = document.createElement('option');
+            o.value = pair[0]; o.textContent = pair[1];
+            sel.appendChild(o);
+        });
+        sel.value = group.op === 'or' ? 'or' : 'and';
+        head.appendChild(sel);
+        if (depth > 1) {
+            var rm = el('button', 'btn btn-outline-danger btn-sm py-0 ms-auto', '移除此分组');
+            rm.type = 'button';
+            rm.setAttribute('data-expr-action', 'remove-node');
+            rm.setAttribute('data-expr-path', path);
+            head.appendChild(rm);
+        }
+        box.appendChild(head);
+        if (!group.children.length) {
+            box.appendChild(el('div', 'small text-muted mb-2', '（空分组：请添加因子或子分组）'));
+        }
+        group.children.forEach(function (child, idx) {
+            var cp = path === 'r' ? String(idx) : (path + '.' + idx);
+            if (child.factor) {
+                var row = el('div', 'd-flex flex-wrap align-items-center gap-2 bg-body rounded border px-2 py-1 mb-1');
+                row.appendChild(el('span', 'small fw-semibold', factorLabelClient(child.factor)));
+                var fd = factorDefByKey(child.factor);
+                if (fd) {
+                    if (child.factor === 'nfc') {
+                        row.appendChild(fd.enrolled ? badge('已绑有效卡', 'text-bg-success') : badge('未绑卡', 'text-bg-secondary'));
+                    } else {
+                        row.appendChild(fd.enrolled ? badge('已录入', 'text-bg-success') : badge('未录入', 'text-bg-secondary'));
+                    }
                 }
-                nfcCb.checked = false;
-                nfcCb.disabled = true;
-                nfcCb.title = 'NFC 仅作辅助因子：请用「全部通过 (all)」搭配生物特征因子';
+                var rm2 = el('button', 'btn btn-outline-danger btn-sm py-0 ms-auto', '移除');
+                rm2.type = 'button';
+                rm2.setAttribute('data-expr-action', 'remove-node');
+                rm2.setAttribute('data-expr-path', cp);
+                row.appendChild(rm2);
+                box.appendChild(row);
             } else {
-                nfcCb.disabled = false;
-                nfcCb.title = 'NFC 须搭配至少一种生物特征因子并选择「全部通过 (all)」';
+                box.appendChild(renderExprGroup(child, cp, depth + 1));
+            }
+        });
+        var foot = el('div', 'd-flex flex-wrap align-items-center gap-2 mt-2');
+        var addSel = document.createElement('select');
+        addSel.className = 'form-select form-select-sm mfa-add-leaf-select';
+        addSel.style.maxWidth = '230px';
+        var inExpr = expressionLeaves(state.exprDraft);
+        var opts = selectableFactorKeys().filter(function (k) { return inExpr.indexOf(k) < 0; });
+        if (!opts.length) {
+            var o0 = document.createElement('option');
+            o0.value = ''; o0.textContent = '（没有可添加的因子）';
+            addSel.appendChild(o0);
+        } else {
+            opts.forEach(function (k) {
+                var o = document.createElement('option');
+                o.value = k; o.textContent = factorLabelClient(k);
+                addSel.appendChild(o);
+            });
+        }
+        foot.appendChild(addSel);
+        var addBtn = el('button', 'btn btn-outline-primary btn-sm py-0', '添加因子');
+        addBtn.type = 'button';
+        addBtn.setAttribute('data-expr-action', 'add-leaf');
+        addBtn.setAttribute('data-expr-path', path);
+        addBtn.disabled = !opts.length;
+        foot.appendChild(addBtn);
+        if (depth < MAX_EXPR_UI_DEPTH) {
+            var gb = el('button', 'btn btn-outline-secondary btn-sm py-0', '添加子分组');
+            gb.type = 'button';
+            gb.setAttribute('data-expr-action', 'add-group');
+            gb.setAttribute('data-expr-path', path);
+            foot.appendChild(gb);
+        }
+        box.appendChild(foot);
+        return box;
+    }
+
+    function renderExprBuilder() {
+        var host = $('mfaExprBuilder');
+        if (!host) return;
+        if (!state.exprDraft) state.exprDraft = exprDefaultDraft();
+        host.textContent = '';
+        if (!state.subject) {
+            host.appendChild(el('div', 'text-muted small', '请先选择或输入人员，然后点上方因子卡片上的「加入策略」，或在规则分组里直接添加因子。'));
+        } else {
+            host.appendChild(renderExprGroup(state.exprDraft, 'r', 1));
+        }
+        var clean = cleanExpression(state.exprDraft);
+        var pv = $('mfaExprPreview');
+        var warn = $('mfaExprWarn');
+        if (pv) pv.textContent = clean ? expressionText(clean) : '尚未添加因子';
+        if (!warn) return;
+        if (!clean) {
+            warn.className = 'small mt-1 text-muted';
+            warn.textContent = '';
+            return;
+        }
+        var leaves = expressionLeaves(clean);
+        if (leaves.indexOf('voiceprint') >= 0) {
+            warn.className = 'small mt-1 text-danger';
+            warn.textContent = '安全策略禁止「声纹·自由朗读」用于认证，请改用「声纹·数字口令挑战」。';
+        } else if (expressionNfcUnsafe(clean)) {
+            warn.className = 'small mt-1 text-danger';
+            warn.textContent = '当前组合允许仅凭 NFC 就通过：NFC 只能作辅助因子，请用「且」把它与生物特征组合，例如 NFC 且（人脸 或 指纹）。';
+        } else {
+            var active = leaves.filter(function (k) { return PASSIVE_FACTORS.indexOf(k) < 0; });
+            if (active.length) {
+                warn.className = 'small mt-1 text-warning';
+                warn.textContent = '含手写签名或声纹口令：这些因子需要签字/朗读，终端会弹出对应核验面板（无法完全无感）。';
+            } else {
+                warn.className = 'small mt-1 text-success';
+                warn.textContent = '边缘主屏无感核验：按此规则任意顺序刷脸 / 贴 NFC / 按指纹，全部条件满足即自动放行。';
             }
         }
+    }
+
+    function addFactorToExpr(key) {
+        if (!key) return;
+        var fd = factorDefByKey(key);
+        if (!fd || fd.selectable === false || fd.policy_selectable === false || key === 'voiceprint') {
+            setMsg($('mfaPolicyMsg'), '该因子当前不可加入认证策略（请查看卡片说明）。', 'warn');
+            return;
+        }
+        if (!state.exprDraft) state.exprDraft = exprDefaultDraft();
+        var clean = cleanExpression(state.exprDraft);
+        if (clean && expressionHas(clean, key)) {
+            setMsg($('mfaPolicyMsg'), '「' + factorLabelClient(key) + '」已在当前组合策略中。', 'warn');
+            return;
+        }
+        if (!Array.isArray(state.exprDraft.children)) state.exprDraft = exprDefaultDraft();
+        state.exprDraft.children.push({factor: key});
+        renderExprBuilder();
+        renderCatalog();
     }
 
     function renderCatalog() {
@@ -328,59 +562,47 @@
                 banner.appendChild(row);
                 if (!eh0.microphone) {
                     banner.appendChild(el('div', 'small mt-1',
-                        '提示：当前边缘终端还没接麦克风。下方声纹因子可先勾选预配，但保存前会再次提醒确认；若要立即现场用声纹开门，请先在树莓派接好麦克风。'));
+                        '提示：当前边缘终端还没接麦克风。下方声纹因子可先加入组合预配，但保存前会再次提醒确认；若要立即现场用声纹开门，请先在树莓派接好麦克风。'));
                 }
             }
         }
         state.policy = state.policy || null;
-        var enabledFactors = state.policy && state.policy.enabled ? (state.policy.factors || []) : [];
-        // 回显历史脏策略时不允许直接沿用 voiceprint 因子
-        state.catalog.forEach(function (f) {
-            if (f.policy_selectable === false) {
-                enabledFactors = enabledFactors.filter(function (k) { return k !== f.key; });
-            }
-        });
+        var inExpr = expressionLeaves(cleanExpression(state.exprDraft) || null);
         state.catalog.forEach(function (f) {
             var col = el('div', 'col-md-6 col-xl-4');
             var card = el('div', 'border rounded p-2 h-100');
-            if (f.selectable) card.classList.add('border-primary-subtle');
-            var top = el('div', 'form-check mb-1');
-            var cb = document.createElement('input');
-            cb.type = 'checkbox';
-            cb.className = 'form-check-input mfa-factor-cb';
-            cb.value = f.key;
-            cb.id = 'mfaCb_' + f.key;
-            cb.disabled = !f.selectable || f.policy_selectable === false;
-            cb.checked = !cb.disabled && enabledFactors.indexOf(f.key) >= 0;
-            var lab = document.createElement('label');
-            lab.className = 'form-check-label fw-semibold small';
-            lab.htmlFor = cb.id;
-            lab.textContent = f.label || f.key;
-            top.appendChild(cb);
-            top.appendChild(lab);
+            var canAdd = !!(f.selectable !== false && f.policy_selectable !== false && f.key !== 'voiceprint');
+            if (canAdd) card.classList.add('border-primary-subtle');
+            var top = el('div', 'd-flex flex-wrap align-items-center gap-1 mb-1');
+            top.appendChild(el('span', 'fw-semibold small', f.label || f.key));
             if (f.key === 'nfc') {
                 top.appendChild(f.enrolled ? badge('已绑 1 张有效卡', 'text-bg-success') : badge('未绑卡', 'text-bg-secondary'));
             } else {
                 top.appendChild(f.enrolled ? badge('已录入', 'text-bg-success') : badge('未录入', 'text-bg-secondary'));
             }
-            if (!f.selectable) top.appendChild(badge('当前不可勾选（见下方说明）', 'text-bg-secondary'));
-            if (f.policy_selectable === false) top.appendChild(badge('禁止作为认证因子', 'text-bg-danger'));
+            if (!canAdd && f.policy_selectable === false) top.appendChild(badge('禁止作为认证因子', 'text-bg-danger'));
+            else if (!canAdd) top.appendChild(badge('当前不可加入', 'text-bg-secondary'));
             var hwb = edgeHwBadgeFor(f.key);
             top.appendChild(badge(hwb.text, hwb.cls));
             card.appendChild(top);
             var noteText = f.note || '';
-            if (f.key === 'face') noteText = '人脸模板请在上方特征列表/人脸管理或边缘端录入；此处决定是否把人脸纳入组合。';
-            if (f.key === 'nfc') noteText = '一人一卡：绑定新卡成功会同步注销本人其余旧卡。NFC 仅作辅助因子：须与人脸/签名/声纹数字口令组成「全部通过 (all)」，不能单独放行或放入 any。绑定/解卡请切到「NFC 卡管理」页签。';
+            if (f.key === 'face') noteText = '人脸模板请在上方特征列表/人脸管理或边缘端录入；把「人脸」加入组合后即表示该人员需要刷脸。';
+            if (f.key === 'nfc') noteText = '一人一卡：绑定新卡成功会同步注销本人其余旧卡。NFC 仅作辅助因子：只能放在必须与其他生物特征同时满足的位置（如 NFC 且（人脸 或 指纹）），不能单独通过或放进可绕过的「或」分支。绑定/解卡请切到「NFC 卡管理」页签。';
             if (f.key === 'voiceprint') noteText = '自由朗读声纹无随机口令内容校验，禁止用于任何认证策略与后台登录；声纹核验请使用「声纹·数字口令」。下方声纹模板仍可用于数字口令比对。';
             if (f.legacy_voice_only) noteText = '存在旧版声纹模板（区分度不足），请在本页重新录入新版声纹后再用于数字口令核验。';
             card.appendChild(el('div', 'small text-muted', noteText));
             if (f.hardware_detail) {
                 card.appendChild(el('div', 'small text-muted mt-1', '检测详情：' + f.hardware_detail));
             }
+            var inNow = inExpr.indexOf(f.key) >= 0;
+            var addBtn = el('button', 'btn btn-outline-primary btn-sm py-0 mt-2', inNow ? '已加入策略' : '加入策略');
+            addBtn.type = 'button';
+            addBtn.disabled = !canAdd || inNow;
+            addBtn.setAttribute('data-add-factor', f.key);
+            card.appendChild(addBtn);
             col.appendChild(card);
             box.appendChild(col);
         });
-        applyPolicyRuleLocks(false);
         if ($('mfaNfcBoundList')) {
             var nfcItem = null;
             state.catalog.forEach(function (f) { if (f.key === 'nfc') nfcItem = f; });
@@ -627,7 +849,8 @@
             st.textContent = '未选择人员';
         } else if (eff) {
             st.className = 'badge text-bg-primary';
-            st.textContent = state.subject + '：' + (eff.rule === 'all' ? '多因子·全部通过' : '多因子·任一通过') + ' (' + eff.factors.length + ' 项)';
+            var etxt = eff.expr_text || expressionText(cleanExpression(eff.expr)) || (eff.factors || []).join(' + ');
+            st.textContent = state.subject + '：' + etxt;
         } else {
             st.className = 'badge text-bg-success';
             st.textContent = state.subject + '：默认人脸单因子';
@@ -658,14 +881,17 @@
                 state.policy = d.policy || null;
                 state.edgeHardware = d.edge_hardware || {};
                 refreshVoiceSettingsFields(d.voice_settings);
+                var pe = (state.policy && state.policy.enabled) ? cleanExpression(state.policy.expr) : null;
+                if (!pe && state.policy && state.policy.enabled && state.policy.factors && state.policy.factors.length) {
+                    var fb = state.policy.factors.map(function (k) { return {factor: k}; });
+                    pe = cleanExpression({op: (state.policy.rule === 'any' ? 'or' : 'and'), children: fb});
+                }
+                state.exprDraft = pe ? cloneExpr(pe) : exprDefaultDraft();
                 renderCatalog();
-                var polRule = (state.policy && state.policy.rule === 'any') ? 'any' : 'all';
-                if ($('mfaRuleAll')) $('mfaRuleAll').checked = (polRule === 'all');
-                if ($('mfaRuleAny')) $('mfaRuleAny').checked = (polRule === 'any');
-                applyPolicyRuleLocks(false);
+                renderExprBuilder();
                 updatePolicyStatus(d);
-                var ruleTxt = (state.policy && state.policy.enabled && state.policy.factors && state.policy.factors.length)
-                    ? ('当前策略：' + (state.policy.rule === 'all' ? '全部通过' : '任一通过') + '，因子：' + state.policy.factors.join(' + '))
+                var ruleTxt = pe
+                    ? ('当前策略：' + (state.policy.expr_text || expressionText(pe)) + '（已启用，边缘主屏按此自动核验）')
                     : '当前未配置专属策略，默认使用人脸单因子。';
                 setMsg($('mfaPolicyMsg'), ruleTxt, 'ok');
                 if ($('mfaFpSlots')) loadFpSlots(subject);
@@ -1152,79 +1378,109 @@
         });
         $('mfaLoadPersonBtn').addEventListener('click', function () { loadSubject(activeSubject()); });
 
-        // 安全策略强约束（前端直接拦截，后端同样强校验）：
-        // 1) 禁止 voiceprint（自由朗读声纹）作为认证因子；
-        // 2) NFC 只能作辅助因子（all 且搭配至少一个生物特征），禁止单 NFC 或 any+NFC。
-        $('mfaFactorList').addEventListener('change', function (ev) {
-            var t = ev.target;
-            if (!t || !t.classList.contains('mfa-factor-cb')) return;
-            if (t.checked && t.value === 'voiceprint') {
-                t.checked = false;
-                t.disabled = true;
-                setMsg($('mfaPolicyMsg'), '安全策略禁止「声纹·自由朗读」用于认证，请改用「声纹·数字口令挑战」。', 'error');
-                return;
+        function closestByAttr(node, attr) {
+            while (node && node.nodeType === 1) {
+                if (node.getAttribute(attr) !== null) return node;
+                node = node.parentNode;
             }
-            applyPolicyRuleLocks(true);
-            var ruleEl = document.querySelector('input[name="mfaRule"]:checked');
-            if (ruleEl && ruleEl.value === 'all') {
-                var checked = Array.prototype.slice.call(document.querySelectorAll('.mfa-factor-cb'))
-                    .filter(function (cb) { return cb.checked && !cb.disabled; }).map(function (cb) { return cb.value; });
-                if (checked.length === 1 && checked[0] === 'nfc') {
-                    setMsg($('mfaPolicyMsg'), '提示：NFC 不能单独放行（卡号可被复制/模拟），请再勾选人脸、签名或声纹数字口令。', 'warn');
-                }
+            return null;
+        }
+
+        // 因子卡片「加入策略」按钮
+        $('mfaFactorList').addEventListener('click', function (ev) {
+            var btn = closestByAttr(ev.target, 'data-add-factor');
+            if (!btn || btn.disabled) return;
+            addFactorToExpr(btn.getAttribute('data-add-factor'));
+        });
+
+        // 组合规则构建器事件委托（严格零内联事件）
+        $('mfaExprBuilder').addEventListener('change', function (ev) {
+            var t = ev.target;
+            if (!t || !t.classList || !t.classList.contains('mfa-group-op')) return;
+            var path = t.getAttribute('data-expr-path') || 'r';
+            var g = exprNodeAt(state.exprDraft, path);
+            if (g && !g.factor) {
+                g.op = t.value === 'or' ? 'or' : 'and';
+                renderExprBuilder();
             }
         });
-        document.querySelectorAll('input[name="mfaRule"]').forEach(function (r) {
-            r.addEventListener('change', function () { applyPolicyRuleLocks(true); });
+        $('mfaExprBuilder').addEventListener('click', function (ev) {
+            var btn = closestByAttr(ev.target, 'data-expr-action');
+            if (!btn || btn.disabled) return;
+            var action = btn.getAttribute('data-expr-action');
+            var path = btn.getAttribute('data-expr-path') || 'r';
+            if (!state.exprDraft) state.exprDraft = exprDefaultDraft();
+            if (action === 'add-leaf') {
+                var foot = btn.parentNode;
+                var sel = foot ? foot.querySelector('.mfa-add-leaf-select') : null;
+                var key = sel ? sel.value : '';
+                if (!key) {
+                    setMsg($('mfaPolicyMsg'), '请先在左侧下拉框选择要添加的认证因子。', 'warn');
+                    return;
+                }
+                var gAdd = exprNodeAt(state.exprDraft, path);
+                if (!gAdd || gAdd.factor) return;
+                if (!Array.isArray(gAdd.children)) gAdd.children = [];
+                gAdd.children.push({factor: key});
+                renderExprBuilder();
+                renderCatalog();
+            } else if (action === 'add-group') {
+                var gSub = exprNodeAt(state.exprDraft, path);
+                if (!gSub || gSub.factor) return;
+                if (!Array.isArray(gSub.children)) gSub.children = [];
+                gSub.children.push({op: 'or', children: []});
+                renderExprBuilder();
+                setMsg($('mfaPolicyMsg'), '已添加子分组：请选择「且 / 或」并在子分组内添加因子；空分组不会保存。', 'info');
+            } else if (action === 'remove-node') {
+                if (path === 'r') return;
+                var hit = exprParentAndIndex(state.exprDraft, path);
+                if (hit.parent && Array.isArray(hit.parent.children) && hit.index >= 0) {
+                    hit.parent.children.splice(hit.index, 1);
+                    renderExprBuilder();
+                    renderCatalog();
+                }
+            }
         });
 
         $('mfaSavePolicyBtn').addEventListener('click', function () {
             var s = ensureSubject('保存策略');
             if (!s) return;
-            var cbs = document.querySelectorAll('.mfa-factor-cb');
-            var factors = [];
-            cbs.forEach(function (cb) { if (cb.checked && !cb.disabled) factors.push(cb.value); });
-            if (!factors.length) {
-                setMsg($('mfaPolicyMsg'), '请至少勾选 1 个认证因子（若想恢复默认人脸单因子，请点右侧「删除策略」）。', 'warn');
+            var clean = cleanExpression(state.exprDraft);
+            if (!clean) {
+                setMsg($('mfaPolicyMsg'), '请至少添加 1 个认证因子（若想恢复默认人脸单因子，请点右侧「删除策略」）。', 'warn');
                 return;
             }
-            var ruleEl = document.querySelector('input[name="mfaRule"]:checked');
-            // 门禁策略作用于边缘现场：所选因子若边缘本机缺实采硬件，明确列出并二次确认，防误配锁门
+            var factors = expressionLeaves(clean);
+            if (factors.indexOf('voiceprint') !== -1) {
+                setMsg($('mfaPolicyMsg'), '保存被拦截：安全策略禁止「声纹·自由朗读」作为认证因子，请使用「声纹·数字口令挑战」。', 'error');
+                return;
+            }
+            if (expressionNfcUnsafe(clean)) {
+                setMsg($('mfaPolicyMsg'), '保存被拦截：NFC 卡号可被复制/模拟，只能作辅助因子；当前组合允许仅凭 NFC 就通过。请改用「且」与生物特征组合，例如 NFC 且（人脸 或 指纹）。', 'error');
+                return;
+            }
+            // 门禁策略作用于边缘现场：组合中的因子若边缘本机缺实采硬件，明确列出并二次确认，防误配锁门
             var eh = state.edgeHardware || {};
             var es = eh.edge_selectable || {};
-            var labelsMap = {face: '人脸', signature: '手写签名', voice_challenge: '声纹·数字口令', nfc: 'NFC 门禁卡', fingerprint: '指纹'};
             var lacking = factors.filter(function (k) { return es[k] === false && k !== 'face'; });
             if (lacking.length) {
-                var names = lacking.map(function (k) { return labelsMap[k] || k; }).join('、');
-                var ruleTxt = (ruleEl ? ruleEl.value : 'all') === 'all' ? '「全部通过」规则下人员将因此无法开门' : '该项在现场无法采集，只能靠其余因子通过';
+                var names = lacking.map(function (k) { return factorLabelClient(k); }).join('、');
                 if (!window.confirm('边缘端（树莓派本机）当前缺少以下因子的现场实采硬件：\n  ' + names +
-                    '\n\n' + ruleTxt + '。\n如果你是想提前预配策略（例如麦克风即将到货），可点「确定」继续保存；' +
-                    '否则建议先取消勾选。\n\n确定继续保存吗？')) {
+                    '\n\n当前组合：' + expressionText(clean) + '\n缺少硬件的因子在现场无法完成，可能导致「且」条件无法满足而开不了门。' +
+                    '\n如果你是想提前预配策略（例如设备即将到货），可点「确定」继续保存；否则建议先取消并调整组合。\n\n确定继续保存吗？')) {
                     return;
                 }
             }
             var body = {
                 subject: s,
-                factors: factors,
-                rule: ruleEl ? ruleEl.value : 'all',
+                expr: clean,
                 enabled: true,
                 enforce_enrolled: $('mfaEnforceEnrolled').checked
             };
-            if (factors.indexOf('voiceprint') !== -1) {
-                setMsg($('mfaPolicyMsg'), '保存被拦截：安全策略禁止「声纹·自由朗读」作为认证因子，请使用「声纹·数字口令挑战」。', 'error');
-                return;
-            }
-            if (factors.length === 1 && factors[0] === 'nfc') {
-                setMsg($('mfaPolicyMsg'), '保存被拦截：NFC 卡号可被复制/模拟，不能作为唯一因子单独放行；请与人脸、签名或声纹数字口令组成「全部通过 (all)」。', 'error');
-                return;
-            }
-            if (body.rule === 'any' && factors.indexOf('nfc') !== -1) {
-                setMsg($('mfaPolicyMsg'), '保存被拦截：NFC 不能用于「任一通过 (any)」规则（否则单刷一张可复制卡即可通过），请改用「全部通过 (all)」并搭配生物特征因子。', 'error');
-                return;
-            }
             post('/api/biometrics/policy', body).then(function () {
                 return loadSubject(s).then(function () { return loadPeople(true); }).then(function () {
-                    setMsg($('mfaPolicyMsg'), '保存成功：已为「' + s + '」应用策略：' + (body.rule === 'all' ? '全部通过' : '任一通过') + ' [' + factors.join(', ') + ']', 'ok');
+                    setMsg($('mfaPolicyMsg'), '保存成功：已为「' + s + '」应用组合策略：' + expressionText(clean) +
+                        '（无感/自动核验按此规则执行）', 'ok');
                 });
             }).catch(function (e) {
                 setMsg($('mfaPolicyMsg'), '保存失败：' + errText(e) + (e.status === 403 ? '（该操作仅管理员可用）' : ''), 'error');

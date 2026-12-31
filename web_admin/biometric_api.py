@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -52,6 +53,7 @@ from biometrics import nfc_reader
 from biometrics import nfc_crypto
 
 FACE_MODALITIES = {'face'}
+logger = logging.getLogger(__name__)
 
 
 def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = '/api/biometrics') -> Blueprint:
@@ -1204,7 +1206,8 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             items.append({
                 'subject': s,
                 'policy': pol,
-                'mode_label': (f"多因子（{'全部通过' if pol['rule'] == 'all' else '任一通过'}）：{len(pol['factors'])} 项"
+                'mode_label': ((('多因子：' + str(pol.get('expr_text') or '')) if pol.get('expr_text') else
+                                f"多因子（{'全部通过' if pol['rule'] == 'all' else '任一通过'}）：{len(pol['factors'])} 项")
                                if pol and pol.get('enabled') and pol.get('factors') else '默认（人脸单因子）'),
             })
         return jsonify({'status': 'ok', 'data': items})
@@ -1632,20 +1635,30 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             return _err('缺少 subject')
         rule = str(payload.get('rule') or 'all').strip().lower()
         factors = payload.get('factors') or []
-        if not isinstance(factors, list):
-            return _err('factors 必须是数组')
+        expr = payload.get('expr')
+        if expr is not None:
+            if not isinstance(expr, dict):
+                return _err('expr 必须是组合表达式对象（叶节点 {"factor":"..."} 或组合节点 {"op":"and|or","children":[...]}）')
+        else:
+            if not isinstance(factors, list):
+                return _err('factors 必须是数组')
         enabled = bool(payload.get('enabled', True))
         enforce_enrolled = bool(payload.get('enforce_enrolled', True))
         try:
             saved = policy_store.save(
                 subject, factors, rule=rule, enabled=enabled,
                 updated_by=str(session.get('user') or 'token_admin'),
-                enforce_enrolled=enforce_enrolled,
+                enforce_enrolled=enforce_enrolled, expr=expr,
             )
         except ValueError as exc:
             return _err(str(exc), 400)
         except Exception as exc:
             return _err(f'保存策略失败: {exc}', 500)
+        try:
+            from web_admin import feature_ops as _fops_pol
+            _fops_pol.sync_after_policy(_fctx_bio(), subject, saved)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('策略已在本机保存，但写入同步队列失败: %s', exc)
         return jsonify({'status': 'ok', 'data': saved})
 
     @bp.route('/policy', methods=['DELETE'])
@@ -1659,6 +1672,11 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
         if not subject:
             return _err('缺少 subject')
         removed = policy_store.delete(subject)
+        try:
+            from web_admin import feature_ops as _fops_pol
+            _fops_pol.sync_after_policy(_fctx_bio(), subject, None)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('策略已在本机删除，但写入同步队列失败: %s', exc)
         return jsonify({'status': 'ok', 'data': {'subject': subject, 'deleted': bool(removed)}})
 
     @bp.post('/voice/challenge')
@@ -1707,17 +1725,26 @@ def create_biometric_blueprint(config_manager, base_dir: str, url_prefix: str = 
             return _err('核验请求过于频繁，请稍后再试', 429)
         pol = policy_store.effective(subject)
         override = payload.get('override_policy')
-        if isinstance(override, dict) and override.get('factors'):
+        if isinstance(override, dict) and (override.get('factors') or override.get('expr')):
             admin_guard = _admin_guard()
             if admin_guard:
                 return admin_guard
-            of = [str(x) for x in (override.get('factors') or []) if str(x) in mfa_mod.FACTOR_MAP]
-            orule = str(override.get('rule') or 'all')
+            if override.get('expr') is not None:
+                try:
+                    oexpr = mfa_mod.normalize_expr(override.get('expr'))
+                except ValueError as exc:
+                    return _err(f'override_policy.expr 非法: {exc}')
+                of = mfa_mod.flatten_factors(oexpr)
+                orule = mfa_mod.expr_rule(oexpr)
+            else:
+                of = [str(x) for x in (override.get('factors') or []) if str(x) in mfa_mod.FACTOR_MAP]
+                orule = str(override.get('rule') or 'all')
+                oexpr = mfa_mod.expr_from_rule(of, orule)
             if not of:
                 return _err('override_policy.factors 不能为空')
             pol = {'subject': subject, 'configured': True, 'enabled': True,
                    'rule': orule if orule in ('all', 'any') else 'all', 'factors': of,
-                   'override': True}
+                   'expr': oexpr, 'override': True}
         if not pol.get('configured'):
             return jsonify({'status': 'ok', 'data': {
                 'subject': subject, 'configured': False, 'passed': False, 'done': False,

@@ -2032,6 +2032,30 @@ def authenticate_password(ctx: FeatureContext, username: str, password: str) -> 
 # ---------------------------------------------------------------------------
 # 录入后同步登记（供 enroll 接口完成后统一推入 outbox）
 # ---------------------------------------------------------------------------
+def sync_after_policy(ctx: FeatureContext, subject: str,
+                      record: Optional[Dict[str, Any]] = None) -> None:
+    """认证策略保存/删除后写入同步队列，让云端与其它边缘节点拿到同一份嵌套组合。
+
+    ``record`` 为 None 表示删除策略；否则为 PolicyStore.save 返回的完整记录（含 ``expr``）。
+    """
+    subj = str(subject or '').strip()
+    if not subj:
+        return
+    if record is None:
+        items = [make_item(f'policy:{subj}', 'policy', 'delete', subj, {'subject': subj})]
+    else:
+        payload = {
+            'subject': subj,
+            'expr': record.get('expr'),
+            'factors': list(record.get('factors') or []),
+            'rule': str(record.get('rule') or 'all'),
+            'enabled': bool(record.get('enabled', True)),
+            'updated_by': str(record.get('updated_by') or ''),
+        }
+        items = [make_item(f'policy:{subj}', 'policy', 'set', subj, payload)]
+    record_items_safe(ctx, items)
+
+
 def sync_after_enroll(ctx: FeatureContext, subject: str,
                       modalities: Sequence[str]) -> None:
     """录入完成后把最新模板/人脸镜像行/角色信息写入同步队列（幂等压缩 outbox）。"""

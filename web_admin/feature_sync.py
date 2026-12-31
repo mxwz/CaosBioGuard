@@ -528,25 +528,44 @@ def _apply_policy_in_conn(conn: sqlite3.Connection, it: Dict[str, Any], store: A
         'CREATE TABLE IF NOT EXISTS bio_auth_policies ('
         'subject TEXT PRIMARY KEY, rule TEXT NOT NULL DEFAULT \'all\', '
         'factors_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, '
-        'updated_at REAL NOT NULL, updated_by TEXT NOT NULL DEFAULT \'\')'
+        'updated_at REAL NOT NULL, updated_by TEXT NOT NULL DEFAULT \'\', '
+        'expr_json TEXT NOT NULL DEFAULT \'\')'
     )
+    cols = {str(r[1]) for r in conn.execute('PRAGMA table_info(bio_auth_policies)').fetchall()}
+    if 'expr_json' not in cols:
+        conn.execute("ALTER TABLE bio_auth_policies ADD COLUMN expr_json TEXT NOT NULL DEFAULT ''")
     if it['op'] == 'delete':
         conn.execute('DELETE FROM bio_auth_policies WHERE subject=?', (subj,))
         return
-    factors = p.get('factors') or []
-    from biometrics.mfa import PolicyStore
+    from biometrics.mfa import PolicyStore, normalize_expr, flatten_factors, expr_rule
     ps = PolicyStore(store)
-    errs = ps.validate(factors, str(p.get('rule') or 'all'), enforce_live_drivers=False)
+    raw_expr = p.get('expr')
+    canonical = None
+    if raw_expr is not None:
+        try:
+            canonical = normalize_expr(raw_expr)
+        except ValueError as exc:
+            logger.warning('同步策略表达式非法，已拒绝应用 %s: %s', subj, exc)
+            return
+        factors = flatten_factors(canonical)
+        rule_eff = expr_rule(canonical)
+        errs = ps.validate(factors, rule_eff, enforce_live_drivers=False, expr=canonical)
+    else:
+        factors = list(p.get('factors') or [])
+        rule_eff = str(p.get('rule') or 'all')
+        errs = ps.validate(factors, rule_eff, enforce_live_drivers=False)
     if errs:
         logger.warning('同步策略含禁用因子组合，已拒绝应用 %s: %s', subj, errs)
         return
+    expr_json = json.dumps(canonical, ensure_ascii=False) if canonical is not None else ''
     conn.execute(
-        'INSERT INTO bio_auth_policies (subject, rule, factors_json, enabled, updated_at, updated_by) '
-        'VALUES (?,?,?,?,?,?) ON CONFLICT(subject) DO UPDATE SET rule=excluded.rule, '
+        'INSERT INTO bio_auth_policies (subject, rule, factors_json, enabled, updated_at, updated_by, expr_json) '
+        'VALUES (?,?,?,?,?,?,?) ON CONFLICT(subject) DO UPDATE SET rule=excluded.rule, '
         'factors_json=excluded.factors_json, enabled=excluded.enabled, updated_at=excluded.updated_at, '
-        'updated_by=excluded.updated_by',
-        (subj, str(p.get('rule') or 'all'), json.dumps(list(factors), ensure_ascii=False),
-         1 if p.get('enabled', True) else 0, time.time(), str(p.get('updated_by') or 'sync')),
+        'updated_by=excluded.updated_by, expr_json=excluded.expr_json',
+        (subj, rule_eff, json.dumps(list(factors), ensure_ascii=False),
+         1 if p.get('enabled', True) else 0, time.time(), str(p.get('updated_by') or 'sync'),
+         expr_json),
     )
 
 

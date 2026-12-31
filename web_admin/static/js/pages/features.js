@@ -1273,8 +1273,29 @@ function updateEnrollNewNameState() {
         if (mode) mode.checked = true;
         syncEnrollPersonMode();
         const sel = document.getElementById('enrollSubjectSelect');
-        if (sel) { sel.value = btn.dataset.subject || ''; updateEnrollSelectedIdentity(); }
+        if (sel) { sel.value = btn.dataset.subject || ''; updateEnrollSelectedIdentity(); updateEnrollRestVisibility(); }
     }));
+}
+
+function enrollHasChosenPerson() {
+    const mode = document.querySelector('input[name="enrollPersonMode"]:checked')?.value || 'existing';
+    if (mode === 'existing') {
+        const sel = document.getElementById('enrollSubjectSelect');
+        return !!(sel && String(sel.value || '').trim());
+    }
+    const input = document.getElementById('enrollName');
+    return !!(input && String(input.value || '').trim());
+}
+
+function updateEnrollRestVisibility() {
+    const hasPerson = enrollHasChosenPerson();
+    const rest = document.getElementById('enrollRestPanel');
+    const hint = document.getElementById('enrollNeedPersonHint');
+    if (rest) rest.classList.toggle('d-none', !hasPerson);
+    if (hint) hint.classList.toggle('d-none', hasPerson);
+    const submit = document.getElementById('enrollSubmit');
+    if (submit) submit.disabled = !hasPerson;
+    return hasPerson;
 }
 
 function syncEnrollPersonMode() {
@@ -1286,6 +1307,7 @@ function syncEnrollPersonMode() {
     if (mode === 'existing') renderEnrollSubjectOptions();
     else updateEnrollNewNameState();
     if (document.getElementById('enrollFpSlots')) loadEnrollFpSlotsForCurrentPerson();
+    updateEnrollRestVisibility();
 }
 
 document.querySelectorAll('input[name="enrollPersonMode"]').forEach(r =>
@@ -1293,6 +1315,7 @@ document.querySelectorAll('input[name="enrollPersonMode"]').forEach(r =>
 document.getElementById('enrollSubjectSelect')?.addEventListener('change', () => {
     updateEnrollSelectedIdentity();
     loadEnrollFpSlotsForCurrentPerson();
+    updateEnrollRestVisibility();
 });
 document.getElementById('enrollSubjectSearch')?.addEventListener('input', () => renderEnrollSubjectOptions());
 document.getElementById('enrollSubjectSearchClear')?.addEventListener('click', () => {
@@ -1304,6 +1327,7 @@ document.getElementById('enrollName')?.addEventListener('input', () => {
     const cb = document.getElementById('enrollCreateNew');
     if (cb) cb.checked = false;
     updateEnrollNewNameState();
+    updateEnrollRestVisibility();
 });
 
 document.getElementById('enrollModal').addEventListener('hidden.bs.modal', () => {
@@ -1315,6 +1339,7 @@ document.getElementById('enrollModal').addEventListener('shown.bs.modal', () => 
     const searchEl = document.getElementById('enrollSubjectSearch');
     if (searchEl) searchEl.value = '';
     syncEnrollPersonMode();
+    updateEnrollRestVisibility();
     fetchFingerprintCapability(true);
     detectOnlineDevices().then(dev => { ONLINE_DEV = dev; paintOnlineDevices(); });
 });
@@ -1713,6 +1738,7 @@ document.getElementById('enrollSubmit').addEventListener('click', async () => {
         show('alert-danger', '提交失败：' + e.message);
     } finally {
         btn.disabled = false;
+        updateEnrollRestVisibility();
     }
 });
 
