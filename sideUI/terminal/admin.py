@@ -201,6 +201,7 @@ class AdminConsole(QWidget):
         self._enroll_panel: Optional['EnrollPanel'] = None
         self._mfa_modal_host: Optional[QWidget] = None
         self._mfa_modal_panel = None
+        self._pending_whole_delete: tuple = ()
         self._nav_buttons: List[QPushButton] = []
         self.setAttribute(Qt.WA_StyledBackground, False)
         self._build()
@@ -406,7 +407,7 @@ class AdminConsole(QWidget):
         bar = QHBoxLayout()
         self._people_bar = bar
         bar.setSpacing(10)
-        bar.addWidget(SectionHeader('人员与模板', '删除会同时清理人脸库与多模态模板'))
+        bar.addWidget(SectionHeader('人员与模板', '可按单个特征删除（人脸/某根手指/NFC/签名/声纹），也可删除整人'))
         bar.addStretch(1)
         self.people_filter = QLineEdit()
         self.people_filter.setPlaceholderText('搜索姓名')
@@ -440,9 +441,16 @@ class AdminConsole(QWidget):
         self.policy_btn.clicked.connect(self._open_policy_config)
         actions.addWidget(self.policy_btn)
         actions.addStretch(1)
-        self.del_btn = QPushButton('删除选中')
+        self.del_feature_btn = QPushButton('删除单个特征…')
+        self.del_feature_btn.setProperty('class', 'danger')
+        self.del_feature_btn.setMinimumHeight(36)
+        self.del_feature_btn.setToolTip('选择人员后，勾选要删除的某一项特征（人脸、某一根手指、NFC 卡、签名或声纹），保留其他特征')
+        self.del_feature_btn.clicked.connect(self._open_delete_features)
+        actions.addWidget(self.del_feature_btn)
+        self.del_btn = QPushButton('删除整人')
         self.del_btn.setProperty('class', 'danger')
         self.del_btn.setMinimumHeight(36)
+        self.del_btn.setToolTip('删除该主体及其全部特征（需再次点击确认）')
         self.del_btn.clicked.connect(self._delete_selected)
         actions.addWidget(self.del_btn)
         layout.addLayout(actions)
@@ -2447,14 +2455,33 @@ class AdminConsole(QWidget):
             pass
         self.people_table.setRowCount(len(table_names))
         for row, name in enumerate(table_names):
-            has_face = self.repo.embedding(name) is not None
-            mods = 0
+            features: List[Dict[str, Any]] = []
             try:
-                if self.repo.bio_store:
-                    mods = len(self.repo.bio_store.modalities_of(name))
+                features = self.repo.list_subject_features(name)
             except Exception:
-                mods = 0
-            values = [name, '有' if has_face else '—', str(mods), '—']
+                features = []
+            has_face = any(f.get('kind') == 'face' for f in features)
+            if not has_face:
+                try:
+                    has_face = self.repo.embedding(name) is not None
+                except Exception:
+                    has_face = False
+            counts: Dict[str, int] = {}
+            for f in features:
+                if f.get('kind') == 'face':
+                    continue
+                mod = str(f.get('modality') or '')
+                counts[mod] = counts.get(mod, 0) + 1
+            parts: List[str] = []
+            if counts.get('fingerprint'):
+                parts.append(f"指纹×{counts['fingerprint']}")
+            for mod in sorted(k for k in counts if k not in ('fingerprint', 'nfc')):
+                label = self.repo.feature_modality_label(mod)
+                parts.append(label if counts[mod] == 1 else f'{label}×{counts[mod]}')
+            if counts.get('nfc'):
+                parts.append('NFC')
+            values = [name, '有' if has_face else '—',
+                      ' · '.join(parts) if parts else '—', '—']
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
                 item.setTextAlignment(Qt.AlignVCenter |
@@ -2562,6 +2589,35 @@ class AdminConsole(QWidget):
             self.people_table.setRowHidden(
                 row, bool(needle) and (item is None or needle not in item.text().lower()))
 
+    def _open_delete_features(self) -> None:
+        """打开「删除单个特征」面板：只删所选模态/手指槽位，保留该人员其他特征。"""
+        if self._mfa_modal_host is not None:
+            return
+        rows = sorted({index.row() for index in self.people_table.selectedIndexes()})
+        if len(rows) > 1:
+            self.message.emit('一次只能为一个人员删除特征，请只选中一行', 'warn')
+            return
+        subject = self._selected_subject()
+        if not subject:
+            self.message.emit('请先选中要删除特征的人员', 'warn')
+            return
+        from .mfa_widgets import FeatureDeletePanel
+        self._stop_camera_preview()
+        self._session_timer.stop()
+        host = AdminModalHost(self)
+        host.setGeometry(self.rect())
+        host.setStyleSheet('QWidget#AdminModalHost { background: rgba(0, 0, 0, 130); }')
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(16, 16, 16, 16)
+        panel = FeatureDeletePanel(self, subject, parent=host)
+        panel.setMinimumHeight(min(600, max(460, self.height() - 60)))
+        layout.addWidget(panel, 1, Qt.AlignCenter)
+        host.show()
+        host.raise_()
+        self._mfa_modal_host = host
+        self._mfa_modal_panel = panel
+        panel.closed.connect(self._close_mfa_modal)
+
     def _delete_selected(self) -> None:
         rows = sorted({index.row() for index in self.people_table.selectedIndexes()})
         if not rows:
@@ -2572,11 +2628,32 @@ class AdminConsole(QWidget):
             item = self.people_table.item(row, 0)
             if item is not None:
                 names.append(item.text())
+        if not names:
+            self.message.emit('请先选择要删除的主体', 'warn')
+            return
+        # 整人会连同人脸与所有多模态模板一起清空，需在 4 秒内再次点击确认，避免误删。
+        pending = tuple(names)
+        if getattr(self, '_pending_whole_delete', ()) != pending:
+            self._pending_whole_delete = pending
+            self.del_btn.setText('再次点击确认删除整人')
+            self.message.emit(
+                f'将删除 {len(names)} 个主体的全部特征（人脸及所有多模态模板），再次点击「删除整人」确认；'
+                '只删某个特征请用「删除单个特征…」', 'warn')
+            QTimer.singleShot(4000, lambda p=pending: self._reset_whole_delete_confirm(p))
+            return
+        self._reset_whole_delete_confirm(None)
         for name in names:
             self.repo.remove(name)
-        self.message.emit(f'已删除 {len(names)} 个主体及其模板', 'ok')
+        self.message.emit(f'已删除 {len(names)} 个主体及其全部模板', 'ok')
         self.refresh()
         self.subjectsChanged.emit()
+
+    def _reset_whole_delete_confirm(self, pending: Optional[tuple]) -> None:
+        if pending is not None and getattr(self, '_pending_whole_delete', ()) != pending:
+            return
+        self._pending_whole_delete = ()
+        if getattr(self, 'del_btn', None) is not None:
+            self.del_btn.setText('删除整人')
 
     def _save_params(self) -> None:
         self.config.set('Kiosk', 'threshold', f'{self.threshold_slider.value() / 100:.2f}')

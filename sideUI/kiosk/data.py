@@ -539,14 +539,244 @@ class SubjectRepository:
         except Exception as exc:  # noqa: BLE001
             logging.getLogger(__name__).warning(f'[cloud] 人脸同步异常 {name}: {exc}')
 
-    def remove(self, name: str) -> None:
+    def _invalidate_faces_cache(self, name: str, remove_face: bool = False) -> None:
         with self._lock:
-            if name in self._faces:
+            removed = False
+            if remove_face and name in self._faces:
                 del self._faces[name]
+                removed = True
+            if hasattr(self, '_scope_cache') and isinstance(self._scope_cache, dict):
+                self._scope_cache.clear()
+            if removed or remove_face:
                 self._faces_version = getattr(self, '_faces_version', 0) + 1
                 self._faces_sig = None
-                self._scope_cache.clear()
-                self._persist()
+                try:
+                    self._persist()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def feature_modality_label(modality: str) -> str:
+        labels = {
+            'face': '人脸',
+            'fingerprint': '指纹',
+            'nfc': 'NFC 门禁卡',
+            'signature': '手写签名',
+            'voiceprint': '声纹',
+            'voice_challenge': '声纹·数字口令挑战',
+        }
+        if modality in labels:
+            return labels[modality]
+        try:
+            from biometrics.mfa import FACTOR_DEFS
+            for d in FACTOR_DEFS:
+                if str(d.get('modality') or '') == modality:
+                    return str(d.get('label') or modality)
+        except Exception:
+            pass
+        return modality
+
+    def list_subject_features(self, name: str) -> List[Dict[str, Any]]:
+        """列出某个人已录入的单个特征项（供边缘管理台逐项查看/删除）。
+
+        粒度：人脸整项；指纹按左右手+手指槽位逐根列出；NFC 按卡列出；
+        签名/声纹/厂商模态按模态各列一项。不返回模板内容与敏感凭证。
+        """
+        from collections import Counter
+        name = str(name or '').strip()
+        if not name:
+            return []
+        mod_rows: List[str] = []
+        try:
+            if self.bio_store:
+                mod_rows = list(self.bio_store.modalities_of(name) or [])
+        except Exception:
+            mod_rows = []
+        counts = Counter(mod_rows)
+        items: List[Dict[str, Any]] = []
+
+        has_face = counts.get('face', 0) > 0
+        if not has_face:
+            try:
+                has_face = self.embedding(name) is not None
+            except Exception:
+                has_face = False
+        if has_face:
+            items.append({
+                'key': 'face', 'kind': 'face', 'modality': 'face',
+                'label': '人脸', 'detail': '用于刷脸核验',
+                'count': max(1, int(counts.get('face', 1))),
+            })
+
+        if counts.get('fingerprint', 0) > 0:
+            slots: List[Dict[str, Any]] = []
+            try:
+                if self.bio_store:
+                    slots = list(self.bio_store.finger_slots(name) or [])
+            except Exception:
+                slots = []
+            if slots:
+                for s in slots:
+                    slot = str(s.get('slot') or '')
+                    backend = str(s.get('backend') or 'model')
+                    label = str(s.get('label') or '').strip() or (
+                        '未指定手指（旧模板）' if not slot else slot)
+                    q = float(s.get('quality') or 0.0)
+                    items.append({
+                        'key': f'fingerprint:{backend}',
+                        'kind': 'fingerprint',
+                        'modality': 'fingerprint',
+                        'backend': backend,
+                        'slot': slot,
+                        'label': f'指纹 · {label}',
+                        'detail': f'质量 {q:.2f}' if q > 0 else '已录入',
+                        'count': 1,
+                    })
+            else:
+                items.append({
+                    'key': 'fingerprint',
+                    'kind': 'fingerprint',
+                    'modality': 'fingerprint',
+                    'backend': '',
+                    'slot': '',
+                    'label': '指纹',
+                    'detail': f"{int(counts['fingerprint'])} 条模板",
+                    'count': int(counts['fingerprint']),
+                })
+
+        if counts.get('nfc', 0) > 0:
+            cards: List[Dict[str, Any]] = []
+            try:
+                from biometrics import nfc as nfc_mod
+                if self.bio_store:
+                    cards = list(nfc_mod.list_nfc_cards(self.bio_store, name) or [])
+            except Exception:
+                cards = []
+            for c in cards:
+                dev = str(c.get('device_id') or '')
+                card_label = str(c.get('label') or '未命名 NFC 卡')
+                masked = str(c.get('masked_uid') or '****')
+                items.append({
+                    'key': f'nfc:{dev}',
+                    'kind': 'nfc',
+                    'modality': 'nfc',
+                    'device_id': dev,
+                    'label': f'NFC 门禁卡 · {card_label}',
+                    'detail': f'卡号 {masked}',
+                    'count': 1,
+                })
+            if not cards:
+                items.append({
+                    'key': 'nfc',
+                    'kind': 'nfc',
+                    'modality': 'nfc',
+                    'device_id': '',
+                    'label': 'NFC 门禁卡',
+                    'detail': f"{int(counts['nfc'])} 张卡",
+                    'count': int(counts['nfc']),
+                })
+
+        for mod in sorted(counts):
+            if mod in ('face', 'fingerprint', 'nfc'):
+                continue
+            n = int(counts.get(mod, 0))
+            if n <= 0:
+                continue
+            items.append({
+                'key': f'modality:{mod}',
+                'kind': 'modality',
+                'modality': mod,
+                'label': self.feature_modality_label(mod),
+                'detail': f'{n} 条模板',
+                'count': n,
+            })
+        return items
+
+    def delete_subject_feature(self, name: str, item: Dict[str, Any]) -> int:
+        """只删除指定人员的某一个特征项，保留其他特征；返回删除的模板行数。"""
+        name = str(name or '').strip()
+        if not name or not isinstance(item, dict):
+            return 0
+        kind = str(item.get('kind') or '')
+        modality = str(item.get('modality') or '')
+        if kind == 'face' or modality == 'face':
+            return self.remove_face(name)
+        if kind == 'nfc' or modality == 'nfc':
+            slot = str(item.get('device_id') or '').strip()
+            if not self.bio_store:
+                return 0
+            if slot:
+                try:
+                    from biometrics import nfc as nfc_mod
+                    return int(nfc_mod.delete_nfc_card(
+                        self.bio_store, getattr(self, 'capture_repo', None), name, slot) or 0)
+                except Exception:
+                    return 0
+            # 没有精确卡槽时退回按模态清理（只清 NFC，不影响其他模态）
+            modality = 'nfc'
+        if not self.bio_store:
+            return 0
+        if kind == 'fingerprint' or modality == 'fingerprint':
+            backend = str(item.get('backend') or '').strip()
+            try:
+                if backend:
+                    n = int(self.bio_store.delete(name, 'fingerprint', backend=backend) or 0)
+                else:
+                    n = int(self.bio_store.delete(name, 'fingerprint') or 0)
+            except Exception:
+                n = 0
+            # 仅当此人已无任何指纹模板时，再清理指纹原始样本记录，避免误删其他手指的存档
+            try:
+                left = self.bio_store.modalities_of(name)
+                if 'fingerprint' not in left and getattr(self, 'capture_repo', None):
+                    self.capture_repo.delete_all(name, 'fingerprint')
+            except Exception:
+                pass
+            self._invalidate_faces_cache(name, remove_face=False)
+            return n
+        if not modality:
+            return 0
+        try:
+            n = int(self.bio_store.delete(name, modality) or 0)
+        except Exception:
+            n = 0
+        try:
+            if getattr(self, 'capture_repo', None):
+                self.capture_repo.delete_all(name, modality)
+        except Exception:
+            pass
+        self._invalidate_faces_cache(name, remove_face=False)
+        return n
+
+    def remove_face(self, name: str) -> int:
+        """只删除某人的人脸模板（含本地底图与样本存档），保留多模态特征。"""
+        name = str(name or '').strip()
+        if not name:
+            return 0
+        n = 0
+        if getattr(self, 'bio_store', None):
+            try:
+                n = int(self.bio_store.delete(name, 'face') or 0)
+            except Exception:
+                n = 0
+        self._invalidate_faces_cache(name, remove_face=True)
+        for ext in ('.jpg', '.png', '.jpeg'):
+            try:
+                p = self.images_dir / f'{name}{ext}'
+                if p.exists():
+                    p.unlink()
+            except Exception:
+                pass
+        try:
+            if getattr(self, 'capture_repo', None):
+                self.capture_repo.delete_all(name, 'face')
+        except Exception:
+            pass
+        return n
+
+    def remove(self, name: str) -> None:
+        """删除整个主体及其全部特征（人脸、多模态模板与原始样本）。"""
+        self._invalidate_faces_cache(name, remove_face=True)
         for ext in ('.jpg', '.png', '.jpeg'):
             p = self.images_dir / f'{name}{ext}'
             try:
@@ -559,6 +789,11 @@ class SubjectRepository:
                 self.bio_store.delete(name)
             except Exception:
                 pass
+        try:
+            if getattr(self, 'capture_repo', None):
+                self.capture_repo.delete_all(name)
+        except Exception:
+            pass
 
     def image_path(self, name: str) -> Optional[Path]:
         key = name.replace('/', '_')

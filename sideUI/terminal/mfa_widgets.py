@@ -737,6 +737,113 @@ class _BaseModalPanel(QFrame):
         return body, foot
 
 
+class FeatureDeletePanel(_BaseModalPanel):
+    """管理台：逐项查看并删除某个人员的单个特征，保留该人员其余特征。
+
+    粒度：人脸整项；指纹按左右手/手指槽位逐根删除；NFC 按卡删除；
+    签名/声纹等按模态删除。整人删除仍走人员页的「删除整人」入口。
+    """
+
+    def __init__(self, console: Any, subject: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent, max_width=720)
+        self.console = console
+        self.repo = console.repo
+        self.subject = str(subject or '').strip()
+        self._changed = False
+        self._rows: List[Dict[str, Any]] = []
+
+        body, foot = self._make_scroll_body()
+        self.title_label = QLabel(f'删除「{self.subject}」的单个特征')
+        self.title_label.setStyleSheet('font-size:18px; font-weight:700;')
+        body.addWidget(self.title_label)
+        hint = QLabel('勾选要删除的特征项：只删除所选特征，不影响此人的其他特征。'
+                      '指纹按具体手指单独列出可逐根删除；若此人的认证策略仍勾选了被删因子，'
+                      '请到「认证因子」调整策略或重新录入。')
+        hint.setWordWrap(True)
+        hint.setStyleSheet('font-size:12px; color:#9aa6bd;')
+        body.addWidget(hint)
+
+        self.msg_label = QLabel('')
+        self.msg_label.setWordWrap(True)
+        self.msg_label.setStyleSheet('font-size:13px; font-weight:600;')
+        body.addWidget(self.msg_label)
+
+        self._list_box = QVBoxLayout()
+        self._list_box.setSpacing(8)
+        body.addLayout(self._list_box)
+
+        b_del = _button('删除所选特征', 'danger')
+        b_del.clicked.connect(self._delete_selected)
+        self._del_btn = b_del
+        b_close = _button('关闭')
+        b_close.clicked.connect(lambda: self.closed.emit(self._changed))
+        foot.addWidget(b_del)
+        foot.addStretch(1)
+        foot.addWidget(b_close)
+        self._reload()
+
+    def _reload(self) -> None:
+        while self._list_box.count():
+            item = self._list_box.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._rows = []
+        try:
+            features = list(self.repo.list_subject_features(self.subject) or [])
+        except Exception as exc:
+            self.msg_label.setStyleSheet('color:#ff6b6b; font-size:13px;')
+            self.msg_label.setText(f'读取特征失败：{exc}')
+            features = []
+        if not features:
+            empty = QLabel('该人员当前没有可删除的特征（人脸、指纹、NFC、签名、声纹等均无模板）。')
+            empty.setWordWrap(True)
+            empty.setStyleSheet('font-size:13px; color:#9aa6bd;')
+            self._list_box.addWidget(empty)
+            self._del_btn.setEnabled(False)
+            return
+        self._del_btn.setEnabled(True)
+        for f in features:
+            card = QFrame(self)
+            card.setStyleSheet('QFrame { border: 1px solid rgba(128,140,170,0.28); border-radius: 8px; }')
+            vb = QVBoxLayout(card)
+            vb.setContentsMargins(12, 8, 12, 8)
+            vb.setSpacing(2)
+            detail = str(f.get('detail') or '')
+            cb = QCheckBox(f"{f.get('label') or f.get('modality') or '特征'}   {detail}".strip())
+            vb.addWidget(cb)
+            self._list_box.addWidget(card)
+            self._rows.append({'cb': cb, 'item': f})
+
+    def _delete_selected(self) -> None:
+        chosen = [r['item'] for r in self._rows if r['cb'].isChecked()]
+        if not chosen:
+            self.msg_label.setStyleSheet('color:#e6b450; font-size:13px;')
+            self.msg_label.setText('请先勾选要删除的特征。')
+            return
+        deleted = 0
+        labels: List[str] = []
+        failures: List[str] = []
+        for item in chosen:
+            try:
+                deleted += int(self.repo.delete_subject_feature(self.subject, item) or 0)
+                labels.append(str(item.get('label') or item.get('modality') or '特征'))
+            except Exception as exc:
+                failures.append(f"{item.get('label') or item.get('modality')}: {exc}")
+        if labels:
+            self._changed = True
+        self._reload()
+        if failures and not labels:
+            self.msg_label.setStyleSheet('color:#ff6b6b; font-size:13px;')
+            self.msg_label.setText('删除失败：' + '；'.join(failures))
+        elif failures:
+            self.msg_label.setStyleSheet('color:#e6b450; font-size:13px;')
+            self.msg_label.setText(f"已删除 {'、'.join(labels)}；部分失败：" + '；'.join(failures))
+        else:
+            self.msg_label.setStyleSheet('color:#4cd137; font-size:13px;')
+            self.msg_label.setText(f"✔ 已删除「{self.subject}」的 {'、'.join(labels)}（共 {deleted} 条模板），其余特征保持不变。")
+
+
 class FeatureEnrollPanel(_BaseModalPanel):
     """管理台：为指定人员录入非人脸特征（也可录入后去因子配置勾选）。"""
 
