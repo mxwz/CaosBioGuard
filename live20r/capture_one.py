@@ -44,10 +44,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Live 20R 单帧采集助手（输出 JSON）")
     parser.add_argument("--timeout", type=float, default=15.0,
                         help="等待手指按下的超时秒数（<=0 表示一直等）")
-    parser.add_argument("--index", type=int, default=0, help="多台采集器时的设备序号")
+    parser.add_argument("--index", type=int, default=0, help="多台采集器时的设备序号（兜底）")
+    parser.add_argument("--serial", default="", help="按采集器序列号定位设备（多台时优先）")
+    parser.add_argument("--bus", type=int, default=None, help="按 USB 总线号定位设备（Linux 兜底）")
+    parser.add_argument("--addr", type=int, default=None, help="按 USB 设备地址定位设备（Linux 兜底）")
+    parser.add_argument("--mode", type=int, default=None,
+                        help="取像模式（code=5）：0 探测模式（默认） / 1 流模式")
+    parser.add_argument("--backend", default="auto", choices=("auto", "cap", "zkfpm"),
+                        help="SDK 后端：auto（Windows→zkfpm，Linux→cap）/ cap / zkfpm")
     parser.add_argument("--raw", default="", help="把 8bit 灰度 RAW（w*h 字节，top-down）写到该路径")
     parser.add_argument("--lib-dir", default=None,
-                        help="SDK .so 所在目录（默认 $LIVE20R_LIB_DIR 或 live20r/libs/<arch>）")
+                        help="SDK .so/.dll 所在目录（默认 $LIVE20R_LIB_DIR 或 live20r/libs/<arch>）")
     args = parser.parse_args(argv)
 
     lib_dir = os.path.abspath(args.lib_dir or default_lib_dir())
@@ -65,8 +72,14 @@ def main(argv: list[str] | None = None) -> int:
 
     ensure_ld_path(lib_dir)
     try:
-        with Live20R(lib_dir) as fp:
-            fp.open(args.index)
+        with Live20R(lib_dir, backend=args.backend) as fp:
+            fp.open(args.index, serial=(args.serial or None),
+                    busnum=args.bus, devnum=args.addr)
+            if args.mode is not None:
+                try:
+                    fp.set_parameter(5, int(args.mode))
+                except Exception:
+                    pass
             result["width"] = int(fp.width)
             result["height"] = int(fp.height)
             img = fp.wait_capture(timeout=None if args.timeout <= 0 else args.timeout)
@@ -76,14 +89,17 @@ def main(argv: list[str] | None = None) -> int:
                 if args.raw:
                     Path(args.raw).write_bytes(img)
                 tpl = fp.extract(img)
-                result["ok"] = True
-                result["template_len"] = len(tpl) if tpl else 0
-                result["quality"] = int(fp.quality()) if tpl else 0
-                try:
-                    result["serial"] = fp.serial_number()
-                    result["firmware"] = int(fp.firmware_version())
-                except Exception:
-                    pass
+                if not tpl:
+                    result["error"] = "指纹模板提取失败：请重新按压手指（保持指腹平整覆盖采集窗）"
+                else:
+                    result["ok"] = True
+                    result["template_len"] = len(tpl)
+                    result["quality"] = int(fp.quality()) if tpl else 0
+                    try:
+                        result["serial"] = fp.serial_number()
+                        result["firmware"] = int(fp.firmware_version())
+                    except Exception:
+                        pass
     except ZKFingerError as exc:
         result["error"] = str(exc)
     except Exception as exc:  # noqa: BLE001

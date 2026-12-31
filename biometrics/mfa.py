@@ -410,7 +410,14 @@ def factor_catalog(store: Any, subject: Optional[str] = None, *,
                 live_ver_supported = True
                 hw_reason = (f"算法引擎{'可用' if vendor_ok else '未就绪'}；现场硬件：{hp.get('detail') or live_reason}；"
                              f'实时采集：{live_reason}')
-                note = ('现场实时采集已接入（ZKTeco Live 20R）：录入与核验均在本机按压采集器完成，'
+                coll_name = ''
+                try:
+                    from biometrics.fingerprint_collectors import registry as _fp_reg
+                    coll_name = _fp_reg.active_label()
+                except Exception:
+                    coll_name = ''
+                coll_name = coll_name or 'ZKTeco Live 20R'
+                note = (f'现场实时采集已接入（{coll_name}）：录入与核验均在本机按压采集器完成，'
                         '采集 300×400 灰度图交指纹引擎提取细节点模板；建议与人脸或声纹组成「全部通过」提升安全性。')
             else:
                 hw_reason = (f"算法引擎{'可用' if vendor_ok else '未就绪'}；采集硬件：{hp.get('detail') or vendor_reason}；"

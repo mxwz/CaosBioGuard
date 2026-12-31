@@ -1,0 +1,285 @@
+# 指纹采集器拔插式架构（注册 / 选用 / 参数 / 多设备）
+
+> 适用版本：CaosBioGuard v0.10.46-dev 之后（2026-12-31 加入）。
+> 目标：指纹采集器像摄像头一样可替换——内置 ZKTeco Live 20R/Live 10R 驱动只是默认实现，
+> 现场换别的型号只需加一个驱动插件；同时插入多台时能区分、注册、选用，并在云端 Web 与
+> 边缘终端管理台都能设置。
+
+## 1. 架构总览
+
+```
+                    ┌──────────────────────────── 配置唯一权威源 ────────────────────────────┐
+                    │  edge.ini  [Fingerprint]                                                │
+                    │    collectors = JSON 数组 [{id,name,driver_id,device_key,params,...}]   │
+                    │    selected   = 选用的采集器 id（空 = 自动）                              │
+                    └────────────────────────────────────────────────────────────────────────┘
+                              ▲ 原子写（os.replace，带进程内锁）          ▲ 读
+                              │                                          │
+   Web 管理端（云端/本机）    │                    边缘蓝图               │        终端管理台（Qt）
+   /api/local_fingerprint_* ──┼──► web_admin/edge_fingerprint.py ◄───────┼─── sideUI/terminal/admin.py
+   /api/device_fingerprint_* ─┘    （云边 HMAC/Bearer 鉴权）             │    「参数」页「指纹采集器（拔插式）」卡片
+                                                                         │
+                       biometrics/fingerprint_collectors/registry.py ◄────┘
+                         ├─ 探测所有已注册驱动 → 设备列表（含在线/离线）
+                         ├─ 注册/改名/选用/删除/参数白名单钳制
+                         └─ resolve_active()：当前生效采集器
+                                     │
+                                     ▼
+                       biometrics/fingerprint_capture.py
+                         capture_fingerprint(timeout) → 选中驱动.capture()
+                         fingerprint_live_support() → 能力矩阵 / 策略校验放行
+                                     │
+                  ┌──────────────────┴──────────────────┐
+                  ▼                                     ▼
+   内置 zkteco_live20r 驱动                  第三方插件驱动（可选）
+   （子进程 live20r/capture_one.py）          plugins/fingerprint_collectors/*.py
+   Linux: libzkfpcap+libzkfinger10           （继承 CollectorDriver）
+   Windows: libzkfp.dll ZKFPM_* 便携 DLL
+```
+
+## 2. 设备区分与多台同时插入
+
+| 项 | Linux | Windows |
+|---|---|---|
+| 设备发现 | `/sys/bus/usb/devices/*` 里 `idVendor=1b55` 且 `idProduct=0120/0124` | PowerShell `Get-PnpDevice -PresentOnly` 匹配 `VID_1B55&PID_0120/0124` |
+| 序列号 | sysfs `serial`（如 `1972264802971`） | PnP InstanceId 末段（`USB\VID_1B55&PID_0120\<SN>`） |
+| 设备 key | `usb:<serial>` 优先；其次 `node:/dev/bus/usb/BBB/DDD`；最后 `idx:N` | `usb:<serial>` 优先；其次 `pnp:<InstanceId>`；最后 `idx:N` |
+| 路径定位 | `--serial <SN>` 优先；否则 `--bus B --addr D`（驱动内部从设备地址取）；最后 `--index N` | `--serial <SN>` 优先；无 SN 用驱动参数 `device_index`（0–7） |
+| 权限状态 | `node_accessible`：对 `/dev/bus/usb/BBB/DDD` 可读写；False 时显示离线并提示 udev 规则 | PnP `Status == OK` 才在线；否则详情写「Windows 设备状态 …」 |
+
+- 同一型号两台同时插入：只要序列号不同就是两个独立设备，分别注册、分别选用；设备 key 不随
+  插拔顺序变化（不依赖 `/dev/videoN` 那种会漂移的编号）。
+- 两台都没有序列号（极端固件/描述符）：Linux 退回 busnum/devnum 地址（重插后可能变化，注册项会
+  变离线，重新注册即可）；Windows 退回 InstanceId（PnP 一般稳定）或手动改 `device_index`。
+- 选用的采集器被拔掉：`resolve_active()` 返回明确原因「已选用的采集器“xxx”当前离线或未插入…」，
+  **不会偷偷切到另一台在线设备**；终端/Web 状态与能力矩阵同步显示不可用。插回即自动恢复。
+- 未选用（`selected` 为空）：优先第一台在线的**已注册**采集器；没有已注册在线设备时，自动使用
+  第一台探测到的在线设备（即插即用，此时参数用驱动默认值）。
+
+## 3. 配置存储（`edge.ini [Fingerprint]`）
+
+```ini
+[Fingerprint]
+collectors = [{"id":"fp_3f2a1b9c8d","name":"前台指纹仪","driver_id":"zkteco_live20r","device_key":"usb:1972264802971","params":{"timeout_sec":15,"capture_mode":"0","device_index":0},"created_at":1767200000}]
+selected = fp_3f2a1b9c8d
+```
+
+- 为什么写 `edge.ini` 而不是 `cloud.ini`：Qt 终端与终端 Web 子进程读 `edge.ini`，云端代理落到边缘
+  单元后由 `registry` 直接原子写 `edge.ini`，两边读同一份，无需重启进程。
+- 写入方式：临时文件 + `fsync` + `os.replace`，Linux 保留原文件权限；进程内 `RLock` 串行。
+- 上限与校验：最多 16 台；`name` ≤ 40 字符、去除控制字符；`device_key` ≤ 160；`id`
+  `[A-Za-z0-9_-]{4,40}`；未知驱动/未知设备/离线设备拒绝注册；`params` 只保留驱动 schema 声明的键，
+  整数超界自动钳制，`select` 非法值回落默认。
+- 首次启动若 `edge.ini` 缺少 `[Fingerprint]`，`config_paths.EDGE_SECTIONS` 默认值会补
+  `collectors=[]`、`selected=''`；`deploy/split_config.py` 已把 `Fingerprint` 归入边缘段。
+
+## 4. 内置驱动与参数（ZKTeco Live 20R / Live 10R）
+
+驱动 id：`zkteco_live20r`；展示名：`ZKTeco Live 20R / Live 10R（ZKFinger 10）`。
+
+| 参数 | 类型 | 默认 | 范围/选项 | 说明 |
+|---|---|---|---|---|
+| `timeout_sec` | int | 15 | 5–30 秒 | 等待手指按下的超时；超时返回失败可重试。`capture_fingerprint(timeout=...)` 显式传入时以调用方为准 |
+| `capture_mode` | select | `0` | `0` 探测模式 / `1` 流模式 | SDK 取像模式（参数码 5）；`0` 按需取帧省资源，`1` 连续出图（个别固件更跟手）；默认 0 不传 `--mode` |
+| `device_index` | int | 0 | 0–7 | 设备没有序列号/总线地址可定位时的兜底 SDK 序号 |
+
+- 驱动 `ready()` 调 `fingerprint_capture.driver_status()`：Linux 需要 `libzkfpcap.so`+`libzkfinger10.so`；
+  Windows 需要 `libzkfp.dll`、`ZKFPCap.dll`、`fpslib.dll`、`zkfpslibLow.dll`、`fppswsk12.dll`、
+  `libiomp5md.dll`（位于 `live20r/libs/x86_64/` 或 `LIVE20R_LIB_DIR`）。
+- 第三方驱动在线时，`fingerprint_live_support()` 优先按注册表放行，不要求必须装 ZKTeco SDK。
+- `factors` 目录里的提示文案会动态使用当前生效采集器的名称（如「现场实时采集已接入（前台指纹仪）」），
+  不再写死 ZKTeco。
+
+## 5. 使用方式
+
+### 5.1 本机 Web（一体化部署）
+
+1. 管理员登录 → **系统设置 → 常规设置 → 指纹采集器（拔插式）**。
+2. 卡片显示当前生效采集器；「探测到的采集器（N）」列出每台设备：名称、详情（USB ID、序列号、
+   节点/InstanceId、速率、权限提示）、在线/离线、序列号、是否已注册/使用中。
+3. 未注册设备可点「注册」（默认名称与驱动默认参数）或「注册并选用」；已注册设备在下方
+   「已注册的采集器」列表管理：选用 / 取消选用 / 编辑参数 / 删除。
+4. 「编辑参数」表单由驱动 schema 动态生成：整数用 number 输入（min/max 校验），枚举用 select，
+   布尔用 checkbox；保存后写 `edge.ini`，立即生效。
+5. 「重新检测」带 `refresh=1` 清硬件缓存重新枚举（热插拔后点它）。
+
+### 5.2 云端（设备详情页）
+
+云端在「设备」列表点某台设备 → 详情弹窗 → **指纹采集器** tab。
+页面调用 `/api/device_fingerprint_collectors/<device_id>*`，由云端代理到设备上报 IP 的边缘
+WebAdmin 端口（`_edge_base_url`），签名使用云边同一套 HMAC V2（没配密钥退化 Bearer token）。
+功能与本机完全一致：查看/注册/选用/改参数/删除；边缘不可达时返回 502 并显示原因。
+
+### 5.3 边缘终端管理台（Qt / PySide6）
+
+长按管理员入口进入管理台 → **参数** 页 → 最下方「指纹采集器（拔插式）」卡片：
+
+1. 进入参数页自动后台探测一次（`FingerprintProbeWorker` QThread，不卡 UI）。
+2. 下拉框列出：`自动选择第一台在线设备`、已注册采集器（在线/离线/已选用/当前生效/驱动库未就绪）、
+   `[未注册] 设备名`。
+3. 按钮：**选用当前**（自动/已注册→选用；未注册→注册并选用）、**注册当前设备**（仅未注册）、
+   **保存参数**（仅已注册）、**取消选用**、**重新检测**（清缓存强探测）。
+4. 参数区按驱动 schema 动态渲染；未注册设备修改的参数会在注册/选用时一并保存。
+5. 配置写 `edge.ini` 后卡片立即刷新，同时调用 `self.config.reload()` 让终端其他配置读取保持一致。
+
+### 5.4 录入/核验联动
+
+`biometrics/fingerprint_capture.py::capture_fingerprint(timeout=15, index=0)`：
+
+1. `registry.resolve_active(force=True)` 清硬件缓存并解析当前生效采集器；
+2. 调 `driver.capture(collector, timeout, params, raw_out)`；
+3. 内置驱动组子进程参数：`--serial <SN>`（key 为 `usb:`/`pnp:` 末段时）或 `--index <device_index>`，
+   `capture_mode != '0'` 时加 `--mode 1`，再 `--raw <tmp>` 和 `--timeout`；
+4. `run_capture_subprocess` 用参数列表调用 `live20r/capture_one.py`（无 shell），解析 stdout 最后一行
+   JSON，读回 300×400 8bit RAW 还原 `numpy.uint8 (400, 300)`；
+5. 模板提取失败（`tpl` 为空）返回 `ok:false` 并提示重新按压，不再误报成功；
+6. `mfa_widgets.FingerprintCapturePanel` 在 QThread 调本函数，界面保持可交互；`mfa.PolicyStore`
+   与 `factor_catalog` 依赖 `fingerprint_live_status()` 的实时能力判断。
+
+## 6. 边缘 HTTP 接口
+
+蓝图：`web_admin/edge_fingerprint.py`，前缀 `/api/edge/fingerprint/collectors`。所有请求要求
+`edge_auth.authorized(config_manager, request)`（HMAC V2 优先，否则 Bearer token），否则 401 JSON。
+
+| 方法 | 路径 | 请求体（JSON） | 说明 |
+|---|---|---|---|
+| GET | `/api/edge/fingerprint/collectors[?refresh=1]` | — | 返回 `{ok, drivers, devices, registered, selected, active, max_collectors}` |
+| POST | `.../collectors/register` | `{driver_id, device_key, name?, params?, select?}` | 注册（同驱动+同 key 则更新）；`select:true` 同步选用 |
+| POST | `.../collectors/update` | `{collector_id, name?, params?}` | 改名/改参数；参数白名单钳制 |
+| POST | `.../collectors/select` | `{collector_id}` | `collector_id` 为空字符串 = 取消选用（自动） |
+| POST | `.../collectors/remove` | `{collector_id}` | 删除；删除正在选用的会清空 `selected` 回落自动 |
+
+- 响应 `active` 字段：`{ok, reason, source, name, collector_id, driver_id, device_key, params, device}`，
+  `source` 取值 `selected` / `registered_auto` / `auto` / 空（无可用）。
+- `drivers` 数组每项含 `driver_id/display_name/vendor/description/ready/ready_reason/params`，
+  `params` 是 schema：`{name,label,kind,default,min,max,options:[{value,label}],help}`。
+- 请求体上限 64 KiB，`params` 最多 32 个键；非对象/非法 id/未知驱动返回 400 与中文 `message`。
+- 本机 Web 代理：`GET /api/local_fingerprint_collectors`、`POST /api/local_fingerprint_collectors/<action>`；
+  云端代理：`GET /api/device_fingerprint_collectors/<device_id>`、
+  `POST /api/device_fingerprint_collectors/<device_id>/<action>`（都要求已登录 Web 会话，
+  `<action>` 仅允许 `register/update/select/remove`）。
+
+## 7. 接入新型号指纹采集器（驱动插件）
+
+### 7.1 目录与加载
+
+- 受控插件目录：`plugins/fingerprint_collectors/*.py`、`custom_plugins/fingerprint_collectors/*.py`
+  （`_` 开头文件跳过，最多 20 个，按文件名排序加载；`registry.reload_plugins()` 可热重载测试）。
+- 插件模块提供 `register(registry)` 函数，调用 `registry.register_driver(YourDriver())`；
+  或定义 `DRIVERS = [YourDriver]`（类或实例）。
+- 插件是**本地受信任 Python 代码**：只从上述目录加载，**不提供任何网页上传驱动/任意路径加载入口**。
+  不要把仓库目录开放给不可信用户写权限。
+
+### 7.2 驱动接口
+
+继承 `biometrics.fingerprint_collectors.base.CollectorDriver`：
+
+```python
+from typing import Any, Dict, List, Optional
+from biometrics.fingerprint_collectors.base import (
+    CollectorDevice, CollectorDriver, CollectorParam,
+)
+
+class MyFpDriver(CollectorDriver):
+    driver_id = 'my_fp'                     # 小写字母/数字/下划线，2–40
+    display_name = '某品牌 FP-100 指纹仪'
+    vendor = 'MyBrand'
+    description = '...'
+    params = (
+        CollectorParam('timeout_sec', '等待手指超时', kind='int', default=15,
+                       minimum=5, maximum=30, help='秒'),
+        CollectorParam('mode', '取像模式', kind='select', default='normal',
+                       options=(('normal', '普通'), ('fast', '快速'))),
+    )
+
+    def ready(self):
+        # 检查本驱动运行库是否就绪（不探测设备）
+        return True, ''
+
+    def probe_devices(self) -> List[CollectorDevice]:
+        # 枚举在线设备；必须返回稳定 key（序列号/InstanceId 优先）与 online 状态
+        return [CollectorDevice(
+            key='usb:SN12345', driver_id=self.driver_id, name='MyBrand FP-100',
+            vendor=self.vendor, model='FP-100', serial='SN12345',
+            location='usb:1-2', online=True, detail='USB 1234:5678')]
+
+    def capture(self, collector: Dict[str, Any], timeout: float,
+                params: Dict[str, Any], raw_out: Optional[str] = None) -> Dict[str, Any]:
+        # 按 collector['device_key'] 定位到具体那台设备；绝不要忽略 key 随机打开一台
+        # 建议像内置驱动一样起子进程调用厂商 SDK；参数列表传参、不用 shell
+        return {'ok': True, 'image': <numpy uint8 HxW>, 'raw': <bytes>,
+                'width': w, 'height': h, 'quality': 0, 'template_len': n, 'error': ''}
+```
+
+约定与约束：
+- `probe_devices()` 抛异常或返回非法项会被注册表忽略并记 warning，不影响其他驱动；
+- `capture()` 返回 dict 必须含 `ok`，成功时含 `image`（numpy 2D uint8）与 `raw` 等；
+- 驱动 `params` 是唯一允许的前端/终端配置项，不要暴露 `lib_dir`、命令路径、任意文件路径；
+  若必须加载厂商库，路径来自驱动内部约定或环境变量，不能来自 HTTP 请求；
+- 设备 `detail` 会展示在 Web/终端，建议纯文本并避免超长（前端用 textContent 渲染，无 HTML 注入）；
+- 若需要子进程，可复用 `fingerprint_capture.run_capture_subprocess`（内置 ZKTeco 专用）或自己用
+  `subprocess.run([...], shell=False, timeout=...)` 并捕获 `TimeoutExpired`。
+
+## 8. 安全审查与防护清单（已落实）
+
+| 风险点 | 处置 |
+|---|---|
+| 未鉴权调用边缘管理接口 | 5 个 edge 路由全部 `edge_auth.authorized`，失败 401 |
+| 云端越权代理 | 云端代理要求 `'user' in session`；仅转发固定 4 个 action，其他 400 |
+| 参数注入/任意代码执行 | 只接受已注册驱动白名单 id；`params` 仅按 schema 键过滤、类型转换、范围钳制；未知键丢弃 |
+| 驱动上传 RCE | 无任何上传/路径参数接口；插件只能放在仓库受控目录 |
+| 子进程命令注入 | `subprocess.run(cmd_list, shell=False)`；`run_capture_subprocess` 对 `extra_args` 拒绝 NUL/换行/超 120 字符；`--lib-dir` 只来自环境变量 |
+| 路径遍历 | 配置路径固定 `CAOS_EDGE_CONFIG` / `config_paths.edge_config_path()`；不接受请求指定路径 |
+| 配置损坏/超大 JSON | 解析失败回退空列表；最多 16 项；写临时文件 + fsync + `os.replace` 原子替换 |
+| 持久化 XSS（USB 描述符/名称/参数标签） | 新前端 `fingerprint_collectors.js` 全部 `createElement`/`textContent`，动态属性用 `dataset`；无 `innerHTML` 拼接动态值；无 inline 事件（CSP 兼容） |
+| Windows DLL 劫持 | `os.add_dll_directory(lib_dir)` 限定目录 + PATH 前置；预加载顺序固定；不加载来自设备的路径 |
+| 请求体 DoS | edge 与云端代理均限制 64 KiB；`params` ≤32 键；请求体解析失败安全降级 400 |
+| 误报安全成功 | 模板提取为空不再置 `ok:true`；注册离线设备/未知设备直接 400；选用的设备离线严格报错不切换 |
+| 多进程配置竞争 | `registry` 进程内 `RLock` + 原子替换；Web 与 Qt 共享 `edge.ini`（跨进程最后写入生效，量小可接受） |
+
+## 9. 部署与验证
+
+### 9.1 树莓派（aarch64，已实测）
+
+- 代码：`git` 同步或 scp 改动文件到 `/home/hakan/venvs/`（含 `biometrics/fingerprint_collectors/`、
+  `web_admin/edge_fingerprint.py`、新 JS、终端 `admin.py/fingerprint.py`、`live20r/` 更新文件）。
+- SDK：`live20r/libs/aarch64/`（8 个 `.so`，不入 git）；udev 规则 `/etc/udev/rules.d/90-zkfinger.rules`
+  与免密脚本 `/usr/local/sbin/caos-live20r-udev`（已配置）。
+- 重启：`bash deploy/pi/stop_all.sh`，再重跑 `deploy/launch.py --autostart`（保持官方 autostart 不变）。
+- 验证：`curl http://127.0.0.1:6100/api/health` 200；以登录管理员会话（或本机带 token）访问
+  `/api/local_fingerprint_collectors` 应看到 `drivers` 含 `zkteco_live20r`、`devices` 有
+  `usb:1972264802971`、`active.ok=true`；再用 `capture_one.py` 实测一张（`--backend zkfpm` 可选）。
+
+### 9.2 Windows（x64，已接入，真机端到端待现场确认）
+
+- 运行库目录 `live20r/libs/x86_64/`（便携 DLL 13 个，不入 git）；官方 `setup.exe` 需管理员运行一次
+  装 USB 驱动；
+- `live20r/capture_one.py --backend zkfpm` 自动走 `Live20RPortable`；
+- 当前开发机 `ZKFPM_Init()` 在未插设备/未装官方驱动的情况下返回 -1，属预期；插入设备并装好驱动后
+  请先运行 `python live20r/capture_one.py --raw fp.raw --timeout 15` 验证，再在 Web/终端里注册选用。
+
+## 10. 故障排查
+
+| 现象 | 原因与处理 |
+|---|---|
+| 列表为空「未检测到可用的指纹采集器」 | 未插好；Linux 看 `lsusb` 是否有 `1b55:0120/0124`；Windows 设备管理器看 PnP；点「重新检测」 |
+| 设备显示离线，详情「USB 节点无读写权限」 | 树莓派 udev 规则未生效：`sudo -n /usr/local/sbin/caos-live20r-udev` 或重插；检查 `/etc/udev/rules.d/90-zkfinger.rules` |
+| 设备显示离线，详情「Windows 设备状态 Error/Unknown」 | 驱动未安装：以管理员运行官方 `setup.exe`，重插采集器 |
+| 已注册采集器显示「驱动库未就绪」 | `live20r/libs/<arch>/` 缺库或 `LIVE20R_LIB_DIR` 指错；Windows 查 6 个必需 DLL |
+| 选用某台后提示「当前离线或未插入」 | 该采集器被拔掉或序列号变化；插回或改选其他；系统不会自动切换到别的设备 |
+| 注册按钮灰色 | 设备离线（无权限/驱动异常）；先解决离线原因 |
+| 采集超时/无手指 | 保持指腹平整覆盖采集窗再按；确认 `timeout_sec` 是否过短；多台时确认选用的是面前这台 |
+| 模板提取失败 | 重新按压；检查图像是否过干/过湿/偏移；`capture_one.py` 会返回明确 error |
+| 云端设备页读取失败 502 | 边缘未上报 IP、WebAdmin 端口不通、或云边同步密钥不一致；先在本机 Web 验证 |
+| 两台同型号只能看到一台 | Linux sysfs/Windows PnP 是否都枚举到；若序列号相同（克隆固件）需检查设备厂商工具；驱动 `probe_devices` 是否去重 key |
+
+## 11. 测试
+
+```bash
+# 新增拔插式采集器测试 + Live20R 集成 + 边缘硬件门禁回归
+python -m pytest tests/test_fingerprint_collectors.py tests/test_live20r_integration.py \
+                 tests/test_edge_hw_and_enroll_guard.py -q
+```
+
+`tests/test_fingerprint_collectors.py` 覆盖：多设备注册/选用/严格离线、参数白名单钳制、16 台上限、
+采集路由到选中采集器、边缘蓝图鉴权与 CRUD、ZKTeco 驱动按序列号传参（`--serial`/`--mode`）。

@@ -322,11 +322,15 @@ def _windows_zkteco_fingerprint_devices() -> List[Dict[str, Any]]:
             iid = str(d.get('InstanceId') or '')
             model = 'Live10R' if 'pid_0124' in iid.lower() else 'Live20R'
             status = str(d.get('Status') or '')
+            serial = ''
+            tail = iid.split('\\')[-1].strip()
+            if len(tail) >= 4 and '&' not in tail:
+                serial = tail
             rows.append({
                 'vendor': 'zkteco', 'model': model, 'product': model,
                 'manufacturer': 'ZKTeco Inc.', 'vid': _ZKTECO_USB_VID,
                 'pid': '0124' if model == 'Live10R' else '0120',
-                'serial': '', 'node': '', 'node_accessible': True if status == 'OK' else None,
+                'serial': serial, 'node': '', 'node_accessible': True if status == 'OK' else None,
                 'instance_id': iid, 'windows_name': str(d.get('FriendlyName') or model),
                 'status': status,
             })
@@ -1005,6 +1009,33 @@ def probe_fingerprint(config_manager: Any = None) -> Dict[str, Any]:
     zk_devs = _zkteco_fingerprint_devices()
     if zk_devs:
         return _zkteco_probe_result(zk_devs[0])
+    # 其他拔插式采集器驱动（biometrics/fingerprint_collectors 插件）：按注册表当前生效项兜底
+    try:
+        from biometrics.fingerprint_collectors import registry as _fp_reg
+        act = _fp_reg.resolve_active()
+        if act.get('ok'):
+            dev = act.get('device')
+            drv = act.get('driver')
+            coll = act.get('collector') or {}
+            if dev is not None and drv is not None:
+                vendor = (drv.vendor or '').strip().lower()
+                return {
+                    'ok': True,
+                    'device': f'{dev.name}（{drv.display_name}）',
+                    'detail': dev.detail or f'{dev.name} 在线',
+                    'devices': [dev.name],
+                    'vendor': vendor or drv.driver_id,
+                    'model': dev.model or dev.name,
+                    'serial': dev.serial,
+                    'usb_node': dev.location if str(dev.location).startswith('/dev/') else '',
+                    'node_accessible': True if dev.online else False,
+                    'candidate_ports': [],
+                    'collector_id': coll.get('id', ''),
+                    'driver_id': drv.driver_id,
+                    'device_key': dev.key,
+                }
+    except Exception:
+        pass
     if _is_windows():
         devices = _windows_pnp()
         names = [str(d.get('FriendlyName') or '') for d in devices

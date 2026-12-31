@@ -129,6 +129,7 @@ function renderDetails(d) {
         contentHtml += `</table></div>`;
     }
     contentHtml += cameraHtml();
+    contentHtml += `<div class="tab-pane fade" id="fingerprint"><div id="fpDevicePanel"></div></div>`;
     contentHtml += `<div class="tab-pane fade" id="modalhw">
         <div class="text-center text-muted py-4"><i class="fas fa-spinner fa-spin me-2"></i>正在读取硬件信息…</div>
     </div>`;
@@ -136,6 +137,7 @@ function renderDetails(d) {
     document.getElementById('detailsContent').innerHTML = contentHtml;
     currentCameraDevice = d.device_id;
     resetCameraPane();
+    if (window.caosFpInitDevice) { window.caosFpInitDevice(d.device_id); }
     loadDeviceHardware(d.device_id);
 }
 

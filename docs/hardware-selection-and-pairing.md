@@ -196,16 +196,27 @@ python3 live20r/capture_one.py --raw /tmp/fp.raw --timeout 15
 
 ### 3.6 在 CaosBioGuard 里的使用步骤
 
-1. **确认硬件在线**（终端管理台 / `GET /api/hardware/status`）：指纹卡片显示
-   `ZKTeco Live20R（USB 1b55:0120）`，详情带序列号、节点 `/dev/bus/usb/001/002`、「当前用户可读写」。
-   `biometrics/hardware.py::probe_fingerprint()` 走 Linux sysfs 扫 `1b55:0120/0124`（纯 USB，不占串口；通用 CH340 `/dev/ttyUSB*` 不会误判指纹仪）。
-   若你另有串口指纹模组，可在配置里设 `[Hardware] fingerprint_port=/dev/ttyXXX`（优先级高于 USB 探测，但**不提供本仓库的实时采集驱动**）。
-2. **录入指纹**：终端管理台 →「录入认证特征与 NFC 卡（手写签名、声纹、指纹、NFC 门禁卡）」→ 选「指纹（fingerprint，Live 20R 实时采集）」→
-   点「按压采集指纹（Live 20R）」→ 把手指按在采集器上（默认等 15 秒，可调 5–30 秒）→ 面板显示缩略图与 SDK 质量分 →「录入并保存」。
-   保存前会再用 `FingerprintEngine` 做质量门控（`quality ≥ 0.45`，本机实测 0.94）并提取细节点模板；模板与加密原始图像原子入库（`enroll_with_capture`）。
-3. **启用因子**：终端管理台 →「认证因子配置」→ 勾选「指纹」（Live 20R 在线时可选；不在线/驱动未就绪时保持禁用并给出原因）→ 保存策略（`PolicyStore.validate` 放行）。
-4. **现场核验**：主屏多因子核验弹窗里出现「指纹」卡片 → 点「按压采集指纹」→ 点「提交指纹核验」→ 与已录入模板 1:1 比对。
-5. **Web 端边界**：浏览器不能直接访问 USB 采集器，Web 端指纹仅支持导入采集器导出的 500 dpi 灰度图像（PNG/JPG/BMP）做模板联调；现场实采请在接有 Live 20R 的边缘终端完成。
+> 2026-12-31 起接入**拔插式采集器架构**：采集器可注册、可选用、可按驱动设置参数，支持多台同时插入；
+> 云端 Web 与边缘终端管理台都能设置。完整架构/接口/驱动插件/安全说明见
+> [`docs/fingerprint-collectors.md`](fingerprint-collectors.md)。下面是最终用户操作路径。
+
+1. **确认硬件在线并注册/选用**：
+   - 树莓派终端管理台 →「参数」页 →「指纹采集器（拔插式）」卡片（自动探测；下拉框选 `[未注册] …` →
+     点「选用当前/注册当前设备」；可改驱动参数后「保存参数」；「重新检测」热插拔刷新）；
+   - 本机 Web：系统设置 →「常规设置 → 指纹采集器（拔插式）」；云端：设备详情 →「指纹采集器」tab
+     （云端经 `/api/device_fingerprint_collectors/<device_id>*` 代理到边缘，要求边缘在线与云边密钥一致）。
+   - 已注册设备写入 `edge.ini [Fingerprint]`（最多 16 台）；未选用时自动用第一台在线设备（优先已注册）。
+2. **录入指纹**：终端管理台 →「录入认证特征与 NFC 卡」→ 选「指纹（fingerprint，Live 20R 实时采集）」→
+   点「按压采集指纹」→ 把手指按在采集器上（默认等 15 秒，可调 5–30 秒）→ 面板显示缩略图与 SDK 质量分 →
+   「录入并保存」。保存前会再用 `FingerprintEngine` 做质量门控（`quality ≥ 0.45`，本机实测 0.94）
+   并提取细节点模板；模板与加密原始图像原子入库（`enroll_with_capture`）。
+3. **启用因子**：终端管理台 →「认证因子配置」→ 勾选「指纹」（当前生效采集器在线时可选；离线/驱动未就绪
+   时保持禁用并给出原因）→ 保存策略（`PolicyStore.validate` 放行）。
+4. **现场核验**：主屏多因子核验弹窗里出现「指纹」卡片 → 点「按压采集指纹」→ 点「提交指纹核验」→
+   与已录入模板 1:1 比对。
+5. **Web 端边界**：浏览器不能直接访问 USB 采集器，Web 端指纹仍只支持导入采集器导出的 500 dpi 灰度图像
+   （PNG/JPG/BMP）做模板联调；Web 的「指纹采集器」卡片/标签页管理的是**边缘那台机器上的采集器**，
+   现场实采在接有采集器的边缘终端完成。
 
 > 引擎口径：`FingerprintEngine` 吃 8 bit 灰度图（300×400 直接可用，实测质量 0.94，提取细节点 876 个，自比 1.0）；
 > 它与 ZKFinger SDK 自带的 `BIOKEY_*` 模板是两套模板体系，CaosBioGuard 统一走自己的 `FingerprintEngine` 模板库与同步链路，`live20r` 的 `BIOKEY` 模板只在 `live20r/demo_live20r.py` 演示里使用。
@@ -221,8 +232,29 @@ python3 live20r/capture_one.py --raw /tmp/fp.raw --timeout 15
 | `sensorStatus` 返回 `-99998` | bulk 端点异常 | `fp.reboot()`（`sensorReboot`）后重开 |
 | `fp.extract()` 返回 `None` | 图像质量太差 | 换干净手指、按实、重新采集 |
 | 能力矩阵里指纹仍显示「未接入实时采集」 | 三条件缺一：驱动库未拷全 / 设备不在位 / 节点无权限 | 看 `probe_fingerprint()` 的 `detail` 与 `fingerprint_live_status()` 文案，逐条对照 §3.5 |
-| 多台采集器 | `sensorEnumDevices` 多台 | 驱动 `open(index)` 支持序号；`capture_fingerprint(index=N)` |
-| Windows 上探测不到 | 开发包是 Linux 版（无 dll），本仓库未实机验证 Windows | 另取 ZKFinger SDK for Windows，把 dll 放 `live20r/libs/x86_64/`，按 README 的 Windows 分支验证 |
+| 多台采集器 | `sensorEnumDevices` 多台；按 USB 序列号区分 | 在 Web/终端「指纹采集器」列表分别注册并选用；驱动按 `usb:<SN>` 传 `--serial` 精确打开指定那台；选用的被拔会严格报错不偷换设备 |
+| 选用的采集器显示离线 | 被拔掉 / 序列号变化 / 节点无权限 | 插回原采集器或改选其他；Linux 重装 udev 规则，Windows 看设备状态是否 OK |
+| 能力矩阵里指纹不可选但 `lsusb` 有设备 | 三条件缺一：驱动库未拷全 / 设备不在位 / 节点无权限 | 先在「指纹采集器」卡片点「重新检测」，看设备详情与当前生效原因，逐条对照 §3.5 |
+| Windows 上探测不到 | USB 驱动未装 / 便携 DLL 未放齐 | 管理员运行官方 `ZKFinger_SDK_5.0.0.32_Windows\setup.exe` 装 USB 驱动；DLL 放 `live20r/libs/x86_64/`；见 §3.8 |
+
+### 3.8 Windows 侧接入与拔插式扩展（2026-12-31 新增）
+
+- **Windows 运行库**：官方 ZKFinger SDK 5.0.0.32 Windows x64 的 `libzkfp.dll`（ZKFPM_* 高层接口）、
+  `ZKFPCap.dll`、`fpslib.dll`、`zkfpslibLow.dll`、`fppswsk12.dll`、`libiomp5md.dll`、`libsilkid.dll`、
+  `libcorrect.dll` 与 `ZKFPSensors\*.dll` 已放到 `live20r/libs/x86_64/`（`.gitignore` 已忽略 `live20r/libs/`）。
+  下载直链（中文官网注释直链，5.0.0.32）：`https://zkteco-official.zktecoiot.com/file/20200107/8e903b5d9f3d71569dbaa8d72d6f1161.rar`，
+  解压后 `setup.exe` 需管理员运行一次装 USB 驱动与系统运行库（当前开发机无管理员权限，这一步需手动完成）。
+- **Windows 代码路径**：`Live20RPortable`（`live20r/zkfinger_live20r.py`）用 `ctypes.WinDLL` 封装 ZKFPM_*；
+  `Live20R(lib_dir, backend='auto')` 在 Windows 自动选 `zkfpm`，Linux 仍默认 `cap`（也可选 `zkfpm`）；
+  `capture_one.py --backend zkfpm` 可强制使用。`hardware.py` 在 Windows 用 `Get-PnpDevice -PresentOnly`
+  匹配 `VID_1B55&PID_0120/0124`，从 InstanceId 末段取序列号，`Status == OK` 才算在线。
+- **拔插式架构**：`biometrics/fingerprint_collectors/`（base/registry/zkteco_live20r）；配置写
+  `edge.ini [Fingerprint]`；云端经 `web_admin/edge_fingerprint.py` 代理；前端 `fingerprint_collectors.js`
+  同时服务常规设置页与设备详情页；终端 `sideUI/terminal/admin.py` 参数页新增指纹采集器卡片。
+  第三方采集器只需在 `plugins/fingerprint_collectors/` 放驱动插件（继承 `CollectorDriver`），不提供上传代码接口。
+- **验证状态（如实）**：树莓派 Linux 上 ZKFPM_* 全链路与 `capture` 已实测通过；Windows 仅完成 DLL 依赖
+  加载验证与代码路径，**未在插有 Live 20R 的 Windows 实机跑完端到端采集**（开发机无设备、无管理员权限）；
+  按 §3.8 装驱动后请先跑 `python live20r/capture_one.py --raw fp.raw --timeout 15` 确认，再在界面注册选用。
 
 ## 4. 其它外设选型与配对参考
 
@@ -333,6 +365,9 @@ lock_name=door-lock
 | CaosBioGuard 指纹引擎 | `quality.score=0.94`（passed），细节点 876 个，自比 1.0 |
 | 权限 | udev 命中：`/etc/udev/rules.d/90-zkfinger.rules:1 GROUP 100 / MODE 0666` → 节点 `crw-rw-rw- 1 root users` |
 | 能力矩阵 | `fingerprint`：`hardware_ok=True`，`edge_live_enroll.supported=True`，`edge_live_verify.supported=True`（Live 20R 在线时） |
+| ZKFPM_*（libzkfp.so） | 树莓派同一设备上实测：`Init=0`、`GetDeviceCount=1`、`OpenDevice` 成功、`GetCaptureParamsEx=300×400`、序列号/固件读取成功、`ExtractFromImage`/`MatchFinger`/`DBAdd`/`DBIdentify` 全部通 |
+| Windows 便携 DLL | x64 13 个 DLL 依赖齐全，`ctypes.WinDLL(libzkfp.dll)` 可加载；本机未插设备且无管理员权限运行官方 `setup.exe`，`ZKFPM_Init` 返回 -1（预期），**真机端到端待确认** |
+| 拔插式架构 | 本地回归：新增 `tests/test_fingerprint_collectors.py` 5 项 + 既有 `test_live20r_integration.py`/`test_edge_hw_and_enroll_guard.py` 全过；树莓派部署后经 API 验证（见 §9 部署记录/commit） |
 
 ## 7. 合规与生物特征数据安全
 
@@ -349,3 +384,4 @@ lock_name=door-lock
 - 社区 Python 包 pyzkfp（兼容列表不含 Live20R，依赖 .NET，仅作对照）：<https://github.com/aqasemi/pyzkfp>
 - 本机开发包：《ZKFinger SDK For Linux 接口开发手册》（`指纹仪开发包/doc/ZKFinger SDK.pdf`），`demo/QT` 下的 `fpsensor.h` / `zkfinger10.cpp` 是 ctypes 封装直接参照的原型
 - 本仓库驱动与 demo：[`live20r/README.md`](../live20r/README.md)
+- 拔插式指纹采集器架构、驱动插件开发、Web/终端/边缘 API 与安全审查：[`docs/fingerprint-collectors.md`](fingerprint-collectors.md)

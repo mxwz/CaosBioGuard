@@ -37,6 +37,8 @@ config.ini
 config.local.ini
 cloud.ini
 edge.ini
+# 指纹采集器厂商 SDK 运行库（含大体积 DLL/.so），按平台拷入 live20r/libs/<arch>/，不入库
+live20r/libs/
 .env
 web_admin/.env
 web_admin/data/
@@ -66,6 +68,7 @@ docs/*
 !docs/deployment-modes.md
 !docs/hardware-design.md
 !docs/hardware-selection-and-pairing.md
+!docs/fingerprint-collectors.md
 !docs/application-guide.md
 !docs/vendor-sdk-backends.md
 !docs/plugin-sdk.md

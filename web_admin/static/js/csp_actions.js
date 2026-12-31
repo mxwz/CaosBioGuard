@@ -14,6 +14,8 @@
         'compareFaces': function (el, ev) { compareFaces(); },
         'confirmClear': function (el, ev) { return confirmClear() },
         'confirmMsg': function (el, ev) { return confirm(el.dataset.p0) },
+        'fingerprintAction': function (el, ev) { if (window.caosFingerprintAction) window.caosFingerprintAction(el, ev); },
+        'fingerprintChange': function (el, ev) { if (window.caosFingerprintChange) window.caosFingerprintChange(el, ev); },
         'detectCamerasFalse': function (el, ev) { detectCameras(false); },
         'detectCamerasTrue': function (el, ev) { detectCameras(true); },
         'loadConflicts': function (el, ev) { loadConflicts(); },

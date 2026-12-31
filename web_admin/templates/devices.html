@@ -214,6 +214,7 @@
                     <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#status">运行状态</a></li>
                     <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#software">软件信息</a></li>
                     <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#camera">摄像头（只读）</a></li>
+                    <li class="nav-item"><a class="nav-link" data-bs-toggle="tab" href="#fingerprint">指纹采集器</a></li>
                 </ul>
                 <div class="tab-content p-3" id="detailsContent">
                     <!-- Populated by JS -->
@@ -277,6 +278,7 @@
     </div>
 </div>
 
+<script src="{{ url_for('static', filename='js/pages/fingerprint_collectors.js', v=app_version) }}"></script>
 <script src="{{ url_for('static', filename='js/pages/devices.js', v=app_version) }}"></script>
 {% endblock %}
 

@@ -77,6 +77,22 @@
             </div>
         </div>
 
+        {% if has_edge %}
+        <div class="card mt-4">
+            <div class="card-header">
+                <i class="fas fa-fingerprint me-2"></i> 指纹采集器（拔插式）
+            </div>
+            <div class="card-body">
+                <div class="small text-muted mb-2">
+                    支持同时插入多台指纹采集器：自动探测、命名注册、选用当前使用哪一台、按驱动设置参数。
+                    配置写入边缘 <code>edge.ini</code> 的 <code>[Fingerprint]</code>，与终端管理台共享同一份。
+                    第三方采集器需在 <code>plugins/fingerprint_collectors/</code> 放入驱动插件（不提供网页上传代码）。
+                </div>
+                <div id="fpLocalPanel" data-fp-scope="local"></div>
+            </div>
+        </div>
+        {% endif %}
+
         <div class="card mt-4">
             <div class="card-header">
                 <i class="fas fa-microchip me-2"></i> 推理负载
@@ -220,5 +236,6 @@
 
 <script src="{{ url_for('static', filename='js/pages/settings_general_1.js', v=app_version) }}"></script>
 <script src="{{ url_for('static', filename='js/pages/settings_general_2.js', v=app_version) }}"></script>
+<script src="{{ url_for('static', filename='js/pages/fingerprint_collectors.js', v=app_version) }}"></script>
 {% endblock %}
 

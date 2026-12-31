@@ -21,10 +21,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 EDGE_SECTIONS = [
     'General', 'Cloud', 'Security', 'Deployment', 'Kiosk', 'UI',
-    'Camera', 'Startup', 'Terminal', 'Sync', 'Identity',
+    'Camera', 'Fingerprint', 'Startup', 'Terminal', 'Sync', 'Identity',
 ]
 CLOUD_EXCLUDE = {
-    'Kiosk', 'UI', 'Camera', 'Startup', 'Terminal', 'Sync', 'Identity',
+    'Kiosk', 'UI', 'Camera', 'Fingerprint', 'Startup', 'Terminal', 'Sync', 'Identity',
 }
 
 

@@ -33,6 +33,7 @@ from sideUI.cloud_sync import CloudSyncClient
 
 from .auth import AdminAuth, AdminSession, face_template
 from .camera import CameraOption, CameraPreviewWorker, CameraProbeWorker
+from .fingerprint import FingerprintProbeWorker
 
 # 慢退出的采集/探测线程强引用集合：防止 Python 侧提前丢引用导致
 # Qt 在子线程仍运行时析构 QThread（QThread: Destroyed while thread is still running 崩溃）
@@ -185,6 +186,12 @@ class AdminConsole(QWidget):
         self._probe: Optional[CameraProbeWorker] = None
         self._cam_preview: Optional[CameraPreviewWorker] = None
         self._cam_preview_active = False
+        # 指纹采集器（拔插式）：探测线程/最近快照/驱动参数控件
+        self._fp_probe: Optional[FingerprintProbeWorker] = None
+        self._fp_snapshot: Optional[Dict[str, Any]] = None
+        self._fp_scanned = False
+        self._fp_param_widgets: Dict[str, tuple] = {}
+        self._fp_pending_prefer: Optional[tuple] = None
         # --preview 演示模式没有真实采集线程，管理台也不该去抢设备
         self._hardware_live = not bool(getattr(parent, 'preview', True))
         # 由 shell 注入：当前主识别视频流是否真的在采集、以及首选机位键（auto 下树莓派应解到 CSI）
@@ -862,6 +869,7 @@ class AdminConsole(QWidget):
         layout.addStretch(1)
         box.addWidget(card)
         box.addWidget(self._build_camera_card())
+        box.addWidget(self._build_fingerprint_card())
         box.addWidget(self._build_standby_card())
         box.addStretch(1)
         self.threshold_slider.valueChanged.connect(
@@ -1116,6 +1124,457 @@ class AdminConsole(QWidget):
         layout.addLayout(row)
         layout.addStretch(1)
         return card
+
+    # ------------------------------------------------------------------
+    # 参数页 · 指纹采集器（拔插式：探测 → 注册 → 选用 → 驱动参数）
+    # ------------------------------------------------------------------
+    def _build_fingerprint_card(self) -> QWidget:
+        card = Card()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(10)
+        bar.addWidget(SectionHeader(
+            '指纹采集器（拔插式）',
+            '支持同时插入多台：选中一台 → 注册/选用 → 按驱动设置参数；配置写入 edge.ini [Fingerprint]，与 Web 端共享'))
+        bar.addStretch(1)
+        self.fp_combo = QComboBox()
+        self.fp_combo.setMinimumWidth(280)
+        self.fp_combo.addItem('检测中…', None)
+        self.fp_combo.currentIndexChanged.connect(self._on_fp_selected)
+        bar.addWidget(self.fp_combo)
+        self.fp_scan_btn = QPushButton('重新检测')
+        self.fp_scan_btn.setProperty('class', 'ghost')
+        self.fp_scan_btn.setMinimumHeight(32)
+        self.fp_scan_btn.clicked.connect(lambda: self._scan_fingerprint(force=True))
+        bar.addWidget(self.fp_scan_btn)
+        layout.addLayout(bar)
+
+        self.fp_hint = QLabel('进入本页会自动检测一次本机指纹采集器。')
+        self.fp_hint.setProperty('class', 'cap')
+        self.fp_hint.setWordWrap(True)
+        layout.addWidget(self.fp_hint)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.fp_use_btn = QPushButton('选用当前')
+        self.fp_use_btn.setProperty('class', 'primary')
+        self.fp_use_btn.setMinimumHeight(34)
+        self.fp_use_btn.clicked.connect(self._fp_use_selected)
+        btn_row.addWidget(self.fp_use_btn)
+        self.fp_register_btn = QPushButton('注册当前设备')
+        self.fp_register_btn.setProperty('class', 'ghost')
+        self.fp_register_btn.setMinimumHeight(34)
+        self.fp_register_btn.clicked.connect(self._fp_register_selected)
+        btn_row.addWidget(self.fp_register_btn)
+        self.fp_save_btn = QPushButton('保存参数')
+        self.fp_save_btn.setProperty('class', 'ghost')
+        self.fp_save_btn.setMinimumHeight(34)
+        self.fp_save_btn.clicked.connect(self._fp_save_params)
+        btn_row.addWidget(self.fp_save_btn)
+        self.fp_unuse_btn = QPushButton('取消选用')
+        self.fp_unuse_btn.setProperty('class', 'ghost')
+        self.fp_unuse_btn.setMinimumHeight(34)
+        self.fp_unuse_btn.clicked.connect(self._fp_unselect)
+        btn_row.addWidget(self.fp_unuse_btn)
+        btn_row.addStretch(1)
+        layout.addLayout(btn_row)
+
+        self.fp_params_host = QWidget()
+        self.fp_params_layout = QGridLayout(self.fp_params_host)
+        self.fp_params_layout.setContentsMargins(0, 0, 0, 0)
+        self.fp_params_layout.setHorizontalSpacing(18)
+        self.fp_params_layout.setVerticalSpacing(8)
+        self.fp_params_layout.setColumnStretch(1, 1)
+        layout.addWidget(self.fp_params_host)
+        layout.addStretch(1)
+        self._fp_rebuild_params(None)
+        self._fp_update_buttons(None)
+        return card
+
+    def _fp_clear_params_layout(self) -> None:
+        layout = getattr(self, 'fp_params_layout', None)
+        if layout is None:
+            return
+        while layout.count():
+            item = layout.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self._fp_param_widgets = {}
+
+    def _fp_driver_schema(self, driver_id: str) -> Optional[Dict[str, Any]]:
+        snap = self._fp_snapshot or {}
+        for drv in (snap.get('drivers') or []):
+            if isinstance(drv, dict) and drv.get('driver_id') == driver_id:
+                return drv
+        return None
+
+    def _fp_find_registered(self, cid: str) -> Optional[Dict[str, Any]]:
+        snap = self._fp_snapshot or {}
+        for c in (snap.get('registered') or []):
+            if isinstance(c, dict) and c.get('id') == cid:
+                return c
+        return None
+
+    def _fp_find_device(self, driver_id: str, device_key: str) -> Optional[Dict[str, Any]]:
+        snap = self._fp_snapshot or {}
+        for d in (snap.get('devices') or []):
+            if (isinstance(d, dict) and d.get('driver_id') == driver_id
+                    and d.get('key') == device_key):
+                return d
+        return None
+
+    def _fp_item_key(self, data: Any) -> tuple:
+        if not isinstance(data, dict):
+            return ('none',)
+        kind = data.get('kind')
+        if kind == 'registered':
+            return ('registered', data.get('id'))
+        if kind == 'device':
+            return ('device', data.get('driver_id'), data.get('device_key'))
+        return (kind or 'auto',)
+
+    def _fp_rebuild_params(self, data: Any) -> None:
+        self._fp_clear_params_layout()
+        layout = getattr(self, 'fp_params_layout', None)
+        if layout is None:
+            return
+        snap = self._fp_snapshot or {}
+        kind = data.get('kind') if isinstance(data, dict) else None
+        driver_id = ''
+        params: Dict[str, Any] = {}
+        note = ''
+        if kind == 'registered':
+            c = self._fp_find_registered(data.get('id') or '')
+            if c is not None:
+                driver_id = str(c.get('driver_id') or '')
+                params = dict(c.get('params') or {})
+                note = '修改后点「保存参数」即可生效（下次采集使用新参数）。'
+        elif kind == 'device':
+            driver_id = str(data.get('driver_id') or '')
+            drv0 = self._fp_driver_schema(driver_id)
+            for p in ((drv0 or {}).get('params') or []):
+                params[p.get('name')] = p.get('default')
+            note = '当前设备尚未注册：修改参数后点「注册当前设备」或「选用当前」会一并保存。'
+        if not driver_id:
+            lbl = QLabel('自动模式：未绑定具体采集器。可在下拉框选用已注册采集器，或选中一台探测到的设备后注册。')
+            lbl.setWordWrap(True)
+            lbl.setProperty('class', 'cap')
+            layout.addWidget(lbl, 0, 0, 1, 2)
+            return
+        drv = self._fp_driver_schema(driver_id)
+        if drv is None:
+            lbl = QLabel(f'驱动 {driver_id} 未安装或未返回参数定义，无法编辑参数。')
+            lbl.setWordWrap(True)
+            lbl.setProperty('class', 'cap')
+            layout.addWidget(lbl, 0, 0, 1, 2)
+            return
+        row = 0
+        for p in (drv.get('params') or []):
+            if not isinstance(p, dict):
+                continue
+            name = str(p.get('name') or '')
+            if not name:
+                continue
+            pkind = str(p.get('kind') or 'int')
+            cur = params.get(name, p.get('default'))
+            label = QLabel(str(p.get('label') or name))
+            widget = None
+            if pkind == 'select':
+                combo = QComboBox()
+                combo.setMinimumWidth(180)
+                for opt in (p.get('options') or []):
+                    if isinstance(opt, dict):
+                        combo.addItem(str(opt.get('label') or opt.get('value')), str(opt.get('value')))
+                idx = combo.findData(str(cur))
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+                widget = combo
+            elif pkind == 'bool':
+                chk = QCheckBox()
+                try:
+                    chk.setChecked(bool(cur))
+                except Exception:
+                    pass
+                widget = chk
+            else:
+                spin = QSpinBox()
+                lo = p.get('min')
+                hi = p.get('max')
+                spin.setRange(int(lo) if lo is not None else 0, int(hi) if hi is not None else 9999)
+                try:
+                    spin.setValue(int(cur))
+                except Exception:
+                    spin.setValue(int(p.get('default') or 0))
+                if name == 'timeout_sec':
+                    spin.setSuffix(' 秒')
+                spin.setMinimumWidth(140)
+                widget = spin
+            if widget is not None:
+                if p.get('help'):
+                    widget.setToolTip(str(p.get('help')))
+                self._fp_param_widgets[name] = (pkind, widget)
+                layout.addWidget(label, row, 0)
+                layout.addWidget(widget, row, 1, 1, 1, Qt.AlignLeft)
+                row += 1
+        if note:
+            lbl = QLabel(note)
+            lbl.setWordWrap(True)
+            lbl.setProperty('class', 'cap')
+            layout.addWidget(lbl, row, 0, 1, 2)
+
+    def _fp_collect_params(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for name, (pkind, widget) in list(self._fp_param_widgets.items()):
+            try:
+                if pkind == 'select':
+                    out[name] = widget.currentData()
+                elif pkind == 'bool':
+                    out[name] = bool(widget.isChecked())
+                else:
+                    out[name] = int(widget.value())
+            except Exception:
+                continue
+        return out
+
+    def _fp_update_buttons(self, data: Any) -> None:
+        snap = self._fp_snapshot or {}
+        ok = bool(snap.get('ok'))
+        kind = data.get('kind') if isinstance(data, dict) else None
+        self.fp_use_btn.setEnabled(bool(ok and kind))
+        online = False
+        if kind == 'registered' and isinstance(data, dict):
+            c = self._fp_find_registered(data.get('id') or '')
+            online = bool(c and c.get('online'))
+        elif kind == 'device' and isinstance(data, dict):
+            d = self._fp_find_device(str(data.get('driver_id') or ''), str(data.get('device_key') or ''))
+            online = bool(d and d.get('online'))
+        if kind == 'registered':
+            self.fp_use_btn.setEnabled(bool(ok and online))
+        self.fp_register_btn.setEnabled(bool(ok and kind == 'device' and online))
+        self.fp_save_btn.setEnabled(bool(ok and kind == 'registered'))
+        self.fp_unuse_btn.setEnabled(bool(ok and snap.get('selected')))
+
+    def _fp_update_hint(self) -> None:
+        snap = self._fp_snapshot or {}
+        if not snap.get('ok'):
+            self.fp_hint.setText('指纹采集器服务异常：' + str(snap.get('error') or '未知错误'))
+            return
+        active = snap.get('active') or {}
+        if active.get('ok'):
+            src = {'selected': '已选用', 'registered_auto': '已注册采集器（自动）',
+                   'auto': '自动识别（未注册）'}.get(str(active.get('source') or ''), '')
+            dev = active.get('device') or {}
+            text = f"当前生效：{active.get('name') or '指纹采集器'}" + (f"（{src}）" if src else '')
+            if dev.get('detail'):
+                text += f"\n{dev.get('detail')}"
+            self.fp_hint.setText(text)
+        else:
+            self.fp_hint.setText('当前无可用采集器：' + str(active.get('reason') or '未探测到设备'))
+
+    def _on_fp_selected(self, index: int = 0) -> None:
+        data = self.fp_combo.currentData()
+        self._fp_rebuild_params(data)
+        self._fp_update_buttons(data)
+        self._fp_update_hint()
+
+    def _fp_populate_combo(self, prefer_key: tuple = None) -> None:
+        snap = self._fp_snapshot or {}
+        active = snap.get('active') or {}
+        active_dev = active.get('device') or {}
+        active_src = str(active.get('source') or '')
+        self.fp_combo.blockSignals(True)
+        self.fp_combo.clear()
+        active_by_auto = active.get('ok') and active_src in ('auto', 'registered_auto')
+        auto_label = '自动选择第一台在线设备'
+        if active_by_auto and active.get('name'):
+            auto_label += f" · 当前生效：{active.get('name')}"
+        self.fp_combo.addItem(auto_label, {'kind': 'auto'})
+
+        for c in (snap.get('registered') or []):
+            if not isinstance(c, dict):
+                continue
+            bits = ['已注册', '在线' if c.get('online') else '离线']
+            if snap.get('selected') == c.get('id'):
+                bits.append('已选用')
+            if c.get('active'):
+                bits.append('当前生效')
+            if not c.get('driver_ready'):
+                bits.append('驱动库未就绪')
+            self.fp_combo.addItem(f"{c.get('name') or c.get('id')}（{'·'.join(bits)}）",
+                                  {'kind': 'registered', 'id': c.get('id')})
+
+        for d in (snap.get('devices') or []):
+            if not isinstance(d, dict) or d.get('registered_id'):
+                continue
+            label = f"[未注册] {d.get('name') or d.get('key')} · {'在线' if d.get('online') else '离线'}"
+            if d.get('active'):
+                label += ' · 当前生效'
+            self.fp_combo.addItem(label, {
+                'kind': 'device', 'driver_id': d.get('driver_id'),
+                'device_key': d.get('key'), 'name': d.get('name'), 'online': bool(d.get('online')),
+            })
+
+        pick = 0
+        if prefer_key and prefer_key != ('none',):
+            for i in range(self.fp_combo.count()):
+                if self._fp_item_key(self.fp_combo.itemData(i)) == prefer_key:
+                    pick = i
+                    break
+        else:
+            # 首次填充：优先定位当前选用的采集器 / 当前生效设备
+            selected = str(snap.get('selected') or '')
+            if selected:
+                for i in range(self.fp_combo.count()):
+                    if self._fp_item_key(self.fp_combo.itemData(i)) == ('registered', selected):
+                        pick = i
+                        break
+            elif active.get('ok') and active_src == 'auto':
+                act_key = active.get('device_key')
+                for i in range(self.fp_combo.count()):
+                    d = self.fp_combo.itemData(i)
+                    if (isinstance(d, dict) and d.get('kind') == 'device'
+                            and d.get('device_key') == act_key):
+                        pick = i
+                        break
+        self.fp_combo.setCurrentIndex(max(0, min(pick, self.fp_combo.count() - 1)))
+        self.fp_combo.blockSignals(False)
+        self._on_fp_selected(self.fp_combo.currentIndex())
+
+    def _start_fp_probe(self, force: bool) -> None:
+        if self._fp_probe is not None and self._fp_probe.isRunning():
+            return
+        try:
+            self.config.reload()
+        except Exception:
+            pass
+        self.fp_scan_btn.setEnabled(False)
+        self.fp_hint.setText('正在检测指纹采集器…')
+        self.fp_combo.blockSignals(True)
+        self.fp_combo.clear()
+        self.fp_combo.addItem('检测中…', None)
+        self.fp_combo.blockSignals(False)
+        self._fp_update_buttons(None)
+        self._fp_probe = FingerprintProbeWorker(self, force=force)
+        self._fp_probe.probed.connect(self._on_fingerprint_probed)
+        self._fp_probe.start()
+
+    def _scan_fingerprint(self, force: bool = False) -> None:
+        if self._fp_scanned and not force:
+            return
+        self._start_fp_probe(force=force)
+
+    def _on_fingerprint_probed(self, snap) -> None:
+        self._fp_probe = None
+        self._fp_scanned = True
+        self.fp_scan_btn.setEnabled(True)
+        prefer = self._fp_pending_prefer or self._fp_item_key(self.fp_combo.currentData())
+        self._fp_pending_prefer = None
+        if not isinstance(snap, dict) or not snap.get('ok'):
+            self._fp_snapshot = None
+            self.fp_combo.blockSignals(True)
+            self.fp_combo.clear()
+            self.fp_combo.addItem('检测失败', None)
+            self.fp_combo.blockSignals(False)
+            self.fp_hint.setText('检测失败：' + str((snap or {}).get('error') or '未知错误'))
+            self._fp_rebuild_params(None)
+            self._fp_update_buttons(None)
+            return
+        self._fp_snapshot = snap
+        self._fp_populate_combo(prefer_key=prefer)
+
+    def _fp_after_change(self, msg: str, prefer_key: Optional[tuple] = None) -> None:
+        self._fp_pending_prefer = prefer_key
+        try:
+            self.message.emit(msg, 'ok')
+        except Exception:
+            pass
+        self._start_fp_probe(force=False)
+
+    def _fp_use_selected(self) -> None:
+        data = self.fp_combo.currentData()
+        if not isinstance(data, dict):
+            return
+        kind = data.get('kind')
+        try:
+            from biometrics.fingerprint_collectors import registry
+            if kind == 'auto':
+                registry.select_collector('')
+                self._fp_after_change('已切回自动选择指纹采集器', ('auto',))
+            elif kind == 'registered':
+                cid = str(data.get('id') or '')
+                registry.select_collector(cid)
+                c = self._fp_find_registered(cid) or {}
+                self._fp_after_change(f"已选用指纹采集器：{c.get('name') or cid}",
+                                      ('registered', cid))
+            elif kind == 'device':
+                coll = registry.register_collector(
+                    str(data.get('driver_id') or ''), str(data.get('device_key') or ''),
+                    name=data.get('name'), params=self._fp_collect_params(), select=True)
+                self._fp_after_change(f"已注册并选用指纹采集器：{coll.get('name') or ''}",
+                                      ('registered', coll.get('id')))
+        except ValueError as exc:
+            self.fp_hint.setText('操作失败：' + str(exc))
+            try:
+                self.message.emit(str(exc), 'warn')
+            except Exception:
+                pass
+        except Exception as exc:  # noqa: BLE001
+            self.fp_hint.setText('操作失败：' + str(exc))
+            try:
+                self.message.emit(f'指纹采集器操作失败：{exc}', 'warn')
+            except Exception:
+                pass
+
+    def _fp_register_selected(self) -> None:
+        data = self.fp_combo.currentData()
+        if not isinstance(data, dict) or data.get('kind') != 'device':
+            return
+        try:
+            from biometrics.fingerprint_collectors import registry
+            coll = registry.register_collector(
+                str(data.get('driver_id') or ''), str(data.get('device_key') or ''),
+                name=data.get('name'), params=self._fp_collect_params(), select=False)
+            self._fp_after_change(f"已注册指纹采集器：{coll.get('name') or ''}",
+                                  ('registered', coll.get('id')))
+        except Exception as exc:  # noqa: BLE001
+            self.fp_hint.setText('注册失败：' + str(exc))
+            try:
+                self.message.emit(str(exc), 'warn')
+            except Exception:
+                pass
+
+    def _fp_save_params(self) -> None:
+        data = self.fp_combo.currentData()
+        if not isinstance(data, dict) or data.get('kind') != 'registered':
+            return
+        cid = str(data.get('id') or '')
+        try:
+            from biometrics.fingerprint_collectors import registry
+            registry.update_collector(cid, params=self._fp_collect_params())
+            self._fp_after_change('指纹采集器参数已保存', ('registered', cid))
+        except Exception as exc:  # noqa: BLE001
+            self.fp_hint.setText('保存失败：' + str(exc))
+            try:
+                self.message.emit(str(exc), 'warn')
+            except Exception:
+                pass
+
+    def _fp_unselect(self) -> None:
+        try:
+            from biometrics.fingerprint_collectors import registry
+            registry.select_collector('')
+            self._fp_after_change('已取消选用（自动选择第一台在线采集器）', ('auto',))
+        except Exception as exc:  # noqa: BLE001
+            self.fp_hint.setText('操作失败：' + str(exc))
+            try:
+                self.message.emit(str(exc), 'warn')
+            except Exception:
+                pass
 
     def _sync_camera_resolution(self) -> None:
         """把下拉框对齐到 config.ini 的 [Camera] width/height（后台改过也要跟上）。"""
@@ -1852,6 +2311,10 @@ class AdminConsole(QWidget):
         self._probe = None
         if probe is not None:
             _retire_qthread(probe, 500)
+        fp_probe = self._fp_probe
+        self._fp_probe = None
+        if fp_probe is not None:
+            _retire_qthread(fp_probe, 500)
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
@@ -1887,6 +2350,7 @@ class AdminConsole(QWidget):
                 self._on_camera_selected(self.camera_combo.currentIndex())
             else:
                 self._scan_cameras()
+            self._scan_fingerprint(force=False)
         else:
             self._stop_camera_preview()
         if self._session is not None:

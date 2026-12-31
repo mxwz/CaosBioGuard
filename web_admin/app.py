@@ -373,6 +373,9 @@ from web_admin import cloud_devices
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.exceptions import InvalidSignature
 app.register_blueprint(create_edge_camera_blueprint(config_manager, BASE_DIR))
+# 边缘指纹采集器服务：云端经边缘单元管理拔插式指纹采集器（注册/选用/参数）
+from web_admin.edge_fingerprint import create_edge_fingerprint_blueprint
+app.register_blueprint(create_edge_fingerprint_blueprint(config_manager, BASE_DIR))
 # 边缘安全服务：只提供「清空端侧管理员 PIN」，同样要求端侧 IPC 在线，无离线降级
 from web_admin.edge_security import create_edge_security_blueprint
 app.register_blueprint(create_edge_security_blueprint(config_manager, BASE_DIR))
@@ -2421,6 +2424,98 @@ def api_device_camera_apply(device_id):
     except Exception as exc:
         return jsonify({'ok': False,
                         'message': f'切换请求失败（边缘端不可达）：{exc}'}), 502
+
+
+# ----------------------------------------------------------------------------
+# 指纹采集器（拔插式）：云端 / 本机 Web → 边缘 edge_fingerprint 蓝图代理
+# ----------------------------------------------------------------------------
+_FP_ACTIONS = ('register', 'update', 'select', 'remove')
+_FP_MAX_BODY = 64 * 1024
+
+
+def _fp_edge_proxy(base: str, action: str = '', *, is_local: bool = False):
+    """把 Web 管理端的采集器请求转发给边缘 /api/edge/fingerprint/collectors。"""
+    import urllib.error
+    import urllib.request
+
+    if action and action not in _FP_ACTIONS:
+        return jsonify({'ok': False, 'message': f'不支持的操作：{action}'}), 400
+    path = '/api/edge/fingerprint/collectors' + (f'/{action}' if action else '')
+    url = base + path
+    method = 'GET'
+    body = b''
+    if action:
+        method = 'POST'
+        body = request.get_data() or b'{}'
+        if len(body) > _FP_MAX_BODY:
+            return jsonify({'ok': False, 'message': '请求体过大'}), 413
+        if not body.lstrip().startswith((b'{', b'[')):
+            body = b'{}'
+    else:
+        if request.args.get('refresh'):
+            url += '?refresh=1'
+    try:
+        import urllib.parse
+        split = urllib.parse.urlsplit(url)
+        sign_target = split.path + (f'?{split.query}' if split.query else '')
+        headers = _edge_headers(body, method=method, url=sign_target)
+        if action:
+            headers['Content-Type'] = 'application/json'
+        req = urllib.request.Request(url, data=(body if action else None),
+                                     headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            return Response(resp.read(), status=resp.status, mimetype='application/json')
+    except urllib.error.HTTPError as exc:
+        # 400 参数不合法 / 401/404 原样透传，前端才能提示具体原因
+        try:
+            data = exc.read()
+        except Exception:
+            data = b''
+        if not data:
+            data = json.dumps({'ok': False, 'message': f'边缘拒绝请求（HTTP {exc.code}）'}).encode('utf-8')
+        return Response(data, status=exc.code if 400 <= exc.code < 600 else 502,
+                        mimetype='application/json')
+    except Exception as exc:
+        return jsonify({'ok': False, 'message': f'边缘指纹采集器服务不可达：{exc}'}), 502
+
+
+@app.route('/api/local_fingerprint_collectors')
+def api_local_fingerprint_collectors():
+    """本机（一体化部署）指纹采集器管理：驱动/设备/已注册/当前生效。"""
+    if 'user' not in session:
+        return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
+    return _fp_edge_proxy(_local_edge_url(''), is_local=True)
+
+
+@app.route('/api/local_fingerprint_collectors/<action>', methods=['POST'])
+def api_local_fingerprint_collectors_action(action):
+    if 'user' not in session:
+        return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
+    return _fp_edge_proxy(_local_edge_url(''), action, is_local=True)
+
+
+@app.route('/api/device_fingerprint_collectors/<device_id>')
+def api_device_fingerprint_collectors(device_id):
+    """代理边缘端指纹采集器快照（云端设备详情页使用）。"""
+    if 'user' not in session:
+        return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
+    try:
+        base = _edge_base_url(device_id)
+    except ValueError as exc:
+        return jsonify({'ok': False, 'message': str(exc)}), 400
+    return _fp_edge_proxy(base)
+
+
+@app.route('/api/device_fingerprint_collectors/<device_id>/<action>', methods=['POST'])
+def api_device_fingerprint_collectors_action(device_id, action):
+    if 'user' not in session:
+        return jsonify({'ok': False, 'message': 'Unauthorized'}), 401
+    try:
+        base = _edge_base_url(device_id)
+    except ValueError as exc:
+        return jsonify({'ok': False, 'message': str(exc)}), 400
+    return _fp_edge_proxy(base, action)
+
 
 def _agent_brief(agent_id):
     """页面头部展示 Agent 状态；Agent 中心异常时不阻断业务页面。"""

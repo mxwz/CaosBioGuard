@@ -170,8 +170,8 @@ def _bind(lib: ctypes.CDLL, name: str, restype, argtypes):
     return fn
 
 
-class Live20R:
-    """ZKTeco Live 20R 采集器：采集 + ZKFinger 10 算法（验证/合并/1:N）。
+class Live20RCap:
+    """ZKTeco Live 20R 采集器（Linux cap+alg 双库后端）：采集 + ZKFinger 10 算法。
 
     非线程安全：同一实例不要跨线程并发调用；结束时务必 close()。
     """
@@ -249,7 +249,7 @@ class Live20R:
     # ------------------------------------------------------------------
     # 上下文管理
     # ------------------------------------------------------------------
-    def __enter__(self) -> "Live20R":
+    def __enter__(self) -> "Live20RCap":
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -271,8 +271,12 @@ class Live20R:
         self._devices = [arr[i] for i in range(min(n, 16))]
         return list(self._devices)
 
-    def open(self, index: Union[int, XUSBDevice] = 0) -> None:
-        """打开设备并初始化算法（sensorOpen -> sensorGetParameter -> BIOKEY_INIT_SIMPLE）。"""
+    def open(self, index: Union[int, XUSBDevice] = 0, *, serial: Optional[str] = None,
+             busnum: Optional[int] = None, devnum: Optional[int] = None) -> None:
+        """打开设备并初始化算法（sensorOpen -> sensorGetParameter -> BIOKEY_INIT_SIMPLE）。
+
+        多设备定位：``serial`` 优先按设备序列号匹配；其次 ``busnum``+``devnum``；都没有时按 ``index``。
+        """
         if self._h_dev:
             raise ZKFingerError("设备已经打开，请先 close()")
         if isinstance(index, XUSBDevice):
@@ -284,9 +288,27 @@ class Live20R:
                     "未发现指纹采集器：确认 Live 20R 已插好（lsusb 应看到 1b55:0120），"
                     "Linux 下确认已安装 udev 规则 90-zkfinger.rules"
                 )
-            if not (0 <= int(index) < len(devs)):
-                raise ZKFingerError(f"设备索引越界：{index}，共 {len(devs)} 台")
-            self._dev = devs[int(index)]
+            picked = None
+            if serial:
+                want = str(serial).strip()
+                for d in devs:
+                    if d.serial == want:
+                        picked = d
+                        break
+                if picked is None:
+                    raise ZKFingerError(f"未找到序列号为 {want} 的采集器（可能已拔出）")
+            elif busnum is not None and devnum is not None:
+                for d in devs:
+                    if int(d.bus_number) == int(busnum) and int(d.device_address) == int(devnum):
+                        picked = d
+                        break
+                if picked is None:
+                    raise ZKFingerError(f"未找到 USB {int(busnum):03d}:{int(devnum):03d} 对应的采集器（可能已拔出）")
+            if picked is None:
+                if not (0 <= int(index) < len(devs)):
+                    raise ZKFingerError(f"设备索引越界：{index}，共 {len(devs)} 台")
+                picked = devs[int(index)]
+            self._dev = picked
 
         h = self._open(ctypes.byref(self._dev))
         if not h:
@@ -465,3 +487,434 @@ class Live20R:
     def _require_open(self) -> None:
         if not (self._h_dev and self._h_alg):
             raise ZKFingerError("设备尚未打开，请先调用 open()")
+
+
+# ======================================================================
+# 跨平台 ZKFPM 后端（Windows 使用 libzkfp.dll；Linux 可用 libzkfp.so）
+# ======================================================================
+# Windows 官方 SDK（ZKFinger SDK 5.0.0.32 Windows 包）没有 Linux 版的
+# libzkfpcap.dll / libzkfinger10.dll，而是提供 libzkfp.dll（ZKFPM_* 高层接口，
+# 内部加载 ZKFPCap.dll / fpslib.dll / fppswsk12.dll / ZKFPSensors\*）。
+# Linux 的 libzkfp.so 导出同名 ZKFPM_* 接口，因此同一套代码两边通用：
+#   * Windows 默认走本后端（bundled DLL 在 live20r/libs/x86_64）；
+#   * Linux 默认仍走上面的 cap+alg 后端（树莓派已实测），可用 backend="zkfpm" 切换。
+# 已在树莓派上用 libzkfp.so 实测：Init/GetDeviceCount/Open/GetCaptureParamsEx/
+# AcquireFingerprintImage/GetParameters(1103 序列号,202 固件)/ExtractFromImage/
+# MatchFinger/DBAdd/DBIdentify/DBCount 全部可用；Windows 侧已完成 DLL 加载验证
+# （依赖齐全可 LoadLibrary），因当前测试机未插设备，端到端采集需插上 Live 20R 验证。
+
+_PORTABLE_CAP_LIB = "libzkfp.dll" if _IS_WINDOWS else "libzkfp.so"
+_PORTABLE_WIN_PRELOAD = (
+    "libiomp5md.dll", "fppswsk12.dll", "zkfpslibLow.dll",
+    "fpslib.dll", "ZKFPCap.dll", "libsilkid.dll",
+)
+
+
+def _gray_raw_to_bmp(image: bytes, width: int, height: int) -> bytes:
+    """把 top-down 8bit 灰度 RAW 转成标准 8bit 灰度 BMP（bottom-up + 256 色调色板）。
+
+    与官方示例 image-0.bmp 的结构一致：BITMAPFILEHEADER(14) + BITMAPINFOHEADER(40)
+    + 1024 字节调色板 + 像素数据（每行 4 字节对齐）。
+    """
+    import struct
+
+    w, h = int(width), int(height)
+    if w <= 0 or h <= 0 or len(image) != w * h:
+        raise ValueError(f"图像长度 {len(image)} 与尺寸 {w}x{h} 不符")
+    row_stride = (w + 3) & ~3
+    pad = b"\x00" * (row_stride - w)
+    rows = []
+    for y in range(h - 1, -1, -1):
+        rows.append(image[y * w:(y + 1) * w])
+        if pad:
+            rows.append(pad)
+    pixels = b"".join(rows)
+    palette = b"".join(bytes((i, i, i, 0)) for i in range(256))
+    off_bits = 14 + 40 + len(palette)
+    file_size = off_bits + len(pixels)
+    file_header = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, off_bits)
+    info_header = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 8, 0, len(pixels), 500, 500, 256, 256)
+    return file_header + info_header + palette + pixels
+
+
+class Live20RPortable:
+    """ZKFinger 10 的 ZKFPM_* 跨平台后端（Windows 首选；Linux 可选）。
+
+    接口与 :class:`Live20RCap` 对齐（open/width/height/capture/wait_capture/extract/
+    quality/verify/gen_template/db_*/identify/serial_number/firmware_version/status/
+    set_parameter/reboot/close），供 ``capture_one.py`` 统一调用。
+    Linux 下仍要求 lib 目录在 ``LD_LIBRARY_PATH``（libzkfp.so 会按裸名 dlopen
+    libzkfinger10.so）；Windows 下通过 ``os.add_dll_directory`` + 预加载解决依赖。
+    """
+
+    def __init__(self, lib_dir: Optional[str] = None, *, check_ld_path: bool = True):
+        self.lib_dir = os.path.abspath(lib_dir) if lib_dir else default_lib_dir()
+        if not os.path.isdir(self.lib_dir):
+            raise ZKFingerError(
+                f"lib 目录不存在：{self.lib_dir}；请把 ZKFinger SDK 对应架构的 .so/.dll 拷进该目录，"
+                "或用参数/环境变量 LIVE20R_LIB_DIR 指定"
+            )
+        if check_ld_path and not _ld_search_ok(self.lib_dir):
+            raise ZKFingerError(_ld_hint(self.lib_dir))
+
+        self._dll_dir_handle = None
+        self._win_preloads: list = []
+        if _IS_WINDOWS:
+            try:
+                self._dll_dir_handle = os.add_dll_directory(self.lib_dir)
+            except Exception:
+                self._dll_dir_handle = None
+            old_path = os.environ.get("PATH", "")
+            if self.lib_dir.lower() not in old_path.lower():
+                os.environ["PATH"] = self.lib_dir + os.pathsep + old_path
+            for name in _PORTABLE_WIN_PRELOAD:
+                p = os.path.join(self.lib_dir, name)
+                if os.path.isfile(p):
+                    try:
+                        self._win_preloads.append(ctypes.WinDLL(p))
+                    except OSError as exc:
+                        raise ZKFingerError(f"加载 Windows 依赖 {name} 失败：{exc}") from exc
+
+        self._lib = _load_lib(self.lib_dir, _PORTABLE_CAP_LIB)
+
+        self._init = _bind(self._lib, "ZKFPM_Init", ctypes.c_int, [])
+        self._term = _bind(self._lib, "ZKFPM_Terminate", ctypes.c_int, [])
+        self._count = _bind(self._lib, "ZKFPM_GetDeviceCount", ctypes.c_int, [])
+        self._open_dev = _bind(self._lib, "ZKFPM_OpenDevice", ctypes.c_void_p, [ctypes.c_int])
+        self._close_dev = _bind(self._lib, "ZKFPM_CloseDevice", ctypes.c_int, [ctypes.c_void_p])
+        self._get_params = _bind(self._lib, "ZKFPM_GetParameters", ctypes.c_int,
+                                 [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_ubyte),
+                                  ctypes.POINTER(ctypes.c_uint)])
+        self._set_params = _bind(self._lib, "ZKFPM_SetParameters", ctypes.c_int,
+                                 [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_ubyte),
+                                  ctypes.c_uint])
+        self._cap_params = _bind(self._lib, "ZKFPM_GetCaptureParamsEx", ctypes.c_int,
+                                 [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+                                  ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)])
+        self._acq_image = _bind(self._lib, "ZKFPM_AcquireFingerprintImage", ctypes.c_int,
+                                [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ubyte), ctypes.c_uint])
+        self._db_create = _bind(self._lib, "ZKFPM_CreateDBCache", ctypes.c_void_p, [])
+        self._db_free = _bind(self._lib, "ZKFPM_CloseDBCache", ctypes.c_int, [ctypes.c_void_p])
+        self._extract_img = _bind(self._lib, "ZKFPM_ExtractFromImage", ctypes.c_int,
+                                  [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint,
+                                   ctypes.POINTER(ctypes.c_ubyte), ctypes.POINTER(ctypes.c_uint)])
+        self._match = _bind(self._lib, "ZKFPM_MatchFinger", ctypes.c_int,
+                            [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ubyte), ctypes.c_uint,
+                             ctypes.POINTER(ctypes.c_ubyte), ctypes.c_uint])
+        self._gen_reg = _bind(self._lib, "ZKFPM_GenRegTemplate", ctypes.c_int,
+                              [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ubyte),
+                               ctypes.POINTER(ctypes.c_ubyte), ctypes.POINTER(ctypes.c_ubyte),
+                               ctypes.POINTER(ctypes.c_ubyte), ctypes.POINTER(ctypes.c_uint)])
+        self._db_add = _bind(self._lib, "ZKFPM_DBAdd", ctypes.c_int,
+                             [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_ubyte),
+                              ctypes.c_uint])
+        self._db_del = _bind(self._lib, "ZKFPM_DBDel", ctypes.c_int,
+                             [ctypes.c_void_p, ctypes.c_uint])
+        self._db_clear = _bind(self._lib, "ZKFPM_DBClear", ctypes.c_int, [ctypes.c_void_p])
+        self._db_count = _bind(self._lib, "ZKFPM_DBCount", ctypes.c_int,
+                               [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)])
+        self._db_identify = _bind(self._lib, "ZKFPM_DBIdentify", ctypes.c_int,
+                                  [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ubyte), ctypes.c_uint,
+                                   ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)])
+
+        self._inited = False
+        self._h_dev: Optional[int] = None
+        self._h_db: Optional[int] = None
+        self._width = 0
+        self._height = 0
+        self._dpi = 500
+        self._img = None
+
+    def __enter__(self) -> "Live20RPortable":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    # ---- 设备 ----
+    def enum_devices(self) -> List[object]:
+        """ZKFPM 接口只暴露设备数量，不提供序列号/总线枚举；返回占位列表。"""
+        if not self._inited:
+            return []
+        try:
+            n = int(self._count())
+        except Exception:
+            n = 0
+        return [{"index": i} for i in range(max(0, n))]
+
+    def _ensure_inited(self) -> None:
+        if self._inited:
+            return
+        ret = int(self._init())
+        # 0 = 成功；1 = ZKFP_ERR_ALREADY_INIT（同进程已初始化过，也视为可用）
+        if ret not in (0, 1):
+            hint = ""
+            if _IS_WINDOWS:
+                hint = ("；Windows 首次使用请先以管理员身份运行一次官方 ZKFinger SDK 安装包 setup.exe"
+                        "（安装 USB 驱动/系统运行库）并确认 Live 20R 已插入")
+            raise ZKFingerError(f"ZKFPM_Init 失败（返回 {ret}）：采集库初始化失败{hint}")
+        self._inited = True
+
+    def _read_param(self, code: int, size: int = 64) -> bytes:
+        self._require_open()
+        buf = (ctypes.c_ubyte * size)()
+        cb = ctypes.c_uint(size)
+        ret = int(self._get_params(self._h_dev, int(code), buf, ctypes.byref(cb)))
+        if ret != 0:
+            return b""
+        n = max(0, min(int(cb.value), size))
+        return bytes(buf[:n])
+
+    def open(self, index: Union[int, XUSBDevice] = 0, *, serial: Optional[str] = None,
+             busnum: Optional[int] = None, devnum: Optional[int] = None) -> None:
+        if self._h_dev:
+            raise ZKFingerError("设备已经打开，请先 close()")
+        self._ensure_inited()
+        count = int(self._count())
+        if count <= 0:
+            raise ZKFingerError(
+                "未发现指纹采集器：确认 Live 20R 已插好（Linux 用 lsusb、Windows 在设备管理器应看到 "
+                "VID_1B55&PID_0120），Linux 下还需 udev 规则 90-zkfinger.rules"
+            )
+        want_serial = str(serial or "").strip()
+        candidates = list(range(count))
+        if not want_serial:
+            idx = int(index) if not isinstance(index, XUSBDevice) else 0
+            if not (0 <= idx < count):
+                raise ZKFingerError(f"设备索引越界：{idx}，共 {count} 台")
+            candidates = [idx]
+        h = None
+        for idx in candidates:
+            hh = self._open_dev(int(idx))
+            if not hh:
+                continue
+            if want_serial:
+                # 打开后读序列号（参数 1103）匹配目标设备，不匹配就关掉继续找
+                buf = (ctypes.c_ubyte * 64)()
+                cb = ctypes.c_uint(64)
+                ok_ret = int(self._get_params(hh, 1103, buf, ctypes.byref(cb)))
+                sn = bytes(buf[:max(0, min(int(cb.value), 64))]).split(b"\0", 1)[0].decode("ascii", "replace") if ok_ret == 0 else ""
+                if sn != want_serial:
+                    self._close_dev(hh)
+                    continue
+            h = hh
+            break
+        if not h:
+            if want_serial:
+                raise ZKFingerError(f"未找到序列号为 {want_serial} 的采集器（可能已拔出或被占用）")
+            raise ZKFingerError("ZKFPM_OpenDevice 失败：设备被其他进程占用，或当前用户没有 USB 访问权限")
+        self._h_dev = h
+
+        w = ctypes.c_int(0)
+        hh = ctypes.c_int(0)
+        dpi = ctypes.c_int(0)
+        try:
+            ret = int(self._cap_params(self._h_dev, ctypes.byref(w), ctypes.byref(hh), ctypes.byref(dpi)))
+        except Exception:
+            ret = -1
+        if ret == 0 and w.value > 0 and hh.value > 0:
+            self._width, self._height = int(w.value), int(hh.value)
+            if dpi.value > 0:
+                self._dpi = int(dpi.value)
+        else:
+            self._width, self._height = DEFAULT_WIDTH, DEFAULT_HEIGHT
+        self._img = (ctypes.c_ubyte * (self._width * self._height))()
+
+        db = self._db_create()
+        if not db:
+            self.close()
+            raise ZKFingerError("ZKFPM_CreateDBCache 失败：算法库初始化失败")
+        self._h_db = db
+
+    def close(self) -> None:
+        if self._h_db:
+            try:
+                self._db_free(self._h_db)
+            except Exception:
+                pass
+            self._h_db = None
+        if self._h_dev:
+            try:
+                self._close_dev(self._h_dev)
+            except Exception:
+                pass
+            self._h_dev = None
+        if self._inited:
+            try:
+                self._term()
+            except Exception:
+                pass
+            self._inited = False
+        self._img = None
+        if self._dll_dir_handle is not None:
+            try:
+                self._dll_dir_handle.close()
+            except Exception:
+                pass
+            self._dll_dir_handle = None
+        self._win_preloads = []
+
+    @property
+    def is_open(self) -> bool:
+        return bool(self._h_dev and self._h_db)
+
+    @property
+    def width(self) -> int:
+        return self._width
+
+    @property
+    def height(self) -> int:
+        return self._height
+
+    def serial_number(self) -> str:
+        raw = self._read_param(1103, 64)
+        return raw.split(b"\0", 1)[0].decode("ascii", "replace") if raw else ""
+
+    def firmware_version(self) -> int:
+        raw = self._read_param(202, 4)
+        return int.from_bytes(raw[:4], "little") if len(raw) >= 4 else 0
+
+    def status(self) -> int:
+        self._require_open()
+        return 0
+
+    def reboot(self) -> bool:
+        return False
+
+    def set_parameter(self, code: int, value: int) -> bool:
+        self._require_open()
+        buf = (ctypes.c_ubyte * 4)(*int(int(value) & 0xFFFFFFFF).to_bytes(4, "little"))
+        ret = int(self._set_params(self._h_dev, int(code), buf, 4))
+        return ret == 0
+
+    # ---- 采集 + 算法 ----
+    def capture(self) -> Optional[bytes]:
+        self._require_open()
+        size = self._width * self._height
+        ret = int(self._acq_image(self._h_dev, self._img, size))
+        if ret != 0:
+            return None
+        return bytes(self._img[:size])
+
+    def wait_capture(self, timeout: Optional[float] = None, poll: float = 0.05) -> Optional[bytes]:
+        self._require_open()
+        t0 = time.monotonic()
+        while True:
+            img = self.capture()
+            if img is not None:
+                return img
+            if timeout is not None and time.monotonic() - t0 >= timeout:
+                return None
+            time.sleep(poll)
+
+    def extract(self, image: bytes) -> Optional[bytes]:
+        """BMP 临时文件 → ZKFPM_ExtractFromImage（DPI 取设备值，通常 500）提取模板。"""
+        self._require_open()
+        if len(image) != self._width * self._height:
+            raise ValueError(
+                f"图像长度 {len(image)} 与设备尺寸 {self._width}x{self._height} 不符")
+        import tempfile
+
+        bmp = _gray_raw_to_bmp(image, self._width, self._height)
+        fd, path = tempfile.mkstemp(prefix="caos_fp_", suffix=".bmp")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(bmp)
+            if _IS_WINDOWS:
+                raw_path = path.encode("mbcs", "replace")
+            else:
+                raw_path = os.fsencode(path)
+            out = (ctypes.c_ubyte * MAX_TEMPLATE_SIZE)()
+            cb = ctypes.c_uint(MAX_TEMPLATE_SIZE)
+            ret = int(self._extract_img(self._h_db, raw_path, int(self._dpi or 500),
+                                        out, ctypes.byref(cb)))
+            n = int(cb.value)
+            if ret == 0 and 0 < n <= MAX_TEMPLATE_SIZE:
+                return bytes(out[:n])
+            return None
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def quality(self) -> int:
+        # ZKFPM_ExtractFromImage 不返回质量分；返回 0 表示「未提供」。
+        return 0
+
+    def verify(self, tpl1: bytes, tpl2: bytes) -> int:
+        self._require_open()
+        b1 = (ctypes.c_ubyte * len(tpl1)).from_buffer_copy(tpl1)
+        b2 = (ctypes.c_ubyte * len(tpl2)).from_buffer_copy(tpl2)
+        return int(self._match(self._h_db, b1, len(tpl1), b2, len(tpl2)))
+
+    def gen_template(self, templates: Sequence[bytes]) -> Optional[bytes]:
+        self._require_open()
+        tpls = list(templates or [])
+        if not tpls:
+            return None
+        if len(tpls) < 3:
+            return bytes(tpls[0])
+        bufs = [(ctypes.c_ubyte * len(t)).from_buffer_copy(t) for t in tpls[:3]]
+        out = (ctypes.c_ubyte * MAX_TEMPLATE_SIZE)()
+        cb = ctypes.c_uint(MAX_TEMPLATE_SIZE)
+        ret = int(self._gen_reg(self._h_db, bufs[0], bufs[1], bufs[2], out, ctypes.byref(cb)))
+        n = int(cb.value)
+        if ret == 0 and 0 < n <= MAX_TEMPLATE_SIZE:
+            return bytes(out[:n])
+        return None
+
+    def db_add(self, tid: int, template: bytes) -> bool:
+        self._require_open()
+        if int(tid) <= 0:
+            raise ValueError("指纹 ID（TID）必须大于 0")
+        buf = (ctypes.c_ubyte * len(template)).from_buffer_copy(template)
+        return int(self._db_add(self._h_db, int(tid), buf, len(template))) == 0
+
+    def db_del(self, tid: int) -> bool:
+        self._require_open()
+        return int(self._db_del(self._h_db, int(tid))) == 0
+
+    def db_clear(self) -> bool:
+        self._require_open()
+        return int(self._db_clear(self._h_db)) == 0
+
+    def db_count(self) -> int:
+        self._require_open()
+        n = ctypes.c_uint(0)
+        ret = int(self._db_count(self._h_db, ctypes.byref(n)))
+        return int(n.value) if ret == 0 else 0
+
+    def identify(self, template: bytes) -> Optional[Tuple[int, int]]:
+        self._require_open()
+        buf = (ctypes.c_ubyte * len(template)).from_buffer_copy(template)
+        fid = ctypes.c_uint(0)
+        score = ctypes.c_uint(0)
+        ret = int(self._db_identify(self._h_db, buf, len(template), ctypes.byref(fid), ctypes.byref(score)))
+        if ret != 0 or int(fid.value) <= 0:
+            return None
+        return int(fid.value), int(score.value)
+
+    def _require_open(self) -> None:
+        if not (self._h_dev and self._h_db):
+            raise ZKFingerError("设备尚未打开，请先调用 open()")
+
+
+def Live20R(lib_dir: Optional[str] = None, *, cap_lib: str = CAP_LIB,
+             alg_lib: str = ALG_LIB, check_ld_path: bool = True,
+             backend: str = "auto"):
+    """创建 Live 20R 采集器实例。
+
+    ``backend``：``auto``（Windows→zkfpm，Linux→cap）、``cap``（Linux cap+alg 双库）、
+    ``zkfpm``（跨平台 libzkfp 高层接口，Windows 唯一可用后端）。
+    """
+    name = str(backend or "auto").strip().lower()
+    if name == "auto":
+        name = "zkfpm" if _IS_WINDOWS else "cap"
+    if name == "zkfpm":
+        return Live20RPortable(lib_dir, check_ld_path=check_ld_path)
+    if name in ("cap", "legacy"):
+        if _IS_WINDOWS:
+            raise ZKFingerError("Windows 不支持 libzkfpcap 双库后端，请使用 backend='zkfpm' / 'auto'")
+        return Live20RCap(lib_dir, cap_lib=cap_lib, alg_lib=alg_lib, check_ld_path=check_ld_path)
+    raise ZKFingerError(f"未知的 Live 20R 后端：{backend}")

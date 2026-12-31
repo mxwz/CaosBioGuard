@@ -47,6 +47,8 @@ EDGE_SECTIONS: Dict[str, Dict[str, str]] = {
         'fourcc': 'MJPG',
         'pipeline': '',
     },
+    # 拔插式指纹采集器：collectors 为 JSON 数组，selected 为选用的采集器 id（空=自动）
+    'Fingerprint': {'collectors': '[]', 'selected': ''},
     'Startup': {'autostart': '0', 'force_fullscreen': '1'},
     'Terminal': {
         'layout': 'auto',
