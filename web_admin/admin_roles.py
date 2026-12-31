@@ -77,6 +77,72 @@ def get_role(base_dir: str, name: str) -> Optional[dict]:
             'login_modalities': allowed}
 
 
+def legacy_face_admin_modalities(base_dir: str) -> Dict[str, List[str]]:
+    """兼容没有 admin_roles.json 的历史管理员：从人脸镜像 metadata 推断登录钥匙。
+
+    旧边缘/云端回填的人脸记录只带 ``metadata.is_admin=true``，没有角色文件。
+    这里统一复用同一套推断口径，避免登录放行、删除防自锁、会话守卫三处判断不一致。
+    """
+    import os
+    import sqlite3
+
+    out: Dict[str, List[str]] = {}
+    candidates = [
+        os.path.join(str(base_dir), 'sideUI', 'dd', 'records.db'),
+        os.path.join(str(base_dir), 'dd', 'records.db'),
+    ]
+    for db_path in candidates:
+        if not os.path.exists(db_path):
+            continue
+        try:
+            conn = sqlite3.connect(db_path, timeout=3.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                rows = conn.execute('SELECT user_name, device_id, metadata FROM faces').fetchall()
+            finally:
+                conn.close()
+        except Exception:
+            continue
+        for r in rows:
+            name = str(r['user_name'] or '').strip()
+            if not name or name == 'admin':
+                continue
+            try:
+                meta = json.loads(r['metadata'] or '{}')
+                if not isinstance(meta, dict):
+                    meta = {}
+            except Exception:
+                meta = {}
+            mods = set(out.get(name) or [])
+            if meta.get('is_admin'):
+                raw = meta.get('admin_modalities') or []
+                if isinstance(raw, str):
+                    raw = [m.strip() for m in raw.replace('|', ',').split(',') if m.strip()]
+                got = normalize_login_modalities(raw)
+                if got:
+                    mods.update(got)
+                else:
+                    mods.add('face')
+            elif str(r['device_id'] or '') == 'admin':
+                mods.add('face')
+            if mods:
+                out[name] = [m for m in DEFAULT_ADMIN_MODALITIES if m in mods]
+    return out
+
+
+def get_role_or_legacy(base_dir: str, name: str) -> Optional[dict]:
+    """读取角色；角色文件缺失时把历史人脸管理员按同口径合成角色返回。"""
+    role = get_role(base_dir, name)
+    if role is not None:
+        return role
+    if name == 'admin':
+        return None
+    mods = legacy_face_admin_modalities(base_dir).get(str(name or '').strip()) or []
+    if mods:
+        return {'is_admin': True, 'is_super': False, 'login_modalities': list(mods)}
+    return None
+
+
 def set_role(base_dir: str, name: str, login_modalities: List[str],
              extra: Optional[dict] = None, allow_empty: bool = False) -> dict:
     name = str(name or '').strip()

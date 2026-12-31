@@ -418,8 +418,8 @@ def session_matches_subject(base_dir: str, sess: Dict[str, Any],
     if is_revoked(base_dir, user):
         return False, 'admin_revoked'
 
-    from web_admin.admin_roles import DEFAULT_ADMIN_MODALITIES, get_role, normalize_login_modalities
-    role = get_role(base_dir, user)
+    from web_admin.admin_roles import DEFAULT_ADMIN_MODALITIES, get_role_or_legacy, normalize_login_modalities
+    role = get_role_or_legacy(base_dir, user)
     if role and str(role.get('list_type') or '').lower() == 'black':
         return False, 'blacklisted'
     if role is None and (login_kind_early == 'password' or login_kind_early in DEFAULT_ADMIN_MODALITIES):

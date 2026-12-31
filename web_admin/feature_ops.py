@@ -290,7 +290,7 @@ def _has_usable_password(ctx: FeatureContext, subject: str) -> bool:
 
 
 def _current_login_keys(ctx: FeatureContext, subject: str) -> List[str]:
-    role = admin_roles.get_role(ctx.base_dir, subject)
+    role = admin_roles.get_role_or_legacy(ctx.base_dir, subject)
     if role is None:
         return list(DEFAULT_ADMIN_MODALITIES) if subject == 'admin' else []
     lm = role.get('login_modalities')
@@ -402,7 +402,7 @@ def _check_keep_login_and_collect_role_update(
             '至少保留一种能核验登录的方式（已录入的人脸 / 声纹口令 / 签名，或已设置的管理员密码）；'
             '如需删除全部生物特征，请先为管理员设置登录密码', 409)
     if subject != 'admin' and set(remaining_keys) != set(cur_keys):
-        role = admin_roles.get_role(ctx.base_dir, subject)
+        role = admin_roles.get_role_or_legacy(ctx.base_dir, subject)
         if role is not None:
             admin_security.sync_revoke_or_set_role(
                 ctx.base_dir, subject, revoked=False,
