@@ -124,6 +124,7 @@ CREATE TABLE IF NOT EXISTS mind_actions (
     requested_by TEXT NOT NULL DEFAULT '',
     approved_by TEXT NOT NULL DEFAULT '',
     approved_at REAL NOT NULL DEFAULT 0,
+    approvals TEXT NOT NULL DEFAULT '[]',
     rule_id TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL DEFAULT 0,
     finished_at REAL NOT NULL DEFAULT 0
@@ -146,6 +147,19 @@ CREATE TABLE IF NOT EXISTS mind_rules (
     updated_at REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_mind_rules_enabled ON mind_rules(enabled, event_type);
+
+CREATE TABLE IF NOT EXISTS mind_rule_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    rule_id TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL DEFAULT '',
+    before TEXT NOT NULL DEFAULT '{}',
+    after TEXT NOT NULL DEFAULT '{}',
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_mind_rule_audit_ts ON mind_rule_audit(ts);
+CREATE INDEX IF NOT EXISTS idx_mind_rule_audit_rule ON mind_rule_audit(rule_id, ts);
 
 CREATE TABLE IF NOT EXISTS mind_proposals (
     id TEXT PRIMARY KEY,
@@ -234,6 +248,7 @@ CREATE TABLE IF NOT EXISTS mind_live_sessions (
     handback_reason TEXT NOT NULL DEFAULT '',
     transcript TEXT NOT NULL DEFAULT '[]',
     restore TEXT NOT NULL DEFAULT '{}',
+    remote TEXT NOT NULL DEFAULT '{}',
     error TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_mind_live_status ON mind_live_sessions(status, expires_at);
@@ -295,6 +310,11 @@ class MindStore:
         action_cols = {r['name'] for r in conn.execute('PRAGMA table_info(mind_actions)').fetchall()}
         if 'rule_id' not in action_cols:
             conn.execute("ALTER TABLE mind_actions ADD COLUMN rule_id TEXT NOT NULL DEFAULT ''")
+        if 'approvals' not in action_cols:
+            conn.execute("ALTER TABLE mind_actions ADD COLUMN approvals TEXT NOT NULL DEFAULT '[]'")
+        live_cols = {r['name'] for r in conn.execute('PRAGMA table_info(mind_live_sessions)').fetchall()}
+        if 'remote' not in live_cols:
+            conn.execute("ALTER TABLE mind_live_sessions ADD COLUMN remote TEXT NOT NULL DEFAULT '{}'")
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -786,8 +806,14 @@ class MindStore:
         """取得设备租约；同一设备已有活跃租约时返回 None（调用方应等待/抢占）。"""
         now = float(now if now is not None else time.time())
         ttl = max(1.0, float(ttl_seconds or 30.0))
-        self.expire_leases(now)
+        # 跨进程互斥：BEGIN IMMEDIATE 先取得 SQLite 写锁，再检查活跃租约并插入；
+        # 进程内 RLock 只保护线程，不能单独保证多进程（Web + 命令行/定时任务）不重复占设备。
         with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute(
+                "UPDATE mind_leases SET state='expired', released_at=?, release_reason='ttl' "
+                "WHERE state='active' AND expires_at <= ?", (now, now),
+            )
             row = conn.execute(
                 "SELECT id FROM mind_leases WHERE device=? AND state='active' LIMIT 1", (str(device),),
             ).fetchone()
@@ -837,7 +863,7 @@ class MindStore:
     # ------------------------------------------------------------------
     # 动作账本（阶段 2：可逆动作与表达）
     # ------------------------------------------------------------------
-    _ACTION_JSON_FIELDS = ('params', 'result', 'snapshot', 'restore')
+    _ACTION_JSON_FIELDS = ('params', 'result', 'snapshot', 'restore', 'approvals')
     _ACTION_PLAIN_FIELDS = ('status', 'text', 'error', 'lease_id', 'requested_by', 'rule_id',
                             'approved_by', 'approved_at', 'finished_at')
 
@@ -852,6 +878,7 @@ class MindStore:
             'snapshot': _loads(row['snapshot'], {}), 'restore': _loads(row['restore'], {}),
             'requested_by': row['requested_by'], 'approved_by': row['approved_by'],
             'approved_at': row['approved_at'],
+            'approvals': (_loads(row['approvals'], []) if 'approvals' in keys else []),
             'rule_id': (row['rule_id'] if 'rule_id' in keys else ''),
             'created_at': row['created_at'], 'finished_at': row['finished_at'],
         }
@@ -861,22 +888,23 @@ class MindStore:
                       params: Optional[Dict[str, Any]] = None,
                       result: Optional[Dict[str, Any]] = None,
                       snapshot: Optional[Dict[str, Any]] = None,
-                      restore: Optional[Dict[str, Any]] = None, lease_id: str = '',
-                      requested_by: str = '', rule_id: str = '', error: str = '',
-                      ts: Optional[float] = None) -> Dict[str, Any]:
+                      restore: Optional[Dict[str, Any]] = None,
+                      approvals: Optional[List[Dict[str, Any]]] = None,
+                      lease_id: str = '', requested_by: str = '', rule_id: str = '',
+                      error: str = '', ts: Optional[float] = None) -> Dict[str, Any]:
         now = float(ts if ts is not None else time.time())
         with self._lock, self._conn() as conn:
             conn.execute(
                 'INSERT OR REPLACE INTO mind_actions'
                 '(id, ts, action, risk, node, status, text, params, result, error, lease_id, '
-                ' snapshot, restore, requested_by, rule_id, created_at) '
-                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                ' snapshot, restore, requested_by, approvals, rule_id, created_at) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (
                     str(action_id), now, str(action), str(risk), str(node or ''),
                     str(status or 'pending'), str(text or '')[:2000], _dumps(params or {}),
                     _dumps(result or {}), str(error or '')[:500], str(lease_id or ''),
                     _dumps(snapshot or {}), _dumps(restore or {}), str(requested_by or ''),
-                    str(rule_id or ''), now,
+                    _dumps(list(approvals or [])), str(rule_id or ''), now,
                 ),
             )
         return self.get_action(action_id) or {}
@@ -887,7 +915,10 @@ class MindStore:
         for key, value in fields.items():
             if key in self._ACTION_JSON_FIELDS:
                 sets.append(f'{key}=?')
-                params.append(_dumps(value or {}))
+                if key == 'approvals':
+                    params.append(_dumps(list(value or [])))
+                else:
+                    params.append(_dumps(value or {}))
             elif key in self._ACTION_PLAIN_FIELDS:
                 sets.append(f'{key}=?')
                 params.append(value)
@@ -998,6 +1029,141 @@ class MindStore:
         with self._lock, self._conn() as conn:
             cur = conn.execute('DELETE FROM mind_rules WHERE id=?', (str(rule_id),))
             return bool(cur.rowcount)
+
+    # ------------------------------------------------------------------
+    # 规则变更审计（新增 / 启停 / 删除 / 导入 / 晋升）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _rule_audit_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'id': row['id'], 'ts': row['ts'], 'rule_id': row['rule_id'],
+            'action': row['action'], 'actor': row['actor'],
+            'before': _loads(row['before'], {}), 'after': _loads(row['after'], {}),
+            'note': row['note'],
+        }
+
+    def add_rule_audit(self, rule_id: str, action: str, actor: str = 'admin', *,
+                       before: Optional[Dict[str, Any]] = None,
+                       after: Optional[Dict[str, Any]] = None,
+                       note: str = '', ts: Optional[float] = None) -> Dict[str, Any]:
+        now = float(ts if ts is not None else time.time())
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                'INSERT INTO mind_rule_audit(ts, rule_id, action, actor, before, after, note) '
+                'VALUES(?,?,?,?,?,?,?)',
+                (now, str(rule_id or ''), str(action or ''), str(actor or '')[:60],
+                 _dumps(before or {}), _dumps(after or {}), str(note or '')[:300]),
+            )
+            audit_id = int(cur.lastrowid)
+        return {'id': audit_id, 'ts': now, 'rule_id': str(rule_id or ''),
+                'action': str(action or ''), 'actor': str(actor or '')[:60],
+                'before': before or {}, 'after': after or {}, 'note': str(note or '')[:300]}
+
+    def list_rule_audits(self, limit: int = 100, rule_id: str = '') -> List[Dict[str, Any]]:
+        sql = 'SELECT * FROM mind_rule_audit'
+        params: List[Any] = []
+        if rule_id:
+            sql += ' WHERE rule_id=?'
+            params.append(str(rule_id))
+        sql += ' ORDER BY ts DESC, id DESC LIMIT ?'
+        params.append(max(1, min(500, int(limit or 100))))
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._rule_audit_row(r) for r in rows]
+
+    def count_action_eval_metrics(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """运行指标聚合：回放评测 / 租约恢复 / 通知升级 / 现场对话 / 动作结果。"""
+        now = float(now if now is not None else time.time())
+        with self._lock, self._conn() as conn:
+            lease_total = int(conn.execute('SELECT COUNT(*) AS n FROM mind_leases').fetchone()['n'])
+            lease_active = int(conn.execute(
+                "SELECT COUNT(*) AS n FROM mind_leases WHERE state='active'").fetchone()['n'])
+            lease_rows = conn.execute(
+                "SELECT state, release_reason, restore_result FROM mind_leases").fetchall()
+            restore_ok = restore_failed = restore_skipped = recovered_ok = 0
+            for row in lease_rows:
+                rr = _loads(row['restore_result'], {})
+                if not isinstance(rr, dict) or not rr:
+                    continue
+                if rr.get('skipped') or rr.get('ok') is None:
+                    restore_skipped += 1
+                elif rr.get('ok') is True:
+                    restore_ok += 1
+                    if row['release_reason'] == 'ttl' or row['state'] == 'expired':
+                        recovered_ok += 1
+                else:
+                    restore_failed += 1
+            notif_rows = conn.execute(
+                'SELECT status, require_receipt, escalated FROM mind_notifications').fetchall()
+            notif_total = len(notif_rows)
+            notif_receipt = sum(1 for r in notif_rows if r['require_receipt'])
+            notif_acked = sum(1 for r in notif_rows if r['status'] == 'acked')
+            notif_deferred = sum(1 for r in notif_rows if r['status'] == 'deferred')
+            notif_escalated = sum(1 for r in notif_rows if int(r['escalated'] or 0) > 0)
+            live_rows = conn.execute(
+                'SELECT status, handback, restore, remote FROM mind_live_sessions').fetchall()
+            live_total = len(live_rows)
+            live_active = sum(1 for r in live_rows if r['status'] == 'active')
+            live_handback = sum(1 for r in live_rows if r['handback'])
+            live_restore_failed = 0
+            remote_sessions = 0
+            for r in live_rows:
+                rr = _loads(r['restore'], {})
+                if isinstance(rr, dict) and rr.get('ok') is False:
+                    live_restore_failed += 1
+                rm = _loads(r['remote'], {})
+                if isinstance(rm, dict) and rm.get('enabled'):
+                    remote_sessions += 1
+            action_rows = conn.execute('SELECT status, risk FROM mind_actions').fetchall()
+            actions_total = len(action_rows)
+            actions_failed = sum(1 for r in action_rows if r['status'] in ('failed', 'denied', 'blocked'))
+            actions_by_status: Dict[str, int] = {}
+            for r in action_rows:
+                actions_by_status[r['status']] = actions_by_status.get(r['status'], 0) + 1
+            journal_rows = conn.execute(
+                'SELECT feedback, lane FROM mind_journal WHERE feedback IN (\'important\',\'not_important\')'
+            ).fetchall()
+            labeled = len(journal_rows)
+            important = sum(1 for r in journal_rows if r['feedback'] == 'important')
+            not_important = sum(1 for r in journal_rows if r['feedback'] == 'not_important')
+            last_eval = conn.execute(
+                'SELECT ts, kind, metrics FROM mind_evals ORDER BY ts DESC, id DESC LIMIT 1').fetchone()
+            eval_count = int(conn.execute('SELECT COUNT(*) AS n FROM mind_evals').fetchone()['n'])
+        return {
+            'leases': {
+                'total': lease_total, 'active': lease_active,
+                'restore_ok': restore_ok, 'restore_failed': restore_failed,
+                'restore_skipped': restore_skipped, 'recovered_ok': recovered_ok,
+                'restore_success_rate': round(restore_ok / (restore_ok + restore_failed), 4)
+                if (restore_ok + restore_failed) else None,
+            },
+            'notifications': {
+                'total': notif_total, 'receipt_required': notif_receipt,
+                'acked': notif_acked, 'deferred': notif_deferred,
+                'escalated': notif_escalated,
+                'ack_rate': round(notif_acked / notif_receipt, 4) if notif_receipt else None,
+                'escalation_rate': round(notif_escalated / notif_total, 4) if notif_total else None,
+            },
+            'live_sessions': {
+                'total': live_total, 'active': live_active,
+                'handback': live_handback, 'restore_failed': live_restore_failed,
+                'remote': remote_sessions,
+                'handback_rate': round(live_handback / live_total, 4) if live_total else None,
+            },
+            'actions': {
+                'total': actions_total, 'failed': actions_failed,
+                'by_status': actions_by_status,
+                'failure_rate': round(actions_failed / actions_total, 4) if actions_total else None,
+            },
+            'feedback': {
+                'labeled': labeled, 'important': important, 'not_important': not_important,
+            },
+            'evals': {
+                'count': eval_count,
+                'last': ({'ts': last_eval['ts'], 'kind': last_eval['kind'],
+                          'metrics': _loads(last_eval['metrics'], {})} if last_eval else None),
+            },
+        }
 
     # ------------------------------------------------------------------
     # 自学习：影子提案 / 回放评测 / 记忆冲突
@@ -1321,6 +1487,17 @@ class MindStore:
             ).fetchall()
         return [self._notification_row(r) for r in rows]
 
+    def list_due_deferred_notifications(self, now: float, limit: int = 50) -> List[Dict[str, Any]]:
+        """静默时段延迟发送的通知：到达 deliver_at（存于 next_escalation_at）后由慢循环发出。"""
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM mind_notifications WHERE status='deferred' "
+                'AND next_escalation_at > 0 AND next_escalation_at <= ? '
+                'ORDER BY next_escalation_at ASC LIMIT ?',
+                (float(now), max(1, min(200, int(limit or 50)))),
+            ).fetchall()
+        return [self._notification_row(r) for r in rows]
+
     _NOTIFICATION_PLAIN_FIELDS = ('status', 'deadline', 'next_escalation_at', 'escalated',
                                    'acked_by', 'acked_at', 'ack_note', 'updated_at')
     _NOTIFICATION_JSON_FIELDS = ('history', 'meta')
@@ -1370,6 +1547,7 @@ class MindStore:
             'handback_reason': row['handback_reason'],
             'transcript': _loads(row['transcript'], []),
             'restore': _loads(row['restore'], {}),
+            'remote': (_loads(row['remote'], {}) if 'remote' in row.keys() else {}),
             'error': row['error'],
         }
 
@@ -1377,19 +1555,21 @@ class MindStore:
                             lease_id: str = '', purpose: str = 'warn', situation: str = '',
                             loud: bool = True, max_turns: int = 4, max_seconds: float = 120.0,
                             expires_at: float = 0, transcript: Optional[List[Dict[str, Any]]] = None,
+                            remote: Optional[Dict[str, Any]] = None,
                             status: str = 'active', ts: Optional[float] = None) -> Dict[str, Any]:
         now = float(ts if ts is not None else time.time())
         with self._lock, self._conn() as conn:
             conn.execute(
                 'INSERT OR REPLACE INTO mind_live_sessions'
                 '(id, ts, updated_at, node, status, action_id, lease_id, purpose, situation, loud, '
-                ' max_turns, max_seconds, turns_used, expires_at, transcript) '
-                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                ' max_turns, max_seconds, turns_used, expires_at, transcript, remote) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (
                     str(session_id), now, now, str(node or ''), str(status or 'active'),
                     str(action_id or ''), str(lease_id or ''), str(purpose or 'warn'),
                     str(situation or '')[:600], 1 if loud else 0, int(max_turns),
                     float(max_seconds), 0, float(expires_at or 0), _dumps(list(transcript or [])),
+                    _dumps(remote or {}),
                 ),
             )
         return self.get_live_session(session_id) or {}
@@ -1422,7 +1602,7 @@ class MindStore:
 
     _LIVE_PLAIN_FIELDS = ('status', 'updated_at', 'ended_at', 'turns_used', 'end_reason',
                           'handback', 'handback_reason', 'error')
-    _LIVE_JSON_FIELDS = ('transcript', 'restore')
+    _LIVE_JSON_FIELDS = ('transcript', 'restore', 'remote')
 
     def update_live_session(self, session_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
         sets: List[str] = []
@@ -1430,7 +1610,8 @@ class MindStore:
         for key, value in fields.items():
             if key in self._LIVE_JSON_FIELDS:
                 sets.append(f'{key}=?')
-                params.append(_dumps(value if value is not None else ([] if key == 'transcript' else {})))
+                default_value = [] if key == 'transcript' else {}
+                params.append(_dumps(value if value is not None else default_value))
             elif key in self._LIVE_PLAIN_FIELDS:
                 sets.append(f'{key}=?')
                 if key == 'handback':

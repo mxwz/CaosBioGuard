@@ -61,6 +61,7 @@ def verify_pin(pin: str, stored: str) -> bool:
 
 class AdminLoginOverlay(QWidget):
     unlocked = Signal()
+    failed = Signal(str)
 
     def __init__(self, config: KioskConfig, parent=None):
         super().__init__(parent)
@@ -126,6 +127,7 @@ class AdminLoginOverlay(QWidget):
     def _submit(self) -> None:
         if time.time() < self._locked_until:
             self.error.setText('失败次数过多，请 30 秒后再试')
+            self.failed.emit('rate_limited')
             return
         value = self.pin.text().strip()
         if not value:
@@ -148,6 +150,7 @@ class AdminLoginOverlay(QWidget):
                 self._locked_until = time.time() + 30
                 self._attempts = 0
             self.error.setText('PIN 不正确')
+            self.failed.emit('bad_pin')
             self.pin.clear()
             return
         if self._legacy_pin:
@@ -371,14 +374,36 @@ class KioskWindow(QMainWindow):
         self.hold_exit.raise_()
         self.login = AdminLoginOverlay(self.config, central)
         self.login.unlocked.connect(self._on_unlocked)
+        self.login.failed.connect(self._on_admin_login_failed)
         self.login.hide()
+
+    # ------------------------------------------------------------------
+    def _mind_emit(self, event_type: str, payload: Optional[Dict[str, object]] = None) -> None:
+        """向认知运行时旁路桥追加 Qt 界面事件；只写本地 JSONL，失败不影响界面。"""
+        try:
+            from agent_tools.mind.qt_bridge import emit_qt_event
+            node = ''
+            try:
+                node = self.config.get('Sync', 'device_id', '') or ''
+            except Exception:  # noqa: BLE001
+                node = ''
+            emit_qt_event(event_type, payload or {}, node=node or 'edge-qt')
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_admin_login_failed(self, reason: str) -> None:
+        self._mind_emit('qt.admin.login.failed', {'reason': str(reason or 'bad_pin')})
 
     # ------------------------------------------------------------------
     def _switch_page(self, index: int) -> None:
         if index in (1, 2, 3, 4) and not self._admin_unlocked:
+            self._mind_emit('qt.admin.required', {'target_page': int(index)})
             self._ask_admin(index)
             self.nav.set_current(self.pages.currentIndex())
             return
+        previous = int(self.pages.currentIndex())
+        if previous != int(index):
+            self._mind_emit('qt.page.switch', {'from': previous, 'to': int(index)})
         self.pages.fade_to(index)
 
     def _toggle_admin(self) -> None:
@@ -398,6 +423,7 @@ class KioskWindow(QMainWindow):
 
     def _on_unlocked(self) -> None:
         self._admin_unlocked = True
+        self._mind_emit('qt.admin.login.success', {'target_page': int(self._pending_page)})
         # 只有管理员登录后才出现导航栏（也就是“图1”的管理工作台形态）
         self.nav_card.setVisible(True)
         self.lock_btn.setText('管理员已解锁')
@@ -412,6 +438,8 @@ class KioskWindow(QMainWindow):
         self.toast_message('管理员已解锁 · 识别改为测试模式，不记通行', 'ok')
 
     def _lock_admin(self) -> None:
+        if self._admin_unlocked:
+            self._mind_emit('qt.admin.lock', {})
         self._admin_unlocked = False
         self._set_test_mode(False)
         self.nav_card.setVisible(False)

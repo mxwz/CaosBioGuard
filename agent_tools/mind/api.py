@@ -253,6 +253,18 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
             return jsonify({'status': 'error', 'error': str(exc)}), 500
 
     # -- 权限模型（阶段 3：默认普通用户；管理员可授权持久启用、可收回） ----
+    def _super_admin_session_ok() -> bool:
+        """管理员权限授予/收回属于敏感操作：已登录会话必须是内置超级管理员 admin。
+
+        无登录态上下文的场景（蓝图单元测试或嵌入方自行鉴权）保持兼容，交给上游鉴权兜底。
+        """
+        try:
+            if has_request_context() and session.get('logged_in'):
+                return str(session.get('user') or '').strip() == 'admin'
+        except Exception:  # noqa: BLE001
+            return False
+        return True
+
     def _action_http_status(result: dict) -> int:
         if result.get('ok'):
             return 200
@@ -324,6 +336,39 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
                         'code': result.get('code') or 'failed', 'result': result,
                         'session': result.get('session')}), _action_http_status(result)
 
+    @bp.route('/api/mind/live/<sid>/listen', methods=['POST'])
+    def api_live_listen_start(sid: str):
+        data = request.get_json(silent=True) or {}
+        try:
+            result = service.actions.live_listen_start(
+                sid, seconds=data.get('seconds', 4),
+                requested_by=_actor(data, 'requested_by', default='admin'),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('下发远端现场听写失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if result.get('ok'):
+            return jsonify({'status': 'ok', 'pending': True, 'result': result})
+        code = str(result.get('code') or 'failed')
+        http_status = 403 if code == 'privilege_required' else 404 if code in ('not_found',) else 400
+        return jsonify({'status': 'error', 'error': result.get('error') or '下发远端听写失败',
+                        'code': code, 'result': result}), http_status
+
+    @bp.route('/api/mind/live/<sid>/listen/<int:command_id>', methods=['GET'])
+    def api_live_listen_result(sid: str, command_id: int):
+        try:
+            result = service.actions.live_listen_result(sid, command_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('读取远端现场听写结果失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if result.get('ok'):
+            return jsonify({'status': 'ok', 'pending': bool(result.get('pending')),
+                            'result': result, 'session': result.get('session')})
+        code = str(result.get('code') or 'failed')
+        http_status = 404 if code in ('not_found',) else 403 if code == 'privilege_required' else 400
+        return jsonify({'status': 'error', 'error': result.get('error') or '远端现场听写失败',
+                        'code': code, 'result': result, 'session': result.get('session')}), http_status
+
     @bp.route('/api/mind/live/<sid>/end', methods=['POST'])
     def api_live_end(sid: str):
         data = request.get_json(silent=True) or {}
@@ -352,6 +397,9 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
     @bp.route('/api/mind/privileges/grant', methods=['POST'])
     def api_privileges_grant():
         data = request.get_json(silent=True) or {}
+        if not _super_admin_session_ok():
+            return jsonify({'status': 'error', 'code': 'super_admin_required',
+                            'error': '只有内置超级管理员 admin 可以授予认知运行时管理员权限'}), 403
         if data.get('confirm') is not True:
             return jsonify({'status': 'error',
                             'error': '授权管理员权限需要在请求中明确 confirm: true'}), 400
@@ -371,6 +419,9 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
     @bp.route('/api/mind/privileges/revoke', methods=['POST'])
     def api_privileges_revoke():
         data = request.get_json(silent=True) or {}
+        if not _super_admin_session_ok():
+            return jsonify({'status': 'error', 'code': 'super_admin_required',
+                            'error': '只有内置超级管理员 admin 可以收回认知运行时管理员权限'}), 403
         try:
             result = service.actions.configure_privilege(
                 grant=False, requested_by=_actor(data, 'requested_by', default='admin'),
@@ -444,7 +495,8 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
                 return jsonify({'status': 'error', 'error': '常设规则不存在'}), 404
             enabled = not bool(existing.get('enabled'))
         try:
-            result = service.actions.toggle_rule(rid, bool(enabled))
+            result = service.actions.toggle_rule(rid, bool(enabled),
+                                                 actor=_actor(data, 'requested_by', 'actor', default='admin'))
         except Exception as exc:  # noqa: BLE001
             logger.exception('更新常设规则失败')
             return jsonify({'status': 'error', 'error': str(exc)}), 500
@@ -454,14 +506,27 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
 
     @bp.route('/api/mind/rules/<rid>/delete', methods=['POST'])
     def api_delete_rule(rid: str):
+        data = request.get_json(silent=True) or {}
         try:
-            result = service.actions.delete_rule(rid)
+            result = service.actions.delete_rule(
+                rid, actor=_actor(data, 'requested_by', 'actor', default='admin'))
         except Exception as exc:  # noqa: BLE001
             logger.exception('删除常设规则失败')
             return jsonify({'status': 'error', 'error': str(exc)}), 500
         if not result.get('ok'):
             return jsonify({'status': 'error', 'error': result.get('error') or '删除失败'}), 404
         return jsonify({'status': 'ok', 'rule_id': result.get('rule_id')})
+
+    @bp.route('/api/mind/rules/audits', methods=['GET'])
+    def api_rule_audits():
+        limit = _as_int(request.args.get('limit'), 30, 1, 200)
+        rule_id = str(request.args.get('rule_id') or '').strip()
+        try:
+            items = service.store.list_rule_audits(rule_id=rule_id, limit=limit)
+            return jsonify({'status': 'ok', 'audits': items})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('读取规则审计失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
 
     # -- L3 审批流：提出 → 批准 / 拒绝 ------------------------------------
     @bp.route('/api/mind/actions/propose', methods=['POST'])
@@ -478,6 +543,8 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
                 node=str(data.get('node') or ''),
                 reason=str(data.get('reason') or ''),
                 requested_by=_actor(data, 'requested_by', default='mind'),
+                max_turns=data.get('max_turns'),
+                max_seconds=data.get('max_seconds'),
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception('提出待批准动作失败')
@@ -638,5 +705,85 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
                             'code': code}), http_status
         return jsonify({'status': 'ok', 'result': result,
                         'conflict': result.get('conflict'), 'memory': result.get('memory')})
+
+    # -- 治理策略 / 运行指标 / 健康检查 / 技能迁移 ---------------------------
+    @bp.route('/api/mind/governance', methods=['GET', 'POST'])
+    def api_governance():
+        if request.method == 'GET':
+            try:
+                return jsonify({'status': 'ok', 'governance': service.public_settings(),
+                                'on_call_now': service.current_on_call()})
+            except Exception as exc:  # noqa: BLE001
+                logger.exception('读取认知运行时治理策略失败')
+                return jsonify({'status': 'error', 'error': str(exc)}), 500
+        data = request.get_json(silent=True) or {}
+        try:
+            result = service.update_governance(
+                data, actor=_actor(data, 'actor', 'requested_by', default='admin'))
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('更新认知运行时治理策略失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if not result.get('ok'):
+            return jsonify({'status': 'error', 'error': result.get('error') or '更新治理策略失败',
+                            'code': result.get('code') or 'invalid'}), 400
+        return jsonify({'status': 'ok', 'result': result, 'governance': result.get('settings'),
+                        'on_call_now': service.current_on_call()})
+
+    @bp.route('/api/mind/metrics', methods=['GET'])
+    def api_metrics():
+        try:
+            return jsonify({'status': 'ok', 'metrics': service.metrics()})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('读取认知运行时运行指标失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
+    @bp.route('/api/mind/health', methods=['GET'])
+    def api_health():
+        try:
+            return jsonify({'status': 'ok', 'health': service.health_snapshot(),
+                            'runtime': service.status()})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('读取认知运行时健康状态失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
+    @bp.route('/api/mind/health/run', methods=['POST'])
+    def api_health_run():
+        try:
+            health = service.health.run() if service.health is not None else None
+            if health is not None:
+                now = float(service._clock())
+                service.store.set_setting('last_health_at', now, now=now)
+                service.store.set_setting('last_health', health, now=now)
+            return jsonify({'status': 'ok', 'health': health})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('手动执行健康检查失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
+    @bp.route('/api/mind/skills/export', methods=['GET', 'POST'])
+    def api_skills_export():
+        data = request.get_json(silent=True) or {}
+        node = str(request.args.get('node') or data.get('node') or '').strip()
+        try:
+            package = service.learning.export_skills(node=node)
+            return jsonify({'status': 'ok', 'package': package})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('导出认知运行时技能失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
+    @bp.route('/api/mind/skills/import', methods=['POST'])
+    def api_skills_import():
+        data = request.get_json(silent=True) or {}
+        package = data.get('package') if isinstance(data.get('package'), dict) else data
+        node = str(data.get('node') or '').strip()
+        try:
+            result = service.learning.import_skills(
+                package, node=node, actor=_actor(data, 'actor', 'requested_by', default='admin'))
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('导入认知运行时技能失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if not result.get('ok'):
+            return jsonify({'status': 'error', 'error': result.get('error') or '导入技能失败',
+                            'code': result.get('code') or 'invalid'}), 400
+        return jsonify({'status': 'ok', 'result': result})
 
     return bp

@@ -344,6 +344,99 @@ def play_wav_bytes(audio: bytes, *, timeout: float = 120.0) -> Dict[str, Any]:
 # 服务封装
 # ---------------------------------------------------------------------------
 
+_LOCAL_WHISPER_CACHE: Dict[str, Any] = {}
+_LOCAL_STT_LOCK = __import__('threading').Lock()
+
+
+def _transcribe_local_faster_whisper(audio: bytes, *, language: str = 'zh',
+                                     audio_format: str = 'wav', timeout: float = 30.0) -> Dict[str, Any]:
+    """可选本地离线转写：faster-whisper（未安装/模型不可用时返回明确原因，不抛异常）。"""
+    try:
+        from faster_whisper import WhisperModel  # type: ignore
+    except Exception:
+        return {'ok': False, 'engine': '', 'error': 'faster-whisper 未安装'}
+    model_name = (os.environ.get('CAOS_MIND_WHISPER_MODEL', 'tiny').strip() or 'tiny')
+    fmt = ''.join(c for c in str(audio_format or 'wav').lower() if c.isalnum())[:8] or 'wav'
+    path = ''
+    try:
+        with tempfile.NamedTemporaryFile(prefix='mind_stt_', suffix='.' + fmt, delete=False) as tmp:
+            tmp.write(audio)
+            path = tmp.name
+        with _LOCAL_STT_LOCK:
+            model = _LOCAL_WHISPER_CACHE.get(model_name)
+            if model is None:
+                model = WhisperModel(model_name, device='cpu', compute_type='int8')
+                _LOCAL_WHISPER_CACHE[model_name] = model
+        segments, info = model.transcribe(path, language=(language or 'zh').split('-')[0],
+                                          vad_filter=True)
+        text = ''.join(str(getattr(seg, 'text', '') or '') for seg in segments).strip()
+        if not text:
+            return {'ok': False, 'engine': 'faster_whisper', 'error': '本地语音转写结果为空'}
+        return {'ok': True, 'engine': 'faster_whisper:' + model_name, 'text': text[:MAX_TEXT_CHARS],
+                'language': str(getattr(info, 'language', '') or language or '')}
+    except Exception as exc:  # noqa: BLE001
+        return {'ok': False, 'engine': 'faster_whisper', 'error': str(exc)[:200]}
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def _transcribe_local_vosk(audio: bytes, *, language: str = 'zh',
+                           audio_format: str = 'wav', timeout: float = 30.0) -> Dict[str, Any]:
+    """可选本地离线转写：vosk（需 VOSK_MODEL_PATH + wav PCM 输入）。"""
+    model_path = os.environ.get('VOSK_MODEL_PATH', '').strip()
+    if not model_path:
+        return {'ok': False, 'engine': '', 'error': '未配置 VOSK_MODEL_PATH'}
+    try:
+        from vosk import KaldiRecognizer, Model  # type: ignore
+        import wave
+        fmt = ''.join(c for c in str(audio_format or 'wav').lower() if c.isalnum())[:8] or 'wav'
+        if fmt != 'wav':
+            return {'ok': False, 'engine': 'vosk', 'error': 'vosk 本地后端仅支持 wav 音频'}
+        path = ''
+        try:
+            with tempfile.NamedTemporaryFile(prefix='mind_stt_', suffix='.wav', delete=False) as tmp:
+                tmp.write(audio)
+                path = tmp.name
+            with _LOCAL_STT_LOCK:
+                model = _LOCAL_WHISPER_CACHE.get('vosk:' + model_path)
+                if model is None:
+                    model = Model(model_path)
+                    _LOCAL_WHISPER_CACHE['vosk:' + model_path] = model
+            with wave.open(path, 'rb') as wf:
+                if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+                    return {'ok': False, 'engine': 'vosk', 'error': 'vosk 需要 16-bit 单声道 wav'}
+                rec = KaldiRecognizer(model, wf.getframerate())
+                rec.SetWords(False)
+                chunks: List[str] = []
+                while True:
+                    data = wf.readframes(4000)
+                    if not data:
+                        break
+                    if rec.AcceptWaveform(data):
+                        part = json.loads(rec.Result() or '{}')
+                        if part.get('text'):
+                            chunks.append(str(part['text']))
+                part = json.loads(rec.FinalResult() or '{}')
+                if part.get('text'):
+                    chunks.append(str(part['text']))
+            text = ' '.join(chunks).strip()
+            if not text:
+                return {'ok': False, 'engine': 'vosk', 'error': '本地语音转写结果为空'}
+            return {'ok': True, 'engine': 'vosk', 'text': text[:MAX_TEXT_CHARS], 'language': language or 'zh'}
+        finally:
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+    except Exception as exc:  # noqa: BLE001
+        return {'ok': False, 'engine': 'vosk', 'error': str(exc)[:200]}
+
+
 class SpeechService:
     """文本 → 语音的服务封装；模型服务提供商按需解析，不保存固定话术。"""
 
@@ -379,6 +472,20 @@ class SpeechService:
             'espeak': find_espeak(),
             'pyttsx3': _module_available('pyttsx3'),
             'windows_sapi': os.name == 'nt',
+            'local_stt': {
+                'faster_whisper': _module_available('faster_whisper'),
+                'vosk': _module_available('vosk') and bool(os.environ.get('VOSK_MODEL_PATH', '').strip()),
+                'vosk_model_path': os.environ.get('VOSK_MODEL_PATH', '').strip(),
+                'whisper_model': os.environ.get('CAOS_MIND_WHISPER_MODEL', 'tiny').strip() or 'tiny',
+            },
+            'voice_clone': {
+                'provider_voice': bool(self.voice),
+                'voice': self.voice,
+                'local_clone_supported': False,
+                'disclosure': ('当前发言使用本机合成语音或模型服务音色；'
+                               '若配置了克隆/指定音色，通知与日志会标注“合成/克隆音色”，'
+                               '不得用于冒充真实人员身份。'),
+            },
             'playback': {
                 'sounddevice': _module_available('sounddevice'),
                 'winsound': os.name == 'nt',
@@ -431,19 +538,58 @@ class SpeechService:
         return {'ok': False, 'error': '没有可用的语音合成后端', 'attempts': attempts}
 
     def transcribe(self, audio: bytes, *, allow_provider: bool = True,
-                   language: str = '', timeout: float = 30.0) -> Dict[str, Any]:
-        """现场语音 → 文字：目前通过模型服务的 OpenAI 兼容转写接口；未配置时明确返回失败。"""
+                   language: str = '', timeout: float = 30.0,
+                   audio_format: str = 'wav') -> Dict[str, Any]:
+        """现场语音 → 文字：模型服务优先，失败或未配置时降级到本机可插拔转写后端。
+
+        本地后端支持 ``faster_whisper``（环境变量 ``CAOS_MIND_WHISPER_MODEL`` 选模型，默认 tiny）
+        与 ``vosk``（需 ``VOSK_MODEL_PATH`` 指向模型目录）。所有后端都不可用时明确返回失败，
+        不假装识别出内容；上层也可以直接传文本 ``utterance`` 或注入自定义 transcriber。
+        """
         if not audio or len(audio) < 12:
             return {'ok': False, 'engine': 'provider_stt', 'error': '音频数据为空或过短'}
-        if not allow_provider:
-            return {'ok': False, 'engine': 'provider_stt', 'error': '未允许使用模型服务转写'}
-        provider = self._provider()
-        if not provider:
-            return {'ok': False, 'engine': 'provider_stt',
-                    'error': '没有可用的语音转写后端：请在模型服务中配置支持 /audio/transcriptions 的 OpenAI 兼容提供商'}
-        return transcribe_with_provider(
-            bytes(audio), provider, language=language or self.language or 'zh', timeout=timeout,
-        )
+        attempts: List[Dict[str, Any]] = []
+        provider_error = ''
+        if allow_provider:
+            provider = self._provider()
+            if provider:
+                fmt = ''.join(c for c in str(audio_format or 'wav').lower() if c.isalnum())[:8] or 'wav'
+                res = transcribe_with_provider(
+                    bytes(audio), provider, language=language or self.language or 'zh',
+                    filename=f'audio.{fmt}', timeout=timeout,
+                )
+                if res.get('ok'):
+                    return res
+                attempts.append({'engine': res.get('engine') or 'provider_stt',
+                                 'error': res.get('error') or 'provider transcribe failed'})
+                provider_error = str(res.get('error') or '')
+            else:
+                provider_error = '未配置模型服务'
+        else:
+            provider_error = '未允许使用模型服务转写'
+        lang = language or self.language or 'zh'
+        # 2) faster-whisper 本地离线模型
+        res = _transcribe_local_faster_whisper(bytes(audio), language=lang,
+                                               audio_format=audio_format, timeout=timeout)
+        if res.get('ok'):
+            res['attempts'] = attempts
+            return res
+        if res.get('engine'):
+            attempts.append({'engine': res.get('engine'), 'error': res.get('error')})
+        # 3) vosk 本地离线模型
+        res = _transcribe_local_vosk(bytes(audio), language=lang, audio_format=audio_format,
+                                     timeout=timeout)
+        if res.get('ok'):
+            res['attempts'] = attempts
+            return res
+        if res.get('engine'):
+            attempts.append({'engine': res.get('engine'), 'error': res.get('error')})
+        return {
+            'ok': False, 'engine': 'stt',
+            'error': ('没有可用的语音转写后端：请在模型服务中配置 OpenAI 兼容 /audio/transcriptions，'
+                      '或安装 faster-whisper / 配置 VOSK_MODEL_PATH 本地转写'),
+            'provider_error': provider_error, 'attempts': attempts,
+        }
 
     def speak(self, text: str, *, allow_provider: bool = True,
               timeout: float = 30.0, player: Optional[Callable[[bytes], Dict[str, Any]]] = None) -> Dict[str, Any]:

@@ -277,16 +277,24 @@ def _edge_command_loop() -> None:
                 continue
             for cmd in resp.json().get('data') or []:
                 try:
-                    ok, message = _edge_apply_conflict_command(cmd)
+                    cmd_type = str((cmd or {}).get('type') or '')
+                    if cmd_type.startswith('mind.'):
+                        # 认知运行时语音接管：mind.play / mind.live.{start,turn,end}
+                        from agent_tools.mind.edge import get_edge_executor
+                        ok, message = get_edge_executor().handle(cmd)
+                    else:
+                        ok, message = _edge_apply_conflict_command(cmd)
                 except Exception as exc:  # noqa: BLE001
                     ok, message = False, f'执行异常：{exc}'
                 ack_body = {'ok': ok, 'message': message}
                 if device_id:
                     ack_body['device_id'] = device_id
+                # mind.live.listen 需要先把 1-8 秒麦克风录音传完再回执，单独放宽超时
+                ack_timeout = 30 if cmd_type == 'mind.live.listen' else 10
                 send_signed_request(
                     'POST', f"{base}/api/sync/commands/{cmd['id']}/ack", cm_for_sign,
                     json=ack_body, params=cmd_params,
-                    extra_headers=local_edge_device_headers(cm_for_sign) or dev_headers, timeout=10)
+                    extra_headers=local_edge_device_headers(cm_for_sign) or dev_headers, timeout=ack_timeout)
         except Exception:
             pass
         _time.sleep(10)
@@ -454,7 +462,7 @@ atexit.register(_agency_service.shutdown)
 _mind_bp, _mind_store, _mind_service = build_mind(
     db_manager, config_manager, BASE_DIR,
     version_text=_assistant_version, assistant_store=_assistant_store,
-    telemetry=_telemetry,
+    telemetry=_telemetry, sync_store=sync_inbox,
 )
 app.register_blueprint(_mind_bp)
 atexit.register(_mind_service.shutdown)

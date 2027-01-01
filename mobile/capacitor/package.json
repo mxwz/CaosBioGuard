@@ -16,7 +16,11 @@
     "@capacitor/core": "^8.6.2"
   },
   "overrides": {
-    "tar": "^8.1.7",
-    "css-what": "^8.1.0"
+    "tar": "^8.2.4",
+    "css-what": "^8.1.0",
+    "glob": "^15.0.21",
+    "minimatch": "^11.0.33",
+    "@isaacs/nonrecursive-glob-match": "^1.1.15",
+    "node-html-parser": "^9.1.0"
   }
 }

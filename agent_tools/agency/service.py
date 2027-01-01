@@ -333,10 +333,36 @@ class AgencyService:
         definition['_run_id'] = run_id
         return {'run_id': run_id, 'definition': definition, 'args': args}
 
+    @staticmethod
+    def _emit_mind_run_event(event_type: str, run_id: str, definition: Dict[str, Any],
+                             *, status: str = '', summary: str = '', error: str = '',
+                             duration_ms: int = 0) -> None:
+        """向认知运行时投递 Agent 运行事件（观察用；任何失败都不影响 Agent 执行）。"""
+        try:
+            from agent_tools.mind.bus import emit_global
+            emit_global(
+                event_type, node='agent_center', source='agent_center',
+                dedupe_key=f'agent-run:{run_id}:{event_type.rsplit(".", 1)[-1]}',
+                payload={
+                    'run_id': str(run_id or ''),
+                    'agent_id': str(definition.get('id') or ''),
+                    'agent_name': str(definition.get('display_name') or ''),
+                    'status': str(status or ''),
+                    'summary': str(summary or '')[:200],
+                    'error': str(error or '')[:200],
+                    'duration_ms': int(duration_ms or 0),
+                    'trigger': str(definition.get('_mind_trigger') or ''),
+                },
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug('投递 Agent 运行事件失败', exc_info=True)
+
     def _execute_and_finish(self, run_id: str, definition: Dict[str, Any], goal: str,
                             args: Dict[str, Any], trigger: str, confirmed: bool,
                             intent: str) -> Dict[str, Any]:
         started = time.time()
+        definition['_mind_trigger'] = str(trigger or '')
+        self._emit_mind_run_event('agent.run.started', run_id, definition, status='running')
         try:
             result = self._execute(definition, goal, args, trigger, confirmed, intent)
         except Exception as exc:
@@ -344,6 +370,8 @@ class AgencyService:
             duration = int((time.time() - started) * 1000)
             self.store.finish_run(run_id, 'error', error=str(exc), duration_ms=duration)
             self._audit(definition, 'error', str(exc), trigger)
+            self._emit_mind_run_event('agent.run.failed', run_id, definition, status='error',
+                                      error=str(exc), duration_ms=duration)
             return {
                 'status': 'error', 'error': str(exc), 'run_id': run_id,
                 'agent': self._agent_ref(definition),
@@ -372,6 +400,12 @@ class AgencyService:
             error=result.get('error', ''), duration_ms=duration,
         )
         self._audit(definition, run_status, summary, trigger)
+        failed = run_status in ('error',)
+        self._emit_mind_run_event(
+            'agent.run.failed' if failed else 'agent.run.completed', run_id, definition,
+            status=run_status, summary=summary, error=str(result.get('error') or ''),
+            duration_ms=duration,
+        )
         result['run_id'] = run_id
         result['agent'] = self._agent_ref(definition)
         result['duration_ms'] = duration

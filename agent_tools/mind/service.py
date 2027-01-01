@@ -54,6 +54,20 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     'counter_evidence_window_seconds': 120,
     'live_max_turns': 4,
     'live_max_seconds': 120,
+    # P6：常设目标、治理策略、通知值班与健康检查
+    'goals': [],
+    'dual_control_actions': ['speak.live'],
+    'quiet_hours': {'enabled': False, 'start': 22, 'end': 7, 'critical_bypass': True},
+    'on_call_schedule': [],
+    'on_site_roster': [],
+    'daily_report_enabled': True,
+    'daily_report_hour': 9,
+    'health_interval_seconds': 300,
+    'log_error_threshold': 20,
+    'llm_skill_induction': True,
+    'qt_events_enabled': True,
+    # 现场录音留存：0 表示不落盘；1-30 天内的 WAV 写入私有目录并由健康检查清理过期文件
+    'live_audio_retention_days': 0,
 }
 
 _DICT_MERGE_KEYS = ('weights', 'thresholds')
@@ -157,6 +171,7 @@ class MindService:
                  db_manager: Any = None, assistant_store: Any = None,
                  llm_caller: Optional[Callable[[str, str], str]] = None,
                  telemetry: Any = None, base_dir: str = '',
+                 sync_store: Any = None,
                  clock: Callable[[], float] = time.time) -> None:
         self.store = store
         self.bus = bus or get_global_bus()
@@ -165,12 +180,19 @@ class MindService:
         self._llm_caller = llm_caller
         self.telemetry = telemetry
         self.base_dir = base_dir
+        self.sync_store = sync_store
         self._clock = clock
         self.loop_running = False
         self._loop: Any = None
         self._lifecycle_lock = threading.Lock()
         self.actions = ActionService(self)
         self.learning = MindLearner(self)
+        try:
+            from .health import HealthMonitor
+            self.health = HealthMonitor(self, base_dir=base_dir)
+        except Exception:  # noqa: BLE001
+            logger.warning('健康检查组件初始化失败', exc_info=True)
+            self.health = None
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -219,6 +241,337 @@ class MindService:
 
     def _set(self, key: str, value: Any) -> None:
         self.store.set_setting(key, value, now=self._clock())
+
+    # ------------------------------------------------------------------
+    # 常设目标 / 治理策略 / 通知静默与值班
+    # ------------------------------------------------------------------
+    def compute_goal_relevance(self, event: MindEvent) -> float:
+        """按管理员配置的常设目标计算事件相关性；未配置目标时保持中性 0.5。"""
+        goals = self._get('goals')
+        if not isinstance(goals, list) or not goals:
+            return 0.5
+        try:
+            payload = event.payload or {}
+            hay = ' '.join([
+                str(event.type or ''), str(event.node or ''),
+                str(payload.get('subject') or ''), str(payload.get('detail') or ''),
+                str(payload.get('purpose') or ''),
+            ]).lower()
+        except Exception:  # noqa: BLE001
+            hay = str(getattr(event, 'type', '') or '').lower()
+        best = 0.0
+        for goal in goals[:30]:
+            if isinstance(goal, str):
+                text, keywords, weight = goal, [], 0.8
+            elif isinstance(goal, dict):
+                text = str(goal.get('text') or '').strip()
+                raw_kw = goal.get('keywords')
+                if isinstance(raw_kw, str):
+                    keywords = [k.strip() for k in raw_kw.replace('，', ',').split(',') if k.strip()]
+                elif isinstance(raw_kw, list):
+                    keywords = [str(k).strip() for k in raw_kw if str(k).strip()]
+                else:
+                    keywords = []
+                try:
+                    weight = float(goal.get('weight', 0.8))
+                except (TypeError, ValueError):
+                    weight = 0.8
+            else:
+                continue
+            weight = max(0.1, min(1.0, weight))
+            tokens = list(keywords)
+            if text:
+                for sep in (' ', ',', '，', '/', '、', ';', '；'):
+                    text = text.replace(sep, ' ')
+                tokens.extend([t for t in text.split() if t])
+                tokens.append(text.strip().lower())
+            if any(tok and tok.lower() in hay for tok in tokens):
+                best = max(best, weight)
+        return round(best if best > 0 else 0.1, 4)
+
+    def quiet_hours_status(self, now: Optional[float] = None) -> Dict[str, Any]:
+        now = float(now if now is not None else self._clock())
+        cfg = self._get('quiet_hours')
+        if not isinstance(cfg, dict) or not bool(cfg.get('enabled')):
+            return {'active': False, 'enabled': False}
+        try:
+            start = int(cfg.get('start', 22)) % 24
+            end = int(cfg.get('end', 7)) % 24
+        except (TypeError, ValueError):
+            return {'active': False, 'enabled': False, 'error': 'invalid quiet_hours'}
+        dt = datetime.fromtimestamp(now)
+        hour = dt.hour
+        active = (start <= hour < end) if start < end else (hour >= start or hour < end)
+        if start == end:
+            active = False
+        deliver_at = now
+        if active:
+            try:
+                target = dt.replace(hour=end, minute=0, second=0, microsecond=0)
+                if target.timestamp() <= now:
+                    target = datetime.fromtimestamp(now + 86400).replace(
+                        hour=end, minute=0, second=0, microsecond=0)
+                deliver_at = float(target.timestamp())
+            except Exception:  # noqa: BLE001
+                deliver_at = now + 3600
+        return {
+            'active': bool(active), 'enabled': True, 'start': start, 'end': end,
+            'critical_bypass': bool(cfg.get('critical_bypass', True)),
+            'deliver_at': float(deliver_at),
+            'deliver_at_text': datetime.fromtimestamp(deliver_at).strftime('%Y-%m-%d %H:%M'),
+        }
+
+    def current_on_call(self, now: Optional[float] = None) -> Dict[str, Any]:
+        now = float(now if now is not None else self._clock())
+        schedule = self._get('on_call_schedule')
+        if not isinstance(schedule, list):
+            return {}
+        dt = datetime.fromtimestamp(now)
+        hour, weekday = dt.hour, dt.weekday()
+        for item in schedule:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get('name') or '').strip()
+            if not name:
+                continue
+            days = item.get('days')
+            if isinstance(days, list) and days and weekday not in [int(d) for d in days if str(d).isdigit()]:
+                continue
+            try:
+                start = int(item.get('start', 0)) % 24
+                end = int(item.get('end', 24)) % 24
+            except (TypeError, ValueError):
+                continue
+            if start == end:
+                active = True
+            elif start < end:
+                active = start <= hour < end
+            else:
+                active = hour >= start or hour < end
+            if active:
+                return {'name': name, 'start': start, 'end': end}
+        return {}
+
+    def update_governance(self, payload: Dict[str, Any], actor: str = 'admin') -> Dict[str, Any]:
+        """管理员更新常设目标 / 双人审批 / 静默时段 / 值班表 / 现场名册 / 日报策略。"""
+        data = payload if isinstance(payload, dict) else {}
+        changed: Dict[str, Any] = {}
+        before: Dict[str, Any] = {}
+        if 'goals' in data:
+            raw = data.get('goals')
+            goals: List[Dict[str, Any]] = []
+            if isinstance(raw, str):
+                raw = [line.strip() for line in raw.splitlines() if line.strip()]
+            if isinstance(raw, list):
+                for item in raw[:30]:
+                    if isinstance(item, str):
+                        text, keywords, weight = item.strip(), [], 0.8
+                    elif isinstance(item, dict):
+                        text = str(item.get('text') or '').strip()
+                        kws = item.get('keywords')
+                        keywords = ([str(k).strip() for k in kws if str(k).strip()]
+                                    if isinstance(kws, list) else [])
+                        try:
+                            weight = float(item.get('weight', 0.8))
+                        except (TypeError, ValueError):
+                            weight = 0.8
+                    else:
+                        continue
+                    if not text and not keywords:
+                        continue
+                    goals.append({'text': text[:200], 'keywords': keywords[:12],
+                                  'weight': round(max(0.1, min(1.0, weight)), 2)})
+            before['goals'] = self._get('goals')
+            changed['goals'] = goals
+        if 'dual_control_actions' in data:
+            raw = data.get('dual_control_actions')
+            allowed = {'speak.warn', 'speak.live'}
+            values = raw if isinstance(raw, list) else []
+            before['dual_control_actions'] = self._get('dual_control_actions')
+            changed['dual_control_actions'] = sorted({str(v) for v in values if str(v) in allowed})
+        if 'quiet_hours' in data and isinstance(data.get('quiet_hours'), dict):
+            raw = data['quiet_hours']
+            try:
+                start = int(raw.get('start', 22)) % 24
+                end = int(raw.get('end', 7)) % 24
+            except (TypeError, ValueError):
+                return {'ok': False, 'error': '静默时段起止小时必须是 0-23 的整数'}
+            before['quiet_hours'] = self._get('quiet_hours')
+            changed['quiet_hours'] = {
+                'enabled': bool(raw.get('enabled', False)), 'start': start, 'end': end,
+                'critical_bypass': bool(raw.get('critical_bypass', True)),
+            }
+        if 'on_call_schedule' in data:
+            raw = data.get('on_call_schedule') if isinstance(data.get('on_call_schedule'), list) else []
+            schedule: List[Dict[str, Any]] = []
+            for item in raw[:30]:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get('name') or '').strip()[:40]
+                if not name:
+                    continue
+                try:
+                    start = int(item.get('start', 0)) % 24
+                    end = int(item.get('end', 24)) % 24
+                except (TypeError, ValueError):
+                    continue
+                entry: Dict[str, Any] = {'name': name, 'start': start, 'end': end}
+                days = item.get('days')
+                if isinstance(days, list):
+                    entry['days'] = sorted({int(d) for d in days if str(d).isdigit() and 0 <= int(d) <= 6})
+                schedule.append(entry)
+            before['on_call_schedule'] = self._get('on_call_schedule')
+            changed['on_call_schedule'] = schedule
+        if 'on_site_roster' in data:
+            raw = data.get('on_site_roster') if isinstance(data.get('on_site_roster'), list) else []
+            roster: List[Dict[str, Any]] = []
+            for item in raw[:200]:
+                if not isinstance(item, dict):
+                    continue
+                subject = str(item.get('subject') or '').strip()[:80]
+                if not subject:
+                    continue
+                entry = {'subject': subject, 'node': str(item.get('node') or '').strip()[:60]}
+                for key in ('start', 'end'):
+                    if item.get(key) is not None:
+                        try:
+                            entry[key] = int(item.get(key)) % 24
+                        except (TypeError, ValueError):
+                            pass
+                days = item.get('days')
+                if isinstance(days, list):
+                    entry['days'] = sorted({int(d) for d in days if str(d).isdigit() and 0 <= int(d) <= 6})
+                roster.append(entry)
+            before['on_site_roster'] = self._get('on_site_roster')
+            changed['on_site_roster'] = roster
+        if 'daily_report_enabled' in data:
+            before['daily_report_enabled'] = self._get('daily_report_enabled')
+            changed['daily_report_enabled'] = bool(data.get('daily_report_enabled'))
+        if 'daily_report_hour' in data:
+            try:
+                hour = int(data.get('daily_report_hour'))
+            except (TypeError, ValueError):
+                return {'ok': False, 'error': '日报小时必须是 0-23 的整数'}
+            before['daily_report_hour'] = self._get('daily_report_hour')
+            changed['daily_report_hour'] = max(0, min(23, hour))
+        if 'health_interval_seconds' in data:
+            try:
+                interval = int(data.get('health_interval_seconds'))
+            except (TypeError, ValueError):
+                return {'ok': False, 'error': '健康检查间隔必须是整数秒'}
+            before['health_interval_seconds'] = self._get('health_interval_seconds')
+            changed['health_interval_seconds'] = max(30, min(86400, interval))
+        if 'log_error_threshold' in data:
+            try:
+                threshold = int(data.get('log_error_threshold'))
+            except (TypeError, ValueError):
+                return {'ok': False, 'error': '日志错误阈值必须是整数'}
+            before['log_error_threshold'] = self._get('log_error_threshold')
+            changed['log_error_threshold'] = max(5, min(10000, threshold))
+        if 'llm_skill_induction' in data:
+            before['llm_skill_induction'] = self._get('llm_skill_induction')
+            changed['llm_skill_induction'] = bool(data.get('llm_skill_induction'))
+        if 'qt_events_enabled' in data:
+            before['qt_events_enabled'] = self._get('qt_events_enabled')
+            changed['qt_events_enabled'] = bool(data.get('qt_events_enabled'))
+        if 'live_audio_retention_days' in data:
+            try:
+                days = float(data.get('live_audio_retention_days'))
+            except (TypeError, ValueError):
+                return {'ok': False, 'error': '现场录音保留天数必须是 0-30 的数字'}
+            before['live_audio_retention_days'] = self._get('live_audio_retention_days')
+            changed['live_audio_retention_days'] = max(0.0, min(30.0, days))
+        if not changed:
+            return {'ok': False, 'code': 'invalid', 'error': '没有可更新的治理字段'}
+        for key, value in changed.items():
+            self._set(key, value)
+        audit = self.store.add_rule_audit(
+            'governance', 'update', actor=actor, before=before, after=changed,
+            note='更新治理策略', ts=self._clock(),
+        )
+        return {'ok': True, 'settings': self.public_settings(), 'updated': list(changed.keys()),
+                'audit': audit}
+
+    # ------------------------------------------------------------------
+    # 健康检查 / 运行指标 / 日报
+    # ------------------------------------------------------------------
+    def run_health(self, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        if self.health is None:
+            return None
+        return self.health.maybe_run(now)
+
+    def health_snapshot(self) -> Optional[Dict[str, Any]]:
+        value = self.store.get_setting('last_health', None)
+        return value if isinstance(value, dict) else None
+
+    def metrics(self, now: Optional[float] = None) -> Dict[str, Any]:
+        now = float(now if now is not None else self._clock())
+        base = self.store.count_action_eval_metrics(now=now)
+        latest = ((base.get('evals') or {}).get('last') or {}).get('metrics') or {}
+        replay = {
+            'accuracy': latest.get('accuracy'), 'precision': latest.get('precision'),
+            'recall': latest.get('recall'), 'f1': latest.get('f1'),
+            'missed': latest.get('missed'), 'disturbed': latest.get('disturbed'),
+            'labeled': latest.get('labeled'), 'eval_ts': ((base.get('evals') or {}).get('last') or {}).get('ts'),
+        }
+        return {
+            'ts': now,
+            'replay': replay,
+            **base,
+            'runtime': {
+                'loop_running': bool(self.loop_running),
+                'paused': self.paused,
+                'bus_size': self.bus.qsize(),
+                'bus_dropped': self.bus.dropped,
+                'on_call': self.current_on_call(now).get('name', ''),
+                'quiet_hours': self.quiet_hours_status(now),
+            },
+        }
+
+    def maybe_send_daily_report(self, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        now = float(now if now is not None else self._clock())
+        if not bool(self._get('daily_report_enabled')):
+            return None
+        try:
+            hour = int(self._get('daily_report_hour') if self._get('daily_report_hour') is not None else 9) % 24
+        except (TypeError, ValueError):
+            hour = 9
+        dt = datetime.fromtimestamp(now)
+        if dt.hour < hour:
+            return None
+        date_text = dt.strftime('%Y-%m-%d')
+        if str(self.store.get_setting('last_daily_report_date', '') or '') == date_text:
+            return None
+        # 没有配置通知中心时不创建动作/通知，等管理员配置后再补发当天日报
+        try:
+            if self.actions._notify() is None:
+                return {'skipped': True, 'reason': 'no_notify_center', 'date': date_text}
+        except Exception:  # noqa: BLE001
+            return {'skipped': True, 'reason': 'no_notify_center', 'date': date_text}
+        events = self.store.events_between(now - 86400, now, limit=5000)
+        stats = self._summarize_events(events)
+        metrics = self.metrics(now)
+        health = self.health_snapshot() or {}
+        on_call = self.current_on_call(now)
+        lines = [
+            f'观察窗口：{date_text}（近 24 小时）',
+            f'事件 {len(events)} 条：认证通过 {int(stats["by_type"].get("auth.passed") or 0)} 次，'
+            f'拒绝 {int(stats["by_type"].get("auth.denied") or 0)} 次，'
+            f'离线 {int(stats["by_type"].get("device.offline") or 0)} 次。',
+            f'动作账本：共 {metrics["actions"]["total"]} 条，失败 {metrics["actions"]["failed"]} 条；'
+            f'通知 {metrics["notifications"]["total"]} 条，升级 {metrics["notifications"]["escalated"]} 条。',
+            f'现场对话 {metrics["live_sessions"]["total"]} 次（交回 {metrics["live_sessions"]["handback"]} 次）。',
+            f'健康检查：{"正常" if health.get("ok", True) else "发现异常 " + str(len(health.get("anomalies") or [])) + " 项"}'
+            + (f'；值班人：{on_call["name"]}' if on_call.get('name') else ''),
+        ]
+        content = '\n'.join(lines)
+        result = self.actions.notify_admin(
+            title=f'认知运行时日报 {date_text}', content=content,
+            level='info', require_receipt=False, requested_by='mind.daily_report',
+        )
+        if result.get('ok'):
+            self.store.set_setting('last_daily_report_date', date_text, now=now)
+        return {'date': date_text, 'content': content, 'result': result}
 
     @property
     def paused(self) -> bool:
@@ -272,10 +625,12 @@ class MindService:
         )
         bias_all = self._get('feedback_bias') or {}
         bias = bias_all.get(event.type) if isinstance(bias_all, dict) else None
+        goal_relevance = self.compute_goal_relevance(event)
         result = compute_salience(
             event, baseline=baseline, repeats=repeats,
             weights=self._get('weights'), risk_overrides=self._get('risk_overrides'),
             feedback_bias=bias if isinstance(bias, dict) else None,
+            goal_relevance=goal_relevance,
         )
         self.store.bump_baseline(key, event.hour, now=now)
 
@@ -805,12 +1160,41 @@ class MindService:
                     'live_expired': live_expired, 'live_aborted': live_aborted}
         result: Dict[str, Any] = {'ok': True, 'probe': None, 'reflection': None,
                                   'lease_recovery': recovered, 'live_expired': live_expired,
-                                  'notification_escalations': [], 'learning': None}
+                                  'notification_escalations': [], 'learning': None,
+                                  'deferred_deliveries': [], 'remote_poll': [],
+                                  'health': None, 'daily_report': None, 'qt_events': None}
+        # 静默时段延迟通知：到点后补发
+        try:
+            result['deferred_deliveries'] = self.actions.deliver_deferred_notifications(now)
+        except Exception:  # noqa: BLE001
+            logger.warning('延迟通知补发失败', exc_info=True)
+        # 远端边缘节点命令结果回填
+        try:
+            result['remote_poll'] = self.actions.poll_remote_commands(now)
+        except Exception:  # noqa: BLE001
+            logger.warning('远端命令回填失败', exc_info=True)
         # 通知回执：超时未确认的逐级升级重发
         try:
             result['notification_escalations'] = self.actions.escalate_notifications(now)
         except Exception:  # noqa: BLE001
             logger.warning('通知回执升级检查失败', exc_info=True)
+        # 边缘 Qt 旁路事件
+        if self.health is not None:
+            try:
+                result['qt_events'] = self.health.drain_qt(now)
+            except Exception:  # noqa: BLE001
+                logger.warning('Qt 旁路事件消费失败', exc_info=True)
+        # 健康检查（磁盘 / 存储 / 日志错误突增）
+        if self.health is not None:
+            try:
+                result['health'] = self.run_health(now)
+            except Exception:  # noqa: BLE001
+                logger.warning('慢循环健康检查失败', exc_info=True)
+        # 每日运行日报
+        try:
+            result['daily_report'] = self.maybe_send_daily_report(now)
+        except Exception:  # noqa: BLE001
+            logger.warning('每日运行日报发送失败', exc_info=True)
         probe_interval = float(self._get('device_probe_interval_seconds') or 60)
         last_probe = float(self.store.get_setting('last_probe_at', 0) or 0)
         if now - last_probe >= probe_interval:
@@ -865,6 +1249,19 @@ class MindService:
             'counter_evidence_window_seconds': self._get('counter_evidence_window_seconds'),
             'live_max_turns': self._get('live_max_turns'),
             'live_max_seconds': self._get('live_max_seconds'),
+            'goals': self._get('goals'),
+            'dual_control_actions': self._get('dual_control_actions'),
+            'quiet_hours': self._get('quiet_hours'),
+            'on_call_schedule': self._get('on_call_schedule'),
+            'on_site_roster': self._get('on_site_roster'),
+            'daily_report_enabled': self._get('daily_report_enabled'),
+            'daily_report_hour': self._get('daily_report_hour'),
+            'health_interval_seconds': self._get('health_interval_seconds'),
+            'log_error_threshold': self._get('log_error_threshold'),
+            'llm_skill_induction': self._get('llm_skill_induction'),
+            'qt_events_enabled': self._get('qt_events_enabled'),
+            'live_audio_retention_days': self._get('live_audio_retention_days'),
+            'on_call_now': self.current_on_call().get('name', ''),
         }
 
     def voice_status(self) -> Dict[str, Any]:
@@ -898,4 +1295,7 @@ class MindService:
             'live_sessions': self.store.list_live_sessions(limit=10),
             'catalog': ACTION_CATALOG,
             'risk_levels': RISK_LEVELS,
+            'metrics': self.metrics(),
+            'health': self.health_snapshot(),
+            'rule_audits': self.store.list_rule_audits(limit=30),
         }

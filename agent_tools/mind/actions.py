@@ -25,6 +25,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -557,6 +558,282 @@ class ActionService:
     def _new_id(self, prefix: str) -> str:
         return f'{prefix}-{uuid.uuid4().hex[:12]}'
 
+    # -- 远端边缘节点命令通道（复用已签名的 sync_commands） -----------------
+    def _sync_store(self) -> Any:
+        return getattr(self.service, 'sync_store', None)
+
+    @staticmethod
+    def _parse_remote_message(message: Any) -> Dict[str, Any]:
+        if isinstance(message, dict):
+            return message
+        raw = str(message or '').strip()
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def _is_remote_node(self, node_key: str) -> bool:
+        node = str(node_key or '').strip()
+        if node in ('', 'local', '本机', 'cloud', '云端', '本机/云端'):
+            return False
+        return self._sync_store() is not None
+
+    def _enqueue_remote(self, node: str, cmd_type: str, payload: Dict[str, Any]) -> Tuple[int, str]:
+        sync = self._sync_store()
+        if sync is None:
+            return 0, '远端节点不可达：当前进程没有同步命令通道'
+        try:
+            command_id = sync.enqueue_command(device_id=node, cmd_type=cmd_type, payload=payload)
+            return int(command_id or 0), ''
+        except Exception as exc:  # noqa: BLE001
+            return 0, f'下发远端命令失败：{str(exc)[:120]}'
+
+    def _poll_remote_actions_locked(self, now: float) -> List[Dict[str, Any]]:
+        sync = self._sync_store()
+        if sync is None or not hasattr(sync, 'get_command'):
+            return []
+        outcomes: List[Dict[str, Any]] = []
+        try:
+            actions = self.store.list_actions(limit=200)
+        except Exception:  # noqa: BLE001
+            return []
+        for rec in actions:
+            if rec.get('status') != 'executing':
+                continue
+            params = rec.get('params') or {}
+            if rec.get('action') == 'speak.live':
+                # 现场对话账本由会话结束收口，但开场指令若失败/被边缘拒绝必须立即收口，不能悬挂 executing
+                open_cmd = params.get('remote_command_id')
+                if not open_cmd:
+                    continue
+                try:
+                    open_row = sync.get_command(open_cmd)
+                except Exception:  # noqa: BLE001
+                    continue
+                if not open_row or str(open_row.get('status') or '') not in ('acked', 'failed'):
+                    continue
+                open_parsed = self._parse_remote_message(open_row.get('result'))
+                if str(open_row.get('status')) == 'acked' and bool(open_parsed.get('ok', True)):
+                    continue  # 开场成功，等待会话结束回执
+                error = str(open_parsed.get('detail') or open_row.get('result') or '远端现场对话开场失败')[:200]
+                restore = (dict(open_parsed['restore'])
+                           if isinstance(open_parsed.get('restore'), dict)
+                           else {'ok': True, 'skipped': True, 'remote': True})
+                result = dict(rec.get('result') or {})
+                result.update({'remote': True, 'remote_command_id': open_cmd,
+                               'remote_result': open_parsed, 'opening_failed': True})
+                updated = self.store.update_action(
+                    rec['id'], status='failed', result=result, restore=restore,
+                    error=error, finished_at=now)
+                try:
+                    sessions = self.store.list_live_sessions(limit=100, status='')
+                except Exception:  # noqa: BLE001
+                    sessions = []
+                for sess in sessions:
+                    if str(sess.get('action_id') or '') != rec['id'] or sess.get('status') != 'active':
+                        continue
+                    transcript = list(sess.get('transcript') or [])
+                    transcript.append({'role': 'system', 'kind': 'opening_failed',
+                                       'text': error, 'ts': now})
+                    remote = dict(sess.get('remote') or {})
+                    remote['opening_failed'] = True
+                    remote['opening_error'] = error
+                    self.store.update_live_session(
+                        sess['id'], status='failed', end_reason='opening_failed', ended_at=now,
+                        handback=True, handback_reason='opening_failed', restore=restore,
+                        error=error, transcript=transcript, remote=remote, updated_at=now,
+                    )
+                outcomes.append({'action_id': rec['id'], 'command_id': open_cmd,
+                                 'status': 'opening_failed', 'restore': restore,
+                                 'error': error, 'action': updated})
+                continue
+            command_id = params.get('remote_command_id')
+            if not command_id:
+                continue
+            try:
+                cmd = sync.get_command(command_id)
+            except Exception:  # noqa: BLE001
+                continue
+            if not cmd:
+                continue
+            status = str(cmd.get('status') or '')
+            if status in ('acked', 'failed'):
+                parsed = self._parse_remote_message(cmd.get('result'))
+                ok = status == 'acked' and bool(parsed.get('ok', True))
+                restore = parsed.get('restore') if isinstance(parsed.get('restore'), dict) else {}
+                result = dict(rec.get('result') or {})
+                result.update({'remote': True, 'remote_command_id': command_id,
+                               'remote_result': parsed})
+                error = '' if ok else str(parsed.get('detail') or cmd.get('result') or '远端执行失败')[:200]
+                updated = self.store.update_action(
+                    rec['id'], status='done' if ok else 'failed', result=result,
+                    restore=restore or rec.get('restore') or {}, error=error, finished_at=now,
+                )
+                if ok:
+                    try:
+                        self.service.ingest(
+                            'speech.spoken',
+                            {'text': str(rec.get('text') or '')[:120], 'engine': 'remote_edge',
+                             'node': rec.get('node') or '', 'action_id': rec['id'],
+                             'chars': len(str(rec.get('text') or '')), 'source': 'remote'},
+                            node=str(rec.get('node') or ''), source='action',
+                            dedupe_key=f'speech:{rec["id"]}', ts=now,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                outcomes.append({'action_id': rec['id'], 'command_id': command_id,
+                                 'status': 'done' if ok else 'failed', 'restore': restore,
+                                 'error': error or None, 'action': updated})
+                continue
+            try:
+                ttl = float(params.get('ttl_seconds') or 120)
+            except (TypeError, ValueError):
+                ttl = 120.0
+            age = now - float(rec.get('created_at') or rec.get('ts') or now)
+            if status in ('pending', 'delivered') and age > ttl + 120.0:
+                error = f'远端节点 {rec.get("node") or ""} 超过 {int(ttl + 120)} 秒未回执，判定超时'
+                result = dict(rec.get('result') or {})
+                result.update({'remote': True, 'remote_command_id': command_id, 'timeout': True})
+                updated = self.store.update_action(
+                    rec['id'], status='failed', result=result, error=error, finished_at=now)
+                outcomes.append({'action_id': rec['id'], 'command_id': command_id,
+                                 'status': 'failed', 'error': error, 'action': updated})
+
+        # 远端现场对话：轮次播报命令被边缘拒绝/失败的收口（避免只记录不处理）
+        try:
+            sessions = self.store.list_live_sessions(limit=100, status='')
+        except Exception:  # noqa: BLE001
+            sessions = []
+        for sess in sessions:
+            if sess.get('status') != 'active':
+                continue
+            remote = sess.get('remote') if isinstance(sess.get('remote'), dict) else {}
+            if not remote.get('enabled'):
+                continue
+            transcript = list(sess.get('transcript') or [])
+            turn_failure: Optional[Dict[str, Any]] = None
+            for entry in reversed(transcript):
+                if not isinstance(entry, dict) or not entry.get('remote_command_id'):
+                    continue
+                try:
+                    tcmd = sync.get_command(entry.get('remote_command_id'))
+                except Exception:  # noqa: BLE001
+                    tcmd = None
+                if not tcmd:
+                    continue
+                tstatus = str(tcmd.get('status') or '')
+                if tstatus in ('pending', 'delivered'):
+                    continue
+                tparsed = self._parse_remote_message(tcmd.get('result'))
+                tok = tstatus == 'acked' and bool(tparsed.get('ok', True))
+                if not tok:
+                    turn_failure = {
+                        'command_id': entry.get('remote_command_id'),
+                        'parsed': tparsed,
+                        'error': str(tparsed.get('detail') or tcmd.get('result') or '远端回应播报失败')[:200],
+                    }
+                break
+            if not turn_failure:
+                continue
+            error = turn_failure['error']
+            parsed = turn_failure['parsed']
+            restore = parsed.get('restore') if isinstance(parsed.get('restore'), dict) else {}
+            remote = dict(remote)
+            end_cmd = remote.get('end_command_id')
+            if restore:
+                final_restore = restore
+            elif end_cmd:
+                current_restore = sess.get('restore') if isinstance(sess.get('restore'), dict) else {}
+                final_restore = (current_restore if current_restore.get('ok') is not None
+                                 else {'ok': None, 'skipped': True,
+                                       'detail': '远端现场对话结束指令已下发，恢复结果待边缘回执',
+                                       'remote_command_id': end_cmd})
+            else:
+                end_cmd, end_err = self._enqueue_remote(
+                    str(remote.get('node') or sess.get('node') or ''), 'mind.live.end',
+                    {'session_id': sess['id'], 'action_id': sess.get('action_id') or '',
+                     'reason': 'remote_turn_failed'})
+                if end_err:
+                    final_restore = {'ok': False, 'error': end_err}
+                else:
+                    final_restore = {'ok': None, 'skipped': True,
+                                     'detail': '远端轮次失败，已下发结束指令，恢复结果待边缘回执',
+                                     'remote_command_id': end_cmd}
+                    remote['end_command_id'] = end_cmd
+            remote['turn_failed'] = {'command_id': turn_failure['command_id'], 'error': error, 'ts': now}
+            transcript.append({'role': 'system', 'kind': 'remote_turn_failed', 'text': error, 'ts': now})
+            updated = self.store.update_live_session(
+                sess['id'], status='failed', end_reason='remote_turn_failed', ended_at=now,
+                updated_at=now, handback=True, handback_reason='remote_turn_failed',
+                error=error, transcript=transcript, remote=remote, restore=final_restore,
+            )
+            aid = str(sess.get('action_id') or '')
+            action = self.store.get_action(aid) if aid else None
+            if action:
+                result = dict(action.get('result') or {})
+                result.update({'remote_turn_failed': True, 'error': error,
+                               'end_reason': 'remote_turn_failed', 'handback': True,
+                               'handback_reason': 'remote_turn_failed'})
+                self.store.update_action(aid, status='failed', result=result,
+                                         restore=final_restore, error=error, finished_at=now)
+            outcomes.append({'session_id': sess['id'], 'action_id': aid,
+                             'command_id': turn_failure['command_id'],
+                             'status': 'remote_turn_failed', 'restore': final_restore,
+                             'error': error, 'session': updated})
+
+        # 远端现场对话结束指令的恢复结果回填
+        try:
+            sessions = self.store.list_live_sessions(limit=100, status='')
+        except Exception:  # noqa: BLE001
+            sessions = []
+        for sess in sessions:
+            remote = sess.get('remote') if isinstance(sess.get('remote'), dict) else {}
+            if not remote.get('enabled'):
+                continue
+            end_cmd = remote.get('end_command_id')
+            restore_current = sess.get('restore') if isinstance(sess.get('restore'), dict) else {}
+            if not end_cmd or restore_current.get('ok') is not None:
+                continue
+            try:
+                cmd = sync.get_command(end_cmd)
+            except Exception:  # noqa: BLE001
+                continue
+            if not cmd or str(cmd.get('status') or '') not in ('acked', 'failed'):
+                continue
+            parsed = self._parse_remote_message(cmd.get('result'))
+            restore = parsed.get('restore') if isinstance(parsed.get('restore'), dict) else {}
+            if not restore:
+                detail = str(parsed.get('detail') or cmd.get('result') or '')
+                if cmd.get('status') == 'acked':
+                    restore = {'ok': True, 'remote': True}
+                elif '不存在或已结束' in detail or '已超时结束' in detail:
+                    # 边缘已因超时等原因自行收口并恢复音量，结束指令只是幂等确认
+                    restore = {'ok': True, 'skipped': True, 'remote': True,
+                               'note': '边缘会话已自行结束并恢复'}
+                else:
+                    restore = {'ok': False, 'error': detail[:160] or '远端结束失败'}
+            self.store.update_live_session(sess['id'], restore=restore, updated_at=now)
+            action_id = str(sess.get('action_id') or '')
+            if action_id:
+                action = self.store.get_action(action_id)
+                if action:
+                    result = dict(action.get('result') or {})
+                    result['restore'] = restore
+                    result['remote_end_result'] = parsed
+                    status = 'failed' if restore.get('ok') is False else action.get('status')
+                    self.store.update_action(action_id, restore=restore, result=result, status=status)
+            outcomes.append({'session_id': sess['id'], 'action_id': action_id,
+                             'command_id': end_cmd, 'status': 'restored', 'restore': restore})
+        return outcomes
+
+    def poll_remote_commands(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        now = float(now if now is not None else self._clock())
+        with self._notify_lock:
+            return self._poll_remote_actions_locked(now)
+
     # -- 权限模型：默认普通用户；用户可授权并持久启用管理员权限 -----------
     def os_privilege(self) -> Dict[str, Any]:
         """当前进程的操作系统权限（只读报告，不等同于 Mind 的授权级别）。"""
@@ -762,6 +1039,38 @@ class ActionService:
             )
             return {'ok': False, 'code': 'invalid', 'action_id': action_id,
                     'error': detail, 'action': rec}
+
+        # 3.5) 远端边缘节点：通过同步命令下发到边缘扬声器，回执由慢循环回填
+        if self._is_remote_node(node_key):
+            if ttl_seconds in (None, '', 0, 0.0):
+                ttl = min(MAX_SPEECH_LEASE_TTL, max(DEFAULT_SPEECH_LEASE_TTL, 30.0 + len(text_in) * 0.4))
+            else:
+                ttl = max(5.0, min(MAX_SPEECH_LEASE_TTL, float(ttl_seconds)))
+            command_id, enqueue_err = self._enqueue_remote(node_key, 'mind.play', {
+                'action_id': action_id, 'text': text_in, 'loud': bool(loud),
+                'purpose': str(purpose), 'ttl_seconds': ttl,
+            })
+            if enqueue_err:
+                rec = self.store.create_action(
+                    action_id, action_key, risk, node_key, status='failed', text=text_in,
+                    params=params, requested_by=requested_by, rule_id=rule_id, ts=now,
+                    error=enqueue_err,
+                )
+                return {'ok': False, 'code': 'remote_unavailable', 'action_id': action_id,
+                        'error': enqueue_err, 'action': rec}
+            params.update({'ttl_seconds': ttl, 'remote_command_id': command_id,
+                           'remote': True})
+            self.store.create_action(
+                action_id, action_key, risk, node_key, status='executing', text=text_in,
+                params=params, requested_by=requested_by, rule_id=rule_id, ts=now,
+            )
+            if approved_by:
+                self.store.update_action(action_id, approved_by=str(approved_by), approved_at=now)
+            rec = self.store.get_action(action_id)
+            return {'ok': True, 'code': 'dispatched', 'status': 'executing', 'action_id': action_id,
+                    'remote': True, 'command_id': command_id, 'text': text_in, 'source': source,
+                    'node': node_key, 'loud': bool(loud), 'ttl_seconds': ttl,
+                    'error': None, 'action': rec}
 
         # 4) 音量快照 + 设备租约（同一设备同时只允许一个持有者）
         volume = self._volume_controller()
@@ -1023,6 +1332,46 @@ class ActionService:
             )
             return {'ok': False, 'code': 'paused', 'action_id': action_id, 'error': error, 'action': rec}
 
+        # 静默时段：非 critical（或未开启 critical_bypass）的通知延迟到结束时刻补发
+        quiet: Dict[str, Any] = {'active': False}
+        try:
+            quiet = self.service.quiet_hours_status(now) if hasattr(self.service, 'quiet_hours_status') else {'active': False}
+        except Exception:  # noqa: BLE001
+            quiet = {'active': False}
+        bypass = bool(quiet.get('critical_bypass', True)) and level == 'critical'
+        if quiet.get('active') and not bypass:
+            deliver_at = float(quiet.get('deliver_at') or now + 3600)
+            params['deferred'] = True
+            params['deliver_at'] = deliver_at
+            notification_id = self._new_id('ntf')
+            meta_all = dict(meta or {})
+            meta_all.update({'deferred': True, 'original_level': level,
+                             'require_receipt': require_receipt,
+                             'deliver_at': deliver_at,
+                             'quiet_hours': {k: quiet.get(k) for k in ('start', 'end')}})
+            notification = self.store.create_notification(
+                notification_id, action_id, title, content, level=level, event_type=event_type,
+                require_receipt=require_receipt, receipt_timeout_seconds=receipt_timeout,
+                max_escalations=max_esc, status='deferred', deadline=0,
+                next_escalation_at=deliver_at, ts=now,
+                history=[{'stage': 'deferred', 'ts': now, 'level': level,
+                          'deliver_at': deliver_at, 'reason': 'quiet_hours'}],
+                meta=meta_all,
+            )
+            result = {'deferred': True, 'deliver_at': deliver_at,
+                      'deliver_at_text': str(quiet.get('deliver_at_text') or ''),
+                      'require_receipt': require_receipt, 'level': level,
+                      'event_type': event_type, 'channels': {}}
+            rec = self.store.create_action(
+                action_id, 'notify.admin', spec['risk'], '', status='deferred',
+                text=title, params=params, result=result, requested_by=requested_by,
+                rule_id=rule_id, ts=now, error='',
+            )
+            return {'ok': True, 'code': 'deferred', 'status': 'deferred', 'action_id': action_id,
+                    'channels': {}, 'require_receipt': require_receipt, 'deferred': True,
+                    'deliver_at': deliver_at, 'notification_id': notification_id,
+                    'notification': notification, 'error': None, 'action': rec}
+
         dispatched = self._dispatch_notify(event_type=event_type, level=level,
                                            title=title, content=content, meta=meta)
         channels = dispatched['channels']
@@ -1059,6 +1408,100 @@ class ActionService:
                 'notification_id': (notification or {}).get('id'),
                 'notification': notification,
                 'error': error or None, 'action': rec}
+
+    def deliver_deferred_notifications(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        """静默时段结束后补发延迟通知；失败最多重试 3 次后标记 failed。"""
+        now = float(now if now is not None else self._clock())
+        with self._notify_lock:
+            if self.service.paused:
+                return []
+            try:
+                due = self.store.list_due_deferred_notifications(now)
+            except Exception:  # noqa: BLE001
+                logger.warning('读取延迟通知失败', exc_info=True)
+                return []
+            outcomes: List[Dict[str, Any]] = []
+            for rec in due:
+                if rec.get('status') != 'deferred':
+                    continue
+                nid = str(rec.get('id') or '')
+                meta = dict(rec.get('meta') or {})
+                history = list(rec.get('history') or [])
+                attempts = int(meta.get('defer_attempts') or 0)
+                try:
+                    dispatched = self._dispatch_notify(
+                        event_type=str(rec.get('event_type') or 'mind_alert'),
+                        level=str(rec.get('level') or 'warning'),
+                        title=str(rec.get('title') or ''),
+                        content=str(rec.get('content') or ''),
+                        meta=meta,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    dispatched = {'ok': False, 'channels': {}, 'error': str(exc)[:160]}
+                action_id = str(rec.get('action_id') or '')
+                action = self.store.get_action(action_id) if action_id else None
+                if dispatched.get('ok'):
+                    require = bool(rec.get('require_receipt'))
+                    timeout = float(rec.get('receipt_timeout_seconds') or 300)
+                    if require:
+                        deadline = now + timeout
+                        status = 'pending'
+                        next_escalation_at = deadline
+                    else:
+                        deadline = 0.0
+                        status = 'sent'
+                        next_escalation_at = 0.0
+                    history.append({'stage': 'delivered', 'ts': now,
+                                    'level': rec.get('level') or 'warning', 'ok': True,
+                                    'channels': dispatched.get('channels') or {}, 'error': ''})
+                    updated = self.store.update_notification(
+                        nid, status=status, deadline=deadline, next_escalation_at=next_escalation_at,
+                        history=history, meta=meta, updated_at=now,
+                    )
+                    if action is not None:
+                        result = dict(action.get('result') or {})
+                        result.update({'deferred': False, 'delivered_at': now, 'status': status,
+                                       'channels': dispatched.get('channels') or {},
+                                       'require_receipt': require,
+                                       'receipt_deadline': deadline or None})
+                        self.store.update_action(action_id, status='done', result=result,
+                                                 error='', finished_at=now)
+                    outcomes.append({'notification_id': nid, 'action_id': action_id,
+                                     'stage': 'delivered', 'status': status,
+                                     'channels': dispatched.get('channels') or {},
+                                     'notification': updated})
+                else:
+                    attempts += 1
+                    meta['defer_attempts'] = attempts
+                    error = str(dispatched.get('error') or '延迟通知发送失败')[:160]
+                    if attempts >= 3:
+                        history.append({'stage': 'deferred_failed', 'ts': now,
+                                        'error': error, 'attempts': attempts})
+                        self.store.update_notification(
+                            nid, status='failed', next_escalation_at=0, history=history,
+                            meta=meta, updated_at=now,
+                        )
+                        if action is not None:
+                            result = dict(action.get('result') or {})
+                            result.update({'deferred_failed': True, 'attempts': attempts,
+                                           'error': error})
+                            self.store.update_action(action_id, status='failed', result=result,
+                                                     error=error, finished_at=now)
+                        outcomes.append({'notification_id': nid, 'action_id': action_id,
+                                         'stage': 'failed', 'attempts': attempts, 'error': error})
+                    else:
+                        retry_at = now + min(300.0, 30.0 * attempts)
+                        history.append({'stage': 'deferred_retry', 'ts': now,
+                                        'error': error, 'attempts': attempts,
+                                        'retry_at': retry_at})
+                        self.store.update_notification(
+                            nid, status='deferred', next_escalation_at=retry_at,
+                            history=history, meta=meta, updated_at=now,
+                        )
+                        outcomes.append({'notification_id': nid, 'action_id': action_id,
+                                         'stage': 'retry', 'attempts': attempts,
+                                         'retry_at': retry_at, 'error': error})
+            return outcomes
 
     def acknowledge_notification(self, notification_id: str, by: str = 'admin', *,
                                  note: str = '', now: Optional[float] = None) -> Dict[str, Any]:
@@ -1123,12 +1566,22 @@ class ActionService:
                 stage = escalated + 1
                 timeout = float(rec.get('receipt_timeout_seconds') or 300)
                 title = (f'【未确认升级 {stage}/{max_esc}】{rec.get("title") or ""}')[:120]
+                on_call = {}
+                try:
+                    on_call = self.service.current_on_call(now) if hasattr(self.service, 'current_on_call') else {}
+                except Exception:  # noqa: BLE001
+                    on_call = {}
+                on_call_name = str(on_call.get('name') or '').strip()
+                on_call_line = (f'\n当前值班人：{on_call_name}，请同步跟进。' if on_call_name else '')
                 content = (f'{rec.get("content") or ""}\n\n'
                            f'（首次通知后超过 {int(timeout)} 秒未确认，已自动升级第 {stage} 级；'
-                           '请在通知中心或认知运行时页面确认回执。）')[:1500]
+                           '请在通知中心或认知运行时页面确认回执。）'
+                           f'{on_call_line}')[:1500]
                 meta = dict(rec.get('meta') or {})
                 meta.update({'notification_id': nid, 'escalation_stage': stage,
                              'escalation_of_action': rec.get('action_id') or ''})
+                if on_call_name:
+                    meta['on_call'] = on_call_name
                 dispatched = self._dispatch_notify(
                     event_type=str(rec.get('event_type') or 'mind_alert'), level='critical',
                     title=title, content=content, meta=meta,
@@ -1213,6 +1666,95 @@ class ActionService:
                                     'event_id': item.get('event_id'), 'ts': item.get('ts')})
                     break
 
+        # 2.5) 抓拍 / 工牌 / 排班等更强证据源：明确正向证据出现时不自动处置
+        snap = payload.get('snapshot') if isinstance(payload.get('snapshot'), dict) else {}
+        badge = payload.get('badge') if isinstance(payload.get('badge'), dict) else {}
+        strong_flags: List[str] = []
+        for source_name, mapping in (
+            ('snapshot', snap), ('badge', badge), ('payload', payload),
+        ):
+            for key in ('known_face', 'face_verified', 'recognized', 'match',
+                        'is_employee', 'badge_valid', 'valid_badge', 'on_shift',
+                        'roster_match', 'scheduled'):
+                value = mapping.get(key)
+                if value is True or value == 1 or (
+                        isinstance(value, str) and value.strip().lower() in ('1', 'true', 'yes', '是')):
+                    strong_flags.append(f'{source_name}.{key}')
+        for key in ('badge_id', 'badge_uid', 'employee_id'):
+            value = payload.get(key)
+            if isinstance(value, (str, int)) and str(value).strip() not in ('', '0', 'none', 'None'):
+                strong_flags.append(f'payload.{key}')
+        if strong_flags:
+            reasons.append({'code': 'strong_identity_evidence',
+                            'detail': '事件带有抓拍/工牌/在岗正向标记：' + '、'.join(strong_flags[:4]),
+                            'evidence': strong_flags[:6]})
+
+        # 2.6) 时间窗内同节点同主体有抓拍识别 / 工牌 / 在岗 / 考勤通过等强证据事件
+        if subject and subject not in unknown:
+            strong_types = {'capture.recognized', 'badge.scan', 'employee.on_shift',
+                            'roster.matched', 'attendance.passed', 'attendance.checkin'}
+            try:
+                nearby_strong = nearby if 'nearby' in locals() else self.store.events_between(
+                    ev_ts - window, ev_ts + window, limit=200)
+            except Exception:  # noqa: BLE001
+                nearby_strong = []
+            for item in nearby_strong:
+                if item.get('event_id') == event_id or item.get('type') not in strong_types:
+                    continue
+                if str(item.get('node') or '') != node:
+                    continue
+                payload_item = item.get('payload') if isinstance(item.get('payload'), dict) else {}
+                item_subject = str(payload_item.get('subject') or '').strip()
+                if item_subject and item_subject == subject:
+                    reasons.append({'code': 'recent_strong_evidence',
+                                    'detail': f'同主体在 {int(window)} 秒内有 {event_label(str(item.get("type")))} 记录',
+                                    'evidence_type': item.get('type'),
+                                    'event_id': item.get('event_id'), 'ts': item.get('ts')})
+                    break
+
+        # 2.7) 管理员配置的现场在岗名册（subject / node / 时段 / 星期）
+        if subject and subject not in unknown:
+            try:
+                roster = self.service._get('on_site_roster') if hasattr(self.service, '_get') else []
+            except Exception:  # noqa: BLE001
+                roster = []
+            try:
+                ev_dt = time.localtime(ev_ts)
+                ev_hour, ev_weekday = ev_dt.tm_hour, ev_dt.tm_wday
+            except Exception:  # noqa: BLE001
+                ev_hour, ev_weekday = 0, 0
+            for item in roster if isinstance(roster, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get('subject') or '').strip() != subject:
+                    continue
+                rnode = str(item.get('node') or '').strip()
+                if rnode and rnode != node:
+                    continue
+                days = item.get('days')
+                if isinstance(days, list) and days:
+                    try:
+                        if ev_weekday not in [int(d) for d in days if str(d).isdigit()]:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                try:
+                    start = int(item.get('start', 0)) % 24
+                    end = int(item.get('end', 24)) % 24
+                except (TypeError, ValueError):
+                    start, end = 0, 0
+                if start == end:
+                    active = True
+                elif start < end:
+                    active = start <= ev_hour < end
+                else:
+                    active = ev_hour >= start or ev_hour < end
+                if active:
+                    reasons.append({'code': 'roster_on_duty',
+                                    'detail': '主体在当前时段的现场在岗名册中',
+                                    'roster': {k: item.get(k) for k in ('subject', 'node', 'start', 'end', 'days')}})
+                    break
+
         # 3) 管理员配置的维护窗口（epoch 秒；node 留空表示所有节点）
         try:
             windows = self.service._get('maintenance_windows') if hasattr(self.service, '_get') else self._setting('maintenance_windows', [])
@@ -1277,6 +1819,7 @@ class ActionService:
         return turns, secs
 
     def _transcribe_audio(self, audio: bytes, *, filename: str = 'audio.wav',
+                          audio_format: str = '',
                           transcriber: Optional[Callable[..., Any]] = None,
                           allow_provider: bool = True) -> Dict[str, Any]:
         if not audio or len(audio) < 12:
@@ -1309,10 +1852,86 @@ class ActionService:
                     'error': '没有可用的语音转写后端：请配置 OpenAI 兼容 /audio/transcriptions 模型服务，或由调用方提供 utterance 文本'}
         try:
             timeout = float(self._setting('speech_timeout_seconds', DEFAULT_SPEECH_TIMEOUT_SECONDS) or DEFAULT_SPEECH_TIMEOUT_SECONDS)
-            res = transcribe(bytes(audio), allow_provider=allow_provider, timeout=timeout)
+            fmt = str(audio_format or '').strip().lower()
+            if not fmt:
+                ext = str(filename or '').rsplit('.', 1)
+                fmt = ext[1].lower() if len(ext) == 2 else 'wav'
+            fmt = re.sub(r'[^a-z0-9]', '', fmt)[:8] or 'wav'
+            try:
+                res = transcribe(bytes(audio), allow_provider=allow_provider, timeout=timeout,
+                                 audio_format=fmt)
+            except TypeError:
+                # 兼容旧版/测试注入的 transcribe(audio, allow_provider=, timeout=) 签名
+                res = transcribe(bytes(audio), allow_provider=allow_provider, timeout=timeout)
             return dict(res) if isinstance(res, dict) else {'ok': False, 'engine': 'provider_stt', 'error': '语音转写返回异常'}
         except Exception as exc:  # noqa: BLE001
             return {'ok': False, 'engine': 'provider_stt', 'error': f'语音转写失败：{str(exc)[:160]}'}
+
+    # -- 现场录音留存策略（默认不落盘；管理员可配置 1-30 天，慢循环健康检查清理过期文件） --
+    def _recordings_dir(self) -> str:
+        override = os.environ.get('CAOS_MIND_RECORDINGS_DIR', '').strip()
+        if override:
+            return override
+        base = str(getattr(self.service, 'base_dir', '') or '').strip()
+        if base:
+            return os.path.join(base, 'web_admin', 'data', 'mind_recordings')
+        return os.path.join(tempfile.gettempdir(), 'caos_mind_recordings')
+
+    def _retention_days(self) -> float:
+        try:
+            days = float(self._setting('live_audio_retention_days', 0) or 0)
+        except (TypeError, ValueError):
+            days = 0.0
+        return max(0.0, min(30.0, days))
+
+    def _retain_live_audio(self, audio: bytes, audio_format: str = 'wav', *,
+                           session_id: str = '') -> Dict[str, Any]:
+        """按治理策略留存现场录音：默认 0 天（不落盘）；开启后写入 0600 权限文件并返回留存摘要。"""
+        days = self._retention_days()
+        if days <= 0 or not audio:
+            return {'retained': False, 'days': 0}
+        fmt = re.sub(r'[^a-z0-9]', '', str(audio_format or 'wav').lower())[:8] or 'wav'
+        directory = self._recordings_dir()
+        try:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            safe_sid = re.sub(r'[^A-Za-z0-9_-]', '', str(session_id or ''))[:40] or 'live'
+            name = f'{safe_sid}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}.{fmt}'
+            path = os.path.join(directory, name)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, audio)
+            finally:
+                os.close(fd)
+            return {'retained': True, 'days': days, 'name': name, 'bytes': len(audio),
+                    'format': fmt}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('留存现场录音失败：%s', exc)
+            return {'retained': False, 'days': days, 'error': str(exc)[:120]}
+
+    def cleanup_retained_recordings(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """清理超过保留期的现场录音；保留天数设为 0 时清空已留存文件。"""
+        now = float(now if now is not None else self._clock())
+        days = self._retention_days()
+        directory = self._recordings_dir()
+        if not os.path.isdir(directory):
+            return {'removed': 0, 'days': days}
+        cutoff = now - days * 86400.0
+        removed = 0
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            return {'removed': 0, 'days': days}
+        for name in names[:2000]:
+            path = os.path.join(directory, name)
+            try:
+                if not os.path.isfile(path):
+                    continue
+                if days <= 0 or os.path.getmtime(path) < cutoff:
+                    os.unlink(path)
+                    removed += 1
+            except OSError:
+                continue
+        return {'removed': removed, 'days': days}
 
     def _capture_audio(self, seconds: float) -> Dict[str, Any]:
         if callable(self._recorder):
@@ -1433,13 +2052,14 @@ class ActionService:
                    node: str = '', loud: bool = True, max_turns: Any = None,
                    max_seconds: Any = None, requested_by: str = 'admin', rule_id: str = '',
                    allow_provider: bool = True,
-                   player: Optional[Callable[[bytes], Dict[str, Any]]] = None) -> Dict[str, Any]:
+                   player: Optional[Callable[[bytes], Dict[str, Any]]] = None,
+                   action_id: str = '', approved_by: str = '') -> Dict[str, Any]:
         """L3 现场多轮对话开场：生成/给定开场白并播报，持有租约与音量快照直到会话结束。"""
         spec = ACTION_CATALOG['speak.live']
         risk = spec['risk']
         now = float(self._clock())
         node_key = str(node or 'local').strip() or 'local'
-        action_id = self._new_id('act')
+        action_id = str(action_id or '') or self._new_id('act')
         session_id = self._new_id('live')
         lease_id = self._new_id('lease')
         turns_limit, seconds_limit = self._live_defaults(max_turns, max_seconds)
@@ -1499,6 +2119,56 @@ class ActionService:
             return {'ok': False, 'code': 'paused', 'action_id': action_id,
                     'error': '认知运行时已暂停（急停），不执行动作', 'action': rec}
 
+        # 远端边缘节点：现场对话开场与每轮播放通过同步命令下发，编排仍留在云端
+        if self._is_remote_node(node_key):
+            command_id, enqueue_err = self._enqueue_remote(node_key, 'mind.live.start', {
+                'session_id': session_id, 'action_id': action_id, 'text': text_in,
+                'loud': bool(loud), 'purpose': purpose_key,
+                'max_turns': turns_limit, 'max_seconds': seconds_limit,
+            })
+            if enqueue_err:
+                rec = self.store.create_action(
+                    action_id, 'speak.live', risk, node_key, status='failed', text=text_in,
+                    params=params, requested_by=requested_by, rule_id=rule_id, ts=now,
+                    error=enqueue_err,
+                )
+                return {'ok': False, 'code': 'remote_unavailable', 'action_id': action_id,
+                        'error': enqueue_err, 'action': rec}
+            params.update({'remote': True, 'remote_command_id': command_id})
+            expires_at = now + seconds_limit
+            transcript = [{'role': 'mind', 'kind': 'opening', 'text': text_in, 'ts': now,
+                           'engine': 'remote_edge_pending'}]
+            remote = {'enabled': True, 'node': node_key, 'command_id': command_id,
+                      'transport': 'sync_command'}
+            try:
+                self.store.create_action(
+                    action_id, 'speak.live', risk, node_key, status='executing', text=text_in,
+                    params=params, requested_by=requested_by, rule_id=rule_id, ts=now,
+                )
+                if approved_by:
+                    self.store.update_action(action_id, approved_by=str(approved_by), approved_at=now)
+                session = self.store.create_live_session(
+                    session_id, node=node_key, action_id=action_id, lease_id='',
+                    purpose=purpose_key, situation=situation_text, loud=bool(loud),
+                    max_turns=turns_limit, max_seconds=seconds_limit, expires_at=expires_at,
+                    transcript=transcript, remote=remote, ts=now,
+                )
+                result = {'engine': 'remote_edge', 'device': node_key, 'remote': True,
+                          'command_id': command_id, 'loud': bool(loud),
+                          'session_id': session_id, 'source': source, 'expires_at': expires_at}
+                self.store.update_action(action_id, result=result)
+            except Exception as exc:  # noqa: BLE001
+                err = f'保存远端现场对话失败：{str(exc)[:160]}'
+                self.store.update_action(action_id, status='failed', error=err, finished_at=now)
+                return {'ok': False, 'code': 'failed', 'action_id': action_id, 'error': err}
+            return {'ok': True, 'code': 'dispatched', 'status': 'active', 'remote': True,
+                    'session_id': session_id, 'action_id': action_id, 'lease_id': '',
+                    'opening_text': text_in, 'source': source, 'engine': 'remote_edge',
+                    'expires_at': expires_at, 'max_turns': turns_limit,
+                    'max_seconds': seconds_limit, 'loud': bool(loud),
+                    'command_id': command_id, 'session': session,
+                    'volume_snapshot': {'supported': False, 'remote': True}}
+
         volume = self._volume_controller()
         try:
             snapshot = volume.snapshot()
@@ -1524,6 +2194,8 @@ class ActionService:
             params=params, snapshot={'volume': snapshot}, lease_id=lease_id,
             requested_by=requested_by, rule_id=rule_id, ts=now,
         )
+        if approved_by:
+            self.store.update_action(action_id, approved_by=str(approved_by), approved_at=now)
         changed_volume = bool(loud and snapshot.get('supported'))
         loud_result: Optional[Dict[str, Any]] = None
         speak_res: Dict[str, Any] = {'ok': False, 'stage': 'init', 'error': '未执行'}
@@ -1666,7 +2338,12 @@ class ActionService:
 
         utterance_text = str(utterance or '').strip()[:500]
         transcribe_info: Optional[Dict[str, Any]] = None
+        sess_remote = sess.get('remote') if isinstance(sess.get('remote'), dict) else {}
         if not utterance_text and not audio_b64 and listen_seconds not in (None, '', 0):
+            if sess_remote.get('enabled'):
+                return {'ok': False, 'code': 'remote_listen_required',
+                        'error': '这是远端节点现场对话：请先调用 /api/mind/live/<sid>/listen 让边缘设备麦克风采集，再轮询结果',
+                        'session': sess}
             try:
                 seconds = max(1.0, min(15.0, float(listen_seconds)))
             except (TypeError, ValueError):
@@ -1675,14 +2352,17 @@ class ActionService:
             if not cap.get('ok'):
                 return {'ok': False, 'code': 'capture_failed', 'error': cap.get('error') or '现场录音失败',
                         'session': sess}
+            retention = self._retain_live_audio(cap['audio'], 'wav', session_id=str(sess.get('id') or ''))
             transcribe_info = self._transcribe_audio(cap['audio'], transcriber=transcriber,
-                                                     allow_provider=allow_provider)
+                                                     allow_provider=allow_provider, audio_format='wav')
             if not transcribe_info.get('ok'):
                 return {'ok': False, 'code': 'transcribe_failed',
                         'error': transcribe_info.get('error') or '现场语音转写失败', 'session': sess}
             utterance_text = str(transcribe_info.get('text') or '').strip()[:500]
             transcribe_info = {'engine': transcribe_info.get('engine'), 'capture': cap.get('engine'),
                                'chars': len(utterance_text)}
+            if retention.get('retained'):
+                transcribe_info['retention'] = {k: retention.get(k) for k in ('retained', 'days', 'name', 'format')}
         elif not utterance_text and audio_b64:
             raw_b64 = str(audio_b64).strip()
             if len(raw_b64) > MAX_LIVE_AUDIO_B64_CHARS:
@@ -1698,8 +2378,11 @@ class ActionService:
                 return {'ok': False, 'code': 'invalid',
                         'error': f'audio_b64 过大（上限约 {MAX_LIVE_AUDIO_BYTES // (1024 * 1024)} MB 音频）',
                         'session': sess}
-            filename = f'audio.{re.sub(r"[^a-z0-9]", "", str(audio_format or "wav").lower())[:8] or "wav"}'
-            transcribe_info = self._transcribe_audio(audio, filename=filename, transcriber=transcriber,
+            fmt_clean = re.sub(r'[^a-z0-9]', '', str(audio_format or 'wav').lower())[:8] or 'wav'
+            filename = f'audio.{fmt_clean}'
+            retention = self._retain_live_audio(audio, fmt_clean, session_id=str(sess.get('id') or ''))
+            transcribe_info = self._transcribe_audio(audio, filename=filename, audio_format=fmt_clean,
+                                                     transcriber=transcriber,
                                                      allow_provider=allow_provider)
             if not transcribe_info.get('ok'):
                 return {'ok': False, 'code': 'transcribe_failed',
@@ -1707,6 +2390,8 @@ class ActionService:
             utterance_text = str(transcribe_info.get('text') or '').strip()[:500]
             transcribe_info = {'engine': transcribe_info.get('engine'), 'audio_format': audio_format,
                                'chars': len(utterance_text)}
+            if retention.get('retained'):
+                transcribe_info['retention'] = {k: retention.get(k) for k in ('retained', 'days', 'name', 'format')}
         if not utterance_text:
             return {'ok': False, 'code': 'invalid',
                     'error': '缺少现场人员话语 utterance、音频 audio_b64，或可用的现场录音 listen_seconds',
@@ -1760,20 +2445,39 @@ class ActionService:
         reply_text = str(reply.get('text') or '')
         speak_res: Dict[str, Any] = {'ok': False, 'stage': 'init', 'error': '未执行'}
         timeout = float(self._setting('speech_timeout_seconds', DEFAULT_SPEECH_TIMEOUT_SECONDS) or DEFAULT_SPEECH_TIMEOUT_SECONDS)
-        try:
-            speak_res = self._speech_service().speak(reply_text, allow_provider=allow_provider,
-                                                      timeout=timeout, player=player)
-        except Exception as exc:  # noqa: BLE001
-            speak_res = {'ok': False, 'stage': 'exception', 'error': str(exc)[:160]}
+        remote = sess.get('remote') if isinstance(sess.get('remote'), dict) else {}
+        if remote.get('enabled'):
+            command_id, enqueue_err = self._enqueue_remote(
+                str(remote.get('node') or sess.get('node') or ''), 'mind.live.turn', {
+                    'session_id': sess['id'], 'action_id': sess.get('action_id') or '',
+                    'text': reply_text, 'purpose': sess.get('purpose') or 'warn',
+                })
+            if enqueue_err:
+                speak_res = {'ok': False, 'stage': 'remote', 'error': enqueue_err}
+            else:
+                speak_res = {'ok': True, 'engine': 'remote_edge',
+                             'device': remote.get('node') or sess.get('node'),
+                             'remote_command_id': command_id}
+        else:
+            try:
+                speak_res = self._speech_service().speak(reply_text, allow_provider=allow_provider,
+                                                          timeout=timeout, player=player)
+            except Exception as exc:  # noqa: BLE001
+                speak_res = {'ok': False, 'stage': 'exception', 'error': str(exc)[:160]}
         if not speak_res.get('ok'):
             error = str(speak_res.get('error') or '现场回应播报失败')
             ended = self._finish_live(sess, 'failed', 'speak_failed', now=now, transcript=transcript,
                                       error=error)
-            code = 'synthesize' if speak_res.get('stage') == 'synthesize' else 'play' if speak_res.get('stage') == 'play' else 'failed'
+            code = ('synthesize' if speak_res.get('stage') == 'synthesize'
+                    else 'play' if speak_res.get('stage') == 'play'
+                    else 'remote' if speak_res.get('stage') == 'remote' else 'failed')
             return {'ok': False, 'code': code, 'error': error, 'session': ended}
 
-        transcript.append({'role': 'mind', 'kind': 'reply', 'text': reply_text, 'ts': now,
-                           'engine': speak_res.get('engine')})
+        mind_entry = {'role': 'mind', 'kind': 'reply', 'text': reply_text, 'ts': now,
+                      'engine': speak_res.get('engine')}
+        if speak_res.get('remote_command_id'):
+            mind_entry['remote_command_id'] = speak_res.get('remote_command_id')
+        transcript.append(mind_entry)
         turns_used = int(sess.get('turns_used') or 0) + 1
         max_turns = int(sess.get('max_turns') or 1)
         updated = self.store.update_live_session(sess['id'], turns_used=turns_used,
@@ -1790,6 +2494,157 @@ class ActionService:
                 'engine': speak_res.get('engine'), 'turns_used': turns_used,
                 'turns_left': max(0, max_turns - turns_used),
                 'expires_at': sess.get('expires_at'), 'handback': False, 'session': updated}
+
+    def live_listen_start(self, session_id: str, *, seconds: Any = 4,
+                          requested_by: str = 'admin') -> Dict[str, Any]:
+        """远端现场对话：下发边缘麦克风短时采集命令；结果用 live_listen_result 轮询获取。"""
+        with self._live_lock:
+            now = float(self._clock())
+            sess = self.store.get_live_session(str(session_id or ''))
+            if sess is None:
+                return {'ok': False, 'code': 'not_found', 'error': '现场对话会话不存在'}
+            if sess.get('status') != 'active':
+                return {'ok': False, 'code': 'invalid',
+                        'error': f'现场对话状态为 {sess.get("status")}，不可继续', 'session': sess}
+            if self.service.paused:
+                ended = self._finish_live(sess, 'ended', 'paused', now=now, handback=True,
+                                          handback_reason='paused')
+                return {'ok': False, 'code': 'paused', 'handback': True,
+                        'error': '认知运行时已暂停（急停），现场对话已结束并交回管理员', 'session': ended}
+            denied = self._privilege_denied('speak.live')
+            if denied is not None:
+                ended = self._finish_live(sess, 'ended', 'privilege_revoked', now=now, handback=True,
+                                          handback_reason='privilege_revoked')
+                return {'ok': False, 'code': 'privilege_required', 'handback': True,
+                        'error': denied['error'], 'session': ended}
+            if now >= float(sess.get('expires_at') or 0):
+                ended = self._finish_live(sess, 'expired', 'timeout', now=now, handback=True,
+                                          handback_reason='timeout')
+                return {'ok': False, 'code': 'expired', 'error': '现场对话已超时自动结束并交回管理员',
+                        'handback': True, 'session': ended}
+            remote = sess.get('remote') if isinstance(sess.get('remote'), dict) else {}
+            if not remote.get('enabled'):
+                return {'ok': False, 'code': 'not_remote',
+                        'error': '本地会话请直接调用 turn 接口并传 utterance / audio_b64 / listen_seconds',
+                        'session': sess}
+            try:
+                secs = max(1.0, min(8.0, float(seconds if seconds not in (None, '') else 4)))
+            except (TypeError, ValueError):
+                secs = 4.0
+            pending = remote.get('pending_capture') if isinstance(remote.get('pending_capture'), dict) else {}
+            if pending.get('command_id'):
+                try:
+                    prev = self._sync_store().get_command(int(pending['command_id'])) if self._sync_store() is not None else None
+                except Exception:  # noqa: BLE001
+                    prev = None
+                if prev and str(prev.get('status') or '') in ('pending', 'delivered') \
+                        and now - float(pending.get('ts') or 0) < 30.0:
+                    return {'ok': True, 'pending': True, 'status': 'pending',
+                            'command_id': int(pending['command_id']), 'session_id': sess['id'],
+                            'reused': True, 'seconds': pending.get('seconds')}
+            node = str(remote.get('node') or sess.get('node') or '')
+            command_id, err = self._enqueue_remote(node, 'mind.live.listen', {
+                'session_id': sess['id'], 'seconds': secs,
+            })
+            if err:
+                return {'ok': False, 'code': 'remote_unavailable', 'error': err, 'session': sess}
+            remote['pending_capture'] = {'command_id': command_id, 'seconds': secs, 'ts': now}
+            updated = self.store.update_live_session(sess['id'], remote=remote, updated_at=now)
+            return {'ok': True, 'pending': True, 'status': 'pending', 'command_id': command_id,
+                    'session_id': sess['id'], 'seconds': secs, 'session': updated}
+
+    def live_listen_result(self, session_id: str, command_id: Any, *,
+                           allow_provider: bool = True,
+                           transcriber: Optional[Callable[..., Any]] = None,
+                           player: Optional[Callable[[bytes], Dict[str, Any]]] = None) -> Dict[str, Any]:
+        """轮询远端听写命令：未完成返回 pending；完成后转写音频并执行一轮现场回应（幂等缓存结果）。"""
+        with self._live_lock:
+            now = float(self._clock())
+            sess = self.store.get_live_session(str(session_id or ''))
+            if sess is None:
+                return {'ok': False, 'code': 'not_found', 'error': '现场对话会话不存在'}
+            remote = sess.get('remote') if isinstance(sess.get('remote'), dict) else {}
+            if not remote.get('enabled'):
+                return {'ok': False, 'code': 'not_remote', 'error': '当前会话不是远端节点现场对话'}
+            sync_store = self._sync_store()
+            if sync_store is None or not hasattr(sync_store, 'get_command'):
+                return {'ok': False, 'code': 'remote_unavailable', 'error': '当前进程没有同步命令通道'}
+            try:
+                cmd_id = int(command_id)
+            except (TypeError, ValueError):
+                return {'ok': False, 'code': 'invalid', 'error': 'command_id 无效'}
+            captures = remote.get('captures') if isinstance(remote.get('captures'), dict) else {}
+            cached = captures.get(str(cmd_id))
+            if isinstance(cached, dict):
+                out = dict(cached)
+                out.update({'cached': True, 'session': sess, 'command_id': cmd_id})
+                return out
+            try:
+                cmd = sync_store.get_command(cmd_id)
+            except Exception as exc:  # noqa: BLE001
+                return {'ok': False, 'code': 'remote_unavailable', 'error': f'读取远端命令失败：{str(exc)[:120]}'}
+            if not cmd:
+                return {'ok': False, 'code': 'not_found', 'error': '远端听写命令不存在'}
+            payload = cmd.get('payload') if isinstance(cmd.get('payload'), dict) else {}
+            node = str(remote.get('node') or sess.get('node') or '')
+            if str(cmd.get('type') or '') != 'mind.live.listen' \
+                    or str(payload.get('session_id') or '') != str(sess['id']) \
+                    or str(cmd.get('device_id') or '') != node:
+                return {'ok': False, 'code': 'invalid', 'error': '远端命令不属于当前现场对话会话'}
+            status = str(cmd.get('status') or '')
+            if status in ('pending', 'delivered'):
+                if now - float(cmd.get('created_at') or now) > 60.0:
+                    return {'ok': False, 'code': 'remote_timeout',
+                            'error': '边缘节点超过 60 秒未返回录音，请检查节点在线状态', 'command_id': cmd_id}
+                return {'ok': True, 'pending': True, 'status': status, 'command_id': cmd_id,
+                        'session_id': sess['id']}
+            if status == 'failed':
+                parsed_fail = self._parse_remote_message(cmd.get('result'))
+                return {'ok': False, 'code': 'remote_failed',
+                        'error': str(parsed_fail.get('detail') or cmd.get('result') or '边缘听写失败')[:200],
+                        'command_id': cmd_id, 'session': sess}
+            parsed = self._parse_remote_message(cmd.get('result'))
+            if status != 'acked' or not bool(parsed.get('ok', True)):
+                return {'ok': False, 'code': 'remote_failed',
+                        'error': str(parsed.get('detail') or '边缘听写失败')[:200],
+                        'command_id': cmd_id, 'session': sess}
+            audio_b64 = str(parsed.get('audio_b64') or '').strip()
+            if not audio_b64:
+                return {'ok': False, 'code': 'invalid', 'error': '边缘回执缺少音频数据', 'command_id': cmd_id}
+            if len(audio_b64) > MAX_LIVE_AUDIO_B64_CHARS:
+                return {'ok': False, 'code': 'invalid', 'error': '边缘回传音频过大', 'command_id': cmd_id}
+            try:
+                audio = base64.b64decode(audio_b64, validate=True)
+            except Exception:  # noqa: BLE001
+                return {'ok': False, 'code': 'invalid', 'error': '边缘回传音频不是合法 base64', 'command_id': cmd_id}
+            fmt = re.sub(r'[^a-z0-9]', '', str(parsed.get('format') or 'wav').lower())[:8] or 'wav'
+            if fmt not in ('wav', 'mp3', 'ogg', 'webm', 'm4a', 'mp4', 'flac'):
+                fmt = 'wav'
+            if fmt == 'wav' and len(audio) >= 4 and audio[:4] != b'RIFF':
+                return {'ok': False, 'code': 'invalid', 'error': '边缘回传 WAV 音频格式无效', 'command_id': cmd_id}
+            result = self._live_turn_locked(
+                sess['id'], audio_b64=base64.b64encode(audio).decode('ascii'), audio_format=fmt,
+                allow_provider=allow_provider, transcriber=transcriber, player=player,
+            )
+            summary_keys = ('ok', 'code', 'error', 'reply', 'status', 'turns_used', 'turns_left',
+                            'handback', 'handback_reason', 'message', 'engine')
+            summary = {k: result.get(k) for k in summary_keys if k in result}
+            summary['command_id'] = cmd_id
+            summary['remote_listen'] = {'bytes': len(audio), 'format': fmt, 'seconds': parsed.get('seconds')}
+            latest = self.store.get_live_session(sess['id']) or sess
+            remote_latest = latest.get('remote') if isinstance(latest.get('remote'), dict) else dict(remote)
+            caps = remote_latest.get('captures') if isinstance(remote_latest.get('captures'), dict) else {}
+            caps[str(cmd_id)] = dict(summary)
+            if len(caps) > 8:
+                caps = {k: caps[k] for k in sorted(caps, key=lambda x: int(x) if str(x).isdigit() else 0)[-8:]}
+            remote_latest['captures'] = caps
+            pend = remote_latest.get('pending_capture') if isinstance(remote_latest.get('pending_capture'), dict) else {}
+            if str(pend.get('command_id') or '') == str(cmd_id):
+                remote_latest.pop('pending_capture', None)
+            latest = self.store.update_live_session(latest['id'], remote=remote_latest, updated_at=now) or latest
+            out = dict(summary)
+            out['session'] = latest
+            return out
 
     def live_end(self, session_id: str, *, reason: str = 'admin_stopped',
                  requested_by: str = 'admin') -> Dict[str, Any]:
@@ -1867,10 +2722,29 @@ class ActionService:
         lease_id = str(base.get('lease_id') or '')
         lease = self.store.get_lease(lease_id) if lease_id else None
         restore: Dict[str, Any] = {'ok': None, 'skipped': True, 'detail': '未调整音量，无需恢复'}
-        try:
-            restore = self._restore_live_volume(lease, base)
-        except Exception as exc:  # noqa: BLE001
-            restore = {'ok': False, 'error': f'恢复音量失败：{str(exc)[:120]}'}
+        remote = base.get('remote') if isinstance(base.get('remote'), dict) else {}
+        if remote.get('enabled'):
+            end_cmd, end_err = self._enqueue_remote(
+                str(remote.get('node') or base.get('node') or ''), 'mind.live.end',
+                {'session_id': sid, 'action_id': base.get('action_id') or '',
+                 'reason': end_reason})
+            if end_err:
+                restore = {'ok': False, 'error': end_err}
+            else:
+                restore = {'ok': None, 'skipped': True,
+                           'detail': '远端现场对话结束指令已下发，恢复结果待边缘回执',
+                           'remote_command_id': end_cmd}
+                remote = dict(remote)
+                remote['end_command_id'] = end_cmd
+                try:
+                    self.store.update_live_session(sid, remote=remote)
+                except Exception:  # noqa: BLE001
+                    logger.warning('记录远端结束命令失败', exc_info=True)
+        else:
+            try:
+                restore = self._restore_live_volume(lease, base)
+            except Exception as exc:  # noqa: BLE001
+                restore = {'ok': False, 'error': f'恢复音量失败：{str(exc)[:120]}'}
         if lease_id:
             try:
                 self.store.set_lease_restore(lease_id, restore)
@@ -1961,16 +2835,18 @@ class ActionService:
     # -- L3 审批流：提出 → 待批准 → 批准执行 / 拒绝 ------------------------
     def propose(self, action_key: str, *, situation: str = '', text: str = '',
                 purpose: str = '', loud: Optional[bool] = None, node: str = '',
-                reason: str = '', requested_by: str = 'mind', rule_id: str = '') -> Dict[str, Any]:
-        """提出一个需人工批准的 L3 动作请求（目前为 speak.warn）。"""
-        spec = ACTION_CATALOG.get(str(action_key or ''))
+                reason: str = '', requested_by: str = 'mind', rule_id: str = '',
+                max_turns: Any = None, max_seconds: Any = None) -> Dict[str, Any]:
+        """提出一个需人工批准的 L3 动作请求（speak.warn / speak.live）。"""
+        action_key = str(action_key or '').strip()
+        spec = ACTION_CATALOG.get(action_key)
         if not spec:
             return {'ok': False, 'code': 'invalid', 'error': f'未知动作：{action_key}'}
         if not spec.get('implemented'):
             return {'ok': False, 'code': 'invalid', 'error': f'动作 {action_key} 尚未接入执行器（阶段 3）'}
         if spec.get('risk') != 'L3':
             return {'ok': False, 'code': 'invalid', 'error': '只有 L3 动作需要审批；L1/L2 动作可直接执行'}
-        if str(action_key) != 'speak.warn':
+        if action_key not in ('speak.warn', 'speak.live'):
             return {'ok': False, 'code': 'invalid', 'error': f'动作 {action_key} 暂不支持审批流'}
         text_in = str(text or '').strip()
         situation_text = str(situation or '').strip()[:600]
@@ -1981,49 +2857,100 @@ class ActionService:
         params = {'situation': situation_text, 'text': text_in[:MAX_SPEECH_TEXT_CHARS],
                   'purpose': str(purpose or 'warn'), 'loud': bool(True if loud is None else loud),
                   'node': str(node or ''), 'reason': str(reason or '')[:300]}
+        if action_key == 'speak.live':
+            turns, secs = self._live_defaults(max_turns, max_seconds)
+            params['max_turns'] = turns
+            params['max_seconds'] = secs
         rec = self.store.create_action(
-            action_id, 'speak.warn', 'L3', str(node or 'local'), status='pending',
+            action_id, action_key, 'L3', str(node or 'local'), status='pending',
             text=text_in[:MAX_SPEECH_TEXT_CHARS], params=params, requested_by=requested_by,
             rule_id=rule_id, ts=now,
         )
-        return {'ok': True, 'action_id': action_id, 'status': 'pending', 'action': rec}
+        return {'ok': True, 'action_id': action_id, 'status': 'pending', 'action': rec,
+                'dual_control_required': action_key in set(self._setting('dual_control_actions', ['speak.live']) or [])}
 
     def approve(self, action_id: str, approver: str = 'admin', *, note: str = '') -> Dict[str, Any]:
-        """批准一条待批准的 L3 动作并立即执行（权限不足时拒绝并入账）。"""
+        """批准一条待批准的 L3 动作（双人审批动作需两名不同审批人）并立即执行。"""
         rec = self.store.get_action(str(action_id or ''))
         if rec is None:
             return {'ok': False, 'code': 'not_found', 'error': '动作记录不存在'}
         if rec.get('status') != 'pending':
             return {'ok': False, 'code': 'invalid', 'error': f"动作状态为 {rec.get('status')}，不可审批"}
         now = float(self._clock())
-        denied = self._privilege_denied(str(rec.get('action') or ''))
+        action_key = str(rec.get('action') or '')
+        approver_text = str(approver or 'admin').strip()[:60] or 'admin'
+        note_text = str(note or '').strip()[:200]
+        dual_actions = set(self._setting('dual_control_actions', ['speak.live']) or [])
+        approvals = list(rec.get('approvals') or [])
+        if action_key in dual_actions:
+            requester = str(rec.get('requested_by') or '').strip()
+            if requester and approver_text == requester:
+                error = f'双人审批要求审批人与发起人不同（发起人：{requester}）'
+                return {'ok': False, 'action_id': action_id, 'code': 'same_approver',
+                        'error': error, 'action': rec}
+            if any(isinstance(a, dict) and str(a.get('by') or '') == approver_text for a in approvals):
+                error = f'审批人 {approver_text} 已经审批过该动作，需要另一名管理员复核'
+                return {'ok': False, 'action_id': action_id, 'code': 'duplicate_approver',
+                        'error': error, 'action': rec}
+            if len(approvals) < 1:
+                approvals.append({'by': approver_text, 'at': now, 'note': note_text,
+                                  'final': False, 'stage': 1})
+                updated = self.store.update_action(
+                    action_id, approvals=approvals, approved_by=approver_text, approved_at=now)
+                return {'ok': True, 'action_id': action_id, 'status': 'pending',
+                        'code': 'awaiting_second_approval', 'awaiting_second_approval': True,
+                        'approvals': approvals, 'action': updated,
+                        'message': (f'已记录第 1 个审批（{approver_text}），'
+                                    '还需另一名管理员批准后才执行')}
+            approvals.append({'by': approver_text, 'at': now, 'note': note_text,
+                              'final': True, 'stage': 2})
+        denied = self._privilege_denied(action_key)
         if denied is not None:
             self.store.update_action(
-                action_id, status='denied', approved_by=str(approver or 'admin'), approved_at=now,
-                finished_at=now, error=denied['error'],
+                action_id, status='denied', approved_by=approver_text, approved_at=now,
+                approvals=approvals, finished_at=now, error=denied['error'],
             )
             return {'ok': False, 'action_id': action_id, 'code': 'privilege_required',
                     'error': denied['error'], 'action': self.store.get_action(action_id)}
         params = rec.get('params') or {}
-        if rec.get('action') != 'speak.warn':
-            return {'ok': False, 'code': 'invalid', 'error': f"动作 {rec.get('action')} 暂不支持审批执行"}
-        note_text = str(note or '').strip()[:200]
-        result = self._run_speak(
-            'speak.warn', text=str(params.get('text') or ''),
-            situation=str(params.get('situation') or ''),
-            purpose=str(params.get('purpose') or 'warn'), node=str(params.get('node') or ''),
-            loud=bool(params.get('loud', True)), requested_by=str(rec.get('requested_by') or approver),
-            rule_id=str(rec.get('rule_id') or ''), approved_by=str(approver or 'admin'),
-            action_id=action_id,
-        )
-        if note_text and result.get('action_id'):
-            # _run_speak 会以执行时的参数覆盖同一动作记录，这里把审批备注补回去
+        if action_key == 'speak.warn':
+            result = self._run_speak(
+                'speak.warn', text=str(params.get('text') or ''),
+                situation=str(params.get('situation') or ''),
+                purpose=str(params.get('purpose') or 'warn'), node=str(params.get('node') or ''),
+                loud=bool(params.get('loud', True)), requested_by=str(rec.get('requested_by') or approver),
+                rule_id=str(rec.get('rule_id') or ''), approved_by=approver_text,
+                action_id=action_id,
+            )
+        elif action_key == 'speak.live':
+            result = self.live_start(
+                situation=str(params.get('situation') or ''),
+                text=str(params.get('text') or ''),
+                purpose=str(params.get('purpose') or 'warn'),
+                node=str(params.get('node') or ''),
+                loud=bool(params.get('loud', True)),
+                max_turns=params.get('max_turns'), max_seconds=params.get('max_seconds'),
+                requested_by=str(rec.get('requested_by') or approver),
+                rule_id=str(rec.get('rule_id') or ''), approved_by=approver_text,
+                action_id=action_id,
+            )
+        else:
+            return {'ok': False, 'code': 'invalid', 'error': f"动作 {action_key} 暂不支持审批执行"}
+        if result.get('action_id'):
+            # 执行器会以执行时参数覆盖同一动作记录，这里补回审批链与审批备注
             current = self.store.get_action(action_id) or {}
             merged = dict(current.get('params') or {})
-            merged['approve_note'] = note_text
-            self.store.update_action(action_id, params=merged)
-            if isinstance(result.get('action'), dict):
-                result['action'] = self.store.get_action(action_id) or result['action']
+            if note_text:
+                merged['approve_note'] = note_text
+            if action_key not in dual_actions:
+                approvals.append({'by': approver_text, 'at': now, 'note': note_text,
+                                  'final': True, 'stage': 1})
+            updated = self.store.update_action(
+                action_id, params=merged, approvals=approvals,
+                approved_by=approver_text, approved_at=now,
+            )
+            result['action'] = updated or current
+            result['approvals'] = approvals
         return result
 
     def deny(self, action_id: str, approver: str = 'admin', *, note: str = '') -> Dict[str, Any]:
@@ -2033,10 +2960,14 @@ class ActionService:
         if rec.get('status') != 'pending':
             return {'ok': False, 'code': 'invalid', 'error': f"动作状态为 {rec.get('status')}，不可审批"}
         now = float(self._clock())
+        approver_text = str(approver or 'admin').strip()[:60] or 'admin'
         error = '审批人拒绝' + (f'：{str(note).strip()[:120]}' if str(note or '').strip() else '')
+        approvals = list(rec.get('approvals') or [])
+        approvals.append({'by': approver_text, 'at': now,
+                          'note': str(note or '').strip()[:200], 'final': True, 'denied': True})
         updated = self.store.update_action(
-            action_id, status='denied', approved_by=str(approver or 'admin'), approved_at=now,
-            finished_at=now, error=error,
+            action_id, status='denied', approved_by=approver_text, approved_at=now,
+            approvals=approvals, finished_at=now, error=error,
         )
         return {'ok': True, 'action_id': action_id, 'status': 'denied', 'action': updated}
 
@@ -2157,17 +3088,40 @@ class ActionService:
             cooldown_seconds=cooldown, max_per_hour=cap, enabled=bool(enabled),
             created_by=str(requested_by or 'admin'), now=now,
         )
+        try:
+            self.store.add_rule_audit(
+                rule_id, 'create', actor=str(requested_by or 'admin'), before={}, after=rec,
+                note=f'{event_type} → {action_key}', ts=now,
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning('记录规则创建审计失败', exc_info=True)
         return {'ok': True, 'rule': rec}
 
-    def toggle_rule(self, rule_id: str, enabled: bool) -> Dict[str, Any]:
+    def toggle_rule(self, rule_id: str, enabled: bool, actor: str = 'admin') -> Dict[str, Any]:
+        before = self.store.get_rule(str(rule_id or ''))
         rec = self.store.set_rule_enabled(str(rule_id or ''), bool(enabled), now=float(self._clock()))
         if rec is None:
             return {'ok': False, 'code': 'not_found', 'error': '常设规则不存在'}
+        try:
+            self.store.add_rule_audit(
+                str(rule_id), 'enable' if enabled else 'disable', actor=actor,
+                before=before or {}, after=rec, ts=float(self._clock()),
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning('记录规则启停审计失败', exc_info=True)
         return {'ok': True, 'rule': rec}
 
-    def delete_rule(self, rule_id: str) -> Dict[str, Any]:
+    def delete_rule(self, rule_id: str, actor: str = 'admin') -> Dict[str, Any]:
+        before = self.store.get_rule(str(rule_id or ''))
         if not self.store.delete_rule(str(rule_id or '')):
             return {'ok': False, 'code': 'not_found', 'error': '常设规则不存在'}
+        try:
+            self.store.add_rule_audit(
+                str(rule_id), 'delete', actor=actor, before=before or {}, after={},
+                ts=float(self._clock()),
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning('记录规则删除审计失败', exc_info=True)
         return {'ok': True, 'rule_id': str(rule_id)}
 
     @staticmethod

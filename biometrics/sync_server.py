@@ -272,6 +272,19 @@ class SyncInbox:
                  'pending', time.time()))
             return int(cur.lastrowid)
 
+    def get_command(self, command_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM sync_commands WHERE id=?',
+                               (int(command_id),)).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        try:
+            item['payload'] = json.loads(item.get('payload') or '{}')
+        except Exception:
+            item['payload'] = {}
+        return item
+
     def take_commands(self, device_id: Any, limit: int = 20) -> List[Dict[str, Any]]:
         now = time.time()
         if isinstance(device_id, (list, tuple, set)):
@@ -328,15 +341,23 @@ class SyncInbox:
             if allowed is not None and str(row['device_id'] or '') not in allowed:
                 return False
             status = 'acked' if ok else 'failed'
+            # 认知运行时远端麦克风听写：仅 mind.live.listen 命令允许携带短音频（上限约 400 KB base64），
+            # 其余命令仍保持 2000 字符上限，避免普通命令回执被滥用撑大数据库。
+            try:
+                cmd_type = str(row['type'] or '')
+            except Exception:  # noqa: BLE001
+                cmd_type = ''
+            result_limit = 400000 if cmd_type == 'mind.live.listen' else 2000
+            result_text = str(message or '')[:result_limit]
             if allowed is None:
                 cur = conn.execute(
                     'UPDATE sync_commands SET status=?, result=?, acked_at=? WHERE id=?',
-                    (status, message[:2000], time.time(), int(command_id)))
+                    (status, result_text, time.time(), int(command_id)))
             else:
                 placeholders = ','.join('?' for _ in allowed)
                 cur = conn.execute(
                     f'UPDATE sync_commands SET status=?, result=?, acked_at=? WHERE id=? AND device_id IN ({placeholders})',
-                    (status, message[:2000], time.time(), int(command_id), *allowed))
+                    (status, result_text, time.time(), int(command_id), *allowed))
             if not cur.rowcount:
                 return False
             if ok:

@@ -34,7 +34,7 @@ __all__ = [
 
 def build_mind(db_manager: Any = None, config_manager: Any = None, base_dir: str = '',
                version_text: str = '', assistant_store: Any = None,
-               telemetry: Any = None) -> Tuple[Any, MindStore, MindService]:
+               telemetry: Any = None, sync_store: Any = None) -> Tuple[Any, MindStore, MindService]:
     """组装认知运行时：SQLite 存储 → 服务 → HTTP 蓝图。
 
     数据库路径默认 ``web_admin/data/mind.db``，可用环境变量 ``CAOS_MIND_DB`` 覆盖。
@@ -48,6 +48,7 @@ def build_mind(db_manager: Any = None, config_manager: Any = None, base_dir: str
         assistant_store=assistant_store,
         telemetry=telemetry,
         base_dir=base_dir,
+        sync_store=sync_store,
     )
     blueprint = create_mind_blueprint(service, version_text=version_text)
     return blueprint, store, service

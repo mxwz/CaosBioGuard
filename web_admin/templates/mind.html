@@ -169,10 +169,73 @@
                 <div class="mind-mem" id="liveTranscript" style="max-height:260px;overflow-y:auto;display:flex;flex-direction:column;gap:6px"></div>
                 <div class="mind-form-row">
                     <input type="text" id="liveUtterance" placeholder="输入现场人员说的话（外部语音可经 audio_b64 或 listen_seconds 调用 turn 接口转写）" style="flex:1;min-width:220px;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:.84rem">
+                    <label class="mind-inline">音频文件 <input type="file" id="liveAudioFile" accept="audio/*"></label>
+                    <button type="button" class="mind-mini-btn" id="liveRecBtn"><i class="fas fa-microphone"></i> 浏览器录音</button>
+                    <label>秒 <input type="number" id="liveListenSec" min="1" max="8" value="4" style="width:52px"></label>
+                    <button type="button" class="mind-mini-btn" id="liveListenBtn"><i class="fas fa-microphone-lines"></i> 远端听写</button>
                     <button type="button" class="btn btn-primary btn-sm" id="liveTurnBtn"><i class="fas fa-paper-plane"></i> 生成回应并播报</button>
                     <button type="button" class="btn btn-ghost btn-sm" id="liveEndBtn"><i class="fas fa-stop"></i> 结束并交回</button>
                 </div>
+                <div class="mind-hint" id="liveAudioStatus">未选择音频：可直接输入文字；选择音频文件或点「浏览器录音」提交本轮到 turn 接口做 STT 转写（云端模型服务 → 本地 faster-whisper/vosk 降级）。远端节点现场对话请点「远端听写」：云端异步下发命令，由边缘麦克风录制 1-8 秒 WAV 回传后转写。</div>
             </div>
+        </div>
+    </section>
+
+    <section class="card mind-panel" id="mindGovernancePanel">
+        <header>
+            <span>治理策略（目标 / 静默时段 / 值班 / 双人审批 / 日报 / 健康）</span>
+            <small>管理员可调 · 规则变更与治理更新写入审计 · 授权/收回管理员须内置超管 admin · 双人审批不可由同一人批准 · 语音克隆仅标注合成音色，不得冒充真实人员 · 现场录音默认不落盘（0 天）</small>
+        </header>
+        <div class="mind-speak" id="governanceBox">
+            <div class="mind-form-row">
+                <label>关注目标 JSON（每项 text / 可选 keywords / weight，影响显著度 goal_relevance）
+                    <textarea id="govGoals" rows="2" placeholder='[{"text":"保障门禁与考勤安全","weight":0.8}]' style="width:420px;margin-top:4px"></textarea>
+                </label>
+            </div>
+            <div class="mind-form-row">
+                <label class="mind-inline"><input type="checkbox" id="govQuietEnabled"> 启用通知静默时段</label>
+                <label>开始小时 <input type="number" id="govQuietStart" min="0" max="23" value="22" style="width:64px"></label>
+                <label>结束小时 <input type="number" id="govQuietEnd" min="0" max="23" value="7" style="width:64px"></label>
+                <label class="mind-inline"><input type="checkbox" id="govCriticalBypass" checked> critical 通知不延后</label>
+                <label>双人审批动作 <input type="text" id="govDualActions" placeholder="speak.live" style="width:160px"></label>
+            </div>
+            <div class="mind-form-row">
+                <label>值班表 JSON
+                    <textarea id="govOnCall" rows="2" placeholder='[{"name":"张三","start":0,"end":24,"days":[0,1,2,3,4,5,6]}]' style="width:300px;margin-top:4px"></textarea>
+                </label>
+                <label>现场名册 JSON（反证用）
+                    <textarea id="govRoster" rows="2" placeholder='[{"subject":"张三","node":"edge-1","start":8,"end":18,"days":[1,2,3,4,5]}]' style="width:300px;margin-top:4px"></textarea>
+                </label>
+            </div>
+            <div class="mind-form-row">
+                <label class="mind-inline"><input type="checkbox" id="govDailyReport" checked> 每日运行日报</label>
+                <label>日报小时 <input type="number" id="govDailyHour" min="0" max="23" value="9" style="width:64px"></label>
+                <label>健康检查间隔(秒) <input type="number" id="govHealthInterval" min="30" max="86400" value="300" style="width:84px"></label>
+                <label>日志错误阈值 <input type="number" id="govLogThreshold" min="5" max="10000" value="20" style="width:76px"></label>
+                <label>现场录音保留天数 <input type="number" id="govAudioRetention" min="0" max="30" step="0.5" value="0" style="width:70px" title="0 表示不落盘；1-30 天会以私有权限保存 WAV 并由健康检查清理过期文件"></label>
+                <label class="mind-inline"><input type="checkbox" id="govLlmSkill" checked> LLM 技能归纳（只生成影子提案）</label>
+                <label class="mind-inline"><input type="checkbox" id="govQtEvents" checked> 消费边缘 Qt 旁路事件</label>
+            </div>
+            <div class="mind-form-foot">
+                <span class="mind-hint" id="govVoiceDisclosure">语音克隆声明：加载中…</span>
+                <button type="button" class="btn btn-primary btn-sm" id="govSave"><i class="fas fa-save"></i> 保存治理策略</button>
+            </div>
+            <div class="mind-speak-result" id="govResult"></div>
+        </div>
+    </section>
+
+    <section class="card mind-panel" id="mindMetricsPanel">
+        <header>
+            <span>运行指标与健康检查</span>
+            <small>长期指标聚合 · 云端/本机磁盘、存储与日志错误突增 · 只读观察</small>
+        </header>
+        <div class="mind-speak">
+            <div class="mind-mem" id="metricsBox"></div>
+            <div class="mind-form-foot">
+                <span class="mind-hint">健康检查在慢循环按间隔自动执行；发现磁盘偏低、存储异常或日志 ERROR/CRITICAL 突增时投递 health.* 事件，可被常设规则与通知升级消费。</span>
+                <button type="button" class="btn btn-ghost btn-sm" id="healthRun"><i class="fas fa-stethoscope"></i> 立即健康检查</button>
+            </div>
+            <div class="mind-list" id="healthBox" style="max-height:240px"></div>
         </div>
     </section>
 
@@ -217,6 +280,11 @@
                         <option value="system.error">错误告警</option>
                         <option value="signal.unclassified">未归类信号</option>
                         <option value="speech.requested">请求发言</option>
+                        <option value="health.log_error_spike">日志错误突增</option>
+                        <option value="health.disk_low">磁盘空间不足</option>
+                        <option value="agent.run.failed">Agent 任务失败</option>
+                        <option value="qt.admin.login.failed">边缘管理员登录失败</option>
+                        <option value="qt.admin.required">边缘要求管理员解锁</option>
                     </select>
                 </label>
                 <label>动作
@@ -245,6 +313,8 @@
                 <button type="button" class="btn btn-ghost btn-sm" id="ruleCreate"><i class="fas fa-plus"></i> 新建常设规则</button>
             </div>
             <div class="mind-speak-result" id="ruleResult"></div>
+            <div class="mind-subline" style="color:var(--muted);font-size:.76rem"><b>规则变更审计</b>（创建 / 启停 / 删除 / 晋升 / 治理更新）</div>
+            <div class="mind-list" id="mindRuleAudits" style="max-height:200px"></div>
         </div>
     </section>
 
@@ -267,6 +337,16 @@
             <div class="mind-list" id="mindProposals" style="max-height:340px"></div>
             <div class="mind-subline" style="color:var(--muted);font-size:.76rem"><b>待裁决的记忆冲突</b>（新说法置信度低于已有知识时不会悄悄覆盖）</div>
             <div class="mind-list" id="mindConflicts" style="max-height:220px"></div>
+            <div class="mind-subline" style="color:var(--muted);font-size:.76rem"><b>跨节点技能迁移</b>（导出当前已启用规则与程序记忆；导入只生成影子提案，需管理员晋升才生效）</div>
+            <div class="mind-form-row">
+                <label>导出过滤节点 <input type="text" id="skillExportNode" placeholder="留空导出全部" style="width:150px"></label>
+                <button type="button" class="mind-mini-btn" id="skillsExport"><i class="fas fa-file-export"></i> 导出技能包</button>
+                <label>导入目标节点 <input type="text" id="skillImportNode" placeholder="可选：覆盖规则节点" style="width:170px"></label>
+                <label class="mind-inline">技能包文件 <input type="file" id="skillImportFile" accept="application/json,.json"></label>
+                <button type="button" class="mind-mini-btn ok" id="skillsImport"><i class="fas fa-file-import"></i> 导入技能包</button>
+            </div>
+            <textarea id="skillPackageBox" rows="3" placeholder="导出后在此显示 mind-skills/v1 JSON；也可直接粘贴其他节点的技能包再点导入"></textarea>
+            <div class="mind-speak-result" id="skillsResult"></div>
         </div>
     </section>
 

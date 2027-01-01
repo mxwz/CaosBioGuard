@@ -13,9 +13,21 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
         'device.offline': '设备离线', 'device.seen': '设备心跳', 'system.unhealthy': '服务异常',
         'system.error': '错误告警', 'signal.unclassified': '未归类信号',
         'speech.requested': '请求发言', 'speech.spoken': '已发言', 'speech.live': '现场对话',
-        'admin.feedback': '管理员反馈'
+        'admin.feedback': '管理员反馈',
+        'health.log_error_spike': '日志错误突增', 'health.disk_low': '磁盘空间不足',
+        'agent.run.started': 'Agent 任务开始', 'agent.run.completed': 'Agent 任务完成',
+        'agent.run.failed': 'Agent 任务失败',
+        'qt.page.switch': '边缘页面切换', 'qt.admin.login.success': '边缘管理员登录成功',
+        'qt.admin.login.failed': '边缘管理员登录失败', 'qt.admin.lock': '边缘管理员锁定',
+        'qt.admin.required': '边缘要求管理员解锁', 'qt.conflict.triggered': '边缘识别到冲突'
     };
-    var NOTIF_STATUS_LABELS = { pending: '待确认', acked: '已确认', exhausted: '升级耗尽' };
+    var QT_LABELS = {
+        'page.switch': '边缘页面切换', 'admin.login.success': '边缘管理员登录成功',
+        'admin.login.failed': '边缘管理员登录失败', 'admin.lock': '边缘管理员锁定',
+        'admin.required': '边缘要求管理员解锁', 'conflict.triggered': '边缘识别到冲突',
+        'settings.changed': '边缘设置变更', 'alert.triggered': '边缘现场告警', 'enroll.completed': '边缘录入完成'
+    };
+    var NOTIF_STATUS_LABELS = { pending: '待确认', acked: '已确认', exhausted: '升级耗尽', deferred: '静默延迟' };
     var LIVE_STATUS_LABELS = { active: '对话中', ended: '已结束', handed_off: '已交回管理员', expired: '超时结束', failed: '失败' };
     var LIVE_END_LABELS = { timeout: '超时', max_turns: '达到轮次上限', admin_stopped: '管理员结束',
         paused: '急停中止', privilege_revoked: '管理员权限已收回',
@@ -26,7 +38,7 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
     var ACTION_LABELS = { speak: '语音播报', 'notify.admin': '通知管理员', 'speak.warn': '现场警示喊话', 'speak.live': '现场对话', 'privilege.grant': '授权管理员权限', 'privilege.revoke': '收回管理员权限' };
     var PROPOSAL_KIND_LABELS = { threshold: '阈值自适应', rule: '技能提炼规则' };
     var PROPOSAL_STATUS_LABELS = { shadow: '影子观察', promoted: '已晋升', rejected: '已拒绝', rolled_back: '已回滚' };
-    var STATUS_LABELS = { done: '完成', failed: '失败', executing: '执行中', blocked: '租约占用', denied: '已拒绝', recovered: '已恢复', pending: '待批准' };
+    var STATUS_LABELS = { done: '完成', failed: '失败', executing: '执行中', blocked: '租约占用', denied: '已拒绝', recovered: '已恢复', pending: '待批准', deferred: '静默延迟' };
 
     function esc(value) {
         return String(value === null || value === undefined ? '' : value)
@@ -40,7 +52,15 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
         function p(n) { return n < 10 ? '0' + n : '' + n; }
         return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
     }
-    function eventLabel(t) { return EVENT_LABELS[t] || t || '未知事件'; }
+    function eventLabel(t) {
+        var key = String(t || '');
+        if (EVENT_LABELS[key]) return EVENT_LABELS[key];
+        if (key.indexOf('qt.') === 0) {
+            var sub = key.slice(3);
+            return QT_LABELS[sub] || ('边缘旁路：' + (sub || '信号'));
+        }
+        return key || '未知事件';
+    }
     function toast(msg) {
         var el = document.getElementById('mindToast');
         el.textContent = msg;
@@ -66,6 +86,23 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
             { k: '现场对话', v: ((state && state.live_sessions) || []).filter(function (x) { return x.status === 'active'; }).length, s: '最近会话 ' + (((state && state.live_sessions) || []).length) + ' 条 · 租约 + 音量快照' },
             { k: '最近复盘', v: r.last_reflection ? fmtTs(r.last_reflection.ts).slice(5, 16) : '尚未', s: r.last_reflection ? (r.last_reflection.engine === 'llm' ? '模型复盘' : '规则复盘') : '慢循环每小时一次' }
         ];
+        var mx = (state && state.metrics) || {};
+        var ls = mx.leases || {};
+        var nt = mx.notifications || {};
+        var lv = mx.live_sessions || {};
+        var act = mx.actions || {};
+        cards.push({
+            k: '回执确认率', v: (nt.ack_rate === null || nt.ack_rate === undefined) ? '暂无' : (Math.round(nt.ack_rate * 1000) / 10 + '%'),
+            s: '需回执 ' + (nt.receipt_required || 0) + ' · 已确认 ' + (nt.acked || 0) + ' · 升级 ' + (nt.escalated || 0) + ' · 延迟 ' + (nt.deferred || 0)
+        });
+        cards.push({
+            k: '租约恢复成功率', v: (ls.restore_success_rate === null || ls.restore_success_rate === undefined) ? '暂无' : (Math.round(ls.restore_success_rate * 1000) / 10 + '%'),
+            s: '恢复 ' + (ls.restore_ok || 0) + ' · 失败 ' + (ls.restore_failed || 0) + ' · 活跃 ' + (ls.active || 0) + ' · 现场对话 ' + (lv.total || 0) + '（远端 ' + (lv.remote || 0) + '）'
+        });
+        cards.push({
+            k: '动作失败率', v: (act.failure_rate === null || act.failure_rate === undefined) ? '暂无' : (Math.round(act.failure_rate * 1000) / 10 + '%'),
+            s: '动作 ' + (act.total || 0) + ' · 失败/拒绝/阻塞 ' + (act.failed || 0)
+        });
         document.getElementById('mindStats').innerHTML = cards.map(function (c) {
             return '<div class="mind-stat"><div class="k">' + esc(c.k) + '</div><div class="v">' + esc(c.v) +
                 '</div><div class="s">' + esc(c.s) + '</div></div>';
@@ -160,9 +197,14 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
         var v = (state && state.voice) || {};
         var box = document.getElementById('mindVoice');
         var leases = (state && state.leases) || [];
+        var localStt = v.local_stt || {};
+        var clone = v.voice_clone || {};
         var rows = [
             ['模型服务 TTS', v.provider_tts ? ('可用' + (v.provider_name ? '（' + v.provider_name + '）' : '')) : '未配置模型服务'],
-            ['模型服务 STT', v.provider_stt ? ('可用（OpenAI 兼容 /audio/transcriptions' + (v.provider_name ? ' · ' + v.provider_name : '') + '）') : '未配置模型服务（可由调用方传文本或注入转写器）'],
+            ['模型服务 STT', v.provider_stt ? ('可用（OpenAI 兼容 /audio/transcriptions' + (v.provider_name ? ' · ' + v.provider_name : '') + '）') : '未配置模型服务（失败时降级本地 STT）'],
+            ['本地 STT 降级', 'faster-whisper ' + (localStt.faster_whisper ? ('✓（模型 ' + (localStt.whisper_model || 'tiny') + '）') : '✗') +
+                ' · vosk ' + (localStt.vosk ? '✓' : '✗（需 VOSK_MODEL_PATH）')],
+            ['语音克隆声明', clone.disclosure || '未配置音色；发言使用本机合成或模型服务音色'],
             ['espeak-ng / espeak', v.espeak ? '可用' : '未检测到'],
             ['pyttsx3', v.pyttsx3 ? '可用' : '未安装'],
             ['Windows SAPI', v.windows_sapi ? '可用' : '非 Windows'],
@@ -442,6 +484,9 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
             } else if (st === 'acked') {
                 meta = '<div class="mind-subline"><b>已确认</b>：' + esc(n.acked_by || 'admin') + ' · ' + esc(fmtTs(n.acked_at)) +
                     (n.ack_note ? ' · ' + esc(n.ack_note) : '') + '</div>';
+            } else if (st === 'deferred') {
+                meta = '<div class="mind-subline"><b>静默延迟</b>：当前处于静默时段，将于 ' +
+                    esc(fmtTs(((n.meta || {}).deliver_at) || n.next_escalation_at)) + ' 自动补发（critical 可配置为不延迟）。</div>';
             } else {
                 meta = '<div class="mind-subline"><b>升级耗尽</b>：已达到最大升级次数仍未确认，请人工核实。</div>';
             }
@@ -497,14 +542,133 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
                 (t.kind === 'opening' ? '（开场）' : '') + (t.kind === 'handback_trigger' ? '（触发交回）' : '') + '：</b>' +
                 esc(t.text || '') + '</div>';
         }).join('');
+        if (current.remote && current.remote.enabled) {
+            html = '<div class="mind-chip">远端节点 ' + esc(current.remote.node || current.node || '') +
+                ' · 命令 ' + esc(current.remote.start_command_id || '—') + '</div>' + html;
+        }
         trBox.innerHTML = html;
         document.getElementById('liveTurnBtn').disabled = !active;
         document.getElementById('liveEndBtn').disabled = !active;
         document.getElementById('liveUtterance').disabled = !active;
     }
 
+    var AUDIT_ACTION_LABELS = { create: '创建规则', enable: '启用规则', disable: '停用规则',
+        delete: '删除规则', update: '更新治理策略', import: '导入技能包' };
+
+    function pctText(value) {
+        if (value === null || value === undefined) return '暂无';
+        return (Math.round(Number(value) * 1000) / 10) + '%';
+    }
+
+    function renderGovernance() {
+        var s = (state && state.settings) || {};
+        var q = s.quiet_hours || {};
+        var goalsBox = document.getElementById('govGoals');
+        if (goalsBox) goalsBox.value = JSON.stringify(s.goals || [], null, 1);
+        document.getElementById('govQuietEnabled').checked = !!q.enabled;
+        document.getElementById('govQuietStart').value = q.start !== undefined ? q.start : 22;
+        document.getElementById('govQuietEnd').value = q.end !== undefined ? q.end : 7;
+        document.getElementById('govCriticalBypass').checked = q.critical_bypass !== false;
+        document.getElementById('govDualActions').value = (s.dual_control_actions || []).join(', ');
+        document.getElementById('govOnCall').value = JSON.stringify(s.on_call_schedule || [], null, 1);
+        document.getElementById('govRoster').value = JSON.stringify(s.on_site_roster || [], null, 1);
+        document.getElementById('govDailyReport').checked = s.daily_report_enabled !== false;
+        document.getElementById('govDailyHour').value = s.daily_report_hour !== undefined ? s.daily_report_hour : 9;
+        document.getElementById('govHealthInterval').value = s.health_interval_seconds || 300;
+        document.getElementById('govLogThreshold').value = s.log_error_threshold || 20;
+        document.getElementById('govAudioRetention').value = s.live_audio_retention_days !== undefined ? s.live_audio_retention_days : 0;
+        document.getElementById('govLlmSkill').checked = s.llm_skill_induction !== false;
+        document.getElementById('govQtEvents').checked = s.qt_events_enabled !== false;
+        var voice = (state && state.voice) || {};
+        var clone = voice.voice_clone || {};
+        var disc = document.getElementById('govVoiceDisclosure');
+        if (disc) disc.textContent = '语音克隆声明：' + (clone.disclosure || '未配置音色；发言使用本机合成或模型服务音色') +
+            (s.on_call_now ? (' · 当前值班人：' + s.on_call_now) : ' · 当前无值班人');
+        var btn = document.getElementById('privilegeGrant');
+        if (btn) btn.title = '仅内置超级管理员 admin 可授予或收回认知运行时管理员权限';
+    }
+
+    function renderMetrics() {
+        var m = (state && state.metrics) || {};
+        var ls = m.leases || {};
+        var nt = m.notifications || {};
+        var lv = m.live_sessions || {};
+        var act = m.actions || {};
+        var fb = m.feedback || {};
+        var rp = m.replay || {};
+        var rt = m.runtime || {};
+        var rows = [
+            ['租约与现场恢复', '共 ' + (ls.total || 0) + ' · 活跃 ' + (ls.active || 0) + ' · 恢复成功 ' + (ls.restore_ok || 0) +
+                ' · 失败 ' + (ls.restore_failed || 0) + ' · 跳过 ' + (ls.restore_skipped || 0) +
+                ' · 过期恢复成功 ' + (ls.recovered_ok || 0) + ' · 成功率 ' + pctText(ls.restore_success_rate)],
+            ['通知回执与升级', '共 ' + (nt.total || 0) + ' · 需回执 ' + (nt.receipt_required || 0) + ' · 已确认 ' + (nt.acked || 0) +
+                ' · 静默延迟 ' + (nt.deferred || 0) + ' · 已升级 ' + (nt.escalated || 0) +
+                ' · 确认率 ' + pctText(nt.ack_rate) + ' · 升级率 ' + pctText(nt.escalation_rate)],
+            ['现场对话', '共 ' + (lv.total || 0) + ' · 活跃 ' + (lv.active || 0) + ' · 交回 ' + (lv.handback || 0) +
+                ' · 恢复失败 ' + (lv.restore_failed || 0) + ' · 远端 ' + (lv.remote || 0) + ' · 交回率 ' + pctText(lv.handback_rate)],
+            ['动作账本', '共 ' + (act.total || 0) + ' · 失败/拒绝/阻塞 ' + (act.failed || 0) + ' · 失败率 ' + pctText(act.failure_rate)],
+            ['回放评测', '最近准确率 ' + pctText(rp.accuracy) + ' · 精确率 ' + pctText(rp.precision) + ' · 召回率 ' + pctText(rp.recall) +
+                ' · 评测次数 ' + (((m.evals || {}).count) || 0) + ' · 标注 ' + (fb.labeled || 0) + ' 条'],
+            ['运行时', '暂停 ' + (rt.paused ? '是' : '否') + ' · 总线积压 ' + (rt.bus_size || 0) + ' · 丢弃 ' + (rt.bus_dropped || 0) +
+                ' · 值班 ' + (rt.on_call || '无') + ' · 静默时段 ' + ((rt.quiet_hours || {}).active ? '生效中' : '未生效')]
+        ];
+        document.getElementById('metricsBox').innerHTML = rows.map(function (r) {
+            return '<div class="mind-mem"><span class="kind">' + esc(r[0]) + '</span>' + esc(r[1]) + '</div>';
+        }).join('');
+
+        var h = (state && state.health) || null;
+        var hBox = document.getElementById('healthBox');
+        if (!h) {
+            hBox.innerHTML = '<div class="mind-empty">尚未执行健康检查；慢循环会按间隔自动运行，也可点击上方「立即健康检查」。</div>';
+            return;
+        }
+        var anomalies = h.anomalies || [];
+        var html = '<div class="mind-item is-archive"><div class="mind-item-top">' +
+            '<span class="mind-chip ' + (h.ok ? 'ok' : 'danger') + '">' + (h.ok ? '健康' : ('异常 ' + anomalies.length + ' 项')) + '</span>' +
+            '<span class="mind-chip">检查时间 ' + esc(fmtTs(h.ts)) + '</span>' +
+            ((h.disk || {}).free_ratio !== undefined ? '<span class="mind-chip">磁盘剩余 ' + esc((Number(h.disk.free_ratio) * 100).toFixed(1)) + '%</span>' : '') +
+            ((h.logs || {}).threshold !== undefined ? '<span class="mind-chip">日志新错误 ' + esc(h.logs.new_errors || 0) + ' / 阈值 ' + esc(h.logs.threshold) + '</span>' : '') +
+            '</div>' +
+            (h.disk && h.disk.low ? '<div class="mind-subline"><b>磁盘偏低</b>：' + esc(h.disk.path || '') + ' · 剩余 ' + esc(Math.round((h.disk.free_bytes || 0) / 1048576)) + ' MB</div>' : '') +
+            ((h.store || {}).ok === false ? '<div class="mind-subline"><b>存储异常</b>：' + esc(h.store.error || '') + '</div>' : '') +
+            anomalies.filter(function (a) { return a.kind === 'log_error_spike'; }).map(function (a) {
+                return '<div class="mind-subline"><b>日志突增</b>：' + esc(a.file || '') + ' 新增 ERROR/CRITICAL ' + esc(a.errors || a.new_errors || 0) + ' 条（阈值 ' + esc(a.threshold || '') + '）</div>';
+            }).join('') +
+            '</div>';
+        hBox.innerHTML = html;
+    }
+
+    function renderRuleAudits() {
+        var items = (state && state.rule_audits) || [];
+        var box = document.getElementById('mindRuleAudits');
+        if (!items.length) {
+            box.innerHTML = '<div class="mind-empty">还没有规则审计记录。新建、启停、删除规则，晋升技能规则或更新治理策略都会留痕。</div>';
+            return;
+        }
+        box.innerHTML = items.map(function (a) {
+            var after = a.after || {};
+            var before = a.before || {};
+            var delta = '';
+            if (a.action === 'create') delta = (after.name || '') + (after.event_type ? (' · ' + eventLabel(after.event_type) + ' → ' + (ACTION_LABELS[after.action] || after.action || '')) : '');
+            else if (a.action === 'enable' || a.action === 'disable') delta = (after.name || a.rule_id || '') + (a.rule_id ? (' · ' + a.rule_id) : '');
+            else if (a.action === 'delete') delta = (before.name || a.rule_id || '');
+            else if (a.action === 'update') delta = '变更字段：' + Object.keys(after || {}).join(', ');
+            else if (a.action === 'import') delta = '来源 ' + (after.source_node || '未知') + ' · 影子提案 ' + (after.proposals || 0) + ' · 记忆 ' + (after.memories || 0);
+            return '<div class="mind-item is-archive"><div class="mind-item-top">' +
+                '<span class="mind-chip">' + esc(AUDIT_ACTION_LABELS[a.action] || a.action) + '</span>' +
+                '<span class="mind-chip">操作者 ' + esc(a.actor || 'admin') + '</span>' +
+                (a.rule_id ? '<span class="mind-chip">' + esc(a.rule_id) + '</span>' : '') +
+                '<span style="margin-left:auto;color:var(--muted)">' + esc(fmtTs(a.ts)) + '</span></div>' +
+                (a.note ? '<div class="mind-subline">' + esc(a.note) + '</div>' : '') +
+                (delta ? '<div class="mind-subline">' + esc(String(delta).slice(0, 300)) + '</div>' : '') +
+                '</div>';
+        }).join('');
+    }
+
     function renderAll() {
-        renderStats(); renderPrivileges(); renderJournal(); renderMemories(); renderReflections(); renderVoice(); renderRules(); renderLearning(); renderActions(); renderNotifications(); renderLive();
+        renderStats(); renderPrivileges(); renderJournal(); renderMemories(); renderReflections(); renderVoice();
+        renderRules(); renderLearning(); renderActions(); renderNotifications(); renderLive();
+        renderGovernance(); renderMetrics(); renderRuleAudits();
     }
 
     function refresh() {
@@ -573,7 +737,12 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
             body: JSON.stringify({ approver: 'admin', note: note })
         }).then(function (r) { return r.json(); }).then(function (data) {
             if (!data || data.status !== 'ok') throw new Error((data && data.error) || '操作失败');
-            toast(isApprove ? '已批准并执行' : '已拒绝');
+            var res = data.result || {};
+            if (isApprove && res.code === 'awaiting_second_approval') {
+                toast(res.message || '已记录第一审批，等待另一名管理员复核');
+            } else {
+                toast(isApprove ? '已批准并执行' : '已拒绝');
+            }
             refresh();
         }).catch(function (e) { toast('操作失败：' + e.message); });
     });
@@ -819,9 +988,13 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
             btn.disabled = false;
             if (!data || data.status !== 'ok') throw new Error((data && data.error) || '发送失败');
             var res = data.result || {};
-            box.textContent = '通知已发送' + (res.notification_id ? ('，已登记回执 ' + res.notification_id + '，超时未确认将逐级升级') : '（无需回执）') + '。';
+            if (data.result && data.result.deferred) {
+                box.textContent = '处于静默时段：通知已登记为延迟补发（' + (res.deliver_at_text || fmtTs(res.deliver_at)) + '），记录 ' + (res.notification_id || '') + '。';
+            } else {
+                box.textContent = '通知已发送' + (res.notification_id ? ('，已登记回执 ' + res.notification_id + '，超时未确认将逐级升级') : '（无需回执）') + '。';
+            }
             document.getElementById('notifContent').value = '';
-            toast('通知已发送');
+            toast(data.result && data.result.deferred ? '通知已延迟登记' : '通知已发送');
             refresh();
         }).catch(function (e) {
             btn.disabled = false;
@@ -883,17 +1056,30 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
         var utterance = input.value.trim();
         var box = document.getElementById('liveResult');
         if (!sid) { toast('当前没有进行中的现场对话'); return; }
-        if (!utterance) { toast('请输入现场人员说的话'); return; }
+        var audioB64 = liveAudioB64;
+        var audioFormat = liveAudioFormat || 'wav';
+        if (!utterance && !audioB64) { toast('请输入现场人员说的话，或先选择音频/录音'); return; }
         var btn = this;
         btn.disabled = true;
-        box.textContent = '正在生成现场回应并播报…';
+        box.textContent = audioB64 ? '正在转写现场音频并生成回应…' : '正在生成现场回应并播报…';
+        var turnBody = audioB64
+            ? { utterance: utterance, audio_b64: audioB64, audio_format: audioFormat }
+            : { utterance: utterance };
         fetch('/api/mind/live/' + encodeURIComponent(sid) + '/turn', {
             method: 'POST', credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ utterance: utterance })
+            body: JSON.stringify(turnBody)
         }).then(function (r) { return r.json(); }).then(function (data) {
             btn.disabled = false;
             input.value = '';
+            if (data && data.status === 'ok') {
+                if (audioB64) {
+                    liveAudioB64 = '';
+                    liveAudioFormat = '';
+                    document.getElementById('liveAudioFile').value = '';
+                    setLiveAudio('', '', '');
+                }
+            }
             if (!data || data.status !== 'ok') throw new Error((data && data.error) || '回应失败');
             var res = data.result || {};
             if (res.handback) {
@@ -998,6 +1184,263 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
             btn.disabled = false;
             box.textContent = '失败：' + e.message;
             toast('播报失败：' + e.message);
+        });
+    });
+
+    // -- 治理策略保存 / 健康检查 / 技能迁移 ----------------------------------
+    function parseJsonInput(id, fallback, label) {
+        var raw = String(document.getElementById(id).value || '').trim();
+        if (!raw) return fallback;
+        try {
+            var value = JSON.parse(raw);
+            if (fallback && Array.isArray(fallback) && !Array.isArray(value)) throw new Error('需要数组');
+            return value;
+        } catch (e) {
+            throw new Error(label + ' 不是合法 JSON：' + e.message);
+        }
+    }
+
+    document.getElementById('govSave').addEventListener('click', function () {
+        var btn = this;
+        var box = document.getElementById('govResult');
+        var payload;
+        try {
+            payload = {
+                goals: parseJsonInput('govGoals', [], '关注目标'),
+                quiet_hours: {
+                    enabled: document.getElementById('govQuietEnabled').checked,
+                    start: Number(document.getElementById('govQuietStart').value || 22),
+                    end: Number(document.getElementById('govQuietEnd').value || 7),
+                    critical_bypass: document.getElementById('govCriticalBypass').checked
+                },
+                dual_control_actions: document.getElementById('govDualActions').value.split(/[,，\s]+/).filter(function (x) { return !!x; }),
+                on_call_schedule: parseJsonInput('govOnCall', [], '值班表'),
+                on_site_roster: parseJsonInput('govRoster', [], '现场名册'),
+                daily_report_enabled: document.getElementById('govDailyReport').checked,
+                daily_report_hour: Number(document.getElementById('govDailyHour').value || 9),
+                health_interval_seconds: Number(document.getElementById('govHealthInterval').value || 300),
+                log_error_threshold: Number(document.getElementById('govLogThreshold').value || 20),
+                live_audio_retention_days: Number(document.getElementById('govAudioRetention').value || 0),
+                llm_skill_induction: document.getElementById('govLlmSkill').checked,
+                qt_events_enabled: document.getElementById('govQtEvents').checked
+            };
+        } catch (e) {
+            box.textContent = '失败：' + e.message;
+            toast(e.message);
+            return;
+        }
+        btn.disabled = true;
+        box.textContent = '正在保存治理策略…';
+        fetch('/api/mind/governance', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            btn.disabled = false;
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '保存失败');
+            var updated = (data.result && data.result.updated) || [];
+            box.textContent = '已保存治理策略，更新字段：' + updated.join(', ') + '（已写入规则审计）。';
+            toast('治理策略已保存');
+            refresh();
+        }).catch(function (e) {
+            btn.disabled = false;
+            box.textContent = '失败：' + e.message;
+            toast('保存失败：' + e.message);
+        });
+    });
+
+    document.getElementById('healthRun').addEventListener('click', function () {
+        var btn = this;
+        btn.disabled = true;
+        fetch('/api/mind/health/run', { method: 'POST', credentials: 'same-origin' })
+            .then(function (r) { return r.json(); }).then(function (data) {
+                btn.disabled = false;
+                if (!data || data.status !== 'ok') throw new Error((data && data.error) || '健康检查失败');
+                var h = data.health || {};
+                toast(h.ok ? '健康检查通过' : ('健康检查发现异常 ' + ((h.anomalies || []).length) + ' 项'));
+                refresh();
+            }).catch(function (e) {
+                btn.disabled = false;
+                toast('健康检查失败：' + e.message);
+            });
+    });
+
+    document.getElementById('skillsExport').addEventListener('click', function () {
+        var node = document.getElementById('skillExportNode').value.trim();
+        var box = document.getElementById('skillsResult');
+        fetch('/api/mind/skills/export' + (node ? ('?node=' + encodeURIComponent(node)) : ''), { credentials: 'same-origin' })
+            .then(function (r) { return r.json(); }).then(function (data) {
+                if (!data || data.status !== 'ok') throw new Error((data && data.error) || '导出失败');
+                var pkg = data.package || {};
+                document.getElementById('skillPackageBox').value = JSON.stringify(pkg, null, 2);
+                box.textContent = '已导出技能包：规则 ' + ((pkg.rules || []).length) + ' 条，程序记忆 ' +
+                    ((pkg.memories || []).length) + ' 条（节点 ' + (pkg.source_node || '全部') + '）。';
+                toast('技能包已导出到文本框');
+            }).catch(function (e) { box.textContent = '失败：' + e.message; toast('导出失败：' + e.message); });
+    });
+
+    document.getElementById('skillImportFile').addEventListener('change', function () {
+        var file = this.files && this.files[0];
+        if (!file) return;
+        if (file.size > 2 * 1024 * 1024) {
+            toast('技能包文件过大（上限 2 MB）');
+            this.value = '';
+            return;
+        }
+        var reader = new FileReader();
+        reader.onload = function () {
+            document.getElementById('skillPackageBox').value = String(reader.result || '');
+            toast('已读取技能包文件，可修改后再导入');
+        };
+        reader.readAsText(file);
+    });
+
+    document.getElementById('skillsImport').addEventListener('click', function () {
+        var box = document.getElementById('skillsResult');
+        var pkg;
+        try {
+            pkg = JSON.parse(String(document.getElementById('skillPackageBox').value || '').trim());
+        } catch (e) {
+            toast('技能包不是合法 JSON');
+            box.textContent = '失败：技能包不是合法 JSON';
+            return;
+        }
+        if (!window.confirm('导入技能包只会生成影子提案（需管理员晋升才生效），并写入经验记忆。继续？')) return;
+        var node = document.getElementById('skillImportNode').value.trim();
+        fetch('/api/mind/skills/import', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ package: pkg, node: node })
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '导入失败');
+            var res = data.result || {};
+            box.textContent = '导入完成：影子提案 ' + (res.proposal_count || 0) + ' 条，跳过 ' +
+                (res.skipped || 0) + ' 条，经验记忆 ' + (res.memories_imported || 0) + ' 条。请在影子提案中审核晋升。';
+            toast('技能包已导入（仅影子提案）');
+            refresh();
+        }).catch(function (e) { box.textContent = '失败：' + e.message; toast('导入失败：' + e.message); });
+    });
+
+    // -- 现场对话音频输入（文件上传 / 浏览器录音） ---------------------------
+    var liveAudioB64 = '';
+    var liveAudioFormat = '';
+    var liveRecorder = null;
+    var liveRecChunks = [];
+    var liveRecStream = null;
+
+    function setLiveAudio(b64, fmt, label) {
+        liveAudioB64 = b64 || '';
+        liveAudioFormat = fmt || '';
+        document.getElementById('liveAudioStatus').textContent = liveAudioB64
+            ? ('待提交音频：' + label + '（格 ' + liveAudioFormat + '，' + Math.round(liveAudioB64.length * 3 / 4 / 1024) + ' KB）')
+            : '未选择音频：可直接输入文字；选择音频文件或点「浏览器录音」提交本轮到 turn 接口做 STT 转写（云端模型服务 → 本地 faster-whisper/vosk 降级；远端节点麦克风暂未接入）。';
+    }
+
+    document.getElementById('liveAudioFile').addEventListener('change', function () {
+        var file = this.files && this.files[0];
+        if (!file) { setLiveAudio('', '', ''); return; }
+        if (file.size > 8 * 1024 * 1024) {
+            toast('音频文件过大（上限 8 MB）');
+            this.value = '';
+            setLiveAudio('', '', '');
+            return;
+        }
+        var ext = (file.name.split('.').pop() || 'wav').toLowerCase().replace(/[^a-z0-9]/g, '') || 'wav';
+        var reader = new FileReader();
+        reader.onload = function () {
+            var result = String(reader.result || '');
+            var comma = result.indexOf(',');
+            setLiveAudio(comma >= 0 ? result.slice(comma + 1) : '', ext, file.name);
+        };
+        reader.readAsDataURL(file);
+    });
+
+    document.getElementById('liveRecBtn').addEventListener('click', function () {
+        var btn = this;
+        if (liveRecorder && liveRecorder.state === 'recording') {
+            liveRecorder.stop();
+            return;
+        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof window.MediaRecorder === 'undefined') {
+            toast('当前浏览器或非安全上下文（需 HTTPS 或 localhost）不支持录音');
+            return;
+        }
+        navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+            liveRecStream = stream;
+            liveRecChunks = [];
+            liveRecorder = new window.MediaRecorder(stream);
+            liveRecorder.ondataavailable = function (ev) { if (ev.data && ev.data.size) liveRecChunks.push(ev.data); };
+            liveRecorder.onstop = function () {
+                try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { /* ignore */ }
+                liveRecorder = null;
+                liveRecStream = null;
+                btn.innerHTML = '<i class="fas fa-microphone"></i> 浏览器录音';
+                var mime = (liveRecChunks[0] && liveRecChunks[0].type) || 'audio/webm';
+                var fmt = mime.indexOf('ogg') >= 0 ? 'ogg' : (mime.indexOf('mp4') >= 0 ? 'mp4' : 'webm');
+                var blob = new Blob(liveRecChunks, { type: mime });
+                if (!blob.size) { toast('没有录到声音'); return; }
+                var reader = new FileReader();
+                reader.onload = function () {
+                    var result = String(reader.result || '');
+                    var comma = result.indexOf(',');
+                    setLiveAudio(comma >= 0 ? result.slice(comma + 1) : '', fmt, '浏览器录音 ' + Math.round(blob.size / 1024) + ' KB');
+                    toast('录音完成，点击「生成回应并播报」提交转写');
+                };
+                reader.readAsDataURL(blob);
+            };
+            liveRecorder.start();
+            btn.innerHTML = '<i class="fas fa-stop"></i> 停止录音';
+            toast('正在录音，再次点击停止');
+        }).catch(function (e) {
+            toast('无法使用麦克风：' + (e && e.message ? e.message : e));
+        });
+    });
+
+    // -- 远端边缘节点麦克风听写（异步命令 + 轮询） ---------------------------
+    document.getElementById('liveListenBtn').addEventListener('click', function () {
+        var btn = this;
+        var box = document.getElementById('liveResult');
+        var sid = state && state.live && state.live.session ? state.live.session.id : '';
+        if (!sid) { toast('当前没有进行中的现场对话'); return; }
+        var seconds = Number(document.getElementById('liveListenSec').value || 4);
+        btn.disabled = true;
+        box.textContent = '正在下发远端听写命令，等待边缘节点麦克风采集…';
+        fetch('/api/mind/live/' + encodeURIComponent(sid) + '/listen', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ seconds: seconds })
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '下发失败');
+            var cid = data.result && data.result.command_id;
+            if (!cid) throw new Error('缺少远端命令编号');
+            var startedAt = Date.now();
+            var poll = function () {
+                fetch('/api/mind/live/' + encodeURIComponent(sid) + '/listen/' + encodeURIComponent(cid), {
+                    credentials: 'same-origin'
+                }).then(function (r) { return r.json(); }).then(function (res) {
+                    if (!res || res.status !== 'ok') throw new Error((res && res.error) || '远端听写失败');
+                    if (res.pending) {
+                        if (Date.now() - startedAt > 45000) throw new Error('等待边缘节点超时');
+                        box.textContent = '边缘节点正在采集/回传音频（命令 ' + cid + '）…';
+                        setTimeout(poll, 1500);
+                        return;
+                    }
+                    btn.disabled = false;
+                    var out = res.result || {};
+                    box.textContent = '远端听写完成：' + (out.reply || out.message || (out.ok ? '已采集并转写' : '失败'));
+                    toast(out.handback ? '远端对话已结束并交回管理员' : '远端现场回应已下发播报');
+                    refresh();
+                }).catch(function (e) {
+                    btn.disabled = false;
+                    box.textContent = '远端听写失败：' + e.message;
+                    toast('远端听写失败：' + e.message);
+                });
+            };
+            poll();
+        }).catch(function (e) {
+            btn.disabled = false;
+            box.textContent = '失败：' + e.message;
+            toast('远端听写失败：' + e.message);
         });
     });
 

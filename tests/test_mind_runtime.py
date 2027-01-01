@@ -798,7 +798,10 @@ def test_propose_approve_deny_l3_flow(service, store):
 
     # L2 或未接入的动作不能走审批流
     assert api.propose('speak', situation='普通通知')['code'] == 'invalid'
-    assert api.propose('speak.live', situation='现场对话')['code'] == 'invalid'
+    # speak.live 也接入 L3 审批流，且默认走双人审批
+    live_prop = api.propose('speak.live', situation='现场对话', max_turns=3, max_seconds=60)
+    assert live_prop['ok'] is True and live_prop['dual_control_required'] is True
+    assert live_prop['action']['params']['max_turns'] == 3
     assert api.propose('speak.warn')['code'] == 'invalid'  # 缺情境与文本
     assert api.approve('act-missing')['code'] == 'not_found'
 
@@ -1830,13 +1833,22 @@ def test_live_late_pause_failure_transcript_and_quiet_lease_recovery(service, st
 
 
 def test_api_actor_derived_from_logged_in_session(client, service, store):
+    # 普通已登录管理员不能授予/收回认知运行时管理员权限，必须内置超管 admin
     with client.session_transaction() as sess:
         sess['logged_in'] = True
         sess['user'] = 'alice'
+    denied = client.post('/api/mind/privileges/grant', json={'confirm': True, 'requested_by': 'spoofed'})
+    assert denied.status_code == 403
+    assert denied.get_json()['code'] == 'super_admin_required'
+    assert service.actions.privilege_level() == 'user'
+
+    with client.session_transaction() as sess:
+        sess['logged_in'] = True
+        sess['user'] = 'admin'
     resp = client.post('/api/mind/privileges/grant', json={'confirm': True, 'requested_by': 'spoofed'})
     assert resp.status_code == 200
-    assert resp.get_json()['privileges']['granted_by'] == 'alice'
-    assert store.get_action(resp.get_json()['result']['action_id'])['requested_by'] == 'alice'
+    assert resp.get_json()['privileges']['granted_by'] == 'admin'
+    assert store.get_action(resp.get_json()['result']['action_id'])['requested_by'] == 'admin'
 
     center = _FakeNotifyCenter({'wecom': True})
     api = _wire_actions(service, notify_center=center)
@@ -1845,7 +1857,7 @@ def test_api_actor_derived_from_logged_in_session(client, service, store):
     nid = res['notification_id']
     resp = client.post(f'/api/mind/notifications/{nid}/ack', json={'by': 'spoofed', 'note': 'ok'})
     assert resp.status_code == 200
-    assert resp.get_json()['notification']['acked_by'] == 'alice'
+    assert resp.get_json()['notification']['acked_by'] == 'admin'
 
 
 def test_espeak_uses_stdin_instead_of_option_like_text(monkeypatch, tmp_path):

@@ -24,6 +24,11 @@ RISK_TABLE: Dict[str, float] = {
     'speech.spoken': 0.20,
     'speech.live': 0.35,
     'admin.feedback': 0.20,
+    'health.log_error_spike': 0.70,
+    'health.disk_low': 0.75,
+    'agent.run.started': 0.15,
+    'agent.run.completed': 0.20,
+    'agent.run.failed': 0.65,
 }
 DEFAULT_RISK = 0.40
 
@@ -41,6 +46,27 @@ EVENT_LABELS: Dict[str, str] = {
     'speech.spoken': '已发言',
     'speech.live': '现场对话',
     'admin.feedback': '管理员反馈',
+    'health.log_error_spike': '日志错误突增',
+    'health.disk_low': '磁盘空间不足',
+    'agent.run.started': 'Agent 任务开始',
+    'agent.run.completed': 'Agent 任务完成',
+    'agent.run.failed': 'Agent 任务失败',
+    'qt.page.switch': '边缘页面切换',
+    'qt.admin.login.success': '边缘管理员登录成功',
+    'qt.admin.login.failed': '边缘管理员登录失败',
+    'qt.admin.lock': '边缘管理员锁定',
+    'qt.conflict.triggered': '边缘识别到冲突',
+}
+
+QT_LABELS = {
+    'page.switch': '边缘页面切换',
+    'admin.login.success': '边缘管理员登录成功',
+    'admin.login.failed': '边缘管理员登录失败',
+    'admin.lock': '边缘管理员锁定',
+    'conflict.triggered': '边缘识别到冲突',
+    'settings.changed': '边缘设置变更',
+    'alert.triggered': '边缘现场告警',
+    'enroll.completed': '边缘录入完成',
 }
 
 LANE_LABELS: Dict[str, str] = {
@@ -54,7 +80,15 @@ MAX_PAYLOAD_TEXT = 400
 
 
 def event_label(event_type: str) -> str:
-    return EVENT_LABELS.get(str(event_type or ''), str(event_type or '未知事件'))
+    key = str(event_type or '')
+    if key in EVENT_LABELS:
+        return EVENT_LABELS[key]
+    if key.startswith('qt.'):
+        sub = key[3:]
+        if sub in QT_LABELS:
+            return QT_LABELS[sub]
+        return '边缘旁路：' + (sub or '信号')
+    return key or '未知事件'
 
 
 def risk_for(event_type: str, overrides: Optional[Dict[str, Any]] = None) -> float:
