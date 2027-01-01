@@ -39,6 +39,12 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
     var PROPOSAL_KIND_LABELS = { threshold: '阈值自适应', rule: '技能提炼规则' };
     var PROPOSAL_STATUS_LABELS = { shadow: '影子观察', promoted: '已晋升', rejected: '已拒绝', rolled_back: '已回滚' };
     var STATUS_LABELS = { done: '完成', failed: '失败', executing: '执行中', blocked: '租约占用', denied: '已拒绝', recovered: '已恢复', pending: '待批准', deferred: '静默延迟' };
+    var GOAL_STATUS_LABELS = { proposed: '待批准', active: '生效中', paused: '已暂停', completed: '已完成', rejected: '已拒绝' };
+    var PLAN_STATUS_LABELS = { active: '进行中', paused: '已暂停', completed: '已完成', abandoned: '已放弃' };
+    var STEP_STATUS_LABELS = { pending: '待办', in_progress: '进行中', done: '完成', blocked: '阻塞' };
+    var STEP_KIND_LABELS = { read_only: '只读', approval_gate: '审批门' };
+    var HYP_STATUS_LABELS = { open: '开放', confirmed: '已证实', refuted: '已否定', expired: '已过期' };
+    var THOUGHT_KIND_LABELS = { idle: '空闲思考', verification: '假设验证' };
 
     function esc(value) {
         return String(value === null || value === undefined ? '' : value)
@@ -553,7 +559,9 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
     }
 
     var AUDIT_ACTION_LABELS = { create: '创建规则', enable: '启用规则', disable: '停用规则',
-        delete: '删除规则', update: '更新治理策略', import: '导入技能包' };
+        delete: '删除规则', update: '更新治理策略', import: '导入技能包',
+        goal_approve: '批准内驱目标', goal_reject: '拒绝内驱目标',
+        goal_pause: '暂停内驱目标', goal_complete: '完成内驱目标' };
 
     function pctText(value) {
         if (value === null || value === undefined) return '暂无';
@@ -579,6 +587,12 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
         document.getElementById('govAudioRetention').value = s.live_audio_retention_days !== undefined ? s.live_audio_retention_days : 0;
         document.getElementById('govLlmSkill').checked = s.llm_skill_induction !== false;
         document.getElementById('govQtEvents').checked = s.qt_events_enabled !== false;
+        document.getElementById('govAutonomyEnabled').checked = s.autonomy_enabled !== false;
+        document.getElementById('govAutonomyInterval').value = s.autonomy_interval_seconds || 1800;
+        document.getElementById('govAutonomyLlm').checked = s.autonomy_llm !== false;
+        document.getElementById('govAutonomyMaxGoals').value = s.autonomy_max_goals || 2;
+        document.getElementById('govAutonomyMaxHyp').value = s.autonomy_max_hypotheses || 4;
+        document.getElementById('govAutonomyHorizon').value = s.autonomy_plan_horizon_days || 7;
         var voice = (state && state.voice) || {};
         var clone = voice.voice_clone || {};
         var disc = document.getElementById('govVoiceDisclosure');
@@ -586,6 +600,148 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
             (s.on_call_now ? (' · 当前值班人：' + s.on_call_now) : ' · 当前无值班人');
         var btn = document.getElementById('privilegeGrant');
         if (btn) btn.title = '仅内置超级管理员 admin 可授予或收回认知运行时管理员权限';
+    }
+
+    function renderAutonomy() {
+        var a = (state && state.autonomy) || {};
+        var st = a.stats || {};
+        var summary = document.getElementById('autonomySummary');
+        if (summary) {
+            var cards = [
+                ['自主审议', a.enabled !== false ? '启用' : '已关闭', '间隔 ' + (a.interval_seconds || 1800) + ' 秒 · 模型参与 ' + (a.llm !== false ? '是' : '否')],
+                ['思考记录', st.thoughts_total || 0, '近 24h ' + (st.thoughts_24h || 0) + ' 条 · 最近 ' + (a.last_run_at ? fmtTs(a.last_run_at).slice(5, 16) : '尚未运行')],
+                ['内驱目标', (st.goals_active || 0) + ' 生效', '待批准 ' + (st.goals_proposed || 0) + ' 个'],
+                ['跨天计划', st.plans_active || 0, '只读观察与审批门步骤'],
+                ['开放假设', st.hypotheses_open || 0, '只读探针验证']
+            ];
+            summary.innerHTML = cards.map(function (c) {
+                return '<div class="mind-mem"><span class="kind">' + esc(c[0]) + '</span><b>' + esc(c[1]) +
+                    '</b> · ' + esc(c[2]) + '</div>';
+            }).join('');
+        }
+        var hint = document.getElementById('autonomyPolicyHint');
+        if (hint && a.policy) hint.textContent = a.policy;
+
+        var tBox = document.getElementById('autonomyThoughts');
+        var thoughts = a.thoughts || [];
+        if (tBox) {
+            if (!thoughts.length) {
+                tBox.innerHTML = '<div class="mind-empty">还没有自主思考记录。慢循环会按间隔运行，也可点击「立即自主审议」。</div>';
+            } else {
+                tBox.innerHTML = thoughts.slice(0, 10).map(function (t) {
+                    var meta = t.meta || {};
+                    var qs = (meta.questions || []).filter(function (x) { return !!x; });
+                    return '<div class="mind-item is-archive"><div class="mind-item-top">' +
+                        '<span class="mind-chip">' + esc(THOUGHT_KIND_LABELS[t.kind] || t.kind) + '</span>' +
+                        '<span class="mind-chip">' + esc(t.engine === 'llm' ? '模型' : '规则') + '</span>' +
+                        (meta.trigger ? '<span class="mind-chip">触发 ' + esc(meta.trigger) + '</span>' : '') +
+                        '<span style="margin-left:auto;color:var(--muted)">' + esc(fmtTs(t.ts)) + '</span></div>' +
+                        '<div class="mind-subline">' + esc(t.content) + '</div>' +
+                        (qs.length ? '<div class="mind-subline"><b>待追问</b>：' + esc(qs.join('；')) + '</div>' : '') +
+                        '</div>';
+                }).join('');
+            }
+        }
+
+        var gBox = document.getElementById('autonomyGoals');
+        var goals = a.goals || [];
+        if (gBox) {
+            if (!goals.length) {
+                gBox.innerHTML = '<div class="mind-empty">还没有候选目标。出现异常模式或模型在空闲审议中提出建议后会显示在这里。</div>';
+            } else {
+                gBox.innerHTML = goals.slice(0, 15).map(function (g) {
+                    var gid = esc(g.id);
+                    var status = g.status || 'proposed';
+                    var btns = '';
+                    if (status === 'proposed') {
+                        btns = '<button type="button" class="mind-mini-btn ok" data-goal-action="approve" data-goal-id="' + gid + '">批准并生成计划</button>' +
+                            '<button type="button" class="mind-mini-btn" data-goal-action="reject" data-goal-id="' + gid + '">拒绝</button>';
+                    } else if (status === 'active') {
+                        btns = '<button type="button" class="mind-mini-btn" data-goal-action="pause" data-goal-id="' + gid + '">暂停</button>' +
+                            '<button type="button" class="mind-mini-btn ok" data-goal-action="complete" data-goal-id="' + gid + '">标记完成</button>';
+                    } else if (status === 'paused') {
+                        btns = '<button type="button" class="mind-mini-btn ok" data-goal-action="approve" data-goal-id="' + gid + '">恢复</button>' +
+                            '<button type="button" class="mind-mini-btn" data-goal-action="complete" data-goal-id="' + gid + '">标记完成</button>';
+                    }
+                    var kws = (g.keywords || []).map(function (k) { return '<span class="mind-chip">' + esc(k) + '</span>'; }).join('');
+                    return '<div class="mind-item"><div class="mind-item-top">' +
+                        '<span class="mind-chip ' + (status === 'active' ? 'ok' : (status === 'proposed' ? 'warn' : '')) + '">' + esc(GOAL_STATUS_LABELS[status] || status) + '</span>' +
+                        '<span class="mind-chip">' + esc(g.source === 'llm' ? '模型提案' : '规则提案') + '</span>' +
+                        '<span class="mind-chip">优先级 ' + esc(g.priority) + '</span>' +
+                        '<span style="margin-left:auto;color:var(--muted)">' + esc(fmtTs(g.ts)) + '</span></div>' +
+                        '<div class="mind-subline"><b>' + esc(g.title) + '</b></div>' +
+                        (g.description ? '<div class="mind-subline">' + esc(g.description) + '</div>' : '') +
+                        (g.rationale ? '<div class="mind-subline" style="color:var(--muted)">依据：' + esc(g.rationale) + '</div>' : '') +
+                        (kws ? '<div class="mind-subline">' + kws + '</div>' : '') +
+                        (btns ? '<div class="mind-subline" style="display:flex;gap:6px;flex-wrap:wrap">' + btns + '</div>' : '') +
+                        '</div>';
+                }).join('');
+            }
+        }
+
+        var pBox = document.getElementById('autonomyPlans');
+        var plans = a.plans || [];
+        var goalTitle = {};
+        goals.forEach(function (g) { goalTitle[g.id] = g.title; });
+        if (pBox) {
+            if (!plans.length) {
+                pBox.innerHTML = '<div class="mind-empty">还没有跨天计划。批准生效目标后会自动拆成只读观察与审批门步骤。</div>';
+            } else {
+                pBox.innerHTML = plans.slice(0, 10).map(function (p) {
+                    var steps = p.steps || [];
+                    var done = steps.filter(function (s) { return s.status === 'done'; }).length;
+                    var html = '<div class="mind-item"><div class="mind-item-top">' +
+                        '<span class="mind-chip ' + (p.status === 'active' ? 'ok' : '') + '">' + esc(PLAN_STATUS_LABELS[p.status] || p.status) + '</span>' +
+                        '<span class="mind-chip">跨度 ' + esc(p.horizon_days) + ' 天</span>' +
+                        '<span class="mind-chip">进度 ' + done + '/' + steps.length + '</span>' +
+                        '<span style="margin-left:auto;color:var(--muted)">' + esc(p.title) + '</span></div>' +
+                        ((p.goal_id && goalTitle[p.goal_id]) ? '<div class="mind-subline" style="color:var(--muted)">目标：' + esc(goalTitle[p.goal_id]) + '</div>' : '') +
+                        steps.map(function (s) {
+                            var nexts = [];
+                            if (s.status === 'pending') nexts = ['in_progress', 'done', 'blocked'];
+                            else if (s.status === 'in_progress') nexts = ['done', 'blocked'];
+                            else if (s.status === 'blocked') nexts = ['in_progress', 'done'];
+                            else nexts = ['in_progress'];
+                            var btns = nexts.map(function (ns) {
+                                return '<button type="button" class="mind-mini-btn" data-plan-id="' + esc(p.id) + '" data-step-id="' + esc(s.id) + '" data-step-status="' + esc(ns) + '">' + esc(STEP_STATUS_LABELS[ns] || ns) + '</button>';
+                            }).join('');
+                            return '<div class="mind-mem" style="flex-direction:column;align-items:stretch;gap:4px">' +
+                                '<div class="mind-item-top"><span class="mind-chip">' + esc(STEP_KIND_LABELS[s.kind] || s.kind || '步骤') + '</span>' +
+                                '<span class="mind-chip ' + (s.status === 'done' ? 'ok' : (s.status === 'blocked' ? 'danger' : '')) + '">' + esc(STEP_STATUS_LABELS[s.status] || s.status) + '</span>' +
+                                '<span style="color:var(--muted)">' + esc(s.title) + '</span></div>' +
+                                '<div class="mind-subline" style="color:var(--muted)">计划时间 ' + esc(fmtTs(s.due_at)) + (s.note ? (' · ' + esc(s.note)) : '') + '</div>' +
+                                '<div class="mind-subline" style="display:flex;gap:6px;flex-wrap:wrap">' + btns + '</div></div>';
+                        }).join('') + '</div>';
+                    return html;
+                }).join('');
+            }
+        }
+
+        var hBox = document.getElementById('autonomyHypotheses');
+        var hyps = a.hypotheses || [];
+        if (hBox) {
+            if (!hyps.length) {
+                hBox.innerHTML = '<div class="mind-empty">还没有假设。自主审议会从异常模式或模型建议中生成可验证假设。</div>';
+            } else {
+                hBox.innerHTML = hyps.slice(0, 15).map(function (h) {
+                    var status = h.status || 'open';
+                    var checks = h.checks || [];
+                    var lastCheck = checks.length ? checks[checks.length - 1] : null;
+                    var btn = status === 'open'
+                        ? '<button type="button" class="mind-mini-btn" data-verify-id="' + esc(h.id) + '"><i class="fas fa-vial"></i> 只读验证</button>'
+                        : '';
+                    return '<div class="mind-item"><div class="mind-item-top">' +
+                        '<span class="mind-chip ' + (status === 'confirmed' ? 'ok' : (status === 'refuted' ? 'danger' : '')) + '">' + esc(HYP_STATUS_LABELS[status] || status) + '</span>' +
+                        '<span class="mind-chip">置信度 ' + esc(Math.round(Number(h.confidence || 0) * 100)) + '%</span>' +
+                        '<span class="mind-chip">' + esc(h.source === 'llm' ? '模型' : '规则') + '</span>' +
+                        '<span style="margin-left:auto;color:var(--muted)">' + esc(fmtTs(h.ts)) + '</span></div>' +
+                        '<div class="mind-subline">' + esc(h.statement) + '</div>' +
+                        (lastCheck ? '<div class="mind-subline" style="color:var(--muted)">最近验证：' + esc(lastCheck.summary || '') + '</div>' : '') +
+                        (btn ? '<div class="mind-subline">' + btn + '</div>' : '') +
+                        '</div>';
+                }).join('');
+            }
+        }
     }
 
     function renderMetrics() {
@@ -668,7 +824,7 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
     function renderAll() {
         renderStats(); renderPrivileges(); renderJournal(); renderMemories(); renderReflections(); renderVoice();
         renderRules(); renderLearning(); renderActions(); renderNotifications(); renderLive();
-        renderGovernance(); renderMetrics(); renderRuleAudits();
+        renderGovernance(); renderAutonomy(); renderMetrics(); renderRuleAudits();
     }
 
     function refresh() {
@@ -1222,7 +1378,13 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
                 log_error_threshold: Number(document.getElementById('govLogThreshold').value || 20),
                 live_audio_retention_days: Number(document.getElementById('govAudioRetention').value || 0),
                 llm_skill_induction: document.getElementById('govLlmSkill').checked,
-                qt_events_enabled: document.getElementById('govQtEvents').checked
+                qt_events_enabled: document.getElementById('govQtEvents').checked,
+                autonomy_enabled: document.getElementById('govAutonomyEnabled').checked,
+                autonomy_interval_seconds: Number(document.getElementById('govAutonomyInterval').value || 1800),
+                autonomy_llm: document.getElementById('govAutonomyLlm').checked,
+                autonomy_max_goals: Number(document.getElementById('govAutonomyMaxGoals').value || 2),
+                autonomy_max_hypotheses: Number(document.getElementById('govAutonomyMaxHyp').value || 4),
+                autonomy_plan_horizon_days: Number(document.getElementById('govAutonomyHorizon').value || 7)
             };
         } catch (e) {
             box.textContent = '失败：' + e.message;
@@ -1441,6 +1603,102 @@ function __J_6d696e64(k) { return __DS_6d696e64[k] === undefined ? '' : __DS_6d6
             btn.disabled = false;
             box.textContent = '失败：' + e.message;
             toast('远端听写失败：' + e.message);
+        });
+    });
+
+    // -- 自主审议与内驱目标（P7） ---------------------------------------------
+    document.getElementById('autonomyRun').addEventListener('click', function () {
+        var btn = this;
+        var box = document.getElementById('autonomyResult');
+        btn.disabled = true;
+        if (box) box.textContent = '正在执行一轮自主审议（只读汇总 + 可选模型思考/提案）…';
+        fetch('/api/mind/autonomy/cycle', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' }, body: '{}'
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            btn.disabled = false;
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '自主审议失败');
+            var res = data.result || {};
+            var msg = '已自主审议：思考「' + String(res.thought || '').slice(0, 80) + '」；新候选目标 ' +
+                ((res.goals_proposed || []).length) + ' 个，新增假设 ' + ((res.hypotheses_added || []).length) +
+                ' 条，新建计划 ' + ((res.plans_created || []).length) + ' 个，验证 ' + ((res.verifications || []).length) + ' 次。';
+            if (box) box.textContent = msg;
+            toast('自主审议完成');
+            refresh();
+        }).catch(function (e) {
+            btn.disabled = false;
+            if (box) box.textContent = '失败：' + e.message;
+            toast('自主审议失败：' + e.message);
+        });
+    });
+
+    document.getElementById('autonomyGoals').addEventListener('click', function (e) {
+        var btn = e.target && e.target.closest ? e.target.closest('button[data-goal-action]') : null;
+        if (!btn) return;
+        var gid = btn.getAttribute('data-goal-id') || '';
+        var action = btn.getAttribute('data-goal-action') || '';
+        if (!gid || !action) return;
+        if ((action === 'reject' || action === 'complete') &&
+            !window.confirm('确认对目标「' + gid + '」执行 ' + action + '？')) return;
+        btn.disabled = true;
+        fetch('/api/mind/autonomy/goals/' + encodeURIComponent(gid) + '/' + encodeURIComponent(action), {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ note: '' })
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            btn.disabled = false;
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '操作失败');
+            if (action === 'approve') {
+                toast((data.result && data.plan) ? '目标已批准，已自动生成跨天计划' : '目标已批准/恢复');
+            } else {
+                toast('目标状态已更新');
+            }
+            refresh();
+        }).catch(function (e) {
+            btn.disabled = false;
+            toast('操作失败：' + e.message);
+        });
+    });
+
+    document.getElementById('autonomyPlans').addEventListener('click', function (e) {
+        var btn = e.target && e.target.closest ? e.target.closest('button[data-step-status]') : null;
+        if (!btn) return;
+        var pid = btn.getAttribute('data-plan-id') || '';
+        var sid = btn.getAttribute('data-step-id') || '';
+        var status = btn.getAttribute('data-step-status') || '';
+        if (!pid || !sid || !status) return;
+        btn.disabled = true;
+        fetch('/api/mind/autonomy/plans/' + encodeURIComponent(pid) + '/steps/' + encodeURIComponent(sid), {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: status, note: '' })
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            btn.disabled = false;
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '更新失败');
+            toast('计划步骤已更新为「' + (STEP_STATUS_LABELS[status] || status) + '」');
+            refresh();
+        }).catch(function (e) {
+            btn.disabled = false;
+            toast('更新失败：' + e.message);
+        });
+    });
+
+    document.getElementById('autonomyHypotheses').addEventListener('click', function (e) {
+        var btn = e.target && e.target.closest ? e.target.closest('button[data-verify-id]') : null;
+        if (!btn) return;
+        var hid = btn.getAttribute('data-verify-id') || '';
+        if (!hid) return;
+        btn.disabled = true;
+        fetch('/api/mind/autonomy/hypotheses/' + encodeURIComponent(hid) + '/verify', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' }, body: '{}'
+        }).then(function (r) { return r.json(); }).then(function (data) {
+            btn.disabled = false;
+            if (!data || data.status !== 'ok') throw new Error((data && data.error) || '验证失败');
+            var res = data.result || {};
+            toast('假设验证完成：' + (HYP_STATUS_LABELS[res.verdict] || res.verdict || '已更新'));
+            refresh();
+        }).catch(function (e) {
+            btn.disabled = false;
+            toast('验证失败：' + e.message);
         });
     });
 

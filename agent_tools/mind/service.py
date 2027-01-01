@@ -15,6 +15,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
 from .actions import ACTION_CATALOG, RISK_LEVELS, ActionService
+from .autonomy import MindAutonomy
 from .bus import EventBus, get_global_bus
 from .events import MindEvent, event_label, new_event
 from .learning import MindLearner
@@ -68,6 +69,13 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     'qt_events_enabled': True,
     # 现场录音留存：0 表示不落盘；1-30 天内的 WAV 写入私有目录并由健康检查清理过期文件
     'live_audio_retention_days': 0,
+    # P7：空闲自主审议 / 内驱目标提案 / 跨天计划 / 只读假设验证
+    'autonomy_enabled': True,
+    'autonomy_interval_seconds': 1800,
+    'autonomy_llm': True,
+    'autonomy_max_goals': 2,
+    'autonomy_max_hypotheses': 4,
+    'autonomy_plan_horizon_days': 7,
 }
 
 _DICT_MERGE_KEYS = ('weights', 'thresholds')
@@ -187,6 +195,7 @@ class MindService:
         self._lifecycle_lock = threading.Lock()
         self.actions = ActionService(self)
         self.learning = MindLearner(self)
+        self.autonomy = MindAutonomy(self)
         try:
             from .health import HealthMonitor
             self.health = HealthMonitor(self, base_dir=base_dir)
@@ -246,9 +255,19 @@ class MindService:
     # 常设目标 / 治理策略 / 通知静默与值班
     # ------------------------------------------------------------------
     def compute_goal_relevance(self, event: MindEvent) -> float:
-        """按管理员配置的常设目标计算事件相关性；未配置目标时保持中性 0.5。"""
+        """按管理员配置的常设目标 + 已批准的内驱目标计算事件相关性；均未配置时保持中性 0.5。"""
         goals = self._get('goals')
-        if not isinstance(goals, list) or not goals:
+        goals = list(goals) if isinstance(goals, list) else []
+        try:
+            for item in self.store.list_goals(status='active', limit=30):
+                goals.append({
+                    'text': str(item.get('title') or ''),
+                    'keywords': item.get('keywords') or [],
+                    'weight': item.get('priority', 0.8),
+                })
+        except Exception:  # noqa: BLE001
+            logger.debug('读取自主生效目标失败', exc_info=True)
+        if not goals:
             return 0.5
         try:
             payload = event.payload or {}
@@ -260,7 +279,7 @@ class MindService:
         except Exception:  # noqa: BLE001
             hay = str(getattr(event, 'type', '') or '').lower()
         best = 0.0
-        for goal in goals[:30]:
+        for goal in goals[:60]:
             if isinstance(goal, str):
                 text, keywords, weight = goal, [], 0.8
             elif isinstance(goal, dict):
@@ -481,6 +500,40 @@ class MindService:
                 return {'ok': False, 'error': '现场录音保留天数必须是 0-30 的数字'}
             before['live_audio_retention_days'] = self._get('live_audio_retention_days')
             changed['live_audio_retention_days'] = max(0.0, min(30.0, days))
+        if 'autonomy_enabled' in data:
+            before['autonomy_enabled'] = self._get('autonomy_enabled')
+            changed['autonomy_enabled'] = bool(data.get('autonomy_enabled'))
+        if 'autonomy_llm' in data:
+            before['autonomy_llm'] = self._get('autonomy_llm')
+            changed['autonomy_llm'] = bool(data.get('autonomy_llm'))
+        if 'autonomy_interval_seconds' in data:
+            try:
+                interval = int(data.get('autonomy_interval_seconds'))
+            except (TypeError, ValueError):
+                return {'ok': False, 'error': '自主审议间隔必须是整数秒'}
+            before['autonomy_interval_seconds'] = self._get('autonomy_interval_seconds')
+            changed['autonomy_interval_seconds'] = max(60, min(86400, interval))
+        if 'autonomy_max_goals' in data:
+            try:
+                max_goals = int(data.get('autonomy_max_goals'))
+            except (TypeError, ValueError):
+                return {'ok': False, 'error': '每轮最多候选目标数必须是整数'}
+            before['autonomy_max_goals'] = self._get('autonomy_max_goals')
+            changed['autonomy_max_goals'] = max(1, min(5, max_goals))
+        if 'autonomy_max_hypotheses' in data:
+            try:
+                max_hyps = int(data.get('autonomy_max_hypotheses'))
+            except (TypeError, ValueError):
+                return {'ok': False, 'error': '每轮最多假设数必须是整数'}
+            before['autonomy_max_hypotheses'] = self._get('autonomy_max_hypotheses')
+            changed['autonomy_max_hypotheses'] = max(1, min(10, max_hyps))
+        if 'autonomy_plan_horizon_days' in data:
+            try:
+                days = int(data.get('autonomy_plan_horizon_days'))
+            except (TypeError, ValueError):
+                return {'ok': False, 'error': '跨天计划跨度必须是整数天'}
+            before['autonomy_plan_horizon_days'] = self._get('autonomy_plan_horizon_days')
+            changed['autonomy_plan_horizon_days'] = max(1, min(30, days))
         if not changed:
             return {'ok': False, 'code': 'invalid', 'error': '没有可更新的治理字段'}
         for key, value in changed.items():
@@ -1162,7 +1215,8 @@ class MindService:
                                   'lease_recovery': recovered, 'live_expired': live_expired,
                                   'notification_escalations': [], 'learning': None,
                                   'deferred_deliveries': [], 'remote_poll': [],
-                                  'health': None, 'daily_report': None, 'qt_events': None}
+                                  'health': None, 'daily_report': None, 'qt_events': None,
+                                  'autonomy': None}
         # 静默时段延迟通知：到点后补发
         try:
             result['deferred_deliveries'] = self.actions.deliver_deferred_notifications(now)
@@ -1214,6 +1268,11 @@ class MindService:
             result['learning'] = self.learning.maybe_run(now)
         except Exception:  # noqa: BLE001
             logger.warning('慢循环自学习失败', exc_info=True)
+        # 空闲自主审议：无信号时继续思考、提出候选目标/只读假设，并验证开放假设
+        try:
+            result['autonomy'] = self.autonomy.maybe_run(now)
+        except Exception:  # noqa: BLE001
+            logger.warning('空闲自主审议失败', exc_info=True)
         return result
 
     # ------------------------------------------------------------------
@@ -1262,6 +1321,12 @@ class MindService:
             'qt_events_enabled': self._get('qt_events_enabled'),
             'live_audio_retention_days': self._get('live_audio_retention_days'),
             'on_call_now': self.current_on_call().get('name', ''),
+            'autonomy_enabled': self._get('autonomy_enabled'),
+            'autonomy_interval_seconds': self._get('autonomy_interval_seconds'),
+            'autonomy_llm': self._get('autonomy_llm'),
+            'autonomy_max_goals': self._get('autonomy_max_goals'),
+            'autonomy_max_hypotheses': self._get('autonomy_max_hypotheses'),
+            'autonomy_plan_horizon_days': self._get('autonomy_plan_horizon_days'),
         }
 
     def voice_status(self) -> Dict[str, Any]:
@@ -1298,4 +1363,5 @@ class MindService:
             'metrics': self.metrics(),
             'health': self.health_snapshot(),
             'rule_audits': self.store.list_rule_audits(limit=30),
+            'autonomy': self.autonomy.snapshot(),
         }

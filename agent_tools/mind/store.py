@@ -258,6 +258,74 @@ CREATE TABLE IF NOT EXISTS mind_settings (
     value TEXT NOT NULL DEFAULT 'null',
     updated_at REAL NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS mind_thoughts (
+    id TEXT PRIMARY KEY,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'idle',
+    content TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '[]',
+    meta TEXT NOT NULL DEFAULT '{}',
+    engine TEXT NOT NULL DEFAULT 'rule',
+    created_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_mind_thoughts_ts ON mind_thoughts(ts);
+CREATE INDEX IF NOT EXISTS idx_mind_thoughts_kind ON mind_thoughts(kind, ts);
+
+CREATE TABLE IF NOT EXISTS mind_goals (
+    id TEXT PRIMARY KEY,
+    ts REAL NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'rule',
+    status TEXT NOT NULL DEFAULT 'proposed',
+    priority REAL NOT NULL DEFAULT 0.5,
+    keywords TEXT NOT NULL DEFAULT '[]',
+    rationale TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '[]',
+    origin TEXT NOT NULL DEFAULT '',
+    signature TEXT NOT NULL DEFAULT '',
+    decided_by TEXT NOT NULL DEFAULT '',
+    decided_at REAL NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_mind_goals_status ON mind_goals(status, ts);
+CREATE INDEX IF NOT EXISTS idx_mind_goals_signature ON mind_goals(signature);
+
+CREATE TABLE IF NOT EXISTS mind_plans (
+    id TEXT PRIMARY KEY,
+    ts REAL NOT NULL,
+    goal_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    horizon_days INTEGER NOT NULL DEFAULT 7,
+    status TEXT NOT NULL DEFAULT 'active',
+    steps TEXT NOT NULL DEFAULT '[]',
+    rationale TEXT NOT NULL DEFAULT '',
+    engine TEXT NOT NULL DEFAULT 'rule',
+    created_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_mind_plans_goal ON mind_plans(goal_id, status);
+
+CREATE TABLE IF NOT EXISTS mind_hypotheses (
+    id TEXT PRIMARY KEY,
+    ts REAL NOT NULL,
+    statement TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 0.5,
+    status TEXT NOT NULL DEFAULT 'open',
+    source TEXT NOT NULL DEFAULT 'rule',
+    goal_id TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '[]',
+    probes TEXT NOT NULL DEFAULT '[]',
+    checks TEXT NOT NULL DEFAULT '[]',
+    signature TEXT NOT NULL DEFAULT '',
+    expires_at REAL NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_mind_hypotheses_status ON mind_hypotheses(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_mind_hypotheses_signature ON mind_hypotheses(signature);
 '''
 
 _EMPTY_HOURS = [0] * 24
@@ -1626,6 +1694,297 @@ class MindStore:
             if not cur.rowcount:
                 return None
         return self.get_live_session(session_id)
+
+    # ------------------------------------------------------------------
+    # 自主审议 / 内驱目标 / 跨天计划 / 假设验证
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _thought_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'id': row['id'], 'ts': row['ts'], 'kind': row['kind'],
+            'content': row['content'], 'evidence': _loads(row['evidence'], []),
+            'meta': _loads(row['meta'], {}), 'engine': row['engine'],
+            'created_at': row['created_at'],
+        }
+
+    def add_thought(self, thought_id: str, ts: float, kind: str, content: str,
+                    *, evidence: Optional[List[Any]] = None, meta: Optional[Dict[str, Any]] = None,
+                    engine: str = 'rule', created_at: float = 0) -> Dict[str, Any]:
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                'INSERT INTO mind_thoughts(id, ts, kind, content, evidence, meta, engine, created_at)'
+                ' VALUES(?,?,?,?,?,?,?,?)',
+                (str(thought_id), float(ts), str(kind)[:30], str(content)[:4000],
+                 _dumps(evidence or []), _dumps(meta or {}), str(engine)[:20],
+                 float(created_at or ts)),
+            )
+        return self.get_thought(str(thought_id)) or {}
+
+    def get_thought(self, thought_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM mind_thoughts WHERE id=?', (str(thought_id),)).fetchone()
+        return self._thought_row(row) if row else None
+
+    def list_thoughts(self, limit: int = 30, kind: str = '') -> List[Dict[str, Any]]:
+        limit = max(1, min(200, int(limit or 30)))
+        sql = 'SELECT * FROM mind_thoughts'
+        params: List[Any] = []
+        if kind:
+            sql += ' WHERE kind=?'
+            params.append(str(kind))
+        sql += ' ORDER BY ts DESC, created_at DESC LIMIT ?'
+        params.append(limit)
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._thought_row(r) for r in rows]
+
+    @staticmethod
+    def _goal_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'id': row['id'], 'ts': row['ts'], 'title': row['title'],
+            'description': row['description'], 'source': row['source'],
+            'status': row['status'], 'priority': row['priority'],
+            'keywords': _loads(row['keywords'], []), 'rationale': row['rationale'],
+            'evidence': _loads(row['evidence'], []), 'origin': row['origin'],
+            'signature': row['signature'], 'decided_by': row['decided_by'],
+            'decided_at': row['decided_at'], 'created_at': row['created_at'],
+            'updated_at': row['updated_at'],
+        }
+
+    def create_goal(self, goal_id: str, title: str, *, description: str = '',
+                    source: str = 'rule', status: str = 'proposed', priority: float = 0.5,
+                    keywords: Optional[List[str]] = None, rationale: str = '',
+                    evidence: Optional[List[Any]] = None, origin: str = '',
+                    signature: str = '', now: Optional[float] = None) -> Dict[str, Any]:
+        ts = float(now if now is not None else time.time())
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                'INSERT INTO mind_goals(id, ts, title, description, source, status, priority,'
+                ' keywords, rationale, evidence, origin, signature, decided_by, decided_at,'
+                ' created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (str(goal_id), ts, str(title)[:200], str(description)[:1000], str(source)[:20],
+                 str(status)[:20], float(priority), _dumps(keywords or []),
+                 str(rationale)[:1500], _dumps(evidence or []), str(origin)[:80],
+                 str(signature)[:200], '', 0.0, ts, ts),
+            )
+        return self.get_goal(str(goal_id)) or {}
+
+    def get_goal(self, goal_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM mind_goals WHERE id=?', (str(goal_id),)).fetchone()
+        return self._goal_row(row) if row else None
+
+    def list_goals(self, status: str = '', limit: int = 50) -> List[Dict[str, Any]]:
+        limit = max(1, min(200, int(limit or 50)))
+        sql = 'SELECT * FROM mind_goals'
+        params: List[Any] = []
+        if status:
+            sql += ' WHERE status=?'
+            params.append(str(status))
+        sql += ' ORDER BY ts DESC, created_at DESC LIMIT ?'
+        params.append(limit)
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._goal_row(r) for r in rows]
+
+    def find_goal_by_signature(self, signature: str) -> Optional[Dict[str, Any]]:
+        if not signature:
+            return None
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                'SELECT * FROM mind_goals WHERE signature=? ORDER BY ts DESC LIMIT 1',
+                (str(signature),),
+            ).fetchone()
+        return self._goal_row(row) if row else None
+
+    def update_goal(self, goal_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
+        allowed = {'title', 'description', 'status', 'priority', 'keywords', 'rationale',
+                   'evidence', 'decided_by', 'decided_at', 'updated_at'}
+        sets, params = [], []
+        for key, value in fields.items():
+            if key not in allowed:
+                continue
+            if key in ('keywords', 'evidence'):
+                value = _dumps(value or [])
+            sets.append(f'{key}=?')
+            params.append(value)
+        if not sets:
+            return self.get_goal(goal_id)
+        params.append(str(goal_id))
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(f'UPDATE mind_goals SET {", ".join(sets)} WHERE id=?', params)
+            if not cur.rowcount:
+                return None
+        return self.get_goal(goal_id)
+
+    @staticmethod
+    def _plan_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'id': row['id'], 'ts': row['ts'], 'goal_id': row['goal_id'],
+            'title': row['title'], 'horizon_days': row['horizon_days'],
+            'status': row['status'], 'steps': _loads(row['steps'], []),
+            'rationale': row['rationale'], 'engine': row['engine'],
+            'created_at': row['created_at'], 'updated_at': row['updated_at'],
+        }
+
+    def create_plan(self, plan_id: str, goal_id: str, title: str, *,
+                    horizon_days: int = 7, status: str = 'active',
+                    steps: Optional[List[Dict[str, Any]]] = None, rationale: str = '',
+                    engine: str = 'rule', now: Optional[float] = None) -> Dict[str, Any]:
+        ts = float(now if now is not None else time.time())
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                'INSERT INTO mind_plans(id, ts, goal_id, title, horizon_days, status, steps,'
+                ' rationale, engine, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                (str(plan_id), ts, str(goal_id)[:60], str(title)[:200], int(horizon_days),
+                 str(status)[:20], _dumps(steps or []), str(rationale)[:1500],
+                 str(engine)[:20], ts, ts),
+            )
+        return self.get_plan(str(plan_id)) or {}
+
+    def get_plan(self, plan_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM mind_plans WHERE id=?', (str(plan_id),)).fetchone()
+        return self._plan_row(row) if row else None
+
+    def list_plans(self, goal_id: str = '', status: str = '', limit: int = 50) -> List[Dict[str, Any]]:
+        limit = max(1, min(200, int(limit or 50)))
+        sql = 'SELECT * FROM mind_plans WHERE 1=1'
+        params: List[Any] = []
+        if goal_id:
+            sql += ' AND goal_id=?'
+            params.append(str(goal_id))
+        if status:
+            sql += ' AND status=?'
+            params.append(str(status))
+        sql += ' ORDER BY ts DESC, created_at DESC LIMIT ?'
+        params.append(limit)
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._plan_row(r) for r in rows]
+
+    def update_plan(self, plan_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
+        allowed = {'title', 'horizon_days', 'status', 'steps', 'rationale', 'updated_at'}
+        sets, params = [], []
+        for key, value in fields.items():
+            if key not in allowed:
+                continue
+            if key == 'steps':
+                value = _dumps(value or [])
+            sets.append(f'{key}=?')
+            params.append(value)
+        if not sets:
+            return self.get_plan(plan_id)
+        params.append(str(plan_id))
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(f'UPDATE mind_plans SET {", ".join(sets)} WHERE id=?', params)
+            if not cur.rowcount:
+                return None
+        return self.get_plan(plan_id)
+
+    @staticmethod
+    def _hypothesis_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            'id': row['id'], 'ts': row['ts'], 'statement': row['statement'],
+            'confidence': row['confidence'], 'status': row['status'],
+            'source': row['source'], 'goal_id': row['goal_id'],
+            'evidence': _loads(row['evidence'], []), 'probes': _loads(row['probes'], []),
+            'checks': _loads(row['checks'], []), 'signature': row['signature'],
+            'expires_at': row['expires_at'], 'created_at': row['created_at'],
+            'updated_at': row['updated_at'],
+        }
+
+    def create_hypothesis(self, hypothesis_id: str, statement: str, *,
+                          confidence: float = 0.5, source: str = 'rule', goal_id: str = '',
+                          evidence: Optional[List[Any]] = None,
+                          probes: Optional[List[Dict[str, Any]]] = None,
+                          signature: str = '', expires_at: float = 0,
+                          now: Optional[float] = None) -> Dict[str, Any]:
+        ts = float(now if now is not None else time.time())
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                'INSERT INTO mind_hypotheses(id, ts, statement, confidence, status, source,'
+                ' goal_id, evidence, probes, checks, signature, expires_at, created_at, updated_at)'
+                ' VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (str(hypothesis_id), ts, str(statement)[:400], float(confidence), 'open',
+                 str(source)[:20], str(goal_id)[:60], _dumps(evidence or []),
+                 _dumps(probes or []), '[]', str(signature)[:200], float(expires_at or 0),
+                 ts, ts),
+            )
+        return self.get_hypothesis(str(hypothesis_id)) or {}
+
+    def get_hypothesis(self, hypothesis_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute('SELECT * FROM mind_hypotheses WHERE id=?', (str(hypothesis_id),)).fetchone()
+        return self._hypothesis_row(row) if row else None
+
+    def list_hypotheses(self, status: str = '', limit: int = 50) -> List[Dict[str, Any]]:
+        limit = max(1, min(200, int(limit or 50)))
+        sql = 'SELECT * FROM mind_hypotheses'
+        params: List[Any] = []
+        if status:
+            sql += ' WHERE status=?'
+            params.append(str(status))
+        sql += ' ORDER BY ts DESC, created_at DESC LIMIT ?'
+        params.append(limit)
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._hypothesis_row(r) for r in rows]
+
+    def find_hypothesis_by_signature(self, signature: str, since: float = 0) -> Optional[Dict[str, Any]]:
+        if not signature:
+            return None
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                'SELECT * FROM mind_hypotheses WHERE signature=? AND ts>=? ORDER BY ts DESC LIMIT 1',
+                (str(signature), float(since)),
+            ).fetchone()
+        return self._hypothesis_row(row) if row else None
+
+    def update_hypothesis(self, hypothesis_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
+        allowed = {'statement', 'confidence', 'status', 'goal_id', 'evidence', 'probes',
+                   'checks', 'expires_at', 'updated_at'}
+        sets, params = [], []
+        for key, value in fields.items():
+            if key not in allowed:
+                continue
+            if key in ('evidence', 'probes', 'checks'):
+                value = _dumps(value or [])
+            sets.append(f'{key}=?')
+            params.append(value)
+        if not sets:
+            return self.get_hypothesis(hypothesis_id)
+        params.append(str(hypothesis_id))
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(f'UPDATE mind_hypotheses SET {", ".join(sets)} WHERE id=?', params)
+            if not cur.rowcount:
+                return None
+        return self.get_hypothesis(hypothesis_id)
+
+    def autonomy_stats(self, now: Optional[float] = None) -> Dict[str, Any]:
+        now = float(now if now is not None else time.time())
+        with self._lock, self._conn() as conn:
+            thoughts = conn.execute('SELECT COUNT(*) AS n FROM mind_thoughts').fetchone()['n']
+            thoughts_24h = conn.execute(
+                'SELECT COUNT(*) AS n FROM mind_thoughts WHERE ts>=?', (now - 86400,),
+            ).fetchone()['n']
+            goals_active = conn.execute(
+                "SELECT COUNT(*) AS n FROM mind_goals WHERE status='active'",
+            ).fetchone()['n']
+            goals_proposed = conn.execute(
+                "SELECT COUNT(*) AS n FROM mind_goals WHERE status='proposed'",
+            ).fetchone()['n']
+            plans_active = conn.execute(
+                "SELECT COUNT(*) AS n FROM mind_plans WHERE status='active'",
+            ).fetchone()['n']
+            hyp_open = conn.execute(
+                "SELECT COUNT(*) AS n FROM mind_hypotheses WHERE status='open'",
+            ).fetchone()['n']
+        return {
+            'thoughts_total': int(thoughts), 'thoughts_24h': int(thoughts_24h),
+            'goals_active': int(goals_active), 'goals_proposed': int(goals_proposed),
+            'plans_active': int(plans_active), 'hypotheses_open': int(hyp_open),
+        }
 
     # ------------------------------------------------------------------
     # 汇总

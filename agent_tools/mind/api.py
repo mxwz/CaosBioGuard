@@ -49,7 +49,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
                         'reflections': [], 'events': [], 'voice': {},
                         'actions': [], 'leases': [], 'rules': [], 'privileges': {},
                         'learning': {}, 'notifications': [], 'live_sessions': [],
-                        'catalog': {}, 'risk_levels': {}}
+                        'catalog': {}, 'risk_levels': {}, 'autonomy': {}}
         return render_template('mind.html', snapshot=snapshot, version_text=version_text)
 
     @bp.route('/api/mind/status', methods=['GET'])
@@ -785,5 +785,80 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
             return jsonify({'status': 'error', 'error': result.get('error') or '导入技能失败',
                             'code': result.get('code') or 'invalid'}), 400
         return jsonify({'status': 'ok', 'result': result})
+
+    # -- 自主审议 / 内驱目标 / 跨天计划 / 只读假设验证（P7） -----------------
+    @bp.route('/api/mind/autonomy', methods=['GET'])
+    def api_autonomy():
+        try:
+            return jsonify({'status': 'ok', 'autonomy': service.autonomy.snapshot()})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('读取自主审议状态失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
+    @bp.route('/api/mind/autonomy/cycle', methods=['POST'])
+    def api_autonomy_cycle():
+        if service.paused:
+            return jsonify({'status': 'error', 'code': 'paused', 'error': '认知运行时已急停'}), 409
+        try:
+            result = service.autonomy.run_cycle(trigger='manual')
+            return jsonify({'status': 'ok', 'result': result,
+                            'autonomy': service.autonomy.snapshot()})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('手动执行自主审议失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+
+    @bp.route('/api/mind/autonomy/goals/<gid>/<action>', methods=['POST'])
+    def api_autonomy_goal_action(gid: str, action: str):
+        data = request.get_json(silent=True) or {}
+        try:
+            result = service.autonomy.goal_action(
+                gid, action,
+                actor=_actor(data, 'actor', 'approver', 'requested_by', default='admin'),
+                note=str(data.get('note') or ''),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('操作自主目标失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if not result.get('ok'):
+            code = str(result.get('code') or 'invalid')
+            http_status = {'not_found': 404, 'invalid': 400}.get(code, 500)
+            return jsonify({'status': 'error', 'error': result.get('error') or '操作失败',
+                            'code': code}), http_status
+        return jsonify({'status': 'ok', 'result': result,
+                        'goal': result.get('goal'), 'plan': result.get('plan')})
+
+    @bp.route('/api/mind/autonomy/hypotheses/<hid>/verify', methods=['POST'])
+    def api_autonomy_hypothesis_verify(hid: str):
+        try:
+            result = service.autonomy.verify_hypothesis(hid)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('验证自主假设失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if not result.get('ok'):
+            code = str(result.get('code') or 'invalid')
+            http_status = {'not_found': 404, 'invalid': 400}.get(code, 500)
+            return jsonify({'status': 'error', 'error': result.get('error') or '验证失败',
+                            'code': code}), http_status
+        return jsonify({'status': 'ok', 'result': result,
+                        'hypothesis': result.get('hypothesis')})
+
+    @bp.route('/api/mind/autonomy/plans/<pid>/steps/<sid>', methods=['POST'])
+    def api_autonomy_plan_step(pid: str, sid: str):
+        data = request.get_json(silent=True) or {}
+        try:
+            result = service.autonomy.update_plan_step(
+                pid, sid, str(data.get('status') or ''),
+                note=str(data.get('note') or ''),
+                actor=_actor(data, 'actor', 'approver', 'requested_by', default='admin'),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('更新跨天计划步骤失败')
+            return jsonify({'status': 'error', 'error': str(exc)}), 500
+        if not result.get('ok'):
+            code = str(result.get('code') or 'invalid')
+            http_status = {'not_found': 404, 'invalid': 400}.get(code, 500)
+            return jsonify({'status': 'error', 'error': result.get('error') or '更新失败',
+                            'code': code}), http_status
+        return jsonify({'status': 'ok', 'result': result, 'plan': result.get('plan')})
 
     return bp

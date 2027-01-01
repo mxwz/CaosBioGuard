@@ -216,11 +216,42 @@
                 <label class="mind-inline"><input type="checkbox" id="govLlmSkill" checked> LLM 技能归纳（只生成影子提案）</label>
                 <label class="mind-inline"><input type="checkbox" id="govQtEvents" checked> 消费边缘 Qt 旁路事件</label>
             </div>
+            <div class="mind-form-row">
+                <label class="mind-inline"><input type="checkbox" id="govAutonomyEnabled" checked> 空闲自主审议</label>
+                <label>审议间隔(秒) <input type="number" id="govAutonomyInterval" min="60" max="86400" value="1800" style="width:90px"></label>
+                <label class="mind-inline"><input type="checkbox" id="govAutonomyLlm" checked> 允许模型参与思考/提案</label>
+                <label>每轮候选目标 <input type="number" id="govAutonomyMaxGoals" min="1" max="5" value="2" style="width:64px"></label>
+                <label>每轮假设 <input type="number" id="govAutonomyMaxHyp" min="1" max="10" value="4" style="width:64px"></label>
+                <label>计划跨度(天) <input type="number" id="govAutonomyHorizon" min="1" max="30" value="7" style="width:64px"></label>
+            </div>
             <div class="mind-form-foot">
                 <span class="mind-hint" id="govVoiceDisclosure">语音克隆声明：加载中…</span>
                 <button type="button" class="btn btn-primary btn-sm" id="govSave"><i class="fas fa-save"></i> 保存治理策略</button>
             </div>
             <div class="mind-speak-result" id="govResult"></div>
+        </div>
+    </section>
+
+    <section class="card mind-panel" id="mindAutonomyPanel">
+        <header>
+            <span>自主审议与内驱目标</span>
+            <small>空闲时继续思考 · 模型输出仅作数据解析 · 候选目标须管理员批准 · 跨天计划只含只读/审批门 · 假设只用只读探针 · 不直接执行动作</small>
+        </header>
+        <div class="mind-speak">
+            <div class="mind-mem" id="autonomySummary"></div>
+            <div class="mind-form-foot">
+                <span class="mind-hint" id="autonomyPolicyHint">空闲自主审议按间隔在无信号时继续思考；候选目标与假设只是提案，批准目标后才进入显著度计算并生成跨天计划。</span>
+                <button type="button" class="btn btn-primary btn-sm" id="autonomyRun"><i class="fas fa-brain"></i> 立即自主审议</button>
+            </div>
+            <div class="mind-speak-result" id="autonomyResult"></div>
+            <div class="mind-subline" style="color:var(--muted);font-size:.76rem"><b>自主思考记录</b>（空闲 / 验证；模型输出按数据解析，不执行）</div>
+            <div class="mind-list" id="autonomyThoughts" style="max-height:240px"></div>
+            <div class="mind-subline" style="color:var(--muted);font-size:.76rem"><b>内驱目标</b>（候选 → 管理员批准后生效，自动进入关注目标与跨天计划）</div>
+            <div class="mind-list" id="autonomyGoals" style="max-height:280px"></div>
+            <div class="mind-subline" style="color:var(--muted);font-size:.76rem"><b>跨天计划</b>（步骤只有只读观察 / 审批门；管理员推进状态）</div>
+            <div class="mind-list" id="autonomyPlans" style="max-height:320px"></div>
+            <div class="mind-subline" style="color:var(--muted);font-size:.76rem"><b>开放假设与只读验证</b>（事件计数 / 记忆检索；不调用执行器）</div>
+            <div class="mind-list" id="autonomyHypotheses" style="max-height:300px"></div>
         </div>
     </section>
 
