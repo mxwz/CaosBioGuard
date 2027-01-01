@@ -187,8 +187,9 @@ def synthesize_with_espeak(text: str, *, voice: str = '', timeout: float = 20.0,
         cmd = [exe, '-w', path]
         if voice:
             cmd.extend(['-v', str(voice)])
-        cmd.append(text)
-        proc = _run(cmd, timeout=timeout)
+        # 通过 stdin 传文本而不是作为位置参数，避免文本以 '-' 开头被 espeak 当作选项（如 -f 读本地文件）
+        cmd.append('--stdin')
+        proc = _run(cmd, timeout=timeout, text_input=str(text).encode('utf-8'))
         if proc.returncode != 0:
             err = (proc.stderr or b'').decode('utf-8', 'replace').strip()[:160]
             return {'ok': False, 'engine': 'espeak', 'error': f'espeak 合成失败：{err or proc.returncode}'}

@@ -4,9 +4,28 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from flask import Blueprint, jsonify, render_template, request
+from flask import Blueprint, has_request_context, jsonify, render_template, request, session
 
 logger = logging.getLogger('mind.api')
+
+MAX_LIVE_TURN_BODY_BYTES = 16 * 1024 * 1024
+
+
+def _actor(data: Any, *keys: str, default: str = 'admin') -> str:
+    """审批/授权/回执的操作者优先取已登录会话身份，避免请求体冒充他人记入账本。"""
+    try:
+        if has_request_context() and session.get('logged_in'):
+            user = str(session.get('user') or '').strip()
+            if user:
+                return user[:60]
+    except Exception:  # noqa: BLE001
+        pass
+    if isinstance(data, dict):
+        for key in keys:
+            value = str(data.get(key) or '').strip()
+            if value:
+                return value[:60]
+    return default
 
 
 def _as_int(value: Any, default: int, minimum: int = 1, maximum: int = 200) -> int:
@@ -157,7 +176,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
                 purpose=str(data.get('purpose') or 'announce'),
                 node=str(data.get('node') or ''),
                 loud=bool(data.get('loud')),
-                requested_by=str(data.get('requested_by') or 'admin'),
+                requested_by=_actor(data, 'requested_by', default='admin'),
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception('认知运行时语音播报失败')
@@ -179,7 +198,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
                 content=str(data.get('content') or ''),
                 level=str(data.get('level') or 'warning'),
                 meta=data.get('meta') if isinstance(data.get('meta'), dict) else None,
-                requested_by=str(data.get('requested_by') or 'admin'),
+                requested_by=_actor(data, 'requested_by', default='admin'),
                 require_receipt=bool(data.get('require_receipt')),
                 receipt_timeout_seconds=data.get('receipt_timeout_seconds', 300),
                 max_escalations=data.get('max_escalations', 2),
@@ -211,7 +230,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
         data = request.get_json(silent=True) or {}
         try:
             result = service.actions.acknowledge_notification(
-                nid, by=str(data.get('by') or data.get('approver') or data.get('requested_by') or 'admin'),
+                nid, by=_actor(data, 'by', 'approver', 'requested_by', default='admin'),
                 note=str(data.get('note') or ''),
             )
         except Exception as exc:  # noqa: BLE001
@@ -269,7 +288,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
                 loud=bool(data.get('loud', True)),
                 max_turns=data.get('max_turns'),
                 max_seconds=data.get('max_seconds'),
-                requested_by=str(data.get('requested_by') or 'admin'),
+                requested_by=_actor(data, 'requested_by', default='admin'),
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception('启动现场对话失败')
@@ -283,6 +302,9 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
 
     @bp.route('/api/mind/live/<sid>/turn', methods=['POST'])
     def api_live_turn(sid: str):
+        if request.content_length and request.content_length > MAX_LIVE_TURN_BODY_BYTES:
+            return jsonify({'status': 'error', 'code': 'invalid',
+                            'error': '请求体过大（现场音频 base64 上限约 8 MB）'}), 413
         data = request.get_json(silent=True) or {}
         try:
             result = service.actions.live_turn(
@@ -291,7 +313,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
                 audio_b64=str(data.get('audio_b64') or data.get('audio_base64') or ''),
                 audio_format=str(data.get('audio_format') or 'wav'),
                 listen_seconds=data.get('listen_seconds'),
-                requested_by=str(data.get('requested_by') or 'admin'),
+                requested_by=_actor(data, 'requested_by', default='admin'),
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception('现场对话轮次失败')
@@ -308,7 +330,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
         try:
             result = service.actions.live_end(
                 sid, reason=str(data.get('reason') or 'admin_stopped'),
-                requested_by=str(data.get('requested_by') or 'admin'),
+                requested_by=_actor(data, 'requested_by', default='admin'),
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception('结束现场对话失败')
@@ -335,7 +357,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
                             'error': '授权管理员权限需要在请求中明确 confirm: true'}), 400
         try:
             result = service.actions.configure_privilege(
-                grant=True, requested_by=str(data.get('requested_by') or 'admin'),
+                grant=True, requested_by=_actor(data, 'requested_by', default='admin'),
                 note=str(data.get('note') or ''),
             )
         except Exception as exc:  # noqa: BLE001
@@ -351,7 +373,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
         data = request.get_json(silent=True) or {}
         try:
             result = service.actions.configure_privilege(
-                grant=False, requested_by=str(data.get('requested_by') or 'admin'),
+                grant=False, requested_by=_actor(data, 'requested_by', default='admin'),
                 note=str(data.get('note') or ''),
             )
         except Exception as exc:  # noqa: BLE001
@@ -402,7 +424,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
                 cooldown_seconds=data.get('cooldown_seconds', 300),
                 max_per_hour=data.get('max_per_hour', 3),
                 enabled=bool(data.get('enabled', True)),
-                requested_by=str(data.get('requested_by') or 'admin'),
+                requested_by=_actor(data, 'requested_by', default='admin'),
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception('创建常设规则失败')
@@ -455,7 +477,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
                 loud=bool(loud) if loud is not None else None,
                 node=str(data.get('node') or ''),
                 reason=str(data.get('reason') or ''),
-                requested_by=str(data.get('requested_by') or 'mind'),
+                requested_by=_actor(data, 'requested_by', default='mind'),
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception('提出待批准动作失败')
@@ -470,7 +492,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
         data = request.get_json(silent=True) or {}
         try:
             result = service.actions.approve(
-                aid, approver=str(data.get('approver') or data.get('requested_by') or 'admin'),
+                aid, approver=_actor(data, 'approver', 'requested_by', default='admin'),
                 note=str(data.get('note') or ''),
             )
         except Exception as exc:  # noqa: BLE001
@@ -487,7 +509,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
         data = request.get_json(silent=True) or {}
         try:
             result = service.actions.deny(
-                aid, approver=str(data.get('approver') or data.get('requested_by') or 'admin'),
+                aid, approver=_actor(data, 'approver', 'requested_by', default='admin'),
                 note=str(data.get('note') or ''),
             )
         except Exception as exc:  # noqa: BLE001
@@ -551,7 +573,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
         data = request.get_json(silent=True) or {}
         try:
             result = service.learning.promote_proposal(
-                pid, approver=str(data.get('approver') or data.get('requested_by') or 'admin'),
+                pid, approver=_actor(data, 'approver', 'requested_by', default='admin'),
                 note=str(data.get('note') or ''),
             )
         except Exception as exc:  # noqa: BLE001
@@ -564,7 +586,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
         data = request.get_json(silent=True) or {}
         try:
             result = service.learning.reject_proposal(
-                pid, actor=str(data.get('approver') or data.get('requested_by') or 'admin'),
+                pid, actor=_actor(data, 'approver', 'requested_by', default='admin'),
                 note=str(data.get('note') or ''),
             )
         except Exception as exc:  # noqa: BLE001
@@ -577,7 +599,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
         data = request.get_json(silent=True) or {}
         try:
             result = service.learning.rollback_proposal(
-                pid, actor=str(data.get('approver') or data.get('requested_by') or 'admin'),
+                pid, actor=_actor(data, 'approver', 'requested_by', default='admin'),
                 note=str(data.get('note') or ''),
             )
         except Exception as exc:  # noqa: BLE001
@@ -604,7 +626,7 @@ def create_mind_blueprint(service: Any, version_text: str = '') -> Blueprint:
         try:
             result = service.learning.resolve_conflict(
                 cid, bool(data.get('accept')),
-                resolved_by=str(data.get('resolved_by') or data.get('approver') or 'admin'),
+                resolved_by=_actor(data, 'resolved_by', 'approver', default='admin'),
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception('裁决记忆冲突失败')

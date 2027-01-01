@@ -301,6 +301,7 @@ def client(service):
     app = Flask(__name__)
     app.register_blueprint(create_mind_blueprint(service))
     app.config['TESTING'] = True
+    app.secret_key = 'test-mind-secret'
     return app.test_client()
 
 
@@ -1683,5 +1684,185 @@ def test_live_rule_auto_trigger_and_p5_api_flows(client, service, store):
     status = client.get('/api/mind/status').get_json()
     assert 'notifications' in status and 'live_sessions' in status
     assert status['live_sessions'] and 'notifications' in status
+
+
+# ---------------------------------------------------------------------------
+# 阶段 5 安全审查回归：急停/收回权限立即收口、输入上限、失败留痕、操作者身份
+# ---------------------------------------------------------------------------
+
+def test_live_pause_and_revoke_mid_session_stop_and_restore(service, store, monkeypatch):
+    clock = {'now': _fixed_ts(12)}
+    speech = _FakeSpeech()
+    volume = _FakeVolume(level=33, muted=True)
+    center = _FakeNotifyCenter({'wecom': True})
+    api = _wire_actions(service, speech=speech, volume=volume, notify_center=center,
+                        clock=lambda: clock['now'])
+    service._call_llm = lambda system, user, max_tokens=700: '请说明来意。'
+    api.configure_privilege(grant=True, requested_by='boss')
+
+    # pause() 立即结束进行中的现场对话、恢复音量并释放租约
+    s1 = api.live_start(situation='门口有人徘徊', max_turns=4, max_seconds=120, node='pn1')
+    assert s1['ok'] is True
+    paused = service.pause()
+    assert paused['live_aborted'] and paused['live_aborted'][0]['session_id'] == s1['session_id']
+    assert store.get_live_session(s1['session_id'])['status'] == 'ended'
+    assert store.get_live_session(s1['session_id'])['end_reason'] == 'paused'
+    assert store.get_lease(s1['lease_id'])['state'] == 'released'
+    assert volume.level == 33 and volume.muted is True
+    assert api.live_turn(s1['session_id'], utterance='有人吗')['code'] == 'invalid'
+    service.resume()
+
+    # 急停落在 start 检查之后：live_turn 必须在生成/播报前再次检查并收口
+    s2 = api.live_start(situation='门口有人徘徊', max_turns=4, max_seconds=120, node='pn2')
+    calls_before = len(speech.calls)
+    service._set('paused', True)
+    try:
+        res = api.live_turn(s2['session_id'], utterance='你好')
+    finally:
+        service._set('paused', False)
+    assert res['ok'] is False and res['code'] == 'paused' and res['handback'] is True
+    assert len(speech.calls) == calls_before
+    assert store.get_lease(s2['lease_id'])['state'] == 'released'
+    assert volume.level == 33 and volume.muted is True
+    assert store.get_live_session(s2['session_id'])['end_reason'] == 'paused'
+
+    # 模型生成回应期间被急停：不得继续 TTS 播报
+    s3 = api.live_start(situation='门口有人徘徊', max_turns=4, max_seconds=120, node='pn3')
+
+    def llm_pause(system, user, max_tokens=700):
+        service.pause()
+        return '请稍等，管理员马上过来。'
+
+    service._call_llm = llm_pause
+    calls_before = len(speech.calls)
+    res3 = api.live_turn(s3['session_id'], utterance='你好')
+    assert res3['code'] == 'paused' and len(speech.calls) == calls_before
+    assert store.get_lease(s3['lease_id'])['state'] == 'released'
+    assert volume.level == 33 and volume.muted is True
+    service.resume()
+    service._call_llm = lambda system, user, max_tokens=700: '请说明来意。'
+
+    # configure_privilege 收回权限立即收口现场会话
+    s4 = api.live_start(situation='门口有人徘徊', max_turns=4, max_seconds=120, node='pn4')
+    revoked = api.configure_privilege(grant=False, requested_by='boss')
+    assert revoked['aborted_live_sessions'] == 1
+    assert store.get_live_session(s4['session_id'])['end_reason'] == 'privilege_revoked'
+    assert store.get_lease(s4['lease_id'])['state'] == 'released'
+    assert volume.level == 33 and volume.muted is True
+    api.configure_privilege(grant=True, requested_by='boss')
+
+    # 权限在会话启动后才被收回（绕过收口）：live_turn 必须拒绝继续
+    s5 = api.live_start(situation='门口有人徘徊', max_turns=4, max_seconds=120, node='pn5')
+    service._set('admin_grant', {'granted': False})
+    calls_before = len(speech.calls)
+    res5 = api.live_turn(s5['session_id'], utterance='你好')
+    assert res5['code'] == 'privilege_required' and res5['handback'] is True
+    assert len(speech.calls) == calls_before
+    assert store.get_live_session(s5['session_id'])['end_reason'] == 'privilege_revoked'
+    assert store.get_lease(s5['lease_id'])['state'] == 'released'
+    api.configure_privilege(grant=True, requested_by='boss')
+
+    # 现场音频 base64 输入上限（防止超大 JSON 拖垮内存/转写服务）
+    s6 = api.live_start(situation='门口有人徘徊', max_turns=4, max_seconds=120, node='pn6')
+    monkeypatch.setattr(actions_mod, 'MAX_LIVE_AUDIO_B64_CHARS', 100)
+    big = api.live_turn(s6['session_id'], audio_b64='A' * 101)
+    assert big['code'] == 'invalid' and '过大' in big['error']
+    assert store.get_live_session(s6['session_id'])['status'] == 'active'
+    assert api.live_end(s6['session_id'])['ok'] is True
+
+
+def test_live_late_pause_failure_transcript_and_quiet_lease_recovery(service, store):
+    clock = {'now': _fixed_ts(12)}
+    speech = _FakeSpeech()
+    volume = _FakeVolume(level=40, muted=False)
+    center = _FakeNotifyCenter({'wecom': True})
+    api = _wire_actions(service, speech=speech, volume=volume, notify_center=center,
+                        clock=lambda: clock['now'])
+    api.configure_privilege(grant=True, requested_by='boss')
+
+    # 开场白生成期间被急停：不得取租约/改音量/播音
+    def pause_during_generation(system, user, max_tokens=700):
+        service.pause()
+        return '请说明来意。'
+
+    service._call_llm = pause_during_generation
+    res = api.live_start(situation='门口有人徘徊', node='late-pause')
+    assert res['ok'] is False and res['code'] == 'paused'
+    assert speech.calls == [] and volume.history == []
+    assert store.list_live_sessions(limit=10, status='active') == []
+    service.resume()
+    service._call_llm = lambda system, user, max_tokens=700: '请说明来意。'
+
+    # LLM 失败：保留现场人员话语与错误，不扣轮次、会话保持 active
+    s1 = api.live_start(situation='门口有人徘徊', max_turns=4, max_seconds=120, node='fail-llm')
+    service._call_llm = lambda system, user, max_tokens=700: ''
+    r1 = api.live_turn(s1['session_id'], utterance='我找人')
+    assert r1['ok'] is False and r1['code'] == 'llm_failed'
+    sess = store.get_live_session(s1['session_id'])
+    assert sess['status'] == 'active' and sess['turns_used'] == 0
+    assert sess['transcript'][-1]['role'] == 'person' and sess['transcript'][-1]['text'] == '我找人'
+    assert sess['error']
+    assert api.live_end(s1['session_id'])['ok'] is True
+    service._call_llm = lambda system, user, max_tokens=700: '请说明来意。'
+
+    # TTS 失败：交回记录仍保留现场人员话语
+    s2 = api.live_start(situation='门口有人徘徊', max_turns=4, max_seconds=120, node='fail-tts')
+    speech.result = {'ok': False, 'stage': 'play', 'error': '无声卡'}
+    r2 = api.live_turn(s2['session_id'], utterance='我找人')
+    assert r2['ok'] is False and r2['code'] == 'play'
+    sess2 = store.get_live_session(s2['session_id'])
+    assert sess2['status'] == 'failed'
+    assert any(e['role'] == 'person' and e['text'] == '我找人' for e in sess2['transcript'])
+
+    # 未提高音量（loud=False）的租约过期也能收口动作，不会永久卡在 executing
+    now = clock['now']
+    snap = volume.snapshot()
+    store.acquire_lease('lease-quiet', 'quiet-node', holder='mind', purpose='speak:act-quiet',
+                        ttl_seconds=5, now=now,
+                        snapshot={'action_id': 'act-quiet', 'volume': snap, 'loud': False})
+    store.create_action('act-quiet', 'speak', 'L2', 'quiet-node', status='executing',
+                        text='请离开', lease_id='lease-quiet', ts=now)
+    tick = service.tick_idle(now=now + 600)
+    quiet = [x for x in tick['lease_recovery'] if x['lease_id'] == 'lease-quiet']
+    assert quiet and quiet[0]['status'] == 'recovered'
+    action = store.get_action('act-quiet')
+    assert action['status'] == 'recovered' and action['restore']['skipped'] is True
+
+
+def test_api_actor_derived_from_logged_in_session(client, service, store):
+    with client.session_transaction() as sess:
+        sess['logged_in'] = True
+        sess['user'] = 'alice'
+    resp = client.post('/api/mind/privileges/grant', json={'confirm': True, 'requested_by': 'spoofed'})
+    assert resp.status_code == 200
+    assert resp.get_json()['privileges']['granted_by'] == 'alice'
+    assert store.get_action(resp.get_json()['result']['action_id'])['requested_by'] == 'alice'
+
+    center = _FakeNotifyCenter({'wecom': True})
+    api = _wire_actions(service, notify_center=center)
+    api.configure_privilege(grant=True, requested_by='alice')
+    res = api.notify_admin(title='需确认', content='请确认', require_receipt=True, requested_by='alice')
+    nid = res['notification_id']
+    resp = client.post(f'/api/mind/notifications/{nid}/ack', json={'by': 'spoofed', 'note': 'ok'})
+    assert resp.status_code == 200
+    assert resp.get_json()['notification']['acked_by'] == 'alice'
+
+
+def test_espeak_uses_stdin_instead_of_option_like_text(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_run(cmd, *, timeout=30.0, text_input=None):
+        seen['cmd'] = list(cmd)
+        seen['input'] = text_input
+        return _Proc(returncode=0)
+
+    monkeypatch.setattr(voice_mod, 'find_espeak', lambda: 'espeak-ng')
+    monkeypatch.setattr(voice_mod, '_temp_wav_path', lambda: str(tmp_path / 'x.wav'))
+    monkeypatch.setattr(voice_mod, '_run', fake_run)
+    monkeypatch.setattr(voice_mod, '_read_wav', lambda path: b'RIFF' + b'0' * 20)
+    res = voice_mod.synthesize_with_espeak('-f /etc/passwd', voice='zh')
+    assert res['ok'] is True
+    assert '--stdin' in seen['cmd'] and '-f /etc/passwd' not in seen['cmd']
+    assert seen['input'] == b'-f /etc/passwd'
 
 

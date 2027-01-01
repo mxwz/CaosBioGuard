@@ -226,7 +226,15 @@ class MindService:
 
     def pause(self) -> Dict[str, Any]:
         self._set('paused', True)
-        return self.status()
+        aborted: List[Dict[str, Any]] = []
+        try:
+            # 急停必须立即结束正在进行的 L3 现场对话并恢复音量/释放租约
+            aborted = self.actions.abort_active_live_sessions('paused', now=self._clock())
+        except Exception:  # noqa: BLE001
+            logger.warning('急停收口现场对话失败', exc_info=True)
+        status = self.status()
+        status['live_aborted'] = aborted
+        return status
 
     def resume(self) -> Dict[str, Any]:
         self._set('paused', False)
@@ -786,8 +794,15 @@ class MindService:
             logger.warning('过期租约恢复检查失败', exc_info=True)
             recovered = []
         if not bool(self._get('enabled')) or self.paused:
+            live_aborted: List[Dict[str, Any]] = []
+            if self.paused:
+                try:
+                    # 兜底：若会话在急停设置生效后才创建，也在慢循环里立即收口并恢复现场
+                    live_aborted = self.actions.abort_active_live_sessions('paused', now=now)
+                except Exception:  # noqa: BLE001
+                    logger.warning('急停收口残留现场对话失败', exc_info=True)
             return {'ok': False, 'paused': True, 'lease_recovery': recovered,
-                    'live_expired': live_expired}
+                    'live_expired': live_expired, 'live_aborted': live_aborted}
         result: Dict[str, Any] = {'ok': True, 'probe': None, 'reflection': None,
                                   'lease_recovery': recovered, 'live_expired': live_expired,
                                   'notification_escalations': [], 'learning': None}
@@ -871,7 +886,7 @@ class MindService:
                 '无预设话术：发言文本由模型按当下情境现场生成（或管理员直接给出），'
                 'TTS 现场合成；L2 播报须取设备租约、快照音量/静音，播完自动恢复并记入动作账本。'
                 'L3（现场警示喊话、现场多轮对话）默认普通用户不可执行：需管理员授权持久启用管理员权限，'
-                '且仅限命中的常设规则自动触发或逐条人工批准；自动处置前先做反证检查，命中则阻止动作并降级通知管理员。'
+                '且仅限管理员在页面直接发起、命中的常设规则自动触发或逐条人工批准；自动处置前先做反证检查，命中则阻止动作并降级通知管理员。'
                 '需要回执的通知超时未确认会逐级升级；现场对话遇授权人员声明、求助/紧急情况、超时或达轮次上限立即结束并交回管理员。'
             ),
             'actions': self.store.list_actions(limit=20),
